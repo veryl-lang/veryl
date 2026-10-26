@@ -1,7 +1,7 @@
 use crate::analyzer_error::{
     AnalyzerError, CaseLabelMismatch, ComponentInterfaceMismatchKind, ExceedLimitKind,
-    InvalidForRangeKind, InvalidForStepKind, MismatchAssignmentKind, MismatchTypeKind,
-    MultipleDefaultKind, UnevaluableValueKind,
+    IncompatibleAssignmentKind, InvalidForRangeKind, InvalidForStepKind, MismatchAssignmentKind,
+    MismatchTypeKind, MultipleDefaultKind, UnevaluableValueKind,
 };
 use crate::conv::checker::anonymous::check_anonymous;
 use crate::conv::checker::clock_domain::check_clock_domain;
@@ -197,6 +197,7 @@ pub fn eval_expr(
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = expr.into();
+    let string_literal = is_string_literal(expr);
     let expr: IrResult<ir::Expression> = Conv::conv(context, expr);
 
     if let Ok(mut expr) = expr {
@@ -205,10 +206,8 @@ pub fn eval_expr(
         let mut comptime = if let Some(dst_type) = dst_type {
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
-            check_compatibility(context, &dst_type, &comptime, &token);
-            if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
-                check_strict_array_literal(context, &dst_type, &expr);
-            }
+            check_compatibility_inner(context, &dst_type, &comptime, &token, string_literal);
+            check_strict_array_literal(context, &dst_type, &expr);
 
             comptime.r#type = dst_type;
             comptime
@@ -4775,7 +4774,6 @@ pub struct PortConnects {
 
 pub fn get_port_connects(
     context: &mut Context,
-    component: &ir::Module,
     port: &InstPortItem,
     port_path: &VarPath,
     port_type: &ir::Type,
@@ -4783,6 +4781,13 @@ pub fn get_port_connects(
 ) -> IrResult<PortConnects> {
     let mut ret = vec![];
     let mut interface_binding = None;
+    let is_output = context.inst_port_kind == Some(VarKind::Output);
+    let check_output = |context: &mut Context, actual: &Comptime| {
+        // The child output drives the connected variable (IEEE 1800-2023 23.3.3).
+        let source = Comptime::from_type(port_type.clone(), ClockDomain::None, token);
+        check_compatibility(context, &actual.r#type, &source, &token);
+        check_port_width(context, &actual.r#type, &source, &token);
+    };
 
     if matches!(
         port_type.kind,
@@ -4858,38 +4863,40 @@ pub fn get_port_connects(
             }
         }
     } else if let Some(x) = &port.inst_port_item_opt {
-        let mut allow_anonymous = true;
-
-        if let Some(id) = component.ports.get(port_path)
-            && let Some(variable) = component.variables.get(id)
-            && variable.kind == VarKind::Input
-        {
-            allow_anonymous = false;
-        }
-
-        let (comptime, expr) = eval_expr(
+        let allow_anonymous = context.inst_port_kind != Some(VarKind::Input);
+        let (_, expr) = eval_expr(
             context,
-            Some(port_type.clone()),
+            (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
         )?;
 
-        check_compatibility(context, port_type, &comptime, &token);
-        // An anonymous or unassignable output connection is reported as such.
+        // An anonymous or unassignable output has no destination to check.
         let checked = if allow_anonymous {
             expr.is_assignable()
                 && !matches!(&expr, ir::Expression::Term(x) if matches!(x.as_ref(), ir::Factor::Anonymous(_)))
         } else {
             expr.is_self_determined()
         };
-        check_port_width(context, port_type, expr.comptime(), checked, &token);
+        if checked {
+            if is_output {
+                check_output(context, expr.comptime());
+            } else {
+                // eval_expr has already checked the input type.
+                check_port_width(context, port_type, expr.comptime(), &token);
+            }
+        }
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
-        check_compatibility(context, port_type, &comptime, &token);
-        check_port_width(context, port_type, &comptime, true, &token);
+        if is_output {
+            check_output(context, &comptime);
+        } else {
+            check_compatibility(context, port_type, &comptime, &token);
+            check_port_width(context, port_type, &comptime, &token);
+        }
 
         comptime.token = token;
         let expr = ir::Expression::Term(Box::new(ir::Factor::Variable(
@@ -5454,19 +5461,33 @@ pub fn check_compatibility(
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
-    // An output port's value flows from the port into the connected
-    // variable, the reverse of `dst`/`src` here; an inout flows both ways.
-    let reported = match context.inst_port_kind {
-        Some(VarKind::Output) => check_strict_type_assignment(context, &src.r#type, dst, token),
-        Some(VarKind::Inout) => {
-            check_strict_type_assignment(context, dst, &src.r#type, token)
-                || check_strict_type_assignment(context, &src.r#type, dst, token)
-        }
-        _ => check_strict_type_assignment(context, dst, &src.r#type, token),
-    };
-    if reported {
+    check_compatibility_inner(context, dst, src, token, false);
+}
+
+// A string literal is an integral value in SV, unlike a string-typed object
+// (IEEE 1800-2023 6.16). Keep that distinction before evaluation folds values.
+fn is_string_literal(expr: &Expression) -> bool {
+    match expr.unwrap_factor() {
+        Some(Factor::StringLiteral(_)) => true,
+        Some(Factor::LParenExpressionRParen(x)) => is_string_literal(&x.expression),
+        _ => false,
+    }
+}
+
+fn check_compatibility_inner(
+    context: &mut Context,
+    dst: &ir::Type,
+    src: &ir::Comptime,
+    token: &TokenRange,
+    string_literal: bool,
+) {
+    if check_strict_type_assignment(context, dst, &src.r#type, token)
+        || (context.inst_port_kind == Some(VarKind::Inout)
+            && check_strict_type_assignment(context, &src.r#type, dst, token))
+    {
         return;
     }
+
     if dst.is_positive
         && let Ok(value) = src.get_value()
         && !(src.r#type.is_positive && value.is_xz())
@@ -5478,51 +5499,55 @@ pub fn check_compatibility(
             token,
         ));
     }
-    // This branch is reached via `eval_expr` BEFORE its dst_type
-    // overwrite, so `src` is the connected value's own type; the later
-    // call on the same connection sees the overwritten (matching) type
-    // and stays silent.
-    match context.inst_port_kind {
-        Some(VarKind::Input) if dst.include_clock_reset() => {
-            check_implicit_clock_conversion(context, dst, src, token);
-            return;
-        }
-        // An output port is written into the connected variable, so the
-        // variable is the destination of a struct having clock/reset members.
-        Some(VarKind::Output)
-            if src.r#type.has_clock_reset_member()
-                && !src.r#type.accepts_clock_reset_aggregate(dst) =>
-        {
-            context.insert_error(AnalyzerError::mismatch_assignment(
-                &dst.to_string(),
-                &src.r#type.to_string(),
-                MismatchAssignmentKind::Normal,
-                token,
-                &[],
-            ));
-            return;
-        }
-        _ => (),
+    if context.inst_port_kind == Some(VarKind::Input) && dst.include_clock_reset() {
+        check_implicit_clock_conversion(context, dst, src, token);
+        return;
     }
     // The unpacked dimensions are asked on their own axis rather than inside
     // `compatible`, which answers from the element kind for a 2-state, clock or
-    // reset destination and never reaches its array branch for one. The answer
-    // only refines the help: the severity is the same conservative warning.
-    let kind = if dst.array_shape_mismatch(src) {
-        Some(MismatchAssignmentKind::ArrayShape)
-    } else if !dst.compatible(src, context.in_generic) {
-        Some(MismatchAssignmentKind::Normal)
-    } else {
-        None
-    };
-    if let Some(kind) = kind {
-        context.insert_error(AnalyzerError::mismatch_assignment(
+    // reset destination and never reaches its array branch for one. A known
+    // shape mismatch is illegal under IEEE 1800-2023 7.6 and must stop emission.
+    if dst.array_shape_mismatch(src) {
+        context.insert_error(AnalyzerError::incompatible_assignment(
             &src.r#type.to_string(),
             &dst.to_string(),
-            kind,
+            IncompatibleAssignmentKind::ArrayShape,
             token,
             &[],
         ));
+    } else if !dst.compatible(src, context.in_generic) {
+        // Integral/real scalar conversions are legal, even when they lose X/Z
+        // or change the meaning of a clock/reset binding (6.12.1, 6.22.3,
+        // 11.3.4). Enum destinations and unpacked arrays have stricter rules
+        // (6.19.3, 7.6); interface and type/value mismatches are errors too.
+        let scalar_conversion = !dst.is_array()
+            && !src.r#type.is_array()
+            && !dst.is_scalar_enum()
+            && (dst.is_2state()
+                || dst.is_clock()
+                || dst.is_reset()
+                || dst.has_clock_reset_member())
+            && (src.r#type.kind.is_bit_sized() || src.r#type.kind.is_float() || string_literal);
+        let src_type = src.r#type.to_string();
+        let dst_type = dst.to_string();
+        let error = if scalar_conversion {
+            AnalyzerError::mismatch_assignment(
+                &src_type,
+                &dst_type,
+                MismatchAssignmentKind::Normal,
+                token,
+                &[],
+            )
+        } else {
+            AnalyzerError::incompatible_assignment(
+                &src_type,
+                &dst_type,
+                IncompatibleAssignmentKind::Normal,
+                token,
+                &[],
+            )
+        };
+        context.insert_error(error);
     }
 }
 
@@ -5530,50 +5555,42 @@ pub fn check_compatibility(
 /// truncates or extends in silence. Only a value having a width of its own is
 /// reported: an operation is evaluated at the port's width, and a constant
 /// is sized by it.
-pub fn check_port_width(
-    context: &mut Context,
-    port_type: &ir::Type,
-    src: &Comptime,
-    self_determined: bool,
-    token: &TokenRange,
-) {
+fn check_port_width(context: &mut Context, dst: &ir::Type, src: &Comptime, token: &TokenRange) {
     let src_type = &src.r#type;
     // A generic body is analyzed without its arguments, so an instance of a
     // generic module parameter has the proto's port widths.
     if context.in_generic
-        || !self_determined
         || src.is_const
-        || port_type.is_unknown()
-        || port_type.is_systemverilog()
+        || dst.is_unknown()
+        || dst.is_systemverilog()
         || src_type.is_unknown()
         || src_type.is_systemverilog()
-        || port_type.is_string()
+        || dst.is_string()
         || src_type.is_string()
-        || port_type.is_array() != src_type.is_array()
-        || port_type.array_shape_mismatch(src)
-        || !port_type.compatible(src, false)
+        || dst.is_array() != src_type.is_array()
+        || dst.array_shape_mismatch(src)
+        || !dst.compatible(src, false)
     {
         return;
     }
-    let (Some(port), Some(connection)) = (port_type.total_width(), src_type.total_width()) else {
+    let (Some(to), Some(from)) = (dst.total_width(), src_type.total_width()) else {
         return;
     };
-    if port == connection || port == 0 || connection == 0 {
+    if to == from || to == 0 || from == 0 {
         return;
     }
-    // An output port's value flows into the connection.
-    let (from, to, truncated) = if matches!(context.inst_port_kind, Some(VarKind::Output)) {
-        (port_type, src_type, port > connection)
+    let (port, connection) = if context.inst_port_kind == Some(VarKind::Output) {
+        (from, to)
     } else {
-        (src_type, port_type, connection > port)
+        (to, from)
     };
     context.insert_error(AnalyzerError::mismatch_assignment(
-        &from.to_string(),
-        &to.to_string(),
+        &src_type.to_string(),
+        &dst.to_string(),
         MismatchAssignmentKind::PortWidth {
             port,
             connection,
-            truncated,
+            truncated: from > to,
         },
         token,
         &[],
