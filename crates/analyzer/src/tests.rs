@@ -30603,38 +30603,6 @@ fn bit_write_on_an_element_of_a_struct_array_variable() {
 }
 
 #[test]
-fn bit_write_beyond_an_element_of_a_struct_array_variable() {
-    let code = r#"
-    module ModuleA (
-        y: output logic<18>,
-    ) {
-        struct f_t {
-            hdr : logic   ,
-            data: logic<8>,
-        }
-        var a: f_t<2>;
-        always_comb {
-            a          = '0;
-            a[1][3][0] = 1;
-        }
-        assign y = a;
-    }
-    "#;
-
-    let errors = analyze(code);
-    assert!(
-        matches!(
-            errors[..],
-            [AnalyzerError::InvalidSelect {
-                kind: crate::analyzer_error::InvalidSelectKind::OutOfDimension { .. },
-                ..
-            }]
-        ),
-        "{errors:?}"
-    );
-}
-
-#[test]
 fn bit_write_on_an_element_of_a_multi_dimensional_struct_array_variable() {
     let code = r#"
     module ModuleA (
@@ -30701,4 +30669,82 @@ fn range_write_on_an_element_of_a_struct_array_variable() {
 
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn bit_write_on_an_element_of_a_union_array_variable() {
+    let code = r#"
+    module ModuleA (
+        y: output logic<16>,
+    ) {
+        union u_t {
+            a: logic<8>,
+            b: logic<8>,
+        }
+        var u: u_t<2>;
+        always_comb {
+            u       = '0;
+            u[1][7] = 1;
+        }
+        assign y = u;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn indexed_part_write_on_an_element_of_a_struct_array_variable() {
+    let code = r#"
+    module ModuleA (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a          = '0;
+            a[1][2+:4] = 4'h5;
+        }
+        assign y = a;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn bit_write_beyond_a_struct_variable() {
+    let code = r#"
+    module ModuleA (
+        y: output logic<9>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var b: f_t;
+        always_comb {
+            b    = '0;
+            b[9] = 1;
+        }
+        assign y = b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(
+        matches!(
+            errors[..],
+            [AnalyzerError::InvalidSelect {
+                kind: crate::analyzer_error::InvalidSelectKind::OutOfRange { .. },
+                ..
+            }]
+        ),
+        "{errors:?}"
+    );
 }
