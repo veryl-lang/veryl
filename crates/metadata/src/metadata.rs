@@ -2,6 +2,7 @@ use crate::build::{Build, Target};
 use crate::build_info::BuildInfo;
 use crate::component::Component;
 use crate::doc::Doc;
+use crate::export::Export;
 use crate::format::Format;
 use crate::git::Git;
 use crate::lint::Lint;
@@ -60,6 +61,8 @@ pub struct Metadata {
     pub properties: BTreeMap<String, ProjectProperty>,
     #[serde(default)]
     pub components: Vec<Component>,
+    #[serde(default)]
+    pub exports: Vec<Export>,
     #[serde(default)]
     pub dependencies: HashMap<String, Dependency>,
     #[serde(default)]
@@ -668,6 +671,13 @@ If the project is not configured yet, read the [Development Environment](https:/
 
     pub fn doc_path(&self) -> PathBuf {
         self.metadata_path.parent().unwrap().join(&self.doc.path)
+    }
+
+    /// The dependencies given by a path (see
+    /// [`crate::Lockfile::collect_path_dependencies`]). Requires a loaded
+    /// lockfile.
+    pub fn collect_path_dependencies(&self) -> Result<Vec<(String, Metadata)>, MetadataError> {
+        self.lockfile.collect_path_dependencies()
     }
 
     /// Collects `[[components]]` declared by direct dependencies. Requires a

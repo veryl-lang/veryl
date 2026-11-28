@@ -26,6 +26,7 @@ pub enum Attribute {
     Expand(Vec<ExpandItem>),
     Ignore,
     Inline,
+    Export,
 }
 
 impl Attribute {
@@ -43,6 +44,10 @@ impl Attribute {
         } else {
             false
         }
+    }
+
+    pub fn is_export(&self) -> bool {
+        matches!(self, Attribute::Export)
     }
 
     pub fn is_ifdef(&self) -> bool {
@@ -100,6 +105,7 @@ impl fmt::Display for Attribute {
             }
             Attribute::Ignore => String::from("ignore"),
             Attribute::Inline => String::from("inline"),
+            Attribute::Export => String::from("export"),
         };
         text.fmt(f)
     }
@@ -264,6 +270,7 @@ struct Pattern {
     pub modport: StrId,
     pub ignore: StrId,
     pub inline: StrId,
+    pub export: StrId,
 }
 
 impl Pattern {
@@ -302,6 +309,7 @@ impl Pattern {
             modport: resource_table::insert_str("modport"),
             ignore: resource_table::insert_str("ignore"),
             inline: resource_table::insert_str("inline"),
+            export: resource_table::insert_str("export"),
         }
     }
 }
@@ -587,6 +595,13 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                     Err(AttributeError::MismatchArgs("no argument".to_string()))
                 } else {
                     Ok(Attribute::Inline)
+                }
+            }
+            x if x == pat.export => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::Export)
                 }
             }
             _ => Err(AttributeError::UnknownAttribute),

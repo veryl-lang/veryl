@@ -8,8 +8,9 @@ use crate::ir::{self, IrResult};
 use crate::symbol::{EnumMemberValue, EnumProperty, Symbol, SymbolKind};
 use crate::symbol_table;
 use num_traits::ToPrimitive;
+use std::rc::Rc;
 
-pub fn resolve_enum(list: &[Symbol]) -> Vec<AnalyzerError> {
+pub fn resolve_enum(list: &[Rc<Symbol>]) -> Vec<AnalyzerError> {
     let mut errors = Vec::new();
     let mut context = conv::Context::default();
 
@@ -72,7 +73,7 @@ pub fn resolve_enum(list: &[Symbol]) -> Vec<AnalyzerError> {
             pre_value = Some(value);
         }
 
-        let mut symbol = symbol.clone();
+        let mut symbol = Symbol::clone(symbol);
         if let SymbolKind::Enum(mut r#enum) = symbol.kind {
             r#enum.width = 1.max(enum_width.max(member_width));
             symbol.kind = SymbolKind::Enum(r#enum);
