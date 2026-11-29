@@ -199,10 +199,7 @@ impl SpanTable {
         };
 
         // One span per element in the worst case: millions on an SoC memory.
-        let mut capacity = 0usize;
-        ir.module_variables
-            .for_each_storage(|_, _, ptrs| capacity += ptrs.len());
-        let mut ff: Vec<Span> = Vec::with_capacity(capacity);
+        let mut ff: Vec<Span> = Vec::with_capacity(ir.module_variables.storage_len());
         let mut comb: Vec<Span> = Vec::new();
         ir.module_variables
             .for_each_storage(|_, native_bytes, ptrs| {
