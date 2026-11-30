@@ -12,25 +12,25 @@ workflows:
         - 'actions/checkout@v6.1.0'
         - 'codspeedhq/action@v4.19.1'
         - 'moonrepo/setup-rust@v1.3.0'
-        - 'mozilla-actions/sccache-action@v0.0.10'
+        - 'mozilla-actions/sccache-action@v0.0.11'
         - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/commit_check.yml':
         - 'actions/checkout@v6.1.0'
     '.github/workflows/dependabot_merge.yml':
-        - 'dependabot/fetch-metadata@v3.0.0'
+        - 'dependabot/fetch-metadata@v3.1.0'
     '.github/workflows/nightly.yml':
         - 'actions/checkout@v6.1.0'
         - 'ryand56/r2-upload-action@v1.5'
     '.github/workflows/periodic.yml':
         - 'actions/checkout@v6.1.0'
-        - 'mozilla-actions/sccache-action@v0.0.10'
+        - 'mozilla-actions/sccache-action@v0.0.11'
     '.github/workflows/regression.yml':
         - 'actions/cache@v4.3.0'
         - 'actions/checkout@v6.1.0'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/setup-node@v6.5.0'
         - 'actions/upload-artifact@v4.6.2'
-        - 'mozilla-actions/sccache-action@v0.0.10'
+        - 'mozilla-actions/sccache-action@v0.0.11'
         - 'samypr100/setup-dev-drive@v4.1.0'
         - 'swatinem/rust-cache@v2.9.3'
         - 'veryl-lang/setup-verilator@v2.1.0'
@@ -104,9 +104,9 @@ dependencies:
         uses:
             - 'actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7'
             - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
-    'dependabot/fetch-metadata@v3.0.0':
-        ref: 'v3.0.0'
-        commit: 'sha1-ffa630c65fa7e0ecfa0625b5ceda64399aea1b36'
+    'dependabot/fetch-metadata@v3.1.0':
+        ref: 'v3.1.0'
+        commit: 'sha1-25dd0e34f4fe68f24cc83900b1fe3fe149efef98'
         owner_id: 27347476
         repo_id: 371068214
     'embarkstudios/cargo-deny-action@v2.1.4':
@@ -119,9 +119,9 @@ dependencies:
         commit: 'sha1-abb2d32350334249b178c401e5ec5836e0cd88d3'
         owner_id: 102833400
         repo_id: 628406248
-    'mozilla-actions/sccache-action@v0.0.10':
-        ref: 'v0.0.10'
-        commit: 'sha1-9e7fa8a12102821edf02ca5dbea1acd0f89a2696'
+    'mozilla-actions/sccache-action@v0.0.11':
+        ref: 'v0.0.11'
+        commit: 'sha1-fc920bf0ec8de6ee65d409111f7ec508035751ba'
         owner_id: 127126567
         repo_id: 586802280
     'peaceiris/actions-gh-pages@v4.1.0':
