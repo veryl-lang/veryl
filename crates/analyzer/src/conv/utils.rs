@@ -2745,6 +2745,7 @@ pub fn to_hier_assign_destination(
         && width_select.0.len() >= comptime.r#type.width().dims()
     {
         let mut elem = comptime.r#type.clone();
+        elem.array.drain(0..array_select.dimension());
         elem.set_concrete_width(Shape::default());
         Some(elem)
     } else {

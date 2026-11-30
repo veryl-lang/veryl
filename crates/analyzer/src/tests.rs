@@ -6757,6 +6757,33 @@ fn mismatch_type() {
             "#,
             true,
         ),
+        (
+            "hierarchical testbench unpacked array of packed enum arrays write from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+            }
+            module Dut {
+                var packed_arr_unpacked: Pkg::E<2> [2];
+                always_comb {
+                    packed_arr_unpacked[0][0] = Pkg::E::A;
+                    packed_arr_unpacked[0][1] = Pkg::E::B;
+                    packed_arr_unpacked[1][0] = Pkg::E::A;
+                    packed_arr_unpacked[1][1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var x: logic<2>;
+                initial {
+                    x = 2'd0;
+                    dut.packed_arr_unpacked[0][0] = x;
+                }
+            }
+            "#,
+            true,
+        ),
     ];
     for (name, code, error) in enum_decl_cases {
         let errors = analyze(code);
@@ -6771,6 +6798,32 @@ fn mismatch_type() {
         });
         assert_eq!(found, error, "{name}: {errors:?}");
     }
+
+    // Valid hierarchical testbench write to an unpacked array of packed enum arrays
+    // must produce no diagnostics (neither MismatchType nor MismatchAssignment::ArrayShape).
+    let code = r#"
+    package Pkg {
+        enum E: logic<2> { A, B }
+    }
+    module Dut {
+        var packed_arr_unpacked: Pkg::E<2> [2];
+        always_comb {
+            packed_arr_unpacked[0][0] = Pkg::E::A;
+            packed_arr_unpacked[0][1] = Pkg::E::B;
+            packed_arr_unpacked[1][0] = Pkg::E::A;
+            packed_arr_unpacked[1][1] = Pkg::E::B;
+        }
+    }
+    #[test(tb)]
+    module Tb {
+        inst dut: Dut;
+        initial {
+            dut.packed_arr_unpacked[0][0] = Pkg::E::A;
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
 
     let code = r#"
     module ModuleA {
