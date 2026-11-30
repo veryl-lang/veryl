@@ -950,17 +950,9 @@ impl Factor {
                         comptime
                             .r#type
                             .restore_member(comptime.member_signed, clock_reset.as_ref());
-                        if let Some(enum_kind) = enum_elem {
-                            comptime.r#type.kind = TypeKind::Enum(enum_kind);
-                            comptime
-                                .r#type
-                                .set_concrete_width(crate::ir::Shape::default());
-                        } else if let Some(member_enum) = &comptime.member_enum {
-                            comptime.r#type.kind = member_enum.kind.clone();
-                            comptime
-                                .r#type
-                                .set_concrete_width(member_enum.width().clone());
-                        }
+                        comptime
+                            .r#type
+                            .restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
                     }
 
                     // A select/index expression is a data-dependent read: an

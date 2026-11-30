@@ -517,11 +517,7 @@ impl Op {
             && y.r#type.width() == z.r#type.width()
         {
             // A choice between values of the same enum stays that enum, as in SystemVerilog.
-            dst.r#type.kind = if y.r#type.is_4state() {
-                y.r#type.kind.clone()
-            } else {
-                z.r#type.kind.clone()
-            };
+            dst.r#type.kind = y.r#type.kind.clone();
             dst.r#type.set_concrete_width(y.r#type.width().clone());
         } else if y.r#type.is_2state() && z.r#type.is_2state() {
             dst.r#type.kind = TypeKind::Bit;

@@ -8054,6 +8054,71 @@ fn mismatch_type() {
 }
 
 #[test]
+fn mismatch_type_enum_assignment_names() {
+    use miette::Diagnostic;
+
+    let code = r#"
+    package Pkg {
+        enum E1: logic<2> { A, B }
+        enum E2: logic<2> { X, Y }
+    }
+    module ModuleA (
+        i_clk: input clock,
+        i_rst: input reset,
+    ) {
+        var a: Pkg::E1;
+        var b: Pkg::E2;
+        var c: Pkg::E1;
+        assign b = Pkg::E2::X;
+        assign a = b;
+        always_ff {
+            if_reset {
+                c = '0;
+            } else {
+                c = Pkg::E1::A;
+            }
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    let assignments: Vec<_> = errors
+        .iter()
+        .filter_map(|e| match e {
+            AnalyzerError::MismatchType {
+                kind: kind @ crate::analyzer_error::MismatchTypeKind::Assignment { src, dst, .. },
+                ..
+            } => Some((
+                src.as_str(),
+                dst.as_str(),
+                kind.to_string(),
+                e.help().map(|x| x.to_string()),
+            )),
+            _ => None,
+        })
+        .collect();
+    let help =
+        Some("use a variant of the enum, or convert the value explicitly with `as`".to_string());
+    assert_eq!(
+        assignments,
+        vec![
+            (
+                "enum E2",
+                "enum E1",
+                "\"enum E2\" can't be assigned to \"enum E1\"".to_string(),
+                help.clone(),
+            ),
+            (
+                "fill literal",
+                "enum E1",
+                "\"fill literal\" can't be assigned to \"enum E1\"".to_string(),
+                help,
+            ),
+        ],
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn invalid_type_declaration() {
     let code = r#"
     interface InterfaceA {
