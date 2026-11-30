@@ -45,7 +45,7 @@ jobs:
       # the measurements.
       VERYL_AOT_C_RETAIN_DAYS: "0"
     steps:
-      - uses: actions/checkout@v6.1.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -116,7 +116,7 @@ jobs:
       # retention.
       VERYL_AOT_C_RETAIN_DAYS: "0"
     steps:
-      - uses: actions/checkout@v6.1.0
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
