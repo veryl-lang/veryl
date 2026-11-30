@@ -100,7 +100,7 @@ jobs:
           # Since 0.17, sccache expands Cargo's `@argfile` and exceeds Windows' command-line limit:
           # https://github.com/mozilla/sccache/issues/2397
           version: ${{ runner.os == 'Windows' && 'v0.16.0' || '' }}
-      - uses: actions/cache/restore@v4.3.0
+      - uses: actions/cache/restore@v6.1.0
         continue-on-error: true
         with:
           path: ${{ github.workspace }}/.sccache
@@ -124,7 +124,7 @@ jobs:
           cc_version=$(cc --version 2>&1 || echo "no cc")
           gen=$(printf '%s\n' "${cc_version%%$'\n'*}" | git hash-object --stdin)
           echo "gen=$gen" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4.3.0
+      - uses: actions/cache/restore@v6.1.0
         continue-on-error: true
         with:
           path: ${{ steps.aot-c.outputs.dir }}/*.so
@@ -154,7 +154,7 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
-      - uses: actions/cache/save@v4.3.0
+      - uses: actions/cache/save@v6.1.0
         if: github.ref == 'refs/heads/master'
         continue-on-error: true
         with:
@@ -171,7 +171,7 @@ jobs:
           if ! cmp -s .restored .kept; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/cache/save@v4.3.0
+      - uses: actions/cache/save@v6.1.0
         if: steps.aot-c-prune.outputs.changed == 'true'
         continue-on-error: true
         with:
@@ -258,7 +258,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.11
         with:
           disable_annotations: true
-      - uses: actions/cache/restore@v4.3.0
+      - uses: actions/cache/restore@v6.1.0
         continue-on-error: true
         with:
           path: ~/.cache/sccache
@@ -269,7 +269,7 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
-      - uses: actions/cache/save@v4.3.0
+      - uses: actions/cache/save@v6.1.0
         if: github.ref == 'refs/heads/master'
         continue-on-error: true
         with:

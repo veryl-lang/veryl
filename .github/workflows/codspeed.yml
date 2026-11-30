@@ -71,7 +71,7 @@ jobs:
           # stats stay in the job log via the explicit step below; keep them off
           # the run-summary annotations
           disable_annotations: true
-      - uses: actions/cache/restore@v4.3.0
+      - uses: actions/cache/restore@v6.1.0
         continue-on-error: true
         with:
           path: ~/.cache/sccache
@@ -85,7 +85,7 @@ jobs:
         if: always()
         run: sccache --show-stats
 
-      - uses: actions/cache/save@v4.3.0
+      - uses: actions/cache/save@v6.1.0
         if: github.ref == 'refs/heads/master'
         continue-on-error: true
         with:
@@ -143,7 +143,7 @@ jobs:
       # compile of the emitted C (~10 min on this runner). The lookup inside
       # the dir is content-addressed, so the cache key only needs to pick the
       # newest snapshot: restore by prefix, save under the unique commit sha.
-      - uses: actions/cache/restore@v4.3.0
+      - uses: actions/cache/restore@v6.1.0
         id: aot-cache
         continue-on-error: true
         with:
@@ -166,7 +166,7 @@ jobs:
 
       # Save only on master (like rust-cache above): PR-scoped caches are
       # invisible to other refs and just eat the 10GB quota.
-      - uses: actions/cache/save@v4.3.0
+      - uses: actions/cache/save@v6.1.0
         if: github.ref == 'refs/heads/master'
         continue-on-error: true
         with:
