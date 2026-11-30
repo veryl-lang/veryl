@@ -135,6 +135,11 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
             if select.is_empty() || comptime.evaluated {
                 return Some(comptime.r#type.clone());
             }
+            let enum_elem = if comptime.part_select.is_none() {
+                comptime.r#type.selected_packed_enum(select)
+            } else {
+                None
+            };
             let (beg, end) = select.eval_value(context, &comptime.r#type, false)?;
             let mut r#type = comptime.r#type.clone();
             r#type.flatten_struct_union_enum();
@@ -143,6 +148,7 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
                 comptime.member_signed,
                 comptime.select_clock_reset().as_ref(),
             );
+            r#type.restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
             Some(r#type)
         }
         _ => None,

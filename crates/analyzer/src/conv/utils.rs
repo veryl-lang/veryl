@@ -203,6 +203,9 @@ pub fn eval_expr(
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
             check_compatibility(context, &dst_type, &comptime, &token);
+            if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
+                check_strict_array_literal(context, &dst_type, &expr);
+            }
 
             comptime.r#type = dst_type;
             comptime
@@ -782,6 +785,9 @@ pub fn eval_assign_statement(
 pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestination) -> ir::Type {
     let mut full = dst.comptime.r#type.clone();
     if dst.comptime.part_select.is_some() {
+        if let Some(member_enum) = &dst.comptime.member_enum {
+            return member_enum.clone();
+        }
         // A member destination carries the whole variable's type. It must not
         // be checked as a whole struct having clock/reset members, so it is
         // flattened, which keeps the width of the RHS context.
@@ -791,6 +797,10 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
         return full;
     }
     if dst.select.is_empty() {
+        return full;
+    }
+    if full.writes_packed_enum_element(&dst.select) {
+        full.set_concrete_width(Shape::default());
         return full;
     }
     if !matches!(full.kind, ir::TypeKind::Logic | ir::TypeKind::Bit) {
@@ -2717,6 +2727,16 @@ pub fn to_hier_assign_destination(
 
     let (array_select, width_select) = select.split(comptime.r#type.array.dims());
     let _ = array_select.eval_comptime(context, &comptime.r#type, true);
+    comptime.member_enum = if let Some(part_select) = &part_select {
+        part_select.selected_enum_write(&width_select)
+    } else if comptime.r#type.writes_packed_enum_element(&width_select) {
+        let mut elem = comptime.r#type.clone();
+        elem.array.drain(0..array_select.dimension());
+        elem.set_concrete_width(Shape::default());
+        Some(elem)
+    } else {
+        None
+    };
     let width_select = if let Some(part_select) = &part_select {
         part_select.to_base_select(context, &width_select)
     } else {
@@ -2828,6 +2848,7 @@ fn eval_factor_path_inner(
             comptime.member_signed = None;
         }
         let width_select = if let Some(part_select) = &comptime.part_select {
+            comptime.member_enum = part_select.selected_enum_read(&width_select);
             let (select, domain) = part_select
                 .to_base_select_with_domain(context, &width_select)
                 .ok_or_else(|| ir_error!(token))?;
@@ -2906,7 +2927,15 @@ fn eval_factor_path_inner(
 
         let (array_select, width_select) = select.split(comptime.r#type.array.dims());
         let _ = array_select.eval_comptime(context, &comptime.r#type, true);
-        // A part-select is unsigned; a whole member keeps its sign.
+        // A part-select is unsigned; a whole member keeps its sign and enum type.
+        let member_enum = part_select
+            .as_ref()
+            .and_then(|ps| ps.selected_enum_read(&width_select));
+        let packed_enum_elem = if part_select.is_none() {
+            comptime.r#type.selected_packed_enum(&width_select)
+        } else {
+            None
+        };
         let member_signed = match part_select.as_ref().and_then(|x| x.part_select.last()) {
             Some(member) if width_select.is_empty() => {
                 let mut member = member.r#type.clone();
@@ -2931,6 +2960,9 @@ fn eval_factor_path_inner(
                 comptime.r#type.set_concrete_width(width);
             }
             comptime.r#type.signed = member_signed;
+            comptime
+                .r#type
+                .restore_selected_enum(packed_enum_elem, member_enum.as_ref());
         }
         comptime.token = token;
 
@@ -3113,6 +3145,7 @@ fn reduce_unevaluable_select(
     comptime.r#type.array.drain(0..array_select.dimension());
     if !width_select.is_empty() {
         let clock_reset = comptime.select_clock_reset();
+        let enum_elem = comptime.r#type.selected_packed_enum(&width_select);
         comptime.r#type.flatten_struct_union_enum();
         if let Some(width) = width_select.eval_comptime(context, &comptime.r#type, false) {
             comptime.r#type.set_concrete_width(width);
@@ -3120,6 +3153,7 @@ fn reduce_unevaluable_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
+        comptime.r#type.restore_selected_enum(enum_elem, None);
     }
     comptime.token = token;
 }
@@ -3154,6 +3188,7 @@ fn fold_symbol_select(
     let mut element = comptime.r#type.clone();
     if !select.is_empty() {
         let clock_reset = comptime.select_clock_reset();
+        let enum_elem = element.selected_packed_enum(select);
         element.flatten_struct_union_enum();
         comptime.r#type = element.clone();
         if let Some(width) = select.eval_comptime(context, &element, false) {
@@ -3162,6 +3197,7 @@ fn fold_symbol_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
+        comptime.r#type.restore_selected_enum(enum_elem, None);
     }
 
     let flat = array.calc_index(&indices)?;
@@ -4827,15 +4863,6 @@ pub fn get_port_connects(
         )?;
 
         check_compatibility(context, port_type, &comptime, &token);
-        if matches!(context.inst_port_kind, Some(VarKind::Input))
-            && port_type.is_string()
-            && !port_type.array.is_empty()
-            && let ir::Expression::ArrayLiteral(items, _) = &expr
-        {
-            let mut element_type = port_type.clone();
-            element_type.array.clear();
-            check_string_array_items(context, &element_type, items);
-        }
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
@@ -5304,20 +5331,34 @@ pub fn function_call(
     ret
 }
 
-/// Report a value of another type stored into a `string`. Like an enum, a
-/// `string` reads as bits but takes only a string. Returns whether it was
+/// Report a value of another type stored into a `string` or `enum`. Both read
+/// as bits but accept only a value of the same type. Returns whether it was
 /// reported.
-pub fn check_string_assignment(
+pub fn check_strict_type_assignment(
     context: &mut Context,
     dst: &ir::Type,
     src: &ir::Type,
     token: &TokenRange,
 ) -> bool {
-    if dst.is_string() && !src.is_string() && !src.is_unknown() && !src.is_systemverilog() {
+    if src.is_unknown() || src.is_systemverilog() {
+        return false;
+    }
+    let mismatch = if dst.is_string() {
+        !src.is_string()
+    } else if let ir::TypeKind::Enum(dst_enum) = &dst.kind
+        && dst.width().is_empty()
+    {
+        !matches!(&src.kind, ir::TypeKind::Enum(src_enum) if src_enum.id == dst_enum.id)
+            || (dst.array == src.array && !src.width().is_empty())
+    } else {
+        false
+    };
+    if mismatch {
         context.insert_error(AnalyzerError::mismatch_type(
             MismatchTypeKind::Assignment {
-                src: src.to_string(),
-                dst: dst.to_string(),
+                src: strict_assignment_type_name(src),
+                dst: strict_assignment_type_name(dst),
+                to_enum: dst.is_enum(),
             },
             token,
         ));
@@ -5326,7 +5367,45 @@ pub fn check_string_assignment(
     false
 }
 
-fn check_string_array_items(
+/// An enum reads as its base type in `Type`'s own text, which leaves two
+/// different enums indistinguishable, so it is named here. A bare `'0`/`'x`
+/// is typed with an internal width of zero, which is not shown either.
+fn strict_assignment_type_name(r#type: &ir::Type) -> String {
+    let name = match &r#type.kind {
+        ir::TypeKind::Enum(x) => {
+            symbol_table::get(x.id).map(|symbol| format!("enum {}", symbol.token))
+        }
+        ir::TypeKind::Bit | ir::TypeKind::Logic if r#type.total_width() == Some(0) => {
+            return "fill literal".to_string();
+        }
+        _ => None,
+    };
+    let Some(mut name) = name else {
+        return r#type.to_string();
+    };
+    if !r#type.width().is_empty() {
+        name.push_str(&format!("<{}>", r#type.width()));
+    }
+    if !r#type.array.is_empty() {
+        name.push_str(&format!("[{}]", r#type.array));
+    }
+    name
+}
+
+/// Check each element of an array literal stored into an array of `string`
+/// or enum, which the whole-array check can't see through.
+pub fn check_strict_array_literal(context: &mut Context, dst: &ir::Type, expr: &ir::Expression) {
+    if dst.array.is_empty() || !(dst.is_string() || dst.is_scalar_enum()) {
+        return;
+    }
+    if let ir::Expression::ArrayLiteral(items, _) = expr {
+        let mut element_type = dst.clone();
+        element_type.array.clear();
+        check_strict_array_items(context, &element_type, items);
+    }
+}
+
+fn check_strict_array_items(
     context: &mut Context,
     element_type: &ir::Type,
     items: &[ir::ArrayLiteralItem],
@@ -5336,9 +5415,9 @@ fn check_string_array_items(
             ir::ArrayLiteralItem::Value(expr, _) | ir::ArrayLiteralItem::Defaul(expr) => expr,
         };
         if let ir::Expression::ArrayLiteral(items, _) = expr.as_ref() {
-            check_string_array_items(context, element_type, items);
+            check_strict_array_items(context, element_type, items);
         } else {
-            check_string_assignment(
+            check_strict_type_assignment(
                 context,
                 element_type,
                 &expr.comptime().r#type,
@@ -5355,11 +5434,14 @@ pub fn check_compatibility(
     token: &TokenRange,
 ) {
     // An output port's value flows from the port into the connected
-    // variable, the reverse of `dst`/`src` here.
-    let reported = if matches!(context.inst_port_kind, Some(VarKind::Output)) {
-        check_string_assignment(context, &src.r#type, dst, token)
-    } else {
-        check_string_assignment(context, dst, &src.r#type, token)
+    // variable, the reverse of `dst`/`src` here; an inout flows both ways.
+    let reported = match context.inst_port_kind {
+        Some(VarKind::Output) => check_strict_type_assignment(context, &src.r#type, dst, token),
+        Some(VarKind::Inout) => {
+            check_strict_type_assignment(context, dst, &src.r#type, token)
+                || check_strict_type_assignment(context, &src.r#type, dst, token)
+        }
+        _ => check_strict_type_assignment(context, dst, &src.r#type, token),
     };
     if reported {
         return;

@@ -1481,7 +1481,7 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(mismatch_type),
-        help(""),
+        help("{}", kind.help()),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
     #[error("{kind}")]
@@ -5295,11 +5295,23 @@ pub enum MismatchTypeKind {
     },
     UnionConstructor,
     /// A value of another type assigned (or connected, or passed) to a
-    /// `string`, which takes only a string.
+    /// `string` or `enum`, which takes only a value of the same type.
     Assignment {
         src: String,
         dst: String,
+        to_enum: bool,
     },
+}
+
+impl MismatchTypeKind {
+    fn help(&self) -> &'static str {
+        match self {
+            MismatchTypeKind::Assignment { to_enum: true, .. } => {
+                "use a variant of the enum, or convert the value explicitly with `as`"
+            }
+            _ => "",
+        }
+    }
 }
 
 impl fmt::Display for MismatchTypeKind {
@@ -5343,7 +5355,7 @@ impl fmt::Display for MismatchTypeKind {
             MismatchTypeKind::UnionConstructor => {
                 "a union holds one member at a time, so it has no constructor; assign to a member instead".fmt(f)
             }
-            MismatchTypeKind::Assignment { src, dst } => {
+            MismatchTypeKind::Assignment { src, dst, .. } => {
                 write!(f, "\"{src}\" can't be assigned to \"{dst}\"")
             }
         }
