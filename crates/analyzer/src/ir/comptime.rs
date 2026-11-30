@@ -44,6 +44,58 @@ pub struct MemberSelectDomain {
 }
 
 impl PartSelectPath {
+    /// Enum type selected by a member-relative `select` before rebasing onto
+    /// the base variable. Returns `Some` on reads landing on a whole enum
+    /// member (`s.e`, `s[0].e`) or a single element of a packed enum array
+    /// member (`s.arr[0]`, `s[0].arr[1]`), and `None` for bit/range selects.
+    pub fn selected_enum_read(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() || select.1.is_some() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        if select.0.len() == prefix_dims {
+            Some(member.r#type.clone())
+        } else if select.0.len() == total_dims {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
+    /// Scalar enum type targeted by an assignment destination's member-relative
+    /// `select` before rebasing onto the base variable. Returns `Some` when the
+    /// assignment targets a scalar enum member (`s.e`, `s[0].e`, `s.e[0]`) or a
+    /// single element of a packed enum array member (`s.arr[0]`, `s[0].arr[1]`,
+    /// `s.arr[0][0]`), and `None` when writing a packed enum array as a vector.
+    pub fn selected_enum_write(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        let targets_scalar = if member.r#type.width.is_empty() {
+            select.0.len() >= prefix_dims
+        } else if select.1.is_some() {
+            select.0.len() > total_dims
+        } else {
+            select.0.len() >= total_dims
+        };
+        if targets_scalar {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn to_base_select_with_domain(
         &self,
         context: &mut Context,
@@ -519,6 +571,9 @@ pub struct Comptime {
     /// Clock/reset kind of the member that `rebase_part_select` replaced by
     /// the base type. `None` for any other member.
     pub member_clock_reset: Option<TypeKind>,
+    /// Enum type resolved from a member-relative select before `to_base_select`
+    /// replaces it with a flat bit range.
+    pub member_enum: Option<Type>,
     pub clock_domain: ClockDomain,
     pub expr_context: ExpressionContext,
     pub evaluated: bool,
@@ -538,6 +593,7 @@ impl Clone for Comptime {
             member_select_domain: self.member_select_domain,
             member_signed: self.member_signed,
             member_clock_reset: self.member_clock_reset.clone(),
+            member_enum: self.member_enum.clone(),
             clock_domain: self.clock_domain,
             expr_context: self.expr_context,
             evaluated: self.evaluated,
@@ -1015,6 +1071,21 @@ impl Type {
         matches!(self.kind, TypeKind::Logic | TypeKind::Bit)
             && self.total_width().unwrap_or(1) == 1
             && self.array.is_empty()
+    }
+
+    /// When `self` is a packed array of enums (`E<N>`) and `select` indexes
+    /// every packed dimension without a range (`arr[i]`), returns the element's
+    /// enum kind so callers can restore scalar `Enum` after flattening.
+    pub fn selected_packed_enum(&self, select: &VarSelect) -> Option<Arc<TypeKindEnum>> {
+        if let TypeKind::Enum(enum_kind) = &self.kind
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() == self.width.dims()
+        {
+            Some(enum_kind.clone())
+        } else {
+            None
+        }
     }
 
     /// Restore what a member read keeps from the member's own type after the

@@ -351,7 +351,11 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             // Testbench write into a child instance; the RHS is
                             // evaluated against the target's type exactly as a
                             // local destination's would be.
-                            let ctx_type = hier_dst.comptime.r#type.clone();
+                            let ctx_type = hier_dst
+                                .comptime
+                                .member_enum
+                                .clone()
+                                .unwrap_or_else(|| hier_dst.comptime.r#type.clone());
                             let (_, expr) = eval_expr(
                                 context,
                                 Some(ctx_type),

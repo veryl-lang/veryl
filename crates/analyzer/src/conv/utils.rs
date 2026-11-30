@@ -790,12 +790,9 @@ pub fn eval_assign_statement(
 /// >> 4` is 0x0d at 8 bits and 0xcd at a 32-bit `x`'s width.
 pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestination) -> ir::Type {
     let mut full = dst.comptime.r#type.clone();
-    if let Some(part_select) = &dst.comptime.part_select {
-        if let Some(member) = part_select.part_select.last()
-            && member.r#type.is_enum()
-            && member.r#type.width().is_empty()
-        {
-            return member.r#type.clone();
+    if dst.comptime.part_select.is_some() {
+        if let Some(member_enum) = &dst.comptime.member_enum {
+            return member_enum.clone();
         }
         // A member destination carries the whole variable's type. It must not
         // be checked as a whole struct having clock/reset members, so it is
@@ -2740,6 +2737,19 @@ pub fn to_hier_assign_destination(
 
     let (array_select, width_select) = select.split(comptime.r#type.array.dims());
     let _ = array_select.eval_comptime(context, &comptime.r#type, true);
+    comptime.member_enum = if let Some(part_select) = &part_select {
+        part_select.selected_enum_write(&width_select)
+    } else if comptime.r#type.is_enum()
+        && !comptime.r#type.width().is_empty()
+        && width_select.1.is_none()
+        && width_select.0.len() >= comptime.r#type.width().dims()
+    {
+        let mut elem = comptime.r#type.clone();
+        elem.set_concrete_width(Shape::default());
+        Some(elem)
+    } else {
+        None
+    };
     let width_select = if let Some(part_select) = &part_select {
         part_select.to_base_select(context, &width_select)
     } else {
@@ -2851,6 +2861,7 @@ fn eval_factor_path_inner(
             comptime.member_signed = None;
         }
         let width_select = if let Some(part_select) = &comptime.part_select {
+            comptime.member_enum = part_select.selected_enum_read(&width_select);
             let (select, domain) = part_select
                 .to_base_select_with_domain(context, &width_select)
                 .ok_or_else(|| ir_error!(token))?;
@@ -2932,16 +2943,9 @@ fn eval_factor_path_inner(
         // A part-select is unsigned; a whole member keeps its sign and enum type.
         let member_enum = part_select
             .as_ref()
-            .and_then(|x| x.part_select.last())
-            .filter(|member| width_select.is_empty() && member.r#type.is_enum())
-            .map(|member| member.r#type.clone());
-        let packed_enum_elem = if part_select.is_none()
-            && let ir::TypeKind::Enum(enum_kind) = &comptime.r#type.kind
-            && !comptime.r#type.width().is_empty()
-            && width_select.1.is_none()
-            && width_select.0.len() == comptime.r#type.width().dims()
-        {
-            Some(enum_kind.clone())
+            .and_then(|ps| ps.selected_enum_read(&width_select));
+        let packed_enum_elem = if part_select.is_none() {
+            comptime.r#type.selected_packed_enum(&width_select)
         } else {
             None
         };
@@ -3159,6 +3163,7 @@ fn reduce_unevaluable_select(
     comptime.r#type.array.drain(0..array_select.dimension());
     if !width_select.is_empty() {
         let clock_reset = comptime.select_clock_reset();
+        let enum_elem = comptime.r#type.selected_packed_enum(&width_select);
         comptime.r#type.flatten_struct_union_enum();
         if let Some(width) = width_select.eval_comptime(context, &comptime.r#type, false) {
             comptime.r#type.set_concrete_width(width);
@@ -3166,6 +3171,10 @@ fn reduce_unevaluable_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
+        if let Some(enum_kind) = enum_elem {
+            comptime.r#type.kind = ir::TypeKind::Enum(enum_kind);
+            comptime.r#type.set_concrete_width(Shape::default());
+        }
     }
     comptime.token = token;
 }
@@ -3200,6 +3209,7 @@ fn fold_symbol_select(
     let mut element = comptime.r#type.clone();
     if !select.is_empty() {
         let clock_reset = comptime.select_clock_reset();
+        let enum_elem = element.selected_packed_enum(select);
         element.flatten_struct_union_enum();
         comptime.r#type = element.clone();
         if let Some(width) = select.eval_comptime(context, &element, false) {
@@ -3208,6 +3218,10 @@ fn fold_symbol_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
+        if let Some(enum_kind) = enum_elem {
+            comptime.r#type.kind = ir::TypeKind::Enum(enum_kind);
+            comptime.r#type.set_concrete_width(Shape::default());
+        }
     }
 
     let flat = array.calc_index(&indices)?;
@@ -5359,7 +5373,7 @@ pub fn check_strict_type_assignment(
         && dst.width().is_empty()
     {
         !matches!(&src.kind, ir::TypeKind::Enum(src_enum) if src_enum.id == dst_enum.id)
-            || (dst.array.is_empty() && !src.width().is_empty())
+            || (dst.array == src.array && !src.width().is_empty())
     } else {
         false
     };

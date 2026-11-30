@@ -135,13 +135,8 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
             if select.is_empty() || comptime.evaluated {
                 return Some(comptime.r#type.clone());
             }
-            let enum_elem = if comptime.part_select.is_none()
-                && let TypeKind::Enum(enum_kind) = &comptime.r#type.kind
-                && !comptime.r#type.width().is_empty()
-                && select.1.is_none()
-                && select.0.len() == comptime.r#type.width().dims()
-            {
-                Some(enum_kind.clone())
+            let enum_elem = if comptime.part_select.is_none() {
+                comptime.r#type.selected_packed_enum(select)
             } else {
                 None
             };
@@ -156,15 +151,9 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
             if let Some(enum_kind) = enum_elem {
                 r#type.kind = TypeKind::Enum(enum_kind);
                 r#type.set_concrete_width(Shape::default());
-            } else if comptime.member_signed.is_some()
-                && let Some(member) = comptime
-                    .part_select
-                    .as_ref()
-                    .and_then(|ps| ps.part_select.last())
-                && member.r#type.is_enum()
-            {
-                r#type.kind = member.r#type.kind.clone();
-                r#type.set_concrete_width(member.r#type.width().clone());
+            } else if let Some(member_enum) = &comptime.member_enum {
+                r#type.kind = member_enum.kind.clone();
+                r#type.set_concrete_width(member_enum.width().clone());
             }
             Some(r#type)
         }

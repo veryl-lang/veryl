@@ -112,10 +112,8 @@ impl VarPathSelect {
                 ));
             }
 
-            if !width_select.is_empty() {
-                comptime.member_signed = None;
-            }
             let width_select = if let Some(part_select) = &comptime.part_select {
+                comptime.member_enum = part_select.selected_enum_write(&width_select);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;
@@ -278,6 +276,7 @@ impl VarPathSelect {
                 comptime.member_signed = None;
             }
             let width_select = if let Some(part_select) = &comptime.part_select {
+                comptime.member_enum = part_select.selected_enum_read(&width_select);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;

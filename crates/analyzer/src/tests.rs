@@ -6376,6 +6376,71 @@ fn mismatch_type() {
         ("struct member read as same enum", "e = s.e;", false),
         ("struct member write same enum", "s.e = f;", false),
         (
+            "packed struct array enum member read",
+            "e = s_packed[0].e;",
+            false,
+        ),
+        (
+            "packed struct array enum member write same enum",
+            "s_packed[0].e = f;",
+            false,
+        ),
+        (
+            "packed struct array enum member write logic",
+            "s_packed[0].e = x;",
+            true,
+        ),
+        (
+            "packed struct array enum member bit select read",
+            "e = s_packed[0].e[0];",
+            true,
+        ),
+        (
+            "struct packed enum array member element read",
+            "e = s.arr[0];",
+            false,
+        ),
+        (
+            "struct packed enum array member element write same enum",
+            "s.arr[0] = f;",
+            false,
+        ),
+        (
+            "struct packed enum array member element write logic",
+            "s.arr[0] = x;",
+            true,
+        ),
+        (
+            "struct packed enum array member element bit select read",
+            "e = s.arr[0][0];",
+            true,
+        ),
+        (
+            "struct packed enum array member whole write",
+            "s.arr = 4'b0;",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element read",
+            "e = s_packed[0].arr[1];",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element write same enum",
+            "s_packed[0].arr[1] = f;",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element write logic",
+            "s_packed[0].arr[1] = x;",
+            true,
+        ),
+        (
+            "unpacked array of packed enum arrays into unpacked enum array",
+            "arr = packed_arr_unpacked;",
+            true,
+        ),
+        (
             "packed array element read as same enum",
             "e = packed_arr[0];",
             false,
@@ -6415,6 +6480,7 @@ fn mismatch_type() {
                 struct S {{
                     v: logic<2>,
                     e: E1,
+                    arr: E1<2>,
                 }}
             }}
             module SubIn (i: input Pkg::E1) {{}}
@@ -6438,7 +6504,9 @@ fn mismatch_type() {
                 var arr: Pkg::E1 [2];
                 var x_arr: logic<2> [2];
                 var packed_arr: Pkg::E1<2>;
+                var packed_arr_unpacked: Pkg::E1<2> [2];
                 var s: Pkg::S;
+                var s_packed: Pkg::S<2>;
                 {decl}
                 initial {{
                     f = Pkg::E1::A;
@@ -6449,8 +6517,22 @@ fn mismatch_type() {
                     x_arr = '{{2'd0, 2'd1}};
                     packed_arr[0] = Pkg::E1::A;
                     packed_arr[1] = Pkg::E1::B;
+                    packed_arr_unpacked[0][0] = Pkg::E1::A;
+                    packed_arr_unpacked[0][1] = Pkg::E1::B;
+                    packed_arr_unpacked[1][0] = Pkg::E1::A;
+                    packed_arr_unpacked[1][1] = Pkg::E1::B;
                     s.v = 2'd0;
                     s.e = Pkg::E1::A;
+                    s.arr[0] = Pkg::E1::A;
+                    s.arr[1] = Pkg::E1::B;
+                    s_packed[0].v = 2'd0;
+                    s_packed[0].e = Pkg::E1::A;
+                    s_packed[0].arr[0] = Pkg::E1::A;
+                    s_packed[0].arr[1] = Pkg::E1::B;
+                    s_packed[1].v = 2'd0;
+                    s_packed[1].e = Pkg::E1::B;
+                    s_packed[1].arr[0] = Pkg::E1::A;
+                    s_packed[1].arr[1] = Pkg::E1::B;
                     {stmt}
                 }}
             }}
@@ -6564,6 +6646,113 @@ fn mismatch_type() {
             module M {
                 var e: Pkg::E;
                 inst u: Sub (io: e);
+            }
+            "#,
+            true,
+        ),
+        (
+            "package const packed enum array element read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                const ARR: E<2> = {E::A, E::B};
+            }
+            module M {
+                let _e: Pkg::E = Pkg::ARR[0];
+            }
+            "#,
+            false,
+        ),
+        (
+            "package const packed enum array bit select read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                const ARR: E<2> = {E::A, E::B};
+            }
+            module M {
+                let _e: Pkg::E = Pkg::ARR[0][0];
+            }
+            "#,
+            true,
+        ),
+        (
+            "proto package const packed enum array element read",
+            r#"
+            package Types {
+                enum E: logic<2> { A, B }
+            }
+            proto package ProtoPkg {
+                const ARR: Types::E<2>;
+            }
+            module M::<P: ProtoPkg> {
+                let _e: Types::E = P::ARR[0];
+            }
+            "#,
+            false,
+        ),
+        (
+            "hierarchical testbench packed struct array and enum array member read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S {
+                    e: E,
+                    arr: E<2>,
+                }
+            }
+            module Dut {
+                var s: Pkg::S;
+                var s_packed: Pkg::S<2>;
+                always_comb {
+                    s.e = Pkg::E::A;
+                    s.arr[0] = Pkg::E::A;
+                    s.arr[1] = Pkg::E::B;
+                    s_packed[0].e = Pkg::E::A;
+                    s_packed[0].arr[0] = Pkg::E::A;
+                    s_packed[0].arr[1] = Pkg::E::B;
+                    s_packed[1].e = Pkg::E::B;
+                    s_packed[1].arr[0] = Pkg::E::A;
+                    s_packed[1].arr[1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var e1: Pkg::E;
+                var e2: Pkg::E;
+                initial {
+                    e1 = dut.s_packed[0].e;
+                    e2 = dut.s.arr[0];
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "hierarchical testbench enum array member write from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S {
+                    arr: E<2>,
+                }
+            }
+            module Dut {
+                var s: Pkg::S;
+                always_comb {
+                    s.arr[0] = Pkg::E::A;
+                    s.arr[1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var x: logic<2>;
+                initial {
+                    x = 2'd0;
+                    dut.s.arr[0] = x;
+                }
             }
             "#,
             true,
