@@ -197,7 +197,7 @@ impl CmdCheck {
             defines: &[],
             output_intent: OutputIntent::Never,
             incremental: true,
-            fail_fast: matches!(self.opt.format, Format::Pretty),
+            fail_fast: true,
         };
         let AnalyzeOutput {
             incremental,
@@ -226,12 +226,21 @@ version = "0.1.0"
 "#;
 
     fn check(source: &str, format: Format) -> (Metadata, tempfile::TempDir, CmdCheck) {
+        check_files(&[("a.veryl", source)], format)
+    }
+
+    fn check_files(
+        sources: &[(&str, &str)],
+        format: Format,
+    ) -> (Metadata, tempfile::TempDir, CmdCheck) {
         let tempdir = tempfile::tempdir().unwrap();
         let project_dir = tempdir.path().join("test_check");
         fs::create_dir_all(project_dir.join("src")).unwrap();
         let toml_path = project_dir.join("Veryl.toml");
         fs::write(&toml_path, TEST_TOML).unwrap();
-        fs::write(project_dir.join("src").join("a.veryl"), source).unwrap();
+        for (name, source) in sources {
+            fs::write(project_dir.join("src").join(name), source).unwrap();
+        }
         let metadata = Metadata::load(&toml_path).unwrap();
         let cmd = CmdCheck::new(OptCheck {
             files: Vec::new(),
@@ -244,6 +253,91 @@ version = "0.1.0"
     fn report(source: &str) -> CheckReport {
         let (mut metadata, _tempdir, cmd) = check(source, Format::Json);
         cmd.report(&mut metadata)
+    }
+
+    fn report_files(sources: &[(&str, &str)]) -> CheckReport {
+        let (mut metadata, _tempdir, cmd) = check_files(sources, Format::Json);
+        cmd.report(&mut metadata)
+    }
+
+    fn codes(report: &CheckReport) -> Vec<(&str, &str)> {
+        let mut ret: Vec<_> = report
+            .diagnostics
+            .iter()
+            .map(|x| (x.path.as_deref().unwrap(), x.code.as_deref().unwrap()))
+            .collect();
+        ret.sort();
+        ret
+    }
+
+    #[test]
+    fn syntax_errors_of_every_file_are_reported() {
+        let report = report_files(&[
+            ("a.veryl", "module ModuleA {\n    let _a: logic =\n}\n"),
+            ("b.veryl", "module ModuleB {\n    let _b: logic =\n}\n"),
+            ("c.veryl", "module ModuleC {\n    let _c: logic = x;\n}\n"),
+        ]);
+        assert_eq!(
+            codes(&report),
+            [
+                ("src/a.veryl", "ParserError::SyntaxError"),
+                ("src/b.veryl", "ParserError::SyntaxError"),
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_errors_respect_the_error_count_limit() {
+        let source = "module ModuleA {\n    let _a: logic =\n}\n";
+        let (mut metadata, _tempdir, cmd) = check_files(
+            &[
+                ("a.veryl", source),
+                ("b.veryl", source),
+                ("c.veryl", source),
+            ],
+            Format::Json,
+        );
+        metadata.build.error_count_limit = 2;
+        assert_eq!(cmd.report(&mut metadata).error_count, 2);
+    }
+
+    #[test]
+    fn errors_of_every_file_are_reported_without_knock_on_errors() {
+        let report = report_files(&[
+            (
+                "a.veryl",
+                "module ModuleA {\n    var a: logic;\n    always_ff (clk) {\n        a = 1;\n    }\n}\n",
+            ),
+            ("b.veryl", "module ModuleB {\n    let _b: logic = x;\n}\n"),
+        ]);
+        assert_eq!(
+            codes(&report),
+            [
+                ("src/a.veryl", "undefined_identifier"),
+                ("src/b.veryl", "undefined_identifier"),
+            ]
+        );
+    }
+
+    #[test]
+    fn pass2_errors_of_every_file_are_reported() {
+        let report = report_files(&[
+            (
+                "a.veryl",
+                "module ModuleA (\n    i: input logic<8>,\n    o: output logic,\n) {\n    assign o = i[9];\n}\n",
+            ),
+            (
+                "b.veryl",
+                "module ModuleB (\n    i: input logic<8>,\n    o: output logic,\n) {\n    assign o = i[10];\n}\n",
+            ),
+        ]);
+        assert_eq!(
+            codes(&report),
+            [
+                ("src/a.veryl", "invalid_select"),
+                ("src/b.veryl", "invalid_select"),
+            ]
+        );
     }
 
     #[test]
