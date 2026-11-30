@@ -66,7 +66,7 @@ jobs:
         rustup toolchain install stable --profile minimal --no-self-update
         rustup default stable
     - name: Setup sccache
-      uses: mozilla-actions/sccache-action@v0.0.10
+      uses: mozilla-actions/sccache-action@v0.0.11
       with:
         disable_annotations: true
     - name: Force local-disk backend

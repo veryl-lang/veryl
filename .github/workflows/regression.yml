@@ -92,7 +92,7 @@ jobs:
           shared-key: ${{ matrix.target }}-sccache-o1
           workspaces: ${{ env.DEV_DRIVE_WORKSPACE && format('{0} -> target', env.DEV_DRIVE_WORKSPACE) || '. -> target' }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: mozilla-actions/sccache-action@v0.0.10
+      - uses: mozilla-actions/sccache-action@v0.0.11
         with:
           # stats stay in the job log via the explicit step below; keep them off
           # the run-summary annotations
@@ -255,7 +255,7 @@ jobs:
         with:
           shared-key: build-veryl-sccache
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: mozilla-actions/sccache-action@v0.0.10
+      - uses: mozilla-actions/sccache-action@v0.0.11
         with:
           disable_annotations: true
       - uses: actions/cache/restore@v4.3.0
