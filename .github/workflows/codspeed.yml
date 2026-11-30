@@ -93,7 +93,7 @@ jobs:
           key: sccache-codspeed-${{ matrix.package }}-${{ github.sha }}
 
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@v4.19.1
+        uses: CodSpeedHQ/action@v5.8.0
         with:
           run: cargo codspeed run -p ${{ matrix.package }}
           mode: "simulation"
@@ -158,7 +158,7 @@ jobs:
         run: cargo codspeed build -p veryl-simulator --bench heliodor_boot --profile release-verylup
 
       - name: Run the benchmark
-        uses: CodSpeedHQ/action@v4.19.1
+        uses: CodSpeedHQ/action@v5.8.0
         with:
           run: cargo codspeed run -p veryl-simulator
           mode: "walltime"
