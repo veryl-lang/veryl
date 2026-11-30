@@ -15,8 +15,10 @@ jobs:
         uses: dependabot/fetch-metadata@v3.0.0
         with:
           github-token: '${{ secrets.GITHUB_TOKEN }}'
+      # Action bumps move actions.lock to new commits that then run with the
+      # release and nightly secrets, so a person merges those.
       - name: Enable auto-merge for Dependabot PRs
-        if: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' || ( !startsWith( steps.metadata.outputs.new-version, '0.' ) && steps.metadata.outputs.update-type == 'version-update:semver-minor' ) }}
+        if: ${{ steps.metadata.outputs.package-ecosystem == 'cargo' && ( steps.metadata.outputs.update-type == 'version-update:semver-patch' || ( !startsWith( steps.metadata.outputs.new-version, '0.' ) && steps.metadata.outputs.update-type == 'version-update:semver-minor' ) ) }}
         run: gh pr merge --auto --merge "$PR_URL"
         env:
           PR_URL: ${{github.event.pull_request.html_url}}
