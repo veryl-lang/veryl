@@ -11995,6 +11995,41 @@ fn local_sets_of(units: &[&[&ProtoStatement]]) -> Vec<HashSet<(isize, usize)>> {
     sets
 }
 
+/// Compares the watched range `[a, a + len)` with its shadow copy and sets
+/// `marks` when they differ.  A range of at most two words does it without a
+/// branch: its change pattern is often unpredictable, a cell can watch many
+/// ranges, and refreshing an equal shadow costs a store or two.  A longer
+/// range keeps the branch, which is small next to its compare, so an
+/// unchanged range is not copied too.
+fn emit_watched_range(
+    c: &mut String,
+    shadow_at: u32,
+    a: u32,
+    len: u32,
+    marks: &[(u32, u64)],
+    own: u32,
+) {
+    let compare = format!("__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0");
+    let copy = format!("__builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});");
+    let branchless = len <= 16 && !marks.is_empty();
+    if branchless {
+        c.push_str(&format!(
+            "    {{ uint64_t _ch = -(uint64_t)({compare});\n      {copy}\n"
+        ));
+    } else {
+        c.push_str(&format!("    if ({compare}) {{\n      {copy}\n"));
+    }
+    let mask = if branchless { " & _ch" } else { "" };
+    for &(w, m) in marks {
+        if w == own {
+            c.push_str(&format!("      _own |= {m:#x}ULL{mask};\n"));
+        } else {
+            c.push_str(&format!("      dirty[{w}] |= {m:#x}ULL{mask};\n"));
+        }
+    }
+    c.push_str("    }\n");
+}
+
 /// C source for a dataflow settle (see `ir::opt::dataflow`).  The entry has
 /// the `FuncPtr` ABI with `ff_delta` carrying the dirty bitset: it runs the
 /// set cells in index order, clearing each bit first, and a cell whose
@@ -12204,18 +12239,12 @@ fn emit_dataflow_cells(
             ));
             for (r, &(a, b)) in watch.iter().enumerate() {
                 let len = b - a;
-                c.push_str(&format!(
-                    "    if (__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0) {{\n        __builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});\n"
-                ));
                 let marks = plan
                     .range_consumers
                     .get(k)
                     .and_then(|v| v.get(r))
                     .unwrap_or(&plan.consumers[k]);
-                for &(w, m) in marks {
-                    c.push_str(&format!("        {}\n", mark(w, m)));
-                }
-                c.push_str("    }\n");
+                emit_watched_range(&mut c, shadow_at, a, len, marks, own as u32);
                 shadow_at += len;
             }
         } else if always {
@@ -12503,13 +12532,7 @@ pub fn emit_hier_template(
             ));
             for (r, &(a, b)) in cell.boundary.iter().enumerate() {
                 let len = b - a;
-                c.push_str(&format!(
-                    "    if (__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0) {{\n        __builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});\n"
-                ));
-                for &(w, m) in &cell.on_change[r] {
-                    c.push_str(&format!("        {}\n", mark(w, m)));
-                }
-                c.push_str("    }\n");
+                emit_watched_range(&mut c, shadow_at, a, len, &cell.on_change[r], own);
                 shadow_at += len;
             }
         }
