@@ -41,6 +41,25 @@ pub struct RuntimeComponent {
     /// Reused by `stage_inputs` so staging allocates no words per port/step.
     words_scratch: Vec<u64>,
     mask_scratch: Vec<u64>,
+    /// Ports of the deferred connections, by connection index: bound with
+    /// the others, handed to the component by the method calls passing them.
+    deferred: HashMap<u32, DeferredPort>,
+}
+
+/// A port bound for a deferred connection (a reference argument).
+struct DeferredPort {
+    idx: u32,
+    /// The clock or reset event that fires the component once the port is
+    /// handed over.
+    event: Option<Event>,
+    /// Position in `inputs` or `outputs`.
+    binding: DeferredBinding,
+    handed_over: bool,
+}
+
+enum DeferredBinding {
+    Input(usize),
+    Output(usize),
 }
 
 /// How an input port's value is produced each step. A direct read of a plain
@@ -83,12 +102,26 @@ struct OutputBinding {
     dest: *mut u8,
     native_bytes: usize,
     width: usize,
-    // The guest's output buffer and its X/Z mask, filled by
-    // `cache_port_buffers` and read in place so the write-back skips the
-    // bounds-checked slice accessors. The `dirty` flag is an embedded field
-    // (moves with `ports` Vec growth), so it stays an index lookup.
+    // The guest's output buffer, its X/Z mask and its dirty flag, filled
+    // once the port table is final and read in place so the write-back
+    // skips the bounds-checked slice accessors.
     src_words: *const u64,
     src_mask: *const u64,
+    dirty: *mut u8,
+    /// The dataflow cells reading `dest`, resolved once the design is built.
+    marks: OutputMarks,
+}
+
+/// What an output's change marks for the dataflow settle.
+#[derive(Default)]
+pub(crate) enum OutputMarks {
+    /// No dataflow settle, or not resolved yet.
+    #[default]
+    None,
+    /// The destination lies outside the design's storage: mark every cell.
+    All,
+    /// The dirty words of its readers and their bits.
+    Words(Box<[(u32, u64)]>),
 }
 
 impl OutputBinding {
@@ -102,6 +135,8 @@ impl OutputBinding {
             width: target.width,
             src_words: std::ptr::null(),
             src_mask: std::ptr::null(),
+            dirty: std::ptr::null_mut(),
+            marks: OutputMarks::None,
         }
     }
 }
@@ -136,6 +171,64 @@ impl InputSource {
             }
         }
         InputSource::Expr(expr)
+    }
+}
+
+/// Stages one input port from its source into the host staging buffer.
+#[inline(always)]
+fn stage_input(
+    host: &mut HostContext,
+    words_scratch: &mut Vec<u64>,
+    mask_scratch: &mut Vec<u64>,
+    (idx, source, width): &(u32, InputSource, u32),
+    use_4state: bool,
+    mask_cache: &mut MaskCache,
+) {
+    match source {
+        InputSource::DirectScalar {
+            ptr,
+            native_bytes,
+            dst_words,
+            dst_mask,
+        } => {
+            // Two-state runs leave the mask at its initial zero.
+            let payload = read_payload(*ptr, *native_bytes);
+            unsafe {
+                *(*dst_words) = payload;
+                if use_4state {
+                    *(*dst_mask) = read_payload((*ptr).add(*native_bytes), *native_bytes);
+                }
+            }
+        }
+        InputSource::DirectWide {
+            ptr,
+            native_bytes,
+            dst_words,
+            dst_mask,
+        } => {
+            // Two-state runs leave the mask at its initial zero.
+            unsafe {
+                std::ptr::copy_nonoverlapping(*ptr, *dst_words as *mut u8, *native_bytes);
+                if use_4state {
+                    std::ptr::copy_nonoverlapping(
+                        (*ptr).add(*native_bytes),
+                        *dst_mask as *mut u8,
+                        *native_bytes,
+                    );
+                }
+            }
+        }
+        InputSource::Expr(expr) => {
+            let value = expr.eval(mask_cache);
+            let nwords = (*width as usize).div_ceil(64).max(1);
+            value_to_words_into(&value, nwords, words_scratch);
+            if use_4state {
+                value_to_mask_xz_into(&value, nwords, mask_scratch);
+                host.set_input_masked(*idx, words_scratch, mask_scratch);
+            } else {
+                host.set_input(*idx, words_scratch);
+            }
+        }
     }
 }
 
@@ -295,7 +388,7 @@ fn check_manifest_connections(
         }
     }
     let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for connect in &ext.connects {
+    for connect in ext.connects.iter().filter(|c| c.deferred.is_none()) {
         if !has_decls {
             break;
         }
@@ -405,6 +498,61 @@ fn check_manifest_connections(
     Ok(())
 }
 
+/// Binds the port of a deferred connection and returns it with the clock or
+/// reset event that fires the component once the port is handed over.
+fn bind_deferred(
+    host: &mut HostContext,
+    inputs: &mut Vec<(u32, InputSource, u32)>,
+    outputs: &mut Vec<OutputBinding>,
+    connect: &crate::ir::ExternalConnectInst,
+    desc: &sys::PortDesc,
+    derived: &crate::ir::DerivedClockSchedule,
+    inst_name: &str,
+) -> Result<(u32, Option<Event>), ComponentError> {
+    if connect.width == 0 {
+        return Err(ComponentError::UndeterminedWidth {
+            inst: inst_name.to_string(),
+            port: desc.path.clone(),
+        });
+    }
+    let (role, event) = match connect.event_var {
+        Some(var_id) if connect.is_clock => (
+            PortRole::Clock,
+            Some(Event::clock(derived.source_of(var_id))),
+        ),
+        Some(var_id) if connect.is_reset => (
+            PortRole::Reset,
+            Some(Event::reset(derived.reset_source_of(var_id))),
+        ),
+        None if connect.is_clock || connect.is_reset => {
+            let role = if connect.is_clock { "clock" } else { "reset" };
+            return Err(ComponentError::UndeterminedEventSource {
+                inst: inst_name.to_string(),
+                port: desc.path.clone(),
+                role: role.to_string(),
+            });
+        }
+        _ => (PortRole::Data, None),
+    };
+    let idx = match &connect.output {
+        Some(target) => {
+            let idx = host.add_ref_port(PortDir::Output, role, desc.clone());
+            outputs.push(OutputBinding::new(idx, target));
+            idx
+        }
+        None => {
+            let idx = host.add_ref_port(PortDir::Input, role, desc.clone());
+            inputs.push((
+                idx,
+                InputSource::classify(connect.expr.clone()),
+                connect.width,
+            ));
+            idx
+        }
+    };
+    Ok((idx, event))
+}
+
 /// Builds every component instance for the IR: resolves vtables, sets up
 /// ports/params, runs `create`, and validates the connection contract.
 /// Errors carry the instance name and become `TestResult::Fail`.
@@ -481,6 +629,7 @@ pub fn build_components(
         host.label = inst_name.clone();
         host.use_4state = ir.use_4state;
         host.seed = instance_seed(seed_base, test_name, &inst_name);
+        host.runtime_args = ir.runtime_args.clone();
         if let Some(base) = &ir.component_file_base {
             host.read_base = Some(base.clone());
             host.write_base = Some(
@@ -502,7 +651,22 @@ pub fn build_components(
         // with the matching role; a modport group member may go unused.
         let mut role_connections = vec![];
 
-        for connect in &ext.connects {
+        // (connection index, port, event, output) of each deferred connection
+        let mut deferred_ports = vec![];
+        for (connect_idx, connect) in ext.connects.iter().enumerate() {
+            if let Some(desc) = &connect.deferred {
+                let (idx, event) = bind_deferred(
+                    &mut host,
+                    &mut inputs,
+                    &mut outputs,
+                    connect,
+                    desc,
+                    &ir.derived_clock_schedule,
+                    &inst_name,
+                )?;
+                deferred_ports.push((connect_idx as u32, idx, event, connect.output.is_some()));
+                continue;
+            }
             let port_name = str_of(connect.port);
             if connect.width == 0 {
                 return Err(ComponentError::UndeterminedWidth {
@@ -566,6 +730,7 @@ pub fn build_components(
                     clock_events.push((Event::clock(var_id), in_idx));
                 }
                 if connect.is_reset {
+                    let var_id = ir.derived_clock_schedule.reset_source_of(var_id);
                     reset_events.push((Event::reset(var_id), in_idx));
                 }
             }
@@ -577,6 +742,29 @@ pub fn build_components(
                 veryl_analyzer::ir::ExternalParamValue::Str(s) => HostValue::Str(s.clone()),
             };
             host.add_param(&str_of(*name), host_value);
+        }
+
+        // Ports hearing one clock or reset share its index, so the component
+        // tells which one fired from the ports it resolved.
+        let mut events: Vec<&Event> = vec![];
+        let event_ports = clock_events
+            .iter()
+            .chain(&reset_events)
+            .map(|(event, idx)| (event, *idx))
+            .chain(
+                deferred_ports
+                    .iter()
+                    .filter_map(|(_, idx, event, _)| Some((event.as_ref()?, *idx))),
+            );
+        for (event, idx) in event_ports {
+            let pos = match events.iter().position(|e| *e == event) {
+                Some(pos) => pos,
+                None => {
+                    events.push(event);
+                    events.len() - 1
+                }
+            };
+            host.set_port_event(idx, pos as u32);
         }
 
         let instance = ExternalInstance::create(backend, &mut host).map_err(in_instance)?;
@@ -605,8 +793,24 @@ pub fn build_components(
             .retain(|(_, in_idx)| host.port_resolved_role(*in_idx) == Some(PortRole::Clock));
         reset_events
             .retain(|(_, in_idx)| host.port_resolved_role(*in_idx) == Some(PortRole::Reset));
+        // Ports connected to one event fire the hook once.
+        for events in [&mut clock_events, &mut reset_events] {
+            let mut seen: Vec<Event> = vec![];
+            events.retain(|(event, _)| {
+                let first = !seen.contains(event);
+                if first {
+                    seen.push(event.clone());
+                }
+                first
+            });
+        }
 
-        if kind == sys::VRL_KIND_CLOCKED && clock_events.is_empty() {
+        // A clocked component may take its clocks through methods instead;
+        // it then has none until such a call.
+        let takes_clock_ref = deferred_ports
+            .iter()
+            .any(|(_, _, event, _)| matches!(event, Some(Event::Clock(..))));
+        if kind == sys::VRL_KIND_CLOCKED && clock_events.is_empty() && !takes_clock_ref {
             return Err(ComponentError::NoClockPortResolved {
                 inst: inst_name.clone(),
                 type_name: type_name.clone(),
@@ -678,6 +882,30 @@ pub fn build_components(
         // Output ports the component asked for keep only those bindings.
         outputs.retain(|o| host.port_touched(o.idx));
         inputs.retain(|(idx, _, _)| host.port_touched(*idx));
+        let deferred = deferred_ports
+            .into_iter()
+            .map(|(connect_idx, idx, event, output)| {
+                let binding = if output {
+                    DeferredBinding::Output(
+                        outputs.iter().position(|o| o.idx == idx).expect("touched"),
+                    )
+                } else {
+                    DeferredBinding::Input(
+                        inputs
+                            .iter()
+                            .position(|(i, _, _)| *i == idx)
+                            .expect("touched"),
+                    )
+                };
+                let port = DeferredPort {
+                    idx,
+                    event,
+                    binding,
+                    handed_over: false,
+                };
+                (connect_idx, port)
+            })
+            .collect();
 
         // The port table is now final, so its buffers no longer move; cache
         // each staging buffer for the hot paths to dereference directly.
@@ -703,6 +931,7 @@ pub fn build_components(
             let d = host.svc_port_direct(out.idx).expect("port exists");
             out.src_words = d.words.cast_const();
             out.src_mask = d.mask_xz.cast_const();
+            out.dirty = d.dirty;
         }
 
         // A component output must be the destination's only driver.
@@ -715,6 +944,12 @@ pub fn build_components(
                 });
             }
             if let Some(other) = driven.insert(out.offset, inst_name.clone()) {
+                if other == inst_name {
+                    return Err(ComponentError::OutputDrivenTwice {
+                        inst: inst_name.clone(),
+                        var: var_name,
+                    });
+                }
                 return Err(ComponentError::OutputComponentConflict {
                     inst: inst_name.clone(),
                     var: var_name,
@@ -739,12 +974,86 @@ pub fn build_components(
             fire_count: 0,
             words_scratch: Vec::new(),
             mask_scratch: Vec::new(),
+            deferred,
         });
     }
     Ok(result)
 }
 
 impl RuntimeComponent {
+    /// Hands the ports of deferred connections `connects` to the component
+    /// for a method call passing them as a reference of `kind`. An input is
+    /// staged, so the method sees its value at the call, and an output is
+    /// loaded with its variable's value when first handed over, so a partial
+    /// write keeps the other bits; a clock or a reset fires the component
+    /// from now on. An event already heard through another port still fires
+    /// the hook once, through that port, and the new port reports it too.
+    pub fn hand_over_refs(
+        &mut self,
+        kind: u32,
+        connects: &[u32],
+        mask_cache: &mut MaskCache,
+    ) -> HostValue {
+        let use_4state = self.host.use_4state;
+        let mut ports = Vec::with_capacity(connects.len());
+        for connect in connects {
+            let port = self
+                .deferred
+                .get_mut(connect)
+                .expect("deferred connections are bound with the component");
+            match &port.binding {
+                DeferredBinding::Input(pos) => stage_input(
+                    &mut self.host,
+                    &mut self.words_scratch,
+                    &mut self.mask_scratch,
+                    &self.inputs[*pos],
+                    use_4state,
+                    mask_cache,
+                ),
+                // Later hand-overs keep what the component wrote since.
+                DeferredBinding::Output(_) if port.handed_over => {}
+                DeferredBinding::Output(pos) => {
+                    let out = &self.outputs[*pos];
+                    let nwords = out.width.div_ceil(64).max(1);
+                    self.words_scratch.clear();
+                    self.words_scratch.resize(nwords, 0);
+                    self.mask_scratch.clear();
+                    self.mask_scratch.resize(nwords, 0);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            out.dest,
+                            self.words_scratch.as_mut_ptr().cast::<u8>(),
+                            out.native_bytes,
+                        );
+                        if use_4state {
+                            std::ptr::copy_nonoverlapping(
+                                out.dest.add(out.native_bytes),
+                                self.mask_scratch.as_mut_ptr().cast::<u8>(),
+                                out.native_bytes,
+                            );
+                        }
+                    }
+                    let mask = use_4state.then_some(self.mask_scratch.as_slice());
+                    self.host.load_output(out.idx, &self.words_scratch, mask);
+                }
+            }
+            if !port.handed_over {
+                port.handed_over = true;
+                if let Some(event) = &port.event {
+                    let events = match event {
+                        Event::Reset(..) => &mut self.reset_events,
+                        _ => &mut self.clock_events,
+                    };
+                    if !events.iter().any(|(e, _)| e == event) {
+                        events.push((event.clone(), port.idx));
+                    }
+                }
+            }
+            ports.push(u64::from(port.idx));
+        }
+        HostValue::Ref { kind, ports }
+    }
+
     /// Moves accumulated `ctx.log` messages into the per-test output
     /// buffer (joining `$display` output).
     pub fn drain_logs(&mut self) {
@@ -758,54 +1067,15 @@ impl RuntimeComponent {
     /// always zero, so its per-step computation and copy are skipped.
     pub fn stage_inputs(&mut self, mask_cache: &mut MaskCache) {
         let use_4state = self.host.use_4state;
-        for (idx, source, width) in &self.inputs {
-            match source {
-                InputSource::DirectScalar {
-                    ptr,
-                    native_bytes,
-                    dst_words,
-                    dst_mask,
-                } => {
-                    // Two-state runs leave the mask at its initial zero.
-                    let payload = read_payload(*ptr, *native_bytes);
-                    unsafe {
-                        *(*dst_words) = payload;
-                        if use_4state {
-                            *(*dst_mask) = read_payload((*ptr).add(*native_bytes), *native_bytes);
-                        }
-                    }
-                }
-                InputSource::DirectWide {
-                    ptr,
-                    native_bytes,
-                    dst_words,
-                    dst_mask,
-                } => {
-                    // Two-state runs leave the mask at its initial zero.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(*ptr, *dst_words as *mut u8, *native_bytes);
-                        if use_4state {
-                            std::ptr::copy_nonoverlapping(
-                                (*ptr).add(*native_bytes),
-                                *dst_mask as *mut u8,
-                                *native_bytes,
-                            );
-                        }
-                    }
-                }
-                InputSource::Expr(expr) => {
-                    let value = expr.eval(mask_cache);
-                    let nwords = (*width as usize).div_ceil(64).max(1);
-                    value_to_words_into(&value, nwords, &mut self.words_scratch);
-                    if use_4state {
-                        value_to_mask_xz_into(&value, nwords, &mut self.mask_scratch);
-                        self.host
-                            .set_input_masked(*idx, &self.words_scratch, &self.mask_scratch);
-                    } else {
-                        self.host.set_input(*idx, &self.words_scratch);
-                    }
-                }
-            }
+        for input in &self.inputs {
+            stage_input(
+                &mut self.host,
+                &mut self.words_scratch,
+                &mut self.mask_scratch,
+                input,
+                use_4state,
+                mask_cache,
+            );
         }
     }
 
@@ -832,7 +1102,7 @@ impl RuntimeComponent {
                     .find(|(e, _)| e == event)
                     .map(|(_, i)| *i);
                 if let Some(in_idx) = in_idx {
-                    self.host.fired_clock = in_idx;
+                    self.host.fired_clock = self.host.svc_port_event(in_idx);
                     self.run_hook("on_reset", |i, h| i.on_reset(h));
                 }
             }
@@ -845,7 +1115,7 @@ impl RuntimeComponent {
                 if let Some(in_idx) = in_idx {
                     self.fire_count += 1;
                     self.host.cycle = self.fire_count;
-                    self.host.fired_clock = in_idx;
+                    self.host.fired_clock = self.host.svc_port_event(in_idx);
                     self.run_hook("on_clock", |i, h| i.on_clock(h));
                 }
             }
@@ -879,11 +1149,37 @@ impl RuntimeComponent {
     /// the same edge's RTL saw pre-edge values (NBA semantics). Returns
     /// true when a stored value changed (the caller marks comb dirty).
     pub fn apply_outputs(&mut self, use_4state: bool) -> bool {
+        let mut all = false;
+        self.apply_outputs_marking(use_4state, &mut [], &mut all)
+    }
+
+    /// Resolve each output's `OutputMarks` through `resolve`, given its
+    /// storage and length.
+    pub(crate) fn resolve_output_marks(
+        &mut self,
+        use_4state: bool,
+        resolve: impl Fn(*const u8, usize) -> OutputMarks,
+    ) {
+        for out in &mut self.outputs {
+            let len = out.native_bytes * if use_4state { 2 } else { 1 };
+            out.marks = resolve(out.dest, len);
+        }
+    }
+
+    /// `apply_outputs`, setting in `dirty` the readers of each output whose
+    /// value changed; `all` when one asks to mark every cell.
+    pub fn apply_outputs_marking(
+        &mut self,
+        use_4state: bool,
+        dirty: &mut [u64],
+        all: &mut bool,
+    ) -> bool {
         let mut wrote = false;
         for out in &mut self.outputs {
-            if !self.host.output_dirty_idx(out.idx) {
+            if unsafe { *out.dirty } == 0 {
                 continue;
             }
+            unsafe { *out.dirty = 0 };
             // A component may write an output every edge whether or not it
             // changed; only a changed value has to re-settle the design.
             let ptr = out.dest;
@@ -912,9 +1208,21 @@ impl RuntimeComponent {
                 }
                 changed
             };
+            if changed {
+                match &out.marks {
+                    OutputMarks::None => {}
+                    OutputMarks::All => *all = true,
+                    OutputMarks::Words(words) => {
+                        for &(w, bits) in words.iter() {
+                            if let Some(d) = dirty.get_mut(w as usize) {
+                                *d |= bits;
+                            }
+                        }
+                    }
+                }
+            }
             wrote |= changed;
         }
-        self.host.clear_output_dirty();
         wrote
     }
 }

@@ -53,6 +53,7 @@ impl Project {
             .map(|diag| match diag {
                 Diag::Analyzer(error) => CachedDiagnostic::from_error(error),
                 Diag::Cached(diag) => diag.clone(),
+                Diag::Parser(_) => unreachable!("analysis succeeded"),
             })
             .collect();
         let inc = output.incremental.as_mut().unwrap();

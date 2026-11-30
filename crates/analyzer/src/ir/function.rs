@@ -243,6 +243,14 @@ fn check_output_arg_aggregate(
         && dst.path.0.len() == 1
         && dst.select.is_empty()
     {
+        if crate::conv::utils::check_strict_type_assignment(
+            context,
+            &dst.comptime.r#type,
+            formal,
+            &dst.token,
+        ) {
+            return;
+        }
         check_function_arg_aggregate(context, &dst.comptime.r#type, formal, &dst.token);
     }
 }
@@ -755,7 +763,22 @@ impl Arguments {
                         let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
                         let expr_token = expr_comptime.token;
                         let expr_type = expr_comptime.r#type.clone();
-                        check_function_arg_aggregate(context, arg_type, &expr_type, &expr_token);
+                        if !crate::conv::utils::check_strict_type_assignment(
+                            context,
+                            arg_type,
+                            &expr_type,
+                            &expr_token,
+                        ) {
+                            crate::conv::utils::check_strict_array_literal(
+                                context, arg_type, &expr,
+                            );
+                            check_function_arg_aggregate(
+                                context,
+                                arg_type,
+                                &expr_type,
+                                &expr_token,
+                            );
+                        }
                         if arg_type.include_clock_reset() {
                             let expr_comptime = expr.eval_comptime(context, None);
                             let expr_token = expr_comptime.token;
@@ -780,13 +803,23 @@ impl Arguments {
                     // and written back on return.
                     Direction::Inout => {
                         let arg_type = &arg.comptime.r#type;
-                        expr.eval_comptime(context, arg_type.total_width());
+                        let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
+                        let expr_token = expr_comptime.token;
+                        let expr_type = expr_comptime.r#type.clone();
+                        let reported_in = crate::conv::utils::check_strict_type_assignment(
+                            context,
+                            arg_type,
+                            &expr_type,
+                            &expr_token,
+                        );
                         inputs.push((path.clone(), expr));
                         let dst: Vec<_> = dst
                             .into_iter()
                             .filter_map(|x| x.to_assign_destination(context, false))
                             .collect();
-                        check_output_arg_aggregate(context, arg_type, &dst);
+                        if !reported_in {
+                            check_output_arg_aggregate(context, arg_type, &dst);
+                        }
                         outputs.push((path.clone(), dst));
                     }
                     _ => (),

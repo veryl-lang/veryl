@@ -926,6 +926,11 @@ impl Factor {
 
                 if !comptime.evaluated {
                     let clock_reset = comptime.select_clock_reset();
+                    let enum_elem = if comptime.part_select.is_none() {
+                        comptime.r#type.selected_packed_enum(select)
+                    } else {
+                        None
+                    };
 
                     // Struct/Union/Enum should be treated as flatten bit/logic when it is bit-selected
                     if !select.is_empty() {
@@ -945,6 +950,9 @@ impl Factor {
                         comptime
                             .r#type
                             .restore_member(comptime.member_signed, clock_reset.as_ref());
+                        comptime
+                            .r#type
+                            .restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
                     }
 
                     // A select/index expression is a data-dependent read: an
@@ -1420,11 +1428,22 @@ impl Factor {
             });
         }
         let width = self.comptime().r#type.total_width().unwrap_or(1);
+        let is_string = self.comptime().r#type.is_string();
         let invalid = if self.comptime().r#type.is_2state() {
             Value::new(0, width, self.comptime().r#type.signed)
         } else {
             Value::new_x(width, self.comptime().r#type.signed)
         };
+        let mut invalid = Expression::create_value(invalid, self.comptime().token);
+        if is_string {
+            // Keep a string slice's bounds check typed as a string expression.
+            invalid.comptime_mut().r#type.kind = TypeKind::String;
+        } else if let TypeKind::Enum(x) = &self.comptime().r#type.kind {
+            // Keep an enum slice's bounds check typed as the same enum.
+            let invalid_type = &mut invalid.comptime_mut().r#type;
+            invalid_type.kind = TypeKind::Enum(x.clone());
+            invalid_type.set_concrete_width(self.comptime().r#type.width().clone());
+        }
         if let Some(valid) = &mut valid {
             valid.eval_comptime(context, None);
             // Do not flatten invalid coordinates: a negative outer index could
@@ -1434,7 +1453,7 @@ impl Factor {
                     .eval_value(context)
                     .is_none_or(|v| v.to_usize_saturating() != Some(1))
             {
-                return Some(Expression::create_value(invalid, self.comptime().token));
+                return Some(invalid);
             }
         }
         let mut source = self.clone();
@@ -1460,7 +1479,7 @@ impl Factor {
             let mut ret = Expression::Ternary(
                 Box::new(valid),
                 Box::new(expression),
-                Box::new(Expression::create_value(invalid, self.comptime().token)),
+                Box::new(invalid),
                 Box::new(comptime),
             );
             ret.eval_comptime(context, None);

@@ -199,34 +199,22 @@ impl SpanTable {
         };
 
         // One span per element in the worst case: millions on an SoC memory.
-        let capacity: usize = {
-            let mut n = 0usize;
-            let mut stack = vec![&ir.module_variables];
-            while let Some(vars) = stack.pop() {
-                for var in vars.variables.values() {
-                    n += var.current_values.len() + var.next_values.len();
-                }
-                stack.extend(vars.children.iter());
-            }
-            n
-        };
-        let mut ff: Vec<Span> = Vec::with_capacity(capacity);
+        let mut ff: Vec<Span> = Vec::with_capacity(ir.module_variables.storage_len());
         let mut comb: Vec<Span> = Vec::new();
-        let mut stack = vec![&ir.module_variables];
-        while let Some(vars) = stack.pop() {
-            for var in vars.variables.values() {
+        ir.module_variables
+            .for_each_storage(|_, native_bytes, ptrs| {
                 // An unpacked array lays its elements out consecutively and
                 // shares one `touched` verdict, so the elements are appended
                 // as one run rather than one span each.  Any break in the run
                 // (a gap, or a jump back) just starts a new one, which the
                 // sort below puts back in order.  Runs stop at the variable
                 // boundary; `disjoint_cover` rejoins them.
-                let len = stride(var.native_bytes);
+                let len = stride(native_bytes);
                 let (ff_from, comb_from) = (ff.len(), comb.len());
                 // The variable's extent per buffer, for the range query.
                 let (mut ff_lo, mut ff_hi) = (usize::MAX, 0usize);
                 let (mut comb_lo, mut comb_hi) = (usize::MAX, 0usize);
-                for &ptr in var.current_values.iter().chain(var.next_values.iter()) {
+                for &ptr in ptrs {
                     let p = ptr as usize;
                     let (spans, from, start, lo, hi) = if (ff_base..ff_end).contains(&p) {
                         (&mut ff, ff_from, p - ff_base, &mut ff_lo, &mut ff_hi)
@@ -266,11 +254,7 @@ impl SpanTable {
                         s.touched = true;
                     }
                 }
-            }
-            for child in &vars.children {
-                stack.push(child);
-            }
-        }
+            });
         SpanTable {
             ff: disjoint_cover(ff).into(),
             comb: disjoint_cover(comb).into(),
@@ -429,10 +413,13 @@ fn is_clean_stmt(stmt: &Statement, spans: &SpanTable) -> bool {
     match stmt {
         Statement::Assign(a) => !spans.write_may_reach_comb(a.dst, a.dst_native_bytes),
         Statement::AssignDynamic(a) => {
-            // The index is dynamic, so every element is a possible write.
-            let len =
-                (a.dst_stride.unsigned_abs()) * a.dst_num_elements.max(1) + a.dst_native_bytes;
-            !spans.write_may_reach_comb(a.dst_base_ptr, len)
+            // The index is dynamic, so every element is a possible write. An
+            // out-of-range index writes nothing, so the range ends with the
+            // last element: a byte further would reach the next variable.
+            let last = a.dst_stride * (a.dst_num_elements.max(1) as isize - 1);
+            let first = a.dst_base_ptr.wrapping_offset(last.min(0));
+            let len = last.unsigned_abs() + a.dst_native_bytes;
+            !spans.write_may_reach_comb(first, len)
         }
         Statement::If(x) => {
             x.true_side.iter().all(|s| is_clean_stmt(s, spans))

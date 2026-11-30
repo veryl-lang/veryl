@@ -7,7 +7,7 @@ use super::*;
 use crate::component::loader::register_static_component;
 use std::sync::LazyLock;
 use veryl_component::{
-    BuildCtx, ClockPort, Component, ComponentKind, InputPort, OutputPort, ResetPort,
+    BuildCtx, ClockPort, Component, ComponentKind, EventPort, InputPort, OutputPort, ResetPort,
     Result as CompResult, SimCtx, bail, export, sys,
 };
 
@@ -83,6 +83,19 @@ impl Component for Init {
     }
 
     fn on_clock(&mut self, _ctx: &mut SimCtx) -> CompResult<()> {
+        Ok(())
+    }
+}
+
+struct InitFinisher;
+
+impl Component for InitFinisher {
+    fn new(_ctx: &mut BuildCtx) -> CompResult<Self> {
+        Ok(Self)
+    }
+
+    fn on_init(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        ctx.finish();
         Ok(())
     }
 }
@@ -178,7 +191,7 @@ impl Component for MethodOnly {
     fn method(
         &mut self,
         name: &str,
-        _args: &[veryl_component::Value],
+        _args: &[veryl_component::MethodArg],
         _ctx: &mut SimCtx,
     ) -> CompResult<veryl_component::Value> {
         bail!("unknown method: {name}")
@@ -201,23 +214,30 @@ impl Component for Golden {
     fn method(
         &mut self,
         name: &str,
-        args: &[veryl_component::Value],
+        args: &[veryl_component::MethodArg],
         ctx: &mut SimCtx,
     ) -> CompResult<veryl_component::Value> {
         use std::io::{Read, Write};
         match name {
             "set" => {
-                self.stored = args[0].as_u64()?;
+                self.stored = args[0].as_value()?.as_u64()?;
                 Ok(veryl_component::Value::unit())
             }
             "check" => {
-                let value = args[0].as_u64()?;
+                let value = args[0].as_value()?.as_u64()?;
                 if value != self.stored {
                     ctx.fail(format!("expected {}, got {value}", self.stored));
                 }
                 Ok(veryl_component::Value::unit())
             }
             "get" => Ok(veryl_component::Value::from_u64(self.stored, 64)),
+            // The runtime argument named by the string argument.
+            "runtime_arg" => {
+                let value: u64 = ctx
+                    .runtime_arg_value(args[0].as_value()?.as_str()?)?
+                    .unwrap_or(0);
+                Ok(veryl_component::Value::from_u64(value, 64))
+            }
             "bump" => {
                 self.stored += 1;
                 Ok(veryl_component::Value::from_u64(self.stored, 64))
@@ -228,12 +248,12 @@ impl Component for Golden {
                 128,
             )),
             "save" => {
-                let mut file = ctx.create(args[0].as_str()?)?;
+                let mut file = ctx.create(args[0].as_value()?.as_str()?)?;
                 write!(file, "{}", self.stored)?;
                 Ok(veryl_component::Value::unit())
             }
             "load" => {
-                let mut file = ctx.open(args[0].as_str()?)?;
+                let mut file = ctx.open(args[0].as_value()?.as_str()?)?;
                 let mut text = String::new();
                 file.read_to_string(&mut text)?;
                 self.stored = text.trim().parse()?;
@@ -663,6 +683,7 @@ impl Component for NoClock {
 static MIRROR: sys::VrlComponentVTable = export::vtable::<Mirror>();
 static WIDE_MIRROR: sys::VrlComponentVTable = export::vtable::<WideMirror>();
 static INIT: sys::VrlComponentVTable = export::vtable::<Init>();
+static INIT_FINISHER: sys::VrlComponentVTable = export::vtable::<InitFinisher>();
 static FAILER: sys::VrlComponentVTable = export::vtable::<Failer>();
 static FINISHER: sys::VrlComponentVTable = export::vtable::<Finisher>();
 static HIER_CHECKER: sys::VrlComponentVTable = export::vtable::<HierChecker>();
@@ -672,6 +693,283 @@ static MP_CLOCKED: sys::VrlComponentVTable = export::vtable::<MpClocked>();
 static TRACER: sys::VrlComponentVTable = export::vtable::<Tracer>();
 static MANIFESTED: sys::VrlComponentVTable = export::vtable::<Manifested>();
 static WIDE: sys::VrlComponentVTable = export::vtable::<Wide>();
+/// Takes its signals as reference arguments of method calls instead of
+/// connections: each clock it drives `out` with `inp + 1`, overwrites
+/// element 3 of `out` (its top byte, as in SystemVerilog) with element 0 of
+/// `inp` (its bottom byte), and answers
+/// the bus's `req` with `req * 2` on `ack`.
+#[derive(veryl_component::Component)]
+#[component(kind = clocked)]
+struct RefProbe {
+    clk: ClockPort,
+    #[state]
+    inp: Option<(InputPort, veryl_component::PortInfo)>,
+    #[state]
+    out: Option<(OutputPort, veryl_component::PortInfo)>,
+    #[state]
+    bus: Option<veryl_component::ModportRef>,
+}
+
+#[veryl_component::component_impl]
+impl RefProbe {
+    fn on_clock(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        let _ = self.clk;
+        if let (Some((inp, inp_info)), Some((out, out_info))) = (&self.inp, &self.out) {
+            let v = ctx.read_u64(*inp);
+            ctx.write(*out, veryl_component::Value::from_u64(v + 1, out.width()));
+            let low = ctx.read_bits(*inp, inp_info.elem(&[0])?)?;
+            ctx.write_bits(*out, out_info.elem(&[3])?, low)?;
+        }
+        if let Some(bus) = &self.bus {
+            let req = ctx.read_u64(bus.input("req")?);
+            ctx.write_u64(bus.output("ack")?, req * 2);
+        }
+        Ok(())
+    }
+
+    fn probe(&mut self, ctx: &mut SimCtx, sig: InputPort) -> CompResult<()> {
+        self.inp = Some((sig, ctx.port_info(sig)?));
+        Ok(())
+    }
+
+    fn drive(&mut self, ctx: &mut SimCtx, sig: OutputPort) -> CompResult<()> {
+        self.out = Some((sig, ctx.port_info(sig)?));
+        Ok(())
+    }
+
+    /// Writes `v` to the driven signal, committed at the next step.
+    fn poke(&mut self, ctx: &mut SimCtx, v: u64) -> CompResult<()> {
+        let Some((out, _)) = &self.out else {
+            bail!("nothing driven");
+        };
+        ctx.write_u64(*out, v);
+        Ok(())
+    }
+
+    /// The value of `sig` at the call.
+    fn peek(&mut self, ctx: &mut SimCtx, sig: InputPort) -> CompResult<u64> {
+        Ok(ctx.read_u64(sig))
+    }
+
+    fn attach(&mut self, _ctx: &mut SimCtx, bus: veryl_component::ModportRef) -> CompResult<()> {
+        if bus.modport() != "tb" || bus.members().len() != 2 {
+            bail!("unexpected modport {bus:?}");
+        }
+        self.bus = Some(bus);
+        Ok(())
+    }
+
+    /// The probed signal's shape: packed dims as `d0 * 100 + d1`, and
+    /// whether its path names it.
+    fn shape(&mut self, ctx: &mut SimCtx) -> CompResult<u64> {
+        let Some((inp, info)) = &self.inp else {
+            bail!("nothing probed");
+        };
+        let dims = info.dims();
+        if info.path() != "x" {
+            bail!("unexpected path `{}`", info.path());
+        }
+        // A method reads the value the reference has at the call.
+        let _ = ctx.read(*inp);
+        Ok(u64::from(dims[0]) * 100 + u64::from(dims[1]))
+    }
+}
+
+static REF_PROBE: sys::VrlComponentVTable = export::vtable::<RefProbe>();
+
+/// A clocked component without a clock port: each `watch` passes a clock
+/// and a counter it drives with the number of that clock's edges.
+#[derive(veryl_component::Component)]
+#[component(kind = clocked)]
+struct ClockWatch {
+    #[state]
+    watched: Vec<(ClockPort, OutputPort, u64)>,
+    #[state]
+    fires: u64,
+}
+
+#[veryl_component::component_impl]
+impl ClockWatch {
+    fn on_clock(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        self.fires += 1;
+        for (clk, out, count) in &mut self.watched {
+            if ctx.fired(*clk) {
+                *count += 1;
+                ctx.write_u64(*out, *count);
+            }
+        }
+        Ok(())
+    }
+
+    fn watch(&mut self, _ctx: &mut SimCtx, clk: ClockPort, out: OutputPort) -> CompResult<()> {
+        self.watched.push((clk, out, 0));
+        Ok(())
+    }
+
+    /// The number of `on_clock` hooks so far.
+    fn fires(&mut self, _ctx: &mut SimCtx) -> CompResult<u64> {
+        Ok(self.fires)
+    }
+
+    /// Watches the `clk` member of a modport into its `count` member.
+    fn watch_bus(&mut self, _ctx: &mut SimCtx, bus: veryl_component::ModportRef) -> CompResult<()> {
+        self.watched
+            .push((bus.clock("clk")?, bus.output("count")?, 0));
+        Ok(())
+    }
+}
+
+static CLOCK_WATCH: sys::VrlComponentVTable = export::vtable::<ClockWatch>();
+
+/// A connected clock and clocks passed through `watch`, counting the edges
+/// each of them reports as fired.
+#[derive(veryl_component::Component)]
+#[component(kind = clocked)]
+struct PairedClock {
+    clk: ClockPort,
+    #[state]
+    connected: u64,
+    #[state]
+    watched: Vec<(ClockPort, OutputPort, u64)>,
+}
+
+#[veryl_component::component_impl]
+impl PairedClock {
+    fn on_clock(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        if ctx.fired(self.clk) {
+            self.connected += 1;
+        }
+        for (clk, out, count) in &mut self.watched {
+            if ctx.fired(*clk) {
+                *count += 1;
+                ctx.write_u64(*out, *count);
+            }
+        }
+        Ok(())
+    }
+
+    fn watch(&mut self, _ctx: &mut SimCtx, clk: ClockPort, out: OutputPort) -> CompResult<()> {
+        self.watched.push((clk, out, 0));
+        Ok(())
+    }
+
+    /// The number of edges the connected clock reported as fired.
+    fn connected(&mut self, _ctx: &mut SimCtx) -> CompResult<u64> {
+        Ok(self.connected)
+    }
+
+    /// Whether `clk` hears the event of the connected clock.
+    fn hears_connected(&mut self, _ctx: &mut SimCtx, clk: ClockPort) -> CompResult<u64> {
+        Ok(u64::from(clk.event() == self.clk.event()))
+    }
+}
+
+static PAIRED_CLOCK: sys::VrlComponentVTable = export::vtable::<PairedClock>();
+
+/// Counts the hooks a clock and the resets passed through methods fire,
+/// each reset into its own output.
+#[derive(veryl_component::Component)]
+#[component(kind = clocked)]
+struct ResetRefWatch {
+    #[state]
+    clocks: Option<(OutputPort, u64)>,
+    #[state]
+    resets: Vec<(ResetPort, OutputPort, u64)>,
+}
+
+#[veryl_component::component_impl]
+impl ResetRefWatch {
+    fn on_clock(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        if let Some((out, n)) = &mut self.clocks {
+            *n += 1;
+            ctx.write_u64(*out, *n);
+        }
+        Ok(())
+    }
+
+    fn on_reset(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        for (rst, out, n) in &mut self.resets {
+            if ctx.fired(*rst) {
+                *n += 1;
+                ctx.write_u64(*out, *n);
+            }
+        }
+        Ok(())
+    }
+
+    fn count_clocks(
+        &mut self,
+        _ctx: &mut SimCtx,
+        _clk: ClockPort,
+        out: OutputPort,
+    ) -> CompResult<()> {
+        self.clocks = Some((out, 0));
+        Ok(())
+    }
+
+    fn count_resets(
+        &mut self,
+        _ctx: &mut SimCtx,
+        rst: ResetPort,
+        out: OutputPort,
+    ) -> CompResult<()> {
+        self.resets.push((rst, out, 0));
+        Ok(())
+    }
+}
+
+static RESET_WATCH_REF: sys::VrlComponentVTable = export::vtable::<ResetRefWatch>();
+
+/// Counts the hooks the clock and the reset members of a modport passed
+/// through a method fire, into the modport's outputs.
+#[derive(veryl_component::Component)]
+#[component(kind = clocked)]
+struct BusClockWatch {
+    #[state]
+    bus: Option<BusClockCounts>,
+}
+
+struct BusClockCounts {
+    clk: ClockPort,
+    clocks: (OutputPort, u64),
+    resets: (OutputPort, u64),
+}
+
+#[veryl_component::component_impl]
+impl BusClockWatch {
+    fn on_clock(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        if let Some(b) = &mut self.bus
+            && ctx.fired(b.clk)
+        {
+            b.clocks.1 += 1;
+            ctx.write_u64(b.clocks.0, b.clocks.1);
+        }
+        Ok(())
+    }
+
+    fn on_reset(&mut self, ctx: &mut SimCtx) -> CompResult<()> {
+        if let Some(b) = &mut self.bus {
+            b.resets.1 += 1;
+            ctx.write_u64(b.resets.0, b.resets.1);
+        }
+        Ok(())
+    }
+
+    fn attach(&mut self, _ctx: &mut SimCtx, bus: veryl_component::ModportRef) -> CompResult<()> {
+        let _ = bus.reset("rst")?;
+        if bus.input("clk").is_ok() {
+            bail!("the clock member is a clock, not an input");
+        }
+        self.bus = Some(BusClockCounts {
+            clk: bus.clock("clk")?,
+            clocks: (bus.output("clocks")?, 0),
+            resets: (bus.output("resets")?, 0),
+        });
+        Ok(())
+    }
+}
+
+static BUS_CLOCK_WATCH: sys::VrlComponentVTable = export::vtable::<BusClockWatch>();
 static WIDE_BUS: sys::VrlComponentVTable = export::vtable::<WideBus>();
 static DUAL_BUS: sys::VrlComponentVTable = export::vtable::<DualBus>();
 static EXTRA_BUS: sys::VrlComponentVTable = export::vtable::<ExtraBus>();
@@ -688,6 +986,7 @@ const COMPONENTS: &[&str] = &[
     "mirror",
     "wide_mirror",
     "init",
+    "init_finisher",
     "failer",
     "finisher",
     "hier_checker",
@@ -715,6 +1014,11 @@ const COMPONENTS: &[&str] = &[
     "dual_bus",
     "extra_bus",
     "raw_names",
+    "ref_probe",
+    "clock_watch",
+    "paired_clock",
+    "reset_watch_ref",
+    "bus_clock_watch",
     // wasm transport e2e fixtures; only looked up when a test routes them
     // to a wasm library via `Config::component_libraries`.
     "fixture_mirror",
@@ -732,6 +1036,7 @@ static REGISTER: LazyLock<()> = LazyLock::new(|| {
     register_static_component("mirror", &MIRROR);
     register_static_component("wide_mirror", &WIDE_MIRROR);
     register_static_component("init", &INIT);
+    register_static_component("init_finisher", &INIT_FINISHER);
     register_static_component("failer", &FAILER);
     register_static_component("finisher", &FINISHER);
     register_static_component("hier_checker", &HIER_CHECKER);
@@ -751,6 +1056,27 @@ static REGISTER: LazyLock<()> = LazyLock::new(|| {
     register_manifested("dual_bus", &DUAL_BUS, &DualBus::manifest().unwrap());
     register_manifested("extra_bus", &EXTRA_BUS, &ExtraBus::manifest().unwrap());
     register_manifested("raw_names", &RAW_NAMES, &RawNames::manifest().unwrap());
+    register_manifested("ref_probe", &REF_PROBE, &RefProbe::manifest().unwrap());
+    register_manifested(
+        "clock_watch",
+        &CLOCK_WATCH,
+        &ClockWatch::manifest().unwrap(),
+    );
+    register_manifested(
+        "paired_clock",
+        &PAIRED_CLOCK,
+        &PairedClock::manifest().unwrap(),
+    );
+    register_manifested(
+        "reset_watch_ref",
+        &RESET_WATCH_REF,
+        &ResetRefWatch::manifest().unwrap(),
+    );
+    register_manifested(
+        "bus_clock_watch",
+        &BUS_CLOCK_WATCH,
+        &BusClockWatch::manifest().unwrap(),
+    );
     crate::component::loader::register_static_manifest(
         "manifested",
         &Manifested::manifest().unwrap(),
@@ -793,6 +1119,11 @@ fn insert_test_manifests() {
     insert("dual_bus", &DualBus::manifest().unwrap());
     insert("extra_bus", &ExtraBus::manifest().unwrap());
     insert("raw_names", &RawNames::manifest().unwrap());
+    insert("ref_probe", &RefProbe::manifest().unwrap());
+    insert("clock_watch", &ClockWatch::manifest().unwrap());
+    insert("paired_clock", &PairedClock::manifest().unwrap());
+    insert("reset_watch_ref", &ResetRefWatch::manifest().unwrap());
+    insert("bus_clock_watch", &BusClockWatch::manifest().unwrap());
     insert("edge", &EdgePorts::manifest().unwrap());
     // Synthetic kind-only manifest for the declaration-form check.
     insert("svc_manifested", r#"{"kind":"method_only"}"#);
@@ -1039,6 +1370,23 @@ fn component_on_init_visible_before_initial() {
 }
 
 #[test]
+fn component_on_init_finish_stops_clock_loop() {
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst stopper: $comp::init_finisher;
+
+        initial {
+            clk.next(10);
+            $assert(1 == 0, "continued after on_init requested finish");
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
 fn component_fail_stops_clock_loop() {
     let code = r#"
     module Counter (
@@ -1087,6 +1435,126 @@ fn component_fail_stops_clock_loop() {
 }
 
 #[test]
+fn component_and_comb_failures_are_reported_with_or_without_dump() {
+    let code = r#"
+    module Counter (
+        clk: input clock,
+        rst: input reset,
+        cnt: output logic<16>,
+    ) {
+        always_ff {
+            if_reset { cnt = 0; }
+            else { cnt += 1; }
+        }
+        always_comb {
+            if cnt == 2 { ASSERT(1 == 0, "comb failed"); }
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+        var trigger: logic;
+        var cnt: logic<16>;
+
+        inst dut: Counter (clk, rst, cnt);
+        inst f: $comp::failer (clk, trigger);
+
+        initial {
+            rst.assert();
+            trigger = 0;
+            clk.next();
+            trigger = 1;
+            clk.next(100);
+        }
+        EXTRA_INITIAL
+    }
+    "#;
+
+    LazyLock::force(&REGISTER);
+    for extra in ["", "initial { clk.next(200); }"] {
+        for assert in ["$assert", "$assert_continue"] {
+            let code = code
+                .replace("EXTRA_INITIAL", extra)
+                .replace("ASSERT", assert);
+            for config in Config::all() {
+                for dump in [false, true] {
+                    assert_eq!(
+                        run_with_optional_vcd(&code, &config, dump),
+                        TestResult::Fail(
+                            "comb failed\n[f] cycle 2: triggered\n(seed: 0)".to_string()
+                        ),
+                        "{assert} {extra} {config:?} dump={dump}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn run_with_optional_vcd(code: &str, config: &Config, dump: bool) -> TestResult {
+    let ir = analyze_component_top(code, config, "comp_test").unwrap();
+    let dumper = dump.then(|| {
+        use crate::wave_dumper::{SharedVec, WaveDumper};
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        WaveDumper::new_vcd(Box::new(SharedVec(buf)))
+    });
+    run_native_testbench(ir, dumper, "comp_test".to_string()).unwrap()
+}
+
+#[test]
+fn init_finish_during_reset_checks_the_final_state_with_or_without_dump() {
+    let code = r#"
+    module Counter (
+        clk: input clock,
+        rst: input reset_async_low,
+        cnt: output logic<16>,
+    ) {
+        always_ff {
+            if_reset { cnt = 1; }
+            else { cnt += 1; }
+        }
+        always_comb {
+            if (clk as u32) == 1 {
+                $assert(1 == 0, "waveform clock reached the design");
+            }
+            if (rst as u32) == 0 && cnt == 1 {
+                $assert(1 == 0, "comb failed under reset");
+            }
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+        inst stopper: $comp::init_finisher;
+        var cnt: logic<16>;
+        inst dut: Counter (clk, rst, cnt);
+
+        initial {
+            rst.assert();
+        }
+        EXTRA_INITIAL
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for extra in ["", "initial { clk.next(200); }"] {
+        let code = code.replace("EXTRA_INITIAL", extra);
+        for config in Config::all() {
+            for dump in [false, true] {
+                assert_eq!(
+                    run_with_optional_vcd(&code, &config, dump),
+                    TestResult::Fail("comb failed under reset\n(seed: 0)".to_string()),
+                    "{extra} {config:?} dump={dump}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn component_finish_stops_clock_loop() {
     let code = r#"
     module Counter (
@@ -1112,14 +1580,33 @@ fn component_finish_stops_clock_loop() {
 
         initial {
             rst.assert();
-            clk.next(1000);
-            $finish();
+            WAIT
         }
     }
     "#;
-    for (config, result, mut sim) in run_component_test(code, "comp_test") {
-        assert_eq!(result, TestResult::Pass, "failed for {config:?}");
-        assert_eq!(sim.get_var("cnt").unwrap(), Value::new(5, 16, false));
+    // A started clock runs until the component asks to finish; its fifth
+    // edge is still within a limit of 5.
+    for wait in [
+        "clk.next(1000); $finish();",
+        "clk.start();",
+        "clk.start(5);",
+    ] {
+        let code = code.replace("WAIT", wait);
+        for (config, result, mut sim) in run_component_test(&code, "comp_test") {
+            assert_eq!(result, TestResult::Pass, "failed for {config:?}: {wait}");
+            assert_eq!(sim.get_var("cnt").unwrap(), Value::new(5, 16, false));
+        }
+    }
+    // One edge short of the finish request, the limit fails the test.
+    let code = code.replace("WAIT", "clk.start(4);");
+    for (config, result, _) in run_component_test(&code, "comp_test") {
+        let TestResult::Fail(msg) = &result else {
+            panic!("expected failure for {config:?}, got {result:?}");
+        };
+        assert!(
+            msg.contains("clock `clk` exceeded the cycle limit of 4 set by `start`"),
+            "unexpected message for {config:?}: {msg}"
+        );
     }
 }
 
@@ -1172,6 +1659,46 @@ fn component_reads_dut_internal_signal() {
     }
     "#;
     assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn a_component_write_reaches_its_dataflow_readers() {
+    // The settle wakes only the readers of what a component wrote, so a
+    // reader the marks miss would keep a stale value.
+    if !crate::backend::aot_c::cc_available() {
+        return;
+    }
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+
+        var d: logic<8>;
+        var q: logic<8>;
+        var o: logic<8>;
+        var other: logic<8>;
+
+        inst m: $comp::mirror ( clk, d, q );
+        assign o = q + 1;
+        assign other = d + 2;
+
+        initial {
+            d = 1;
+            clk.next();
+            $assert(o == 2, "first write");
+            d = 5;
+            clk.next();
+            $assert(o == 6, "second write");
+            $assert(other == 7, "untouched reader");
+            $finish();
+        }
+    }
+    "#;
+    let results = run_component_test_configured(code, "comp_test", |config| {
+        config.aot_c_min_stmts = 0;
+        config.aot_c_async = false;
+    });
+    assert_all_pass(&results);
 }
 
 #[test]
@@ -1770,19 +2297,38 @@ fn string_argument_and_host_file_service() {
     #[test(comp_test)]
     module comp_test {{
         var g: $comp::golden;
+        var args: $tb::runtime_args;
+        var path: string;
+        var rounds: u64;
 
         initial {{
             g.set(42);
             g.save("{path_str}");
             g.set(0);
-            g.load("{path_str}");
+            // A string variable set by the testbench reaches the component
+            // as text.
+            path = args.get_string("GOLDEN", "");
+            g.load(path);
             g.check(42);
+            // The component reads runtime arguments itself.
+            rounds = g.runtime_arg("ROUNDS");
+            $assert(rounds == 7);
             $finish();
         }}
     }}
     "#
     );
-    assert_all_pass(&run_component_test(&code, "comp_test"));
+    let runtime_args = std::sync::Arc::new(vec![
+        crate::runtime_arg::RuntimeArg::parse(&format!("GOLDEN={path_str}")),
+        crate::runtime_arg::RuntimeArg::parse("ROUNDS=7"),
+    ]);
+    assert_all_pass(&run_component_test_configured(
+        &code,
+        "comp_test",
+        |config| {
+            config.runtime_args = runtime_args.clone();
+        },
+    ));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "42");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4143,8 +4689,8 @@ fn method_call_outside_testbench_statement_is_rejected() {
     assert!(
         errors
             .iter()
-            .any(|e| matches!(e, AnalyzerError::InvalidFactor { .. })),
-        "expected InvalidFactor, got {errors:?}"
+            .any(|e| matches!(e, AnalyzerError::InvalidTbUsage { .. })),
+        "expected InvalidTbUsage, got {errors:?}"
     );
 }
 
@@ -4635,5 +5181,1001 @@ fn nested_reset_on_component_starts_deasserted() {
                 "{top}, config: {config:?}"
             );
         }
+    }
+}
+
+const REF_PROBE_SRC: &str = r#"
+    interface PairIf {
+        var req: logic<8>;
+        var ack: logic<8>;
+        modport tb {
+            req: input ,
+            ack: output,
+        }
+    }
+"#;
+
+#[test]
+fn method_reference_arguments_bind_like_ports() {
+    // Signals and a modport passed to methods are read before the edge and
+    // driven with the FFs, like connected ports; a partial write keeps the
+    // other bits of the same hook's write.
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst bus: PairIf;
+        var x: logic<4, 8>;
+        var y: logic<4, 8>;
+        var s: u32;
+        var v0 : logic<4, 8>;
+        var v1 : logic<4, 8>;
+        var v2 : logic<4, 8>;
+        var v3 : logic<4, 8>;
+        var v4 : logic<4, 8>;
+        var v5 : logic<4, 8>;
+        var v6 : logic<4, 8>;
+        var v7 : logic<4, 8>;
+        var v8 : logic<4, 8>;
+        var v9 : logic<4, 8>;
+        var v10: logic<4, 8>;
+        var v11: logic<4, 8>;
+        var v12: logic<4, 8>;
+        var v13: logic<4, 8>;
+        var v14: logic<4, 8>;
+        var v15: logic<4, 8>;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            x = 32'h0102_0304;
+            bus.req = 8'd21;
+            c.probe(x);
+            c.drive(y);
+            c.attach(bus.tb);
+            s = c.shape();
+            $assert(s == 408, "packed dims of x");
+            clk.next();
+            $assert(y == 32'h0402_0305, "y = x + 1 with element 3 from x's element 0");
+            $assert(bus.ack == 8'd42, "ack = req * 2");
+            x = 32'h0000_0010;
+            bus.req = 8'd5;
+            c.probe(x);
+            clk.next();
+            $assert(y == 32'h1000_0011, "rebinding reuses the port");
+            $assert(bus.ack == 8'd10, "ack follows req");
+
+            // A method reads the value at the call, also through a port an
+            // earlier call bound, with no edge in between.
+            x = 32'h0000_0001;
+            s = c.peek(x);
+            $assert(s == 1, "the value at the first call");
+            x = 32'h0000_0002;
+            s = c.peek(x);
+            $assert(s == 2, "the value at the second call");
+
+            // Ports bound later leave the outputs bound before working.
+            v0  = 32'h20; v1  = 32'h20; v2  = 32'h20; v3  = 32'h20;
+            v4  = 32'h20; v5  = 32'h20; v6  = 32'h20; v7  = 32'h20;
+            v8  = 32'h20; v9  = 32'h20; v10 = 32'h20; v11 = 32'h20;
+            v12 = 32'h20; v13 = 32'h20; v14 = 32'h20; v15 = 32'h20;
+            c.probe(v0 ); c.probe(v1 ); c.probe(v2 ); c.probe(v3 );
+            c.probe(v4 ); c.probe(v5 ); c.probe(v6 ); c.probe(v7 );
+            c.probe(v8 ); c.probe(v9 ); c.probe(v10); c.probe(v11);
+            c.probe(v12); c.probe(v13); c.probe(v14); c.probe(v15);
+            clk.next();
+            $assert(y == 32'h2000_0021, "y is still driven after binding more ports");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
+}
+
+#[test]
+fn method_reference_call_in_a_loop_hands_over_one_binding() {
+    // Each run of the same call hands over the same ports, so passing an
+    // output from a loop does not count as driving it twice.
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var x: logic<4, 8>;
+        var y: logic<4, 8>;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            for _i in 0..3 {
+                c.probe(x);
+                c.drive(y);
+            }
+            x = 32'h0000_0005;
+            clk.next();
+            $assert(y == 32'h0500_0006, "y = x + 1 with element 3 from x's element 0");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
+}
+
+#[test]
+fn method_reference_output_from_several_calls_is_one_driver() {
+    // Calls passing the same output, in either branch or again later, hand
+    // over one port; a value the component wrote through it survives a
+    // second hand-over.
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst bus: PairIf;
+        var x: logic<4, 8>;
+        var y: logic<4, 8>;
+        var n: u32;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            n = 1;
+            if n == 1 {
+                c.drive(y);
+            } else {
+                c.drive(y);
+            }
+            c.attach(bus.tb);
+            bus.req = 8'd3;
+            c.attach(bus.tb);
+            c.probe(x);
+            x = 32'h0000_0005;
+            clk.next();
+            $assert(y == 32'h0500_0006, "y follows x");
+            $assert(bus.ack == 8'd6, "ack follows req");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
+}
+
+#[test]
+fn method_reference_output_keeps_a_method_write_across_hand_overs() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var y: logic<4, 8>;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            y = 32'h1;
+            c.drive(y);
+            c.poke(7);
+            c.drive(y);
+            clk.next();
+            $assert(y == 32'h7, "the write before the second hand-over");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
+}
+
+#[test]
+fn method_call_outside_testbench_block_is_rejected() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var x: logic<4, 8>;
+        assign x = 32'h1;
+        inst c: $comp::ref_probe ( clk );
+        always_ff (clk) {
+            c.probe(x);
+        }
+        initial {
+            $finish();
+        }
+    }
+    "#
+    );
+    let errors = analyze_component_errors(&code);
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::InvalidTbUsage { .. })),
+        "expected InvalidTbUsage, got {errors:?}"
+    );
+}
+
+#[test]
+fn method_reference_argument_cannot_drive_a_design_driven_variable() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var y: logic<4, 8>;
+
+        assign y = 32'h1;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            c.drive(y);
+            clk.next();
+            $finish();
+        }
+    }
+    "#
+    );
+    for (config, result, _) in run_component_test(&code, "comp_test") {
+        let TestResult::Fail(msg) = &result else {
+            panic!("expected failure for {config:?}, got {result:?}");
+        };
+        assert!(
+            msg.contains("output to `y` conflicts with an RTL driver"),
+            "unexpected message for {config:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn method_reference_arguments_must_name_variables() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst bus: PairIf;
+        var x: logic<4, 8>;
+        var y: logic<4, 8>;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            c.probe(x + 1);
+            c.drive(y[0]);
+            c.probe(bus.tb);
+            c.attach(x);
+            $finish();
+        }
+    }
+    "#
+    );
+    let text = errors_text(&analyze_component_errors(&code));
+    for what in [
+        "argument 1 of method `probe` takes a reference: pass a variable, without an expression or a select",
+        "argument 1 of method `drive` takes a reference: pass a variable, without an expression or a select",
+        "argument 1 of method `probe` takes a reference: pass a variable, not a modport",
+        "argument 1 of method `attach` takes a reference: pass a modport",
+    ] {
+        assert!(text.contains(what), "missing `{what}` in:\n{text}");
+    }
+}
+
+#[test]
+fn method_reference_argument_reads_inside_the_design() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    module RefDut {
+        var x: logic<4, 8>;
+        assign x = 32'h0102_0304;
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst dut: RefDut;
+        var y: logic<4, 8>;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            c.probe(dut.x);
+            c.drive(y);
+            clk.next();
+            $assert(y == 32'h0402_0305, "y follows dut.x");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
+}
+
+#[test]
+fn method_reference_argument_cannot_drive_inside_the_design() {
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    module RefDut {
+        var x: logic<4, 8>;
+        assign x = 32'h0102_0304;
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst dut: RefDut;
+
+        inst c: $comp::ref_probe ( clk );
+
+        initial {
+            c.drive(dut.x);
+            $finish();
+        }
+    }
+    "#
+    );
+    let text = errors_text(&analyze_component_errors(&code));
+    let what = "argument 1 of method `drive` takes a reference: a variable inside a child instance can only be read";
+    assert!(text.contains(what), "missing `{what}` in:\n{text}");
+}
+
+#[test]
+fn method_reference_output_binds_only_once() {
+    // As with port connections, a variable has one driver: two components,
+    // or one component through a signal and a modport member, cannot both
+    // drive it, even from calls that never run.
+    for (call, what) in [
+        (
+            "c.drive(bus.ack); c.attach(bus.tb);",
+            "component `c`: `bus.ack` is driven through more than one connection or reference",
+        ),
+        (
+            "n = 0; c.drive(y); if n == 1 { d.drive(y); }",
+            "component `d`: output to `y` conflicts with component `c`",
+        ),
+    ] {
+        let code = format!(
+            "{REF_PROBE_SRC}{}",
+            r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst bus: PairIf;
+        var y: logic<4, 8>;
+        var n: u32;
+
+        inst c: $comp::ref_probe ( clk );
+        inst d: $comp::ref_probe ( clk );
+
+        initial {
+            CALL
+            clk.next();
+            $finish();
+        }
+    }
+    "#
+            .replace("CALL", call)
+        );
+        for (config, result, _) in run_component_test(&code, "comp_test") {
+            let TestResult::Fail(msg) = &result else {
+                panic!("expected failure of `{call}` for {config:?}, got {result:?}");
+            };
+            assert!(
+                msg.contains(what),
+                "unexpected message of `{call}` for {config:?}: {msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn method_clock_references_fire_on_clock() {
+    // A component with no clock port fires on clocks passed through a
+    // method: `clk` and a clock divided by two outside the test module.
+    let code = r#"
+    module RefDiv (
+        i_clk: input  '_ clock,
+        i_rst: input  '_ reset,
+        o_clk: output '_ clock,
+    ) {
+        var toggle: logic;
+        always_ff (i_clk, i_rst) {
+            if_reset {
+                toggle = 0;
+            } else {
+                toggle = ~toggle;
+            }
+        }
+        assign o_clk = i_clk & toggle;
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk : $tb::clock_gen;
+        inst rst : $tb::reset_gen (clk);
+        var  dclk: clock        ;
+        inst div : RefDiv (
+            i_clk: clk ,
+            i_rst: rst ,
+            o_clk: dclk,
+        );
+        var fast: logic<8>;
+        var slow: logic<8>;
+
+        inst c: $comp::clock_watch;
+
+        initial {
+            rst.assert();
+            c.watch(clk, fast);
+            c.watch(dclk, slow);
+            clk.next(8);
+            $assert(fast == 8, "fired on every edge of clk");
+            $assert(slow == 4, "fired on every edge of the divided clock");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_clock_reference_fires_only_after_the_call() {
+    // The clock passed by a call that has not run yet, or never runs, does
+    // not fire the component.
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk  : $tb::clock_gen;
+        inst other: $tb::clock_gen;
+        var  ticks: logic<8>;
+        var  never: logic<8>;
+        var  n    : u32;
+
+        inst c: $comp::clock_watch;
+
+        initial {
+            clk.next(3);
+            n = c.fires();
+            $assert(n == 0, "no clock handed over yet");
+            c.watch(clk, ticks);
+            clk.next(2);
+            n = c.fires();
+            $assert(n == 2, "fired on the edges after the call");
+            if n == 0 {
+                c.watch(other, never);
+            }
+            other.next(2);
+            n = c.fires();
+            $assert(n == 2, "a clock whose call did not run fires nothing");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_clock_reference_must_be_a_clock() {
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var  x  : logic<8>;
+        var  y  : logic<8>;
+
+        inst c: $comp::clock_watch;
+
+        initial {
+            c.watch(x, y);
+            $finish();
+        }
+    }
+    "#;
+    let text = errors_text(&analyze_component_errors(code));
+    let what = "argument 1 of method `watch` takes a reference: pass a clock";
+    assert!(text.contains(what), "missing `{what}` in:\n{text}");
+}
+
+#[test]
+fn method_clock_references_follow_the_clock_edge_type() {
+    // A `clock_posedge` fires on the rising edges and a `clock_negedge` on
+    // the falling ones, counted alongside RTL flops on the same clocks.
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk  : $tb::clock_gen;
+        inst rst  : $tb::reset_gen (clk);
+        let  clk_p: '_ clock_posedge = clk;
+        let  clk_n: '_ clock_negedge = clk;
+        var  pos  : logic<8>;
+        var  neg  : logic<8>;
+        var  pos_rtl: logic<8>;
+        var  neg_rtl: logic<8>;
+
+        always_ff (clk_p, rst) {
+            if_reset {
+                pos_rtl = 0;
+            } else {
+                pos_rtl += 1;
+            }
+        }
+        always_ff (clk_n, rst) {
+            if_reset {
+                neg_rtl = 0;
+            } else {
+                neg_rtl += 1;
+            }
+        }
+
+        inst c: $comp::clock_watch;
+
+        initial {
+            rst.assert();
+            c.watch(clk_p, pos);
+            c.watch(clk_n, neg);
+            clk.next(5);
+            $assert(pos == pos_rtl, "rising edges of the clock_posedge");
+            $assert(neg == neg_rtl, "falling edges of the clock_negedge");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_reset_references_fire_on_reset() {
+    // The edges of a `rst.assert(3)` window fire `on_reset` instead of
+    // `on_clock`, as for a connected reset port; later edges `on_clock`.
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk   : $tb::clock_gen;
+        inst rst   : $tb::reset_gen (clk);
+        var  clocks: logic<8>;
+        var  resets: logic<8>;
+
+        inst c: $comp::reset_watch_ref;
+
+        initial {
+            c.count_clocks(clk, clocks);
+            c.count_resets(rst, resets);
+            rst.assert(3);
+            clk.next(5);
+            $assert(resets == 3, "on_reset on each edge of the reset window");
+            $assert(clocks == 5, "on_clock on the edges after it");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_reset_references_tell_which_reset_fired() {
+    // `fired` names the reset of each `on_reset`, so each reset counts only
+    // its own window.
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk   : $tb::clock_gen;
+        inst rst_a : $tb::reset_gen (clk);
+        inst rst_b : $tb::reset_gen (clk);
+        var  clocks: logic<8>;
+        var  a     : logic<8>;
+        var  b     : logic<8>;
+
+        inst c: $comp::reset_watch_ref;
+
+        initial {
+            c.count_clocks(clk, clocks);
+            c.count_resets(rst_a, a);
+            c.count_resets(rst_b, b);
+            rst_a.assert(2);
+            rst_b.assert(3);
+            $assert(a == 2, "the edges of the first reset window");
+            $assert(b == 3, "the edges of the second reset window");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_modport_clock_and_reset_members_fire_hooks() {
+    // The clock and the reset of an interface, passed with its modport,
+    // fire `on_clock` and `on_reset` as when passed on their own: the edges
+    // of the `rst.assert(3)` window fire `on_reset`, the later ones
+    // `on_clock`.
+    let code = r#"
+    interface ClkIf {
+        var clk   : clock   ;
+        var rst   : reset   ;
+        var clocks: logic<8>;
+        var resets: logic<8>;
+
+        modport tb {
+            clk   : input ,
+            rst   : input ,
+            clocks: output,
+            resets: output,
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        inst bus: ClkIf;
+        assign bus.clk = clk;
+        assign bus.rst = rst;
+
+        inst c: $comp::bus_clock_watch;
+
+        initial {
+            c.attach(bus.tb);
+            rst.assert(3);
+            clk.next(5);
+            $assert(bus.resets == 3, "on_reset on each edge of the reset window");
+            $assert(bus.clocks == 5, "on_clock on the edges after it");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_clock_references_to_one_clock_share_a_port() {
+    // `bus.clk` copies `clk`: all references hear the same edges, firing
+    // `on_clock` once, so the component sees each fire for each of them.
+    // Each keeps its own port, so the modport still names its member.
+    let code = r#"
+    interface ClkOnlyIf {
+        var clk  : clock   ;
+        var count: logic<8>;
+        modport tb {
+            clk  : input ,
+            count: output,
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk : $tb::clock_gen;
+        inst bus : ClkOnlyIf;
+        assign bus.clk = clk;
+        var direct: logic<8>;
+        var copied: logic<8>;
+
+        inst c: $comp::clock_watch;
+
+        initial {
+            c.watch(clk, direct);
+            c.watch(bus.clk, copied);
+            c.watch_bus(bus.tb);
+            clk.next(4);
+            $assert(direct == 4, "every edge through the clock");
+            $assert(copied == 4, "every edge through its copy");
+            $assert(bus.count == 4, "every edge through the modport member");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_clock_reference_to_a_connected_clock_fires_with_it() {
+    // A reference to the clock the component is connected to, directly or
+    // through a copy, reports the same edges as the connection; another
+    // clock reports its own.
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk     : $tb::clock_gen;
+        inst slow    : $tb::clock_gen;
+        let  clk_copy: clock = clk;
+        var  direct  : logic<8>;
+        var  copied  : logic<8>;
+        var  other   : logic<8>;
+
+        inst c: $comp::paired_clock ( clk );
+
+        initial {
+            c.watch(clk, direct);
+            c.watch(clk_copy, copied);
+            c.watch(slow, other);
+            clk.next(4);
+            slow.next(2);
+            $assert(c.connected() == 4, "every edge through the connection");
+            $assert(direct == 4, "every edge through the reference");
+            $assert(copied == 4, "every edge through its copy");
+            $assert(other == 2, "only the edges of the other clock");
+            $assert(c.hears_connected(clk_copy) == 1, "a copy shares the event");
+            $assert(c.hears_connected(slow) == 0, "another clock has its own");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn method_reset_reference_must_be_a_reset() {
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var  x  : logic<8>;
+        var  y  : logic<8>;
+        var  z  : logic<8>;
+
+        inst c: $comp::reset_watch_ref;
+
+        initial {
+            c.count_resets(x, y);
+            c.count_clocks(clk, z);
+            $finish();
+        }
+    }
+    "#;
+    let text = errors_text(&analyze_component_errors(code));
+    let what = "argument 1 of method `count_resets` takes a reference: pass a reset";
+    assert!(text.contains(what), "missing `{what}` in:\n{text}");
+}
+
+#[test]
+fn method_references_distinguish_same_name_across_scopes() {
+    let code = r#"
+    #[test(harness)]
+    module harness {
+        inst clk: $tb::clock_gen;
+        inst c: $comp::ref_probe (clk);
+        var x: logic<4, 8>;
+        var n: u32;
+
+        initial {
+            x = 32'd1;
+            n = c.peek(x);
+            $assert(n == 1, "nested x");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u: harness;
+        var x: logic<4, 8>;
+        var n: u32;
+
+        initial {
+            x = 32'd2;
+            n = u.c.peek(x);
+            $assert(n == 2, "top x");
+        }
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for config in Config::all() {
+        let ir = analyze_component_top(code, &config, "top")
+            .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn method_modport_reference_rejects_unpacked_array_members() {
+    let code = r#"
+    interface PairIf {
+        var req: logic<8> [2];
+        var ack: logic<8>;
+        modport tb {
+            req: input,
+            ack: output,
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        inst bus: PairIf;
+        inst c: $comp::ref_probe (clk);
+
+        initial {
+            c.attach(bus.tb);
+        }
+    }
+    "#;
+    let errors = errors_text(&analyze_component_errors(code));
+    assert!(
+        errors.contains(
+            "argument 1 of method `attach` takes a reference: unpacked arrays cannot be referenced"
+        ),
+        "{errors}"
+    );
+}
+
+#[test]
+fn nested_test_module_clock_and_reset_references_fire_hooks() {
+    let code = r#"
+    #[test(harness)]
+    module harness {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        let reset_copy: reset = rst;
+        inst c: $comp::reset_watch_ref;
+        var clocks: logic<8>;
+        var resets: logic<8>;
+
+        initial {
+            c.count_clocks(clk, clocks);
+            c.count_resets(rst, resets);
+            rst.assert(3);
+            clk.next(4);
+            $assert(resets == 3, "nested reset reference");
+            $assert(clocks == 4, "nested clock reference");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u: harness;
+
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for config in Config::all() {
+        for reset in ["rst", "reset_copy"] {
+            let code = code.replace("count_resets(rst,", &format!("count_resets({reset},"));
+            let ir = analyze_component_top(&code, &config, "top")
+                .unwrap_or_else(|x| panic!("build failed for {reset} in {config:?}: {x:?}"));
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name);
+            assert_eq!(result.unwrap(), TestResult::Pass, "{reset} in {config:?}");
+        }
+    }
+}
+
+#[test]
+fn method_reset_reference_fires_on_monitored_copy() {
+    let code = r#"
+    #[test(comp_test)]
+    module comp_test {
+        inst clk: $tb::clock_gen;
+        var pad: logic;
+        let source: reset_async_high = pad as reset_async_high;
+        let monitored: reset_async_high = source;
+        var q: logic<8>;
+        var clocks: logic<8>;
+        var resets: logic<8>;
+        inst c: $comp::reset_watch_ref;
+
+        always_ff (clk, monitored) {
+            if_reset { q = 0; } else { q = 1; }
+        }
+
+        initial {
+            pad = 0;
+            resets = 0;
+            c.count_clocks(clk, clocks);
+            c.count_resets(monitored, resets);
+            clk.next();
+            $assert(q == 1, "left reset");
+            pad = 1;
+            clk.next();
+            $assert(q == 0, "RTL reset asserted");
+            $assert(resets == 1, "component reset asserted");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
+fn nested_modport_clock_and_reset_references_fire_hooks() {
+    // The clock and the reset of an interface, passed with its modport,
+    // fire `on_clock` and `on_reset` as when passed on their own: the edges
+    // of the `rst.assert(3)` window fire `on_reset`, the later ones
+    // `on_clock`.
+    let code = r#"
+    interface ClkIf {
+        var clk   : clock   ;
+        var rst   : reset   ;
+        var clocks: logic<8>;
+        var resets: logic<8>;
+
+        modport tb {
+            clk   : input ,
+            rst   : input ,
+            clocks: output,
+            resets: output,
+        }
+    }
+
+    #[test(harness)]
+    module harness {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        inst bus: ClkIf;
+        assign bus.clk = clk;
+        assign bus.rst = rst;
+
+        inst c: $comp::bus_clock_watch;
+
+        initial {
+            c.attach(bus.tb);
+            rst.assert(3);
+            clk.next(5);
+            $assert(bus.resets == 3, "on_reset on each edge of the reset window");
+            $assert(bus.clocks == 5, "on_clock on the edges after it");
+        }
+    }
+    #[test(top)]
+    module top {
+        inst u: harness;
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for config in Config::all() {
+        let ir = analyze_component_top(code, &config, "top")
+            .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn nested_clock_reference_follows_connected_array_element() {
+    let code = r#"
+    #[test(harness)]
+    module harness (clk: input clock) {
+        inst c: $comp::clock_watch;
+        var ticks: logic<8>;
+        initial {
+            ticks = 0;
+            c.watch(clk, ticks);
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst other: $tb::clock_gen;
+        inst clk: $tb::clock_gen;
+        var clocks: clock [2];
+        assign clocks[0] = other;
+        assign clocks[1] = clk;
+        inst u: harness (clk: clocks[1]);
+
+        initial {
+            other.next(2);
+            clk.next(4);
+            $assert(u.ticks == 4, "nested clock input");
+        }
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for config in Config::all() {
+        let ir = analyze_component_top(code, &config, "top")
+            .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
     }
 }

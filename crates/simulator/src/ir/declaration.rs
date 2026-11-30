@@ -1,14 +1,15 @@
-use crate::backend::inst::{ReuseOutcome, try_compile_inst_chunks};
+use crate::backend::inst::{HierOutcome, ReuseOutcome, try_compile_inst_chunks};
 use crate::ir::context::{Context, Conv, ScopeContext};
 use crate::ir::derived_clock::EdgeCandidate;
 use crate::ir::expression::{
     ExpressionContext, build_dynamic_write_select, dynamic_ranges_contain,
 };
 use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
+use crate::ir::hier::HierInstance;
 use crate::ir::module::{
     BitRange, ReadOffsets, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
 };
-use crate::ir::nested_tb::{self, TbVariable};
+use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
 use crate::ir::opt::multi_write_analysis::collect_dyn_indexed_vars;
 use crate::ir::opt::version_split;
@@ -1342,9 +1343,139 @@ fn trace_sort_cycles(
     }
 }
 
+/// A comb statement list whose reused parts stay shared with the cache they
+/// came from: a test hitting the comb pipeline cache only fingerprints them.
+#[derive(Default)]
+pub struct CombList(Vec<CombPart>);
+
+enum CombPart {
+    Owned(Vec<ProtoStatement>),
+    Shared(Arc<Vec<ProtoStatement>>),
+}
+
+impl CombPart {
+    fn as_slice(&self) -> &[ProtoStatement] {
+        match self {
+            CombPart::Owned(v) => v,
+            CombPart::Shared(v) => v,
+        }
+    }
+}
+
+impl From<Vec<ProtoStatement>> for CombList {
+    fn from(stmts: Vec<ProtoStatement>) -> Self {
+        Self(vec![CombPart::Owned(stmts)])
+    }
+}
+
+impl CombList {
+    pub fn push(&mut self, stmt: ProtoStatement) {
+        self.extend(std::iter::once(stmt));
+    }
+
+    pub fn shared(stmts: Arc<Vec<ProtoStatement>>) -> Self {
+        Self(vec![CombPart::Shared(stmts)])
+    }
+
+    pub fn append(&mut self, other: &mut CombList) {
+        self.0.append(&mut other.0);
+    }
+
+    pub fn extend(&mut self, stmts: impl IntoIterator<Item = ProtoStatement>) {
+        if !matches!(self.0.last(), Some(CombPart::Owned(_))) {
+            self.0.push(CombPart::Owned(Vec::new()));
+        }
+        if let Some(CombPart::Owned(v)) = self.0.last_mut() {
+            v.extend(stmts);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ProtoStatement> {
+        self.0.iter().flat_map(|p| p.as_slice().iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|p| p.as_slice().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn into_vec(self) -> Vec<ProtoStatement> {
+        let mut out = Vec::with_capacity(self.len());
+        for part in self.0 {
+            match part {
+                CombPart::Owned(mut v) => out.append(&mut v),
+                CombPart::Shared(v) => match Arc::try_unwrap(v) {
+                    Ok(mut v) => out.append(&mut v),
+                    Err(v) => out.extend(v.iter().cloned()),
+                },
+            }
+        }
+        out
+    }
+}
+
+/// The fingerprint of a template subtree's statements before the template
+/// is built, relative to its start, and of the storage it takes.
+fn hier_raw_fingerprint(
+    context: &Context,
+    ff_start: isize,
+    comb_start: isize,
+    comb: &CombList,
+    post_comb_fns: &[ProtoStatement],
+    events: &HashMap<Event, Vec<ProtoStatement>>,
+    nested: &[HierInstance],
+) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let relative = |stmts: &mut dyn Iterator<Item = &ProtoStatement>| -> u128 {
+        let mut h = crate::backend::registry::Fp128::new();
+        for s in stmts {
+            let mut s = s.clone();
+            s.adjust_offsets(-ff_start, -comb_start);
+            s.hash(&mut h);
+        }
+        h.finish_128()
+    };
+    let mut per_event: Vec<u128> = events
+        .iter()
+        .map(|(event, stmts)| {
+            let mut h = crate::backend::registry::Fp128::new();
+            event.hash(&mut h);
+            h.write_u128(relative(&mut stmts.iter()));
+            h.finish_128()
+        })
+        .collect();
+    per_event.sort_unstable();
+    let mut h = crate::backend::registry::Fp128::new();
+    h.write_usize(context.ff_total_bytes - ff_start as usize);
+    h.write_usize(context.comb_total_bytes - comb_start as usize);
+    h.write_u128(relative(&mut comb.iter()));
+    h.write_u128(relative(&mut post_comb_fns.iter()));
+    per_event.hash(&mut h);
+    // A nested template's statements are not in the lists above.
+    for inst in nested {
+        h.write_u128(inst.template.fingerprint());
+        h.write_isize(inst.ff_delta - ff_start);
+        h.write_isize(inst.comb_delta - comb_start);
+    }
+    h.finish_128()
+}
+
+impl std::hash::Hash for CombList {
+    /// Hashes as the concatenated slice would.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        for s in self.iter() {
+            s.hash(state);
+        }
+    }
+}
+
 pub struct ProtoDeclaration {
     pub event_statements: HashMap<Event, Vec<ProtoStatement>>,
-    pub comb_statements: Vec<ProtoStatement>,
+    pub comb_statements: CombList,
     /// Post-comb functions: child comb-only JIT functions for pre-event eval.
     pub post_comb_fns: Vec<ProtoStatement>,
     pub child_modules: Vec<ModuleVariableMeta>,
@@ -1358,6 +1489,10 @@ pub struct ProtoDeclaration {
     pub external_components: Vec<ProtoExternalComponent>,
     /// Testbench-facing variables of nested test modules.
     pub tb_variables: Vec<TbVariable>,
+    /// Nested testbench reset nets used to resolve component reference events.
+    pub tb_reset_nets: Vec<ResetNet>,
+    /// Template instances whose comb logic the top schedules (see `ir::hier`).
+    pub(crate) hier_instances: Vec<HierInstance>,
 }
 
 impl Conv<&air::Declaration> for ProtoDeclaration {
@@ -1422,12 +1557,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 }
                 Ok(ProtoDeclaration {
                     event_statements: HashMap::default(),
-                    comb_statements,
+                    comb_statements: comb_statements.into(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
                     tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Ff(x) => {
@@ -1498,12 +1635,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
 
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
                     tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Inst(x) => Conv::conv(context, x.as_ref()),
@@ -1531,12 +1670,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 event_statements.insert(Event::Initial, initial_statements);
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
                     tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Final(x) => {
@@ -1549,12 +1690,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 event_statements.insert(Event::Final, final_statements);
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
                     tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Unsupported(token) => {
@@ -1613,16 +1756,17 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                         input: c.input,
                         group: c.group,
                         member: c.member,
-                        event_var,
+                        event_var: event_var.map(|id| (id, 0)),
                         is_clock: c.is_clock,
                         is_reset: c.is_reset,
                         width: c.width,
+                        deferred: None,
                         token: c.token,
                     });
                 }
                 Ok(ProtoDeclaration {
                     event_statements: HashMap::default(),
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
@@ -1635,16 +1779,20 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                         token: x.token,
                     }],
                     tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Null => Ok(ProtoDeclaration {
                 event_statements: HashMap::default(),
-                comb_statements: vec![],
+                comb_statements: CombList::default(),
                 post_comb_fns: vec![],
                 child_modules: vec![],
                 derived_clock_candidates: vec![],
                 external_components: vec![],
                 tb_variables: vec![],
+                tb_reset_nets: vec![],
+                hier_instances: vec![],
             }),
         }
     }
@@ -2290,6 +2438,173 @@ pub(crate) fn propagate_interface_initialization(
     Ok(())
 }
 
+fn input_port_array_elements(
+    context: &mut Context,
+    input: &air::Expression,
+    port: &VariableMeta,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    let count = port.elements.len();
+    let target = &port.r#type;
+    let mut expressions = if let Some(elements) =
+        super::expression::array_slice_elements(context, input, Some(target))?
+    {
+        if elements.len() != count {
+            return Err(SimulatorError::unsupported_description(
+                &input.token_range(),
+            ));
+        }
+        elements
+    } else if let Some(elements) = const_array_element_exprs(context, input, Some(target), count)? {
+        return Ok(Some(elements));
+    } else if let Some(elements) = array_literal_element_exprs(context, input, target, count)? {
+        elements
+    } else {
+        return input_port_array_variable(context, input, port);
+    };
+
+    for expr in &mut expressions {
+        size_literal_rhs(expr, None, None, port.width);
+    }
+    Ok(Some(expressions))
+}
+
+fn input_port_array_variable(
+    context: &mut Context,
+    input: &air::Expression,
+    port: &VariableMeta,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    // The shape also distinguishes a one-element array port from a scalar.
+    if port.r#type.array.is_empty() {
+        return Ok(None);
+    }
+    let air::Expression::Term(factor) = input else {
+        return Ok(None);
+    };
+    let air::Factor::Variable(id, index, select, _) = factor.as_ref() else {
+        return Ok(None);
+    };
+    if !select.is_empty() {
+        return Ok(None);
+    }
+
+    let scope = context.scope();
+    let Some(source) = scope.variable_meta.get(id) else {
+        return Ok(None);
+    };
+    let count = port.elements.len();
+    let base = if index.indices.is_empty() {
+        Some(0)
+    } else {
+        index
+            .eval_value(&mut scope.analyzer_context)
+            .and_then(|indices| {
+                partial_index_base(
+                    source.r#type.array.as_slice(),
+                    &indices,
+                    count,
+                    source.elements.len(),
+                )
+            })
+    };
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let token = input.token_range();
+    let elements = source
+        .elements
+        .get(base..base + count)
+        .ok_or_else(|| SimulatorError::unsupported_description(&token))?;
+    let mut expressions = Vec::with_capacity(count);
+    let source_is_string = source.r#type.is_string();
+    let width = if source_is_string {
+        source.width
+    } else {
+        port.width
+    };
+    for element in elements {
+        let read = ProtoExpression::Variable {
+            var_offset: element.current,
+            select: None,
+            dynamic_select: None,
+            width,
+            var_full_width: width,
+            expr_context: ExpressionContext {
+                width,
+                signed: false,
+            },
+        };
+        let expr = if source_is_string {
+            super::string_type_utils::cast(
+                read,
+                source.string_width,
+                port.r#type.is_string(),
+                "a bit operation",
+                &token,
+                ExpressionContext {
+                    width: port.width,
+                    signed: false,
+                },
+            )?
+        } else {
+            read
+        };
+        expressions.push(expr);
+    }
+    Ok(Some(expressions))
+}
+
+/// At a hierarchy template's boundary, the parent net each clock or reset
+/// port is wired to: the instance's events read it instead of the port, as
+/// aliasing would.  The port copy settles with the comb logic, after the
+/// derived edge that fires the event has already been taken from the parent
+/// net.
+fn clock_reset_inputs(
+    context: &mut Context,
+    src: &air::InstDeclaration,
+    child: &air::Module,
+    child_meta: &HashMap<air::VarId, VariableMeta>,
+) -> HashMap<VarOffset, VarOffset> {
+    let mut map: HashMap<VarOffset, VarOffset> = HashMap::default();
+    let scope = context.scope();
+    for input in &src.inputs {
+        let Some(port) = child.variables.get(&input.id) else {
+            continue;
+        };
+        if !(port.r#type.is_clock() || port.r#type.is_reset()) {
+            continue;
+        }
+        let air::Expression::Term(factor) = &input.expr else {
+            continue;
+        };
+        let air::Factor::Variable(parent_id, index, select, _) = factor.as_ref() else {
+            continue;
+        };
+        if !index.indices.is_empty() || !select.is_empty() {
+            continue;
+        }
+        // An event reading parent storage would race the parent's own NBA.
+        if scope.ff_table.has_ff_writer(*parent_id) {
+            continue;
+        }
+        let (Some(parent_meta), Some(child_port)) = (
+            scope.variable_meta.get(parent_id),
+            child_meta.get(&input.id),
+        ) else {
+            continue;
+        };
+        if parent_meta.elements.len() != child_port.elements.len()
+            || parent_meta.width != child_port.width
+            || parent_meta.native_bytes != child_port.native_bytes
+        {
+            continue;
+        }
+        for (c, p) in child_port.elements.iter().zip(&parent_meta.elements) {
+            map.insert(c.current, p.current);
+        }
+    }
+    map
+}
+
 impl Conv<&air::InstDeclaration> for ProtoDeclaration {
     fn conv(context: &mut Context, src: &air::InstDeclaration) -> Result<Self, SimulatorError> {
         let air::Component::Module(child_module) = src.component.as_ref() else {
@@ -2353,7 +2668,11 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         let (mut child_variable_meta, child_ff_count, child_comb_count) = create_variable_meta(
             &child_module.variables,
-            &collect_string_widths(&child_module.variables, child_decls)?,
+            &collect_string_widths(
+                &child_module.variables,
+                &child_analyzer_context.functions,
+                child_decls,
+            )?,
             &child_ff_table,
             &multi_rmw_set,
             &dyn_indexed,
@@ -2375,13 +2694,19 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let reusable = context.config.dut_reuse
             && !has_reference_aliases
             && !nested_tb::has_testbench(context, &src.component);
-        let alias_enabled = context.dut_reuse.port_alias_enabled(
-            component_key,
-            child_ff_count,
-            child_comb_count,
-            context.in_reuse_dut,
-            reusable,
-        );
+        let hier_template = context
+            .dut_reuse
+            .is_hier_template_in(component_key, &context.hier_open)
+            && !has_reference_aliases
+            && !nested_tb::has_testbench(context, &src.component);
+        let alias_enabled = !hier_template
+            && context.dut_reuse.port_alias_enabled(
+                component_key,
+                child_ff_count,
+                child_comb_count,
+                context.in_reuse_dut,
+                reusable,
+            );
         let mut aliased_input_ids: HashSet<air::VarId> = HashSet::default();
         if alias_enabled {
             for input in &src.inputs {
@@ -2416,6 +2741,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 if parent_meta.elements.len() != child_meta.elements.len()
                     || parent_meta.width != child_meta.width
                     || parent_meta.native_bytes != child_meta.native_bytes
+                    || parent_meta.r#type.is_string() != child_meta.r#type.is_string()
                 {
                     continue;
                 }
@@ -2472,6 +2798,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 if parent_meta.elements.len() != child_meta.elements.len()
                     || parent_meta.width != child_meta.width
                     || parent_meta.native_bytes != child_meta.native_bytes
+                    || parent_meta.r#type.is_string() != child_meta.r#type.is_string()
                 {
                     continue;
                 }
@@ -2490,27 +2817,52 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         }
 
         let mut all_event_statements: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
-        let mut all_comb_statements: Vec<ProtoStatement> = vec![];
+        let mut all_comb_statements = CombList::default();
         let mut all_post_comb_fns: Vec<ProtoStatement> = vec![];
         let mut all_child_modules: Vec<ModuleVariableMeta> = vec![];
         let mut all_derived_clock_candidates: Vec<EdgeCandidate> = vec![];
         let mut all_external_components: Vec<ProtoExternalComponent> = vec![];
         let mut all_tb_variables: Vec<TbVariable> = vec![];
+        let mut all_tb_reset_nets = vec![];
+        let mut all_hier_instances: Vec<HierInstance> = vec![];
+        let mut hier_instance: Option<HierInstance> = None;
 
         // Cross-test DUT reuse: if this component was already converted (earlier
         // test/instance), restore its subtree relocated to this instance's
         // offsets, skipping IR assembly AND codegen.  `child_variable_meta` and
         // the port copies / event remap below are still rebuilt fresh.
-        let (reuse_hit, claim_guard) = match context.dut_reuse.try_reuse_or_claim(
-            component_key,
-            alias_enabled,
-            ff_start,
-            comb_start,
-            reusable,
-        ) {
-            ReuseOutcome::Hit(r) => (Some(r), None),
-            ReuseOutcome::Compute(g) => (None, Some(g)),
-            ReuseOutcome::Disabled => (None, None),
+        let mut _hier_claim = None;
+        let mut hier_verify = None;
+        let (reuse_hit, claim_guard) = if hier_template {
+            match context
+                .dut_reuse
+                .hier_lookup(component_key, ff_start, comb_start)
+            {
+                HierOutcome::Hit(r, inst) => {
+                    hier_instance = inst;
+                    (Some(r), None)
+                }
+                HierOutcome::Compute(claim) => {
+                    _hier_claim = claim;
+                    (None, None)
+                }
+                HierOutcome::Verify(entry) => {
+                    hier_verify = Some(entry);
+                    (None, None)
+                }
+            }
+        } else {
+            match context.dut_reuse.try_reuse_or_claim(
+                component_key,
+                alias_enabled,
+                ff_start,
+                comb_start,
+                reusable,
+            ) {
+                ReuseOutcome::Hit(r) => (Some(r), None),
+                ReuseOutcome::Compute(g) => (None, Some(g)),
+                ReuseOutcome::Disabled => (None, None),
+            }
         };
         if let Some(reuse) = reuse_hit {
             // Re-key the cached subtree's grandchild derived-clock event ids
@@ -2547,6 +2899,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             all_comb_statements = reuse.comb_statements;
             all_post_comb_fns = reuse.post_comb_fns;
             all_child_modules = reuse.child_modules;
+            all_hier_instances = reuse.hier_instances;
             all_derived_clock_candidates = reuse
                 .derived_clock_candidates
                 .into_iter()
@@ -2579,6 +2932,24 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             // de-aliased; internals relocate uniformly with the DUT).
             let prev_in_reuse_dut = context.in_reuse_dut;
             context.in_reuse_dut = prev_in_reuse_dut || !alias_enabled;
+            if hier_template {
+                context
+                    .hier_open
+                    .push(context.dut_reuse.hier_group(component_key));
+            }
+            // A template nested in another reads what either lifts.
+            let lifted = match (
+                hier_template
+                    .then(|| context.dut_reuse.hier_lifted(component_key))
+                    .flatten(),
+                context.hier_lifted.clone(),
+            ) {
+                (Some(own), Some(outer)) => {
+                    Some(Arc::new(own.union(&outer).copied().collect::<HashSet<_>>()))
+                }
+                (own, outer) => own.or(outer),
+            };
+            let prev_hier_lifted = std::mem::replace(&mut context.hier_lifted, lifted);
 
             for decl in child_decls {
                 let mut proto_decl: ProtoDeclaration = Conv::conv(context, decl)?;
@@ -2593,12 +2964,18 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 all_derived_clock_candidates.extend(proto_decl.derived_clock_candidates);
                 all_external_components.extend(proto_decl.external_components);
                 all_tb_variables.extend(proto_decl.tb_variables);
+                all_tb_reset_nets.extend(proto_decl.tb_reset_nets);
+                all_hier_instances.extend(proto_decl.hier_instances);
             }
 
             // A nested test module's initial/final statements merge into the
             // parent, where the same instance names may mean other instances;
             // resolve them against its own child tree while its scope is
             // current.
+            crate::ir::external::bind_component_refs(
+                &mut all_event_statements,
+                &mut all_external_components,
+            )?;
             crate::ir::hier_ref::resolve_hier_refs(
                 context,
                 &mut all_event_statements,
@@ -2613,9 +2990,119 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             )?;
 
             context.in_reuse_dut = prev_in_reuse_dut;
+            if hier_template {
+                context.hier_open.pop();
+            }
+            let lifted = std::mem::replace(&mut context.hier_lifted, prev_hier_lifted);
             context.scope_contexts.pop();
 
-            if !has_reference_aliases {
+            let raw_fingerprint = (hier_template && lifted.is_some()).then(|| {
+                hier_raw_fingerprint(
+                    context,
+                    ff_start,
+                    comb_start,
+                    &all_comb_statements,
+                    &all_post_comb_fns,
+                    &all_event_statements,
+                    &all_hier_instances,
+                )
+            });
+            let verifying = hier_verify.is_some();
+            let verified = hier_verify.filter(|entry| {
+                let same =
+                    entry.raw_fingerprint().is_some() && entry.raw_fingerprint() == raw_fingerprint;
+                if crate::ir::hier::diag() {
+                    eprintln!(
+                        "[hier] specialization {} {}",
+                        child_module.name,
+                        if same {
+                            "matches its template"
+                        } else {
+                            "differs, converted flat"
+                        }
+                    );
+                }
+                same
+            });
+            if let Some(entry) = verified {
+                #[cfg(test)]
+                context
+                    .dut_reuse
+                    .hier_matched
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (reused, inst) =
+                    crate::backend::inst::hier_relocate(&entry, ff_start, comb_start);
+                all_event_statements = reused.event_statements;
+                all_comb_statements = reused.comb_statements;
+                all_post_comb_fns = reused.post_comb_fns;
+                all_hier_instances = reused.hier_instances;
+                hier_instance = inst;
+            } else if hier_template && !verifying {
+                let mut stmts = std::mem::take(&mut all_comb_statements).into_vec();
+                stmts.append(&mut all_post_comb_fns);
+                let template = match crate::ir::hier::HierTemplate::build(
+                    context,
+                    child_module.name,
+                    stmts,
+                    ff_start,
+                    comb_start,
+                ) {
+                    Ok(t) => Some(t),
+                    Err(flat) => {
+                        all_comb_statements = CombList::from(flat);
+                        None
+                    }
+                };
+                if let Some(t) = &template
+                    && context.config.use_jit
+                {
+                    t.plan_cells(
+                        &child_module.name.to_string(),
+                        &child_variable_meta,
+                        &all_child_modules,
+                        &crate::ir::statement::flat_events(&all_event_statements),
+                        &context.comb_reloc[comb_reloc_start..],
+                        context.config.use_4state,
+                    );
+                }
+                hier_instance = template.as_ref().map(|t| HierInstance {
+                    template: Arc::clone(t),
+                    ff_delta: 0,
+                    comb_delta: 0,
+                });
+                // Nested templates' events stay their own nodes, beside the
+                // ones over this template's statements.
+                let nested_events = if template.is_some() {
+                    crate::ir::hier::take_nested_events(&mut all_event_statements)
+                } else {
+                    HashMap::default()
+                };
+                let comb = Arc::new(std::mem::take(&mut all_comb_statements).into_vec());
+                all_comb_statements = CombList::shared(Arc::clone(&comb));
+                let nodes = context.dut_reuse.hier_store(
+                    component_key,
+                    ff_start,
+                    comb_start,
+                    context.ff_total_bytes - ff_start as usize,
+                    context.comb_total_bytes - comb_start as usize,
+                    &all_event_statements,
+                    comb,
+                    &all_child_modules,
+                    &all_derived_clock_candidates,
+                    &context.comb_reloc[comb_reloc_start..],
+                    template,
+                    raw_fingerprint,
+                    &all_hier_instances,
+                    &nested_events,
+                );
+                if let Some(nodes) = nodes {
+                    all_event_statements = nodes;
+                }
+                for (event, stmts) in nested_events {
+                    all_event_statements.entry(event).or_default().extend(stmts);
+                }
+            } else if !has_reference_aliases && !hears_component_reset(&all_external_components) {
+                let mut comb = std::mem::take(&mut all_comb_statements).into_vec();
                 try_compile_inst_chunks(
                     context,
                     src,
@@ -2623,8 +3110,9 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     comb_start,
                     alias_enabled,
                     &mut all_event_statements,
-                    &mut all_comb_statements,
+                    &mut comb,
                 );
+                all_comb_statements = CombList::from(comb);
             }
 
             // Publish this component's whole internal subtree (statements +
@@ -2637,20 +3125,24 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             if let Some(guard) = claim_guard {
                 let ff_size = context.ff_total_bytes - ff_start as usize;
                 let comb_size = context.comb_total_bytes - comb_start as usize;
+                let comb = Arc::new(std::mem::take(&mut all_comb_statements).into_vec());
+                all_comb_statements = CombList::shared(Arc::clone(&comb));
                 guard.store(
                     ff_start,
                     comb_start,
                     ff_size,
                     comb_size,
                     &all_event_statements,
-                    &all_comb_statements,
+                    comb,
                     &all_post_comb_fns,
                     &all_child_modules,
                     &all_derived_clock_candidates,
                     &context.comb_reloc[comb_reloc_start..],
+                    &all_hier_instances,
                 );
             }
         }
+        all_hier_instances.extend(hier_instance);
 
         // Direction-free interface references exchange only the bits written
         // on each side. Whole-member copies would overwrite disjoint drivers.
@@ -2670,15 +3162,11 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             let child_meta = child_variable_meta.get(&input.id).unwrap();
 
             let input_expr = &input.expr;
-            if let Some(exprs) = super::expression::array_slice_elements(context, input_expr)? {
-                if exprs.len() != child_meta.elements.len() {
-                    return Err(SimulatorError::unsupported_description(&src.token));
-                }
-                all_comb_statements.append(&mut context.pending_statements);
-                for (child_element, mut expr) in child_meta.elements.iter().zip(exprs) {
-                    size_literal_rhs(&mut expr, None, None, child_meta.width);
+            if let Some(expressions) = input_port_array_elements(context, input_expr, child_meta)? {
+                all_comb_statements.extend(context.pending_statements.drain(..));
+                for (element, expr) in child_meta.elements.iter().zip(expressions) {
                     all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
+                        dst: element.current,
                         dst_width: child_meta.width,
                         select: None,
                         dynamic_select: None,
@@ -2692,112 +3180,9 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 continue;
             }
 
-            // Array port fed by a const array (`inst u: Sub (i: pk::TBL)`).
-            if let Some(exprs) = const_array_element_exprs(input_expr, child_meta.elements.len()) {
-                for (child_element, expr) in child_meta.elements.iter().zip(exprs) {
-                    all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
-                        dst_width: child_meta.width,
-                        select: None,
-                        dynamic_select: None,
-                        rhs_select: None,
-                        expr,
-                        dst_ff_current_offset: 0, // not FF
-                        comb_direct: false,
-                        token: TokenRange::default(),
-                    }));
-                }
-                continue;
-            }
-
-            // Array port fed by an array literal (`inst u: Sub (p: '{default: '0})`).
-            if let Some(exprs) = array_literal_element_exprs(
-                context,
-                input_expr,
-                &child_meta.r#type,
-                child_meta.elements.len(),
-            ) {
-                all_comb_statements.append(&mut context.pending_statements);
-                for (child_element, mut expr) in child_meta.elements.iter().zip(exprs) {
-                    size_literal_rhs(&mut expr, None, None, child_meta.width);
-                    all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
-                        dst_width: child_meta.width,
-                        select: None,
-                        dynamic_select: None,
-                        rhs_select: None,
-                        expr,
-                        dst_ff_current_offset: 0, // not FF
-                        comb_direct: false,
-                        token: TokenRange::default(),
-                    }));
-                }
-                continue;
-            }
-
-            // Array port fed by a bare or constant partial-index variable
-            // (e.g. `w_q[i]` from `logic [N, M]`): expand per-element.
-            // A one-element port is still an ARRAY, so gating on the element
-            // COUNT sent `logic<W> [1]` to the scalar path below, where
-            // `Conv::conv` meets an array-valued expression and raises
-            // `unsupported_description`.
-            if !child_meta.r#type.array.is_empty()
-                && let air::Expression::Term(factor) = input_expr
-                && let air::Factor::Variable(parent_id, index, select, _) = factor.as_ref()
-                && select.is_empty()
-            {
-                let parent_scope = context.scope();
-                if let Some(parent_meta) = parent_scope.variable_meta.get(parent_id).cloned() {
-                    let base_index = if index.indices.is_empty() {
-                        Some(0)
-                    } else if let Some(idx_vals) =
-                        index.eval_value(&mut parent_scope.analyzer_context)
-                    {
-                        partial_index_base(
-                            parent_meta.r#type.array.as_slice(),
-                            &idx_vals,
-                            child_meta.elements.len(),
-                            parent_meta.elements.len(),
-                        )
-                    } else {
-                        None
-                    };
-
-                    if let Some(base) = base_index {
-                        for i in 0..child_meta.elements.len() {
-                            let child_element = &child_meta.elements[i];
-                            let parent_element = &parent_meta.elements[base + i];
-                            let parent_expr = ProtoExpression::Variable {
-                                var_offset: parent_element.current,
-                                select: None,
-                                dynamic_select: None,
-                                width: child_meta.width,
-                                var_full_width: child_meta.width,
-                                expr_context: ExpressionContext {
-                                    width: child_meta.width,
-                                    signed: false,
-                                },
-                            };
-                            all_comb_statements.push(ProtoStatement::Assign(
-                                ProtoAssignStatement {
-                                    dst: child_element.current,
-                                    dst_width: child_meta.width,
-                                    select: None,
-                                    dynamic_select: None,
-                                    rhs_select: None,
-                                    expr: parent_expr,
-                                    dst_ff_current_offset: 0, // not FF
-                                    comb_direct: false,
-                                    token: TokenRange::default(),
-                                },
-                            ));
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            let mut proto_expr: ProtoExpression = Conv::conv(context, input_expr)?;
+            // A `string` port takes the handle of the text it is given.
+            let mut proto_expr: ProtoExpression =
+                ProtoExpression::conv_for(context, input_expr, &child_meta.r#type)?;
             // No assignment statement here to size the literal.
             size_literal_rhs(&mut proto_expr, None, None, child_meta.width);
             let element = &child_meta.elements[0];
@@ -2834,7 +3219,27 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 continue;
             }
             let child_meta = child_variable_meta.get(&output.id).unwrap();
+            let child_is_string = child_meta.r#type.is_string();
             let multi_dst = output.dst.len() > 1;
+            let mut parent_is_string = Vec::with_capacity(output.dst.len());
+            for parent_dst in &output.dst {
+                let is_string = super::string_type_utils::is_var(context, &parent_dst.id);
+                super::string_type_utils::check_dst(
+                    &parent_dst.comptime.r#type,
+                    &parent_dst.select,
+                    "a bit operation",
+                    &parent_dst.token,
+                )?;
+                // Several non-string destinations slice the port's value,
+                // which for a `string` is its handle, not its text.
+                if child_is_string && !is_string && multi_dst {
+                    return Err(SimulatorError::unsupported_string_operation(
+                        "a bit operation",
+                        &parent_dst.token,
+                    ));
+                }
+                parent_is_string.push(is_string);
+            }
             // One dst per array element (`o: arr[2*n+:2]`) is element-wise
             // wiring, not a concat destructure of a single packed port value.
             let element_wise = multi_dst && child_meta.elements.len() == output.dst.len();
@@ -3007,7 +3412,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                             },
                         }
                     } else {
-                        ProtoExpression::Variable {
+                        let read = ProtoExpression::Variable {
                             var_offset: child_element.current,
                             select: None,
                             dynamic_select: None,
@@ -3017,6 +3422,25 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                                 width: child_meta.width,
                                 signed: false,
                             },
+                        };
+                        // A `string` port's handle moves into a `string`; a
+                        // non-string reads the port as the bytes of its text,
+                        // at the width of the child's longest text.
+                        if child_is_string {
+                            super::string_type_utils::cast(
+                                read,
+                                child_meta.string_width,
+                                parent_is_string[dst_idx],
+                                "a bit operation",
+                                &parent_dst.token,
+                                // No context of its own: the bytes' width.
+                                ExpressionContext {
+                                    width: 0,
+                                    signed: false,
+                                },
+                            )?
+                        } else {
+                            read
                         }
                     };
 
@@ -3092,6 +3516,26 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             }
         }
 
+        // A template's events compile after this point, so all of them see
+        // the remap; a reused DUT's are already compiled chunks.
+        if hier_template {
+            let map = clock_reset_inputs(context, src, child_module, &child_variable_meta);
+            let mut inputs: Vec<(VarOffset, VarOffset)> =
+                map.iter().map(|(a, b)| (*a, *b)).collect();
+            inputs.sort_unstable_by_key(|(a, _)| (a.is_ff(), a.raw()));
+            for stmts in all_event_statements.values_mut() {
+                for s in stmts {
+                    match s {
+                        ProtoStatement::HierEvents(h) => {
+                            crate::ir::hier::read_from_parent(h, &map, &inputs)
+                        }
+                        other if !map.is_empty() => other.remap_offsets(&map),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let mut remapped_events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         for (event, stmts) in all_event_statements {
             let new_event = match &event {
@@ -3163,7 +3607,11 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         }
         // The id each clock and reset is re-keyed to, for the component
         // connections that fire on it.
-        let mut rekeyed: HashMap<air::VarId, air::VarId> = HashMap::default();
+        let mut rekeyed: HashMap<(air::VarId, u32), air::VarId> = HashMap::default();
+        // A component may hear a reset that fires nothing in the child, when
+        // it copies one that does; give it an id and record its storage so
+        // the top can follow the copy.
+        let track_component_resets = !all_external_components.is_empty();
         for (vid, var) in &child_module.variables {
             let is_clock = var.r#type.is_clock();
             let is_reset = var.r#type.is_reset();
@@ -3182,16 +3630,26 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             if is_reset {
                 let mut reset_kind = None;
                 for (elem_idx, elem) in meta.elements.iter().enumerate() {
-                    let stmts = remapped_events.remove(&Event::Reset(*vid, elem_idx as u32));
-                    if stmts.is_none() && handle.is_none() {
+                    let key = (*vid, elem_idx as u32);
+                    let stmts = remapped_events.remove(&Event::Reset(key.0, key.1));
+                    let has_event = stmts.is_some() || handle.is_some();
+                    if !has_event && !track_component_resets {
                         continue;
                     }
                     let unique_id = context.alloc_internal_event_id();
+                    rekeyed.insert(key, unique_id);
+                    if track_component_resets {
+                        all_tb_reset_nets.push(ResetNet {
+                            id: unique_id,
+                            offset: elem.current,
+                            kind: var.r#type.kind.clone(),
+                        });
+                    }
+                    if !has_event {
+                        continue;
+                    }
                     if let Some(stmts) = stmts {
                         remapped_events.insert(Event::reset(unique_id), stmts);
-                    }
-                    if elem_idx == 0 {
-                        rekeyed.insert(*vid, unique_id);
                     }
                     if handle.is_some() {
                         all_tb_variables.push(tb_variable(meta, unique_id, handle));
@@ -3224,9 +3682,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 if let Some(stmts) = remapped_events.remove(&Event::Clock(*vid, elem_idx as u32)) {
                     remapped_events.insert(Event::clock(unique_id), stmts);
                 }
-                if elem_idx == 0 {
-                    rekeyed.insert(*vid, unique_id);
-                }
+                rekeyed.insert((*vid, elem_idx as u32), unique_id);
                 if handle.is_some() {
                     all_tb_variables.push(tb_variable(meta, unique_id, handle));
                     continue;
@@ -3265,17 +3721,15 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 }
                 // Left unset, the event source is recovered from the
                 // connected storage at the top.
-                connect.event_var =
-                    connect
-                        .event_var
-                        .and_then(|id| match child_to_parent_var.get(&id) {
-                            Some((parent, 0)) => Some(*parent),
-                            Some(_) => None,
-                            None => rekeyed
-                                .get(&id)
-                                .copied()
-                                .or_else(|| Context::is_internal_event_id(id).then_some(id)),
-                        });
+                connect.event_var = connect.event_var.and_then(|(id, element)| {
+                    if let Some(&(parent, base)) = child_to_parent_var.get(&id) {
+                        Some((parent, base + element))
+                    } else if let Some(&id) = rekeyed.get(&(id, element)) {
+                        Some((id, 0))
+                    } else {
+                        Context::is_internal_event_id(id).then_some((id, element))
+                    }
+                });
             }
         }
 
@@ -3283,7 +3737,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             name: src.name,
             hierarchy: src.hierarchy.clone(),
             variable_meta: child_variable_meta,
-            children: all_child_modules,
+            children: Arc::new(all_child_modules),
         };
 
         Ok(ProtoDeclaration {
@@ -3294,6 +3748,16 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             derived_clock_candidates: all_derived_clock_candidates,
             external_components: all_external_components,
             tb_variables: all_tb_variables,
+            tb_reset_nets: all_tb_reset_nets,
+            hier_instances: all_hier_instances,
         })
     }
+}
+
+/// Whether a component hears a reset of this subtree. The top follows a
+/// reset copy through the comb statements, so they must stay uncompiled.
+fn hears_component_reset(components: &[ProtoExternalComponent]) -> bool {
+    components
+        .iter()
+        .any(|c| c.connects.iter().any(|connect| connect.is_reset))
 }
