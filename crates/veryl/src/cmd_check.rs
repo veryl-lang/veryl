@@ -1,117 +1,155 @@
 use crate::incremental::OutputIntent;
-use crate::pipeline::{self, AnalyzeOptions, AnalyzeOutput, CheckError, Diag};
+use crate::pipeline::{self, AnalyzeOptions, AnalyzeOutput, CheckError};
 use crate::{Format, OptCheck, check_format_version};
-use miette::{Diagnostic, IntoDiagnostic, Result};
-use serde::{Deserialize, Serialize};
-use std::path::Path;
+use miette::{Diagnostic, IntoDiagnostic, Report, Result, Severity};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 use veryl_metadata::Metadata;
 
-/// Machine-readable diagnostic entry emitted by `veryl check --json`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct CheckDiagnostic {
+/// One diagnostic in the report of `veryl check --format json`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+struct CheckDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    pub severity: String,
-    pub message: String,
+    code: Option<String>,
+    /// `error`, `warning` or `advice`.
+    severity: &'static str,
+    message: String,
+    /// Relative to the project root when the file is inside it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+    path: Option<String>,
+    /// 1-based.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
+    line: Option<usize>,
+    /// 1-based, counted in characters rather than bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub column: Option<usize>,
+    column: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub help: Option<String>,
+    help: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
+    url: Option<String>,
+    /// Notes attached to this diagnostic, such as the instantiation of the
+    /// generic instance it was reported in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    related: Vec<CheckDiagnostic>,
 }
 
-/// Machine-readable report emitted by `veryl check --json` or `veryl check --format json`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct CheckReport {
-    /// Report schema version. Currently 1.
-    pub format_version: u32,
-    pub success: bool,
-    pub error_count: usize,
-    pub warning_count: usize,
-    pub diagnostics: Vec<CheckDiagnostic>,
+/// Emitted by `veryl check --format json`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+struct CheckReport {
+    /// Bump on any breaking change to the report shape.
+    format_version: u32,
+    success: bool,
+    error_count: usize,
+    warning_count: usize,
+    diagnostics: Vec<CheckDiagnostic>,
+}
+
+struct Location {
+    path: Option<String>,
+    line: usize,
+    column: usize,
+}
+
+fn display_path(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn locate(diag: &dyn Diagnostic, root: &Path) -> Option<Location> {
+    let source = diag.source_code()?;
+    let label = diag.labels()?.next()?;
+    let contents = source.read_span(label.inner(), 0, 0).ok()?;
+    let byte_column = contents.column();
+    let column = if byte_column == 0 {
+        0
+    } else {
+        let line_head = (label.offset() - byte_column, byte_column).into();
+        source
+            .read_span(&line_head, 0, 0)
+            .map(|x| String::from_utf8_lossy(x.data()).chars().count())
+            .unwrap_or(byte_column)
+    };
+    Some(Location {
+        path: contents.name().map(|x| display_path(Path::new(x), root)),
+        line: contents.line() + 1,
+        column: column + 1,
+    })
 }
 
 impl CheckDiagnostic {
-    pub fn from_diag(diag: &Diag, root_path: Option<&Path>) -> Self {
-        let severity = if diag.is_error() {
-            "error".to_string()
-        } else {
-            "warning".to_string()
+    fn new(diag: &dyn Diagnostic, owner: Option<PathBuf>, root: &Path) -> Self {
+        let severity = match diag.severity() {
+            Some(Severity::Error) | None => "error",
+            Some(Severity::Warning) => "warning",
+            Some(Severity::Advice) => "advice",
         };
-        let code = diag.code().map(|x| x.to_string());
-        let help = diag.help().map(|x| x.to_string());
-        let url = diag.url().map(|x| x.to_string());
-        let message = diag.to_string();
-
-        let (path, line, column) = match (diag.labels(), diag.source_code()) {
-            (Some(mut labels), Some(source_code)) => {
-                if let Some(first_label) = labels.next() {
-                    if let Ok(sc) = source_code.read_span(first_label.inner(), 0, 0) {
-                        let path = sc.name().map(|name| {
-                            let path_buf = Path::new(name);
-                            let clean_path = root_path
-                                .map_or(path_buf, |r| path_buf.strip_prefix(r).unwrap_or(path_buf));
-                            clean_path.to_string_lossy().replace('\\', "/")
-                        });
-                        (path, Some(sc.line() + 1), Some(sc.column() + 1))
-                    } else {
-                        (None, None, None)
-                    }
-                } else {
-                    (None, None, None)
-                }
-            }
-            _ => (None, None, None),
-        };
-
-        let path = path.or_else(|| {
-            diag.path().map(|p| {
-                let p_ref = p.as_path();
-                let clean_path =
-                    root_path.map_or(p_ref, |r| p_ref.strip_prefix(r).unwrap_or(p_ref));
-                clean_path.to_string_lossy().replace('\\', "/")
-            })
-        });
+        let location = locate(diag, root);
+        let path = location
+            .as_ref()
+            .and_then(|x| x.path.clone())
+            .or_else(|| owner.map(|x| display_path(&x, root)));
+        let related = diag
+            .related()
+            .map(|x| x.map(|x| Self::new(x, None, root)).collect())
+            .unwrap_or_default();
 
         Self {
-            code,
+            code: diag.code().map(|x| x.to_string()),
             severity,
-            message,
+            message: diag.to_string(),
             path,
-            line,
-            column,
-            help,
-            url,
+            line: location.as_ref().map(|x| x.line),
+            column: location.as_ref().map(|x| x.column),
+            help: diag.help().map(|x| x.to_string()).filter(|x| !x.is_empty()),
+            url: diag.url().map(|x| x.to_string()),
+            related,
         }
     }
 }
 
 impl CheckReport {
-    pub fn from_check_error(check_error: &CheckError, root_path: Option<&Path>) -> Self {
-        let mut diagnostics = Vec::with_capacity(check_error.related.len());
-        let mut error_count = 0;
-        let mut warning_count = 0;
-
-        for diag in &check_error.related {
-            if diag.is_error() {
-                error_count += 1;
-            } else {
-                warning_count += 1;
-            }
-            diagnostics.push(CheckDiagnostic::from_diag(diag, root_path));
-        }
-
+    fn new(diagnostics: Vec<CheckDiagnostic>) -> Self {
+        let error_count = diagnostics.iter().filter(|x| x.severity == "error").count();
+        let warning_count = diagnostics.len() - error_count;
         Self {
             format_version: 1,
-            success: error_count == 0 && warning_count == 0,
+            // Mirrors the pretty output: check fails on warnings, not just errors.
+            success: diagnostics.is_empty(),
             error_count,
             warning_count,
             diagnostics,
+        }
+    }
+
+    fn from_check_error(check_error: &CheckError, root: &Path) -> Self {
+        Self::new(
+            check_error
+                .related
+                .iter()
+                .map(|x| CheckDiagnostic::new(x, x.path(), root))
+                .collect(),
+        )
+    }
+
+    /// A failed analysis is still reported as JSON, so that a syntax error
+    /// reaches the consumer the same way a semantic one does.
+    fn from_failure(report: &Report, root: &Path) -> Self {
+        match report.downcast_ref::<CheckError>() {
+            Some(x) => Self::from_check_error(x, root),
+            None => {
+                let mut diag = CheckDiagnostic::new(report.as_ref(), None, root);
+                // The outermost message alone can be an empty context, such as
+                // the one around a file read error.
+                diag.message = report
+                    .chain()
+                    .map(|x| x.to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                Self::new(vec![diag])
+            }
         }
     }
 }
@@ -126,16 +164,40 @@ impl CmdCheck {
     }
 
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
-        let is_json = matches!(self.opt.format, Format::Json);
         check_format_version(self.opt.format, self.opt.format_version)?;
 
+        match self.opt.format {
+            Format::Pretty => {
+                // check fails on warnings, not just errors.
+                let _ = self.analyze(metadata)?.check_all()?;
+                Ok(true)
+            }
+            Format::Json => {
+                let report = self.report(metadata);
+                let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+                println!("{json}");
+                Ok(report.success)
+            }
+        }
+    }
+
+    fn report(&self, metadata: &mut Metadata) -> CheckReport {
+        let result = self.analyze(metadata);
+        let root = metadata.project_path();
+        match &result {
+            Ok(x) => CheckReport::from_check_error(x, &root),
+            Err(x) => CheckReport::from_failure(x, &root),
+        }
+    }
+
+    fn analyze(&self, metadata: &mut Metadata) -> Result<CheckError> {
         let paths = metadata.paths(&self.opt.files, true, true)?;
 
         let options = AnalyzeOptions {
             defines: &[],
             output_intent: OutputIntent::Never,
             incremental: true,
-            fail_fast: !is_json,
+            fail_fast: matches!(self.opt.format, Format::Pretty),
         };
         let AnalyzeOutput {
             incremental,
@@ -148,17 +210,7 @@ impl CmdCheck {
             inc.save(&pipeline::collect_diagnosed(&check_error));
         }
 
-        if is_json {
-            let project_path = metadata.project_path();
-            let report = CheckReport::from_check_error(&check_error, Some(&project_path));
-            let json_str = serde_json::to_string_pretty(&report).into_diagnostic()?;
-            println!("{json_str}");
-            Ok(report.success)
-        } else {
-            // check fails on warnings, not just errors.
-            let _ = check_error.check_all()?;
-            Ok(true)
-        }
+        Ok(check_error)
     }
 }
 
@@ -173,88 +225,133 @@ name = "test_check"
 version = "0.1.0"
 "#;
 
-    fn setup_test_project() -> (Metadata, tempfile::TempDir) {
+    fn check(source: &str, format: Format) -> (Metadata, tempfile::TempDir, CmdCheck) {
         let tempdir = tempfile::tempdir().unwrap();
         let project_dir = tempdir.path().join("test_check");
         fs::create_dir_all(project_dir.join("src")).unwrap();
         let toml_path = project_dir.join("Veryl.toml");
         fs::write(&toml_path, TEST_TOML).unwrap();
+        fs::write(project_dir.join("src").join("a.veryl"), source).unwrap();
         let metadata = Metadata::load(&toml_path).unwrap();
-        (metadata, tempdir)
+        let cmd = CmdCheck::new(OptCheck {
+            files: Vec::new(),
+            format,
+            format_version: None,
+        });
+        (metadata, tempdir, cmd)
+    }
+
+    fn report(source: &str) -> CheckReport {
+        let (mut metadata, _tempdir, cmd) = check(source, Format::Json);
+        cmd.report(&mut metadata)
     }
 
     #[test]
-    fn check_json_clean_project_reports_success() {
-        let (mut metadata, _tempdir) = setup_test_project();
-        let src_file = metadata.project_path().join("src").join("valid.veryl");
-        fs::write(
-            &src_file,
-            r#"
-module ModuleA {
-    let _a: logic = 1'b0;
-}
-"#,
-        )
-        .unwrap();
+    fn clean_project_succeeds() {
+        let (mut metadata, _tempdir, cmd) = check(
+            "module ModuleA {\n    let _a: logic = 1'b0;\n}\n",
+            Format::Json,
+        );
+        assert!(cmd.exec(&mut metadata).unwrap());
+    }
 
-        let opt = OptCheck {
-            files: Vec::new(),
+    #[test]
+    fn error_is_located_in_characters() {
+        let report = report(
+            "module ModuleA {\n    let _s: string = \"日本語\"; let _a: logic = undefined;\n}\n",
+        );
+        assert!(!report.success);
+        assert_eq!(report.error_count, 1);
+        let diag = &report.diagnostics[0];
+        assert_eq!(diag.code.as_deref(), Some("undefined_identifier"));
+        assert_eq!(diag.severity, "error");
+        assert_eq!(diag.path.as_deref(), Some("src/a.veryl"));
+        assert_eq!((diag.line, diag.column), (Some(2), Some(45)));
+        assert_eq!(diag.help, None);
+        assert!(diag.url.is_some());
+    }
+
+    #[test]
+    fn warnings_fail_the_check() {
+        let report = report("module ModuleA {\n    var a: logic;\n}\n");
+        assert!(!report.success);
+        assert_eq!(report.error_count, 0);
+        assert!(report.warning_count > 0);
+        assert!(report.diagnostics.iter().all(|x| x.severity == "warning"));
+    }
+
+    #[test]
+    fn syntax_error_is_reported() {
+        let report = report("module ModuleA {\n    let _a: logic =\n}\n");
+        assert_eq!(report.error_count, 1);
+        let diag = &report.diagnostics[0];
+        assert_eq!(diag.code.as_deref(), Some("ParserError::SyntaxError"));
+        assert_eq!(diag.path.as_deref(), Some("src/a.veryl"));
+        assert_eq!((diag.line, diag.column), (Some(3), Some(1)));
+    }
+
+    #[test]
+    fn read_error_keeps_its_cause() {
+        let (mut metadata, _tempdir, _) = check("", Format::Json);
+        let unreadable = metadata.project_path().join("src").join("b.veryl");
+        fs::create_dir(&unreadable).unwrap();
+        let cmd = CmdCheck::new(OptCheck {
+            files: vec![unreadable],
             format: Format::Json,
             format_version: None,
-        };
-        let cmd = CmdCheck::new(opt);
-        let ret = cmd.exec(&mut metadata);
-        assert!(ret.is_ok());
-        assert!(ret.unwrap());
+        });
+        let report = cmd.report(&mut metadata);
+        assert_eq!(report.error_count, 1);
+        let message = &report.diagnostics[0].message;
+        assert!(message.starts_with("failed to read "), "{message}");
+        assert!(message.contains("b.veryl: "), "{message}");
     }
 
     #[test]
-    fn check_json_with_error_reports_failure() {
-        let (mut metadata, _tempdir) = setup_test_project();
-        let src_file = metadata.project_path().join("src").join("invalid.veryl");
-        fs::write(
-            &src_file,
-            r#"
-module ModuleInvalid {
-    assign a = 1'b0;
+    fn generic_instance_note_is_related() {
+        let report = report(
+            r#"module ModuleA::<W: u32> (
+    i: input  logic<8>,
+    o: output logic   ,
+) {
+    assign o = i[W];
+}
+module ModuleB (
+    i: input  logic<8>,
+    o: output logic   ,
+) {
+    inst u: ModuleA::<9> (i, o);
 }
 "#,
-        )
-        .unwrap();
-
-        let opt = OptCheck {
-            files: Vec::new(),
-            format: Format::Json,
-            format_version: None,
-        };
-        let cmd = CmdCheck::new(opt);
-        let ret = cmd.exec(&mut metadata);
-        assert!(ret.is_ok());
-        assert!(!ret.unwrap(), "should return false on check failures");
+        );
+        let diag = &report.diagnostics[0];
+        assert_eq!(diag.code.as_deref(), Some("invalid_select"));
+        assert_eq!(diag.related.len(), 1);
+        let note = &diag.related[0];
+        assert_eq!(note.severity, "advice");
+        assert_eq!(note.path.as_deref(), Some("src/a.veryl"));
+        assert_eq!(note.line, Some(11));
     }
 
     #[test]
-    fn check_format_version_validation() {
-        let (mut metadata, _tempdir) = setup_test_project();
-        let opt_bad_ver = OptCheck {
+    fn format_version_is_validated() {
+        let (mut metadata, _tempdir, _) = check("", Format::Json);
+        let cmd = CmdCheck::new(OptCheck {
             files: Vec::new(),
             format: Format::Json,
             format_version: Some(2),
-        };
-        let cmd = CmdCheck::new(opt_bad_ver);
+        });
         let err = cmd.exec(&mut metadata).unwrap_err();
         assert!(err.to_string().contains("unsupported --format-version 2"));
 
-        let opt_pretty_ver = OptCheck {
+        let cmd = CmdCheck::new(OptCheck {
             files: Vec::new(),
             format: Format::Pretty,
             format_version: Some(1),
-        };
-        let cmd_pretty = CmdCheck::new(opt_pretty_ver);
-        let err_pretty = cmd_pretty.exec(&mut metadata).unwrap_err();
+        });
+        let err = cmd.exec(&mut metadata).unwrap_err();
         assert!(
-            err_pretty
-                .to_string()
+            err.to_string()
                 .contains("--format-version is only supported with --format json")
         );
     }

@@ -41,7 +41,7 @@ pub enum Diag {
 type DiagKey = (Option<PathBuf>, Option<String>, String, Vec<(usize, usize)>);
 
 impl Diag {
-    pub fn is_error(&self) -> bool {
+    fn is_error(&self) -> bool {
         match self {
             Diag::Analyzer(x) => x.is_error(),
             Diag::Cached(x) => x.is_error(),
@@ -187,7 +187,7 @@ impl CheckError {
         }
     }
 
-    /// `dump` passes `false` to keep analyzing a broken tree best-effort.
+    /// `false` keeps analyzing a broken tree best-effort.
     fn check_err_if(self, fail_fast: bool) -> Result<Self> {
         if fail_fast {
             self.check_err()
@@ -211,7 +211,8 @@ pub struct AnalyzeOptions<'a> {
     /// `false` for doc/dump/synth: they need every file's full pass2 IR/tables,
     /// which a restore (pass2 skipped) would leave incomplete.
     pub incremental: bool,
-    /// `false` only for `dump`, which analyzes a broken tree best-effort.
+    /// `false` for `dump` and `check --format json`, which analyze a broken
+    /// tree best-effort.
     pub fail_fast: bool,
 }
 
@@ -282,7 +283,7 @@ fn pass1_phase(
             Some(x) => x,
             None => fs::read_to_string(&path.src)
                 .into_diagnostic()
-                .wrap_err("")?,
+                .wrap_err_with(|| format!("failed to read {}", path.src.display()))?,
         };
 
         let watermark = incremental
