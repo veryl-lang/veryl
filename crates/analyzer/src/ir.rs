@@ -31,9 +31,10 @@ pub use comptime::{
     TypeKindEnum, TypeKindMember, TypeKindStruct, TypeKindUnion, ValueVariant,
 };
 pub use declaration::{
-    CombDeclaration, Declaration, DeclarationBlock, ExternalConnect, ExternalDeclaration,
-    ExternalParamValue, FfClock, FfDeclaration, FfReset, FinalDeclaration, InitialDeclaration,
-    InstDeclaration, InstInput, InstInterfaceBinding, InstOutput, qualified_prefix_len,
+    CombDeclaration, ComponentArg, ComponentRef, ComponentRefMember, ComponentRefRole, Declaration,
+    DeclarationBlock, ExternalConnect, ExternalDeclaration, ExternalParamValue, FfClock,
+    FfDeclaration, FfReset, FinalDeclaration, InitialDeclaration, InstDeclaration, InstInput,
+    InstInterfaceBinding, InstOutput, qualified_prefix_len,
 };
 pub use expression::{
     ArrayLiteralItem, Expression, Factor, HierVarRef, ResetPolarity, ResetValueKind,
@@ -49,7 +50,7 @@ pub use signature::{Signature, stable_type};
 pub use statement::{
     AssignDestination, AssignStatement, CaseArm, CasePattern, CaseStatement, ControlFlow, ForBound,
     ForRange, ForStatement, HierAssignDestination, IfResetStatement, IfStatement, QueueOp,
-    Statement, StatementBlock, TbMethod, TbMethodCall,
+    RuntimeArgOp, Statement, StatementBlock, TbMethod, TbMethodCall,
 };
 pub use system_function::{
     AssertKind, Input as SystemFunctionInput, Output as SystemFunctionOutput, SystemFunctionCall,

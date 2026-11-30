@@ -21,7 +21,12 @@ use veryl_parser::Parser;
 /// Whether the comb runs as AOT-C code, i.e. the dataflow settle's `.so`.
 /// With dataflow off the comb has no AOT-C path, so this holds vacuously.
 pub(crate) fn comb_is_aot_native(ir: &Ir) -> bool {
-    !dataflow_on() || ir.dataflow.as_ref().is_some_and(|d| d.cell.get().is_some())
+    !dataflow_on()
+        || ir
+            .dataflow
+            .as_ref()
+            .and_then(|d| d.root_set())
+            .is_some_and(|r| r.cell.get().is_some())
 }
 
 pub(crate) fn dataflow_on() -> bool {
@@ -307,14 +312,14 @@ fn find_var_at_offset(
             }
         }
     }
-    for child in &module.children {
+    for child in module.children() {
         let child_prefix = if prefix.is_empty() {
             format!("{}", child.name)
         } else {
             format!("{}.{}", prefix, child.name)
         };
         if let Some(name) =
-            find_var_at_offset(child, buf_base, buf_len, target_offset, &child_prefix)
+            find_var_at_offset(&child, buf_base, buf_len, target_offset, &child_prefix)
         {
             return Some(name);
         }
@@ -463,8 +468,8 @@ impl DualSimulator {
             "variable sets differ between the arms",
         );
         assert_eq!(
-            jit.children.len(),
-            interp.children.len(),
+            jit.children().count(),
+            interp.children().count(),
             "child module counts differ between the arms",
         );
         // Storage the fusion pass retired is never written again, and the two
@@ -520,8 +525,8 @@ impl DualSimulator {
                 }
             }
         }
-        for (jc, ic) in jit.children.iter().zip(interp.children.iter()) {
-            self.compare_vars_recursive(jc, ic);
+        for (jc, ic) in jit.children().zip(interp.children()) {
+            self.compare_vars_recursive(&jc, &ic);
         }
     }
 
@@ -610,6 +615,7 @@ mod derived_clock;
 mod dut_reuse;
 mod error;
 mod guarded_cover;
+mod hier;
 mod hier_ref;
 mod simulation;
 mod testbench;

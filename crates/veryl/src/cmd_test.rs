@@ -15,6 +15,7 @@ use veryl_simulator::ir::{
     BuildSession, ComponentLibrary, Config, Ir, ProtoModuleCache, build_ir_cached,
 };
 use veryl_simulator::output_buffer;
+use veryl_simulator::runtime_arg::{self, RuntimeArg};
 use veryl_simulator::simulator::Simulator;
 use veryl_simulator::simulator_error::SimulatorError;
 use veryl_simulator::testbench::{TestResult, run_native_testbench_timed};
@@ -24,6 +25,35 @@ use veryl_simulator::wavedrom::{self, SignalKind, classify_signals, parse_wavedr
 /// A fresh random base seed for a test run, used when neither `--seed` nor
 /// `[test].seed` pins one. A new `RandomState` draws OS entropy at process
 /// start, so this avoids pulling in an RNG dependency.
+fn parse_runtime_args(args: &[String]) -> Result<Vec<RuntimeArg>> {
+    args.iter()
+        .map(|x| {
+            let arg = RuntimeArg::parse(x);
+            if arg.name.is_empty() {
+                miette::bail!("--runtime-arg `{x}`: the name is empty");
+            }
+            Ok(arg)
+        })
+        .collect()
+}
+
+/// Appends the winning runtime arguments to every SystemVerilog simulator's
+/// simulate args: `+NAME` / `+NAME=VALUE` (`-testplusarg` for xsim).
+fn add_runtime_plusargs(metadata: &mut Metadata, args: &[RuntimeArg]) {
+    for arg in runtime_arg::winners(args) {
+        let plusarg = match &arg.value {
+            Some(value) => format!("{}={}", arg.name, value),
+            None => arg.name.clone(),
+        };
+        let test = &mut metadata.test;
+        test.vcs.simulate_args.push(format!("+{plusarg}"));
+        test.verilator.simulate_args.push(format!("+{plusarg}"));
+        test.dsim.simulate_args.push(format!("+{plusarg}"));
+        test.vivado.simulate_args.push("-testplusarg".to_string());
+        test.vivado.simulate_args.push(plusarg);
+    }
+}
+
 fn random_seed() -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
@@ -133,6 +163,45 @@ fn save_test_timings(
 
 pub struct CmdTest {
     opt: OptTest,
+    /// The process exits right after the command: the IR and the builds are
+    /// left to the OS instead of freed one node at a time.
+    leave_builds_to_os: bool,
+}
+
+/// `value`, freed on the way out unless the run leaves it to the OS.
+struct Teardown<T> {
+    value: Option<T>,
+    leave: bool,
+}
+
+impl<T> Teardown<T> {
+    fn new(value: T, leave: bool) -> Self {
+        Self {
+            value: Some(value),
+            leave,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Teardown<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().unwrap()
+    }
+}
+
+impl<T> std::ops::DerefMut for Teardown<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for Teardown<T> {
+    fn drop(&mut self) {
+        if self.leave {
+            std::mem::forget(self.value.take());
+        }
+    }
 }
 
 struct NativeTestJob {
@@ -206,7 +275,16 @@ impl Drop for DetachPendingCompiles {
 
 impl CmdTest {
     pub fn new(opt: OptTest) -> Self {
-        Self { opt }
+        Self {
+            opt,
+            leave_builds_to_os: false,
+        }
+    }
+
+    /// For a process that exits once the command returns.
+    pub fn leave_builds_to_os(mut self) -> Self {
+        self.leave_builds_to_os = true;
+        self
     }
 
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
@@ -241,6 +319,11 @@ impl CmdTest {
         }
         let combined_defines = metadata.test.defines.clone();
 
+        let runtime_args = parse_runtime_args(&self.opt.runtime_arg)?;
+        // External simulator runners read their simulate args from
+        // metadata, so the winning runtime arguments ride along as plusargs.
+        add_runtime_plusargs(metadata, &runtime_args);
+
         // `[[components]]` cargo packages build before analysis: the analyzer
         // reads their interface manifests, so building afterwards would
         // leave the checks one edit behind — and a stale-manifest error
@@ -264,12 +347,15 @@ impl CmdTest {
                 None
             };
 
-        let mut ir = veryl_analyzer::ir::Ir::default();
+        // Freeing the design's IR and the simulation builds one node at a
+        // time takes seconds on a large design.
+        let leave = self.leave_builds_to_os;
+        let mut ir = Teardown::new(veryl_analyzer::ir::Ir::default(), leave);
         build.exec(
             metadata,
             true,
             false,
-            Some(&mut ir),
+            Some(&mut *ir),
             self.opt.test.as_deref(),
             &combined_defines,
             EmitPolicy::SkipIfNativeOnly,
@@ -360,6 +446,7 @@ impl CmdTest {
                 .or(metadata.test.seed)
                 .unwrap_or_else(random_seed),
             use_4state: self.opt.four_state || metadata.test.four_state,
+            shared_modules: metadata.test.shared_modules.clone(),
             abstract_reset_active_high: matches!(
                 metadata.build.reset_type,
                 veryl_metadata::ResetType::AsyncHigh | veryl_metadata::ResetType::SyncHigh
@@ -368,6 +455,7 @@ impl CmdTest {
                 metadata.build.reset_type,
                 veryl_metadata::ResetType::SyncHigh | veryl_metadata::ResetType::SyncLow
             ),
+            runtime_args: std::sync::Arc::new(runtime_args),
             ..Config::default()
         };
         config.apply_env();
@@ -420,6 +508,10 @@ impl CmdTest {
 
         if !pending_native.is_empty() {
             info!("Test seed: {} (reproduce with --seed)", config.seed);
+            if !config.runtime_args.is_empty() {
+                let args: Vec<_> = self.opt.runtime_arg.iter().map(String::as_str).collect();
+                info!("Runtime args: {}", args.join(" "));
+            }
             if let Some(libraries) = component_libraries {
                 config.component_libraries = libraries;
                 config.component_file_base = Some(metadata.project_path());
@@ -462,6 +554,19 @@ impl CmdTest {
                 })
                 .collect();
             let session = BuildSession::new(&ir, &config, &tops);
+            for name in session.unmatched_shared_modules() {
+                warn!("[test] shared_modules: no test instantiates {name} more than once");
+            }
+            // Tests left to build per top: a worker keeps a converted top only
+            // while another test still needs it, so a run's memory follows the
+            // tests in flight rather than every top it has seen.
+            let mut tops_left: std::collections::HashMap<
+                resource_table::StrId,
+                std::sync::atomic::AtomicUsize,
+            > = Default::default();
+            for &top in &tops {
+                *tops_left.entry(top).or_default().get_mut() += 1;
+            }
             let pending_queue = std::sync::Mutex::new(pending_native.into_iter());
             let resource_snapshot = resource_table::export_tables();
             // `SimulatorError` snapshots source text from `text_table` eagerly
@@ -481,6 +586,7 @@ impl CmdTest {
                 let text_snap = &text_snapshot;
                 let print_lock = &print_lock;
                 let reports = &reports;
+                let tops_left = &tops_left;
                 let handles: Vec<_> = (0..num_threads)
                     .map(|_| {
                         // Workers conv and emit user designs (see
@@ -519,6 +625,17 @@ impl CmdTest {
                                         metadata_ref,
                                         &mut thread_cache,
                                     );
+                                    let top = pending.top.or_else(|| {
+                                        resource_table::get_str_id(pending.test_name.clone())
+                                    });
+                                    if let Some(top) = top
+                                        && tops_left.get(&top).is_some_and(|n| {
+                                            n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                                                == 1
+                                        })
+                                    {
+                                        thread_cache.release(top);
+                                    }
                                     #[cfg(feature = "profile")]
                                     let build_el = t_build.elapsed();
                                     #[cfg(feature = "profile")]
@@ -639,6 +756,9 @@ impl CmdTest {
                                     use std::io::Write;
                                     let _ = std::io::stdout().flush();
                                 }
+                                if leave {
+                                    std::mem::forget(thread_cache);
+                                }
                                 (tally_pass, tally_fail, tally_waves, tally_timings)
                             })
                             .expect("spawn test worker")
@@ -647,6 +767,9 @@ impl CmdTest {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
+            if leave {
+                std::mem::forget(session);
+            }
             // Workers already printed each result as it finished; fold their
             // tallies and register generated waveforms (needs `&mut metadata`).
             let mut fresh_timings: Vec<(String, f64)> = Vec::new();

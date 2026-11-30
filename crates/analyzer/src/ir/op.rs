@@ -503,6 +503,9 @@ impl Op {
             dst.r#type.kind = z.r#type.kind.clone();
         } else if z.r#type.is_unknown() | z.r#type.is_systemverilog() {
             dst.r#type.kind = y.r#type.kind.clone();
+        } else if y.r#type.is_string() && z.r#type.is_string() {
+            // A choice between strings is a string, as in SystemVerilog.
+            dst.r#type.kind = TypeKind::String;
         } else if y.r#type.is_2state() && z.r#type.is_2state() {
             dst.r#type.kind = TypeKind::Bit;
         } else {
@@ -521,6 +524,7 @@ impl Op {
         let mut is_const = true;
         let mut is_global = true;
         let mut kind = TypeKind::Bit;
+        let mut all_string = !x.is_empty();
         for (expr, repeat) in x {
             // Concatenation operands and the replication count are
             // self-determined; an unbased unsized literal can't be sized here.
@@ -547,6 +551,7 @@ impl Op {
             if expr.r#type.is_4state() {
                 kind = TypeKind::Logic;
             }
+            all_string &= expr.r#type.is_string();
 
             is_const &= expr.is_const;
             is_global &= expr.is_global;
@@ -573,6 +578,10 @@ impl Op {
             }
         }
 
+        // A concatenation of strings is a string.
+        if all_string {
+            kind = TypeKind::String;
+        }
         dst.r#type.kind = kind;
         dst.r#type.set_concrete_width(Shape::new(vec![width]));
         dst.is_const = is_const;

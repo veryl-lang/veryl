@@ -7,6 +7,7 @@ use crate::conv::checker::anonymous::check_anonymous;
 use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::generic::check_generic_refereence;
 use crate::conv::checker::portability::check_initial_assign_system_function_args;
+use crate::conv::component_ref::conv_component_ref;
 use crate::conv::context::RuntimeFunctionEffect;
 use crate::conv::instance::InstanceHistoryError;
 use crate::conv::package_const::PackageConstUse;
@@ -14,9 +15,9 @@ use crate::conv::unit_cache::{self, ChildReach, UnitEvent, UnitRecord};
 use crate::conv::{Context, Conv};
 use crate::definition_table::{self, Definition, DefinitionId};
 use crate::ir::{
-    self, Arguments, Comptime, FuncPath, FuncProto, IrResult, Op, PartSelectPath, QueueOp, Shape,
-    ShapeRef, Signature, SystemFunctionInput, TbMethod, TbMethodCall, ValueVariant, VarIndex,
-    VarKind, VarPath, VarPathSelect, VarSelect, Variable,
+    self, Arguments, Comptime, FuncPath, FuncProto, IrResult, Op, PartSelectPath, QueueOp,
+    RuntimeArgOp, Shape, ShapeRef, Signature, SystemFunctionInput, TbMethod, TbMethodCall,
+    ValueVariant, VarIndex, VarKind, VarPath, VarPathSelect, VarSelect, Variable,
 };
 use crate::symbol::{
     self, Affiliation, ClockDomain, EnumMemberValue, GenericBoundKind, GenericMap, ProtoBound,
@@ -1579,7 +1580,7 @@ pub fn eval_type(
                     let members = context.block(|c| {
                         let mut members = vec![];
                         for x in &x.members {
-                            let member = symbol_table::get(*x).unwrap();
+                            let member = symbol_table::get_rc(*x).unwrap();
                             let name = member.token.text;
 
                             if let SymbolKind::StructMember(x) = &member.kind {
@@ -1612,7 +1613,7 @@ pub fn eval_type(
                     let members = context.block(|c| {
                         let mut members = vec![];
                         for x in &x.members {
-                            let member = symbol_table::get(*x).unwrap();
+                            let member = symbol_table::get_rc(*x).unwrap();
                             let name = member.token.text;
                             if let SymbolKind::UnionMember(x) = &member.kind {
                                 if symbol.found.token.text == x.r#type.token.beg.text {
@@ -2664,7 +2665,7 @@ fn classify_hier_reference(context: &Context, path: &VarPath) -> HierReference {
     let is_module = match &type_symbol.found.kind {
         SymbolKind::Module(_) | SymbolKind::AliasModule(_) => true,
         SymbolKind::GenericInstance(x) => matches!(
-            symbol_table::get(x.base).map(|x| x.kind),
+            symbol_table::get_rc(x.base).as_deref().map(|x| &x.kind),
             Some(SymbolKind::Module(_))
         ),
         _ => false,
@@ -3443,7 +3444,7 @@ pub fn eval_factor_symbol(
         }
         SymbolKind::EnumMember(x) => {
             let enum_symbol = symbol.found.get_parent().unwrap();
-            let SymbolKind::Enum(r#enum) = enum_symbol.kind else {
+            let SymbolKind::Enum(r#enum) = &enum_symbol.kind else {
                 unreachable!();
             };
 
@@ -3587,7 +3588,7 @@ pub fn eval_factor_symbol(
             return Ok(ir::Factor::Value(x));
         }
         SymbolKind::ModportVariableMember(x) => {
-            let variable = symbol_table::get(x.variable).unwrap();
+            let variable = symbol_table::get_rc(x.variable).unwrap();
             if let SymbolKind::Variable(x) = &variable.kind {
                 let r#type = x.r#type.to_ir_type(context, TypePosition::Variable)?;
                 let x = Comptime::from_type(r#type, x.clock_domain, token);
@@ -4089,7 +4090,7 @@ pub fn get_component_body(
     if !unit_cache::is_header_only(&sig) {
         return Ok(ret);
     }
-    let symbol = symbol_table::get(sig.symbol).unwrap();
+    let symbol = symbol_table::get_rc(sig.symbol).unwrap();
     convert_whole(context, &symbol, &sig, token, None, None)
 }
 
@@ -4159,7 +4160,7 @@ fn get_component_at(
     sig.normalize();
     let sig = &sig;
 
-    let symbol = symbol_table::get(sig.symbol).unwrap();
+    let symbol = symbol_table::get_rc(sig.symbol).unwrap();
     if let SymbolKind::SystemVerilog = symbol.kind {
         let component = ir::SystemVerilog {
             name: symbol.token.text,
@@ -4826,6 +4827,15 @@ pub fn get_port_connects(
         )?;
 
         check_compatibility(context, port_type, &comptime, &token);
+        if matches!(context.inst_port_kind, Some(VarKind::Input))
+            && port_type.is_string()
+            && !port_type.array.is_empty()
+            && let ir::Expression::ArrayLiteral(items, _) = &expr
+        {
+            let mut element_type = port_type.clone();
+            element_type.array.clear();
+            check_string_array_items(context, &element_type, items);
+        }
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
@@ -5059,12 +5069,12 @@ fn get_function(context: &mut Context, path: &FuncPath, token: TokenRange) -> Ir
     }
 
     if !context.func_paths.contains_key(path) {
-        let symbol = symbol_table::get(path.sig.symbol).unwrap();
+        let symbol = symbol_table::get_rc(path.sig.symbol).unwrap();
         let definition = match &symbol.kind {
             SymbolKind::Function(x) => x.definition.unwrap(),
             SymbolKind::ModportFunctionMember(x) => {
-                let symbol = symbol_table::get(x.function).unwrap();
-                let SymbolKind::Function(x) = symbol.kind else {
+                let symbol = symbol_table::get_rc(x.function).unwrap();
+                let SymbolKind::Function(x) = &symbol.kind else {
                     unreachable!();
                 };
                 x.definition.unwrap()
@@ -5153,7 +5163,7 @@ pub fn function_call(
         let func = get_function(c, &path, token)?;
         let (mut inputs, outputs) = args.to_function_args(c, &func, token)?;
 
-        let symbol = symbol_table::get(sig.symbol);
+        let symbol = symbol_table::get_rc(sig.symbol);
         let mut effect = symbol
             .as_ref()
             .and_then(|symbol| match &symbol.kind {
@@ -5206,7 +5216,7 @@ pub fn function_call(
                 let output_port = symbol.as_ref().and_then(|symbol| match &symbol.kind {
                     SymbolKind::Function(function) => function.ports.iter().find(|port| {
                         port.token.token.text == *formal_name
-                            && symbol_table::get(port.symbol).is_some_and(|symbol| {
+                            && symbol_table::get_rc(port.symbol).is_some_and(|symbol| {
                                 matches!(symbol.kind, SymbolKind::Port(ref port) if port.direction == symbol::Direction::Output)
                             })
                     }),
@@ -5240,7 +5250,7 @@ pub fn function_call(
             && let Some(symbol) = &symbol
             && let SymbolKind::Function(function) = &symbol.kind
             && let Some(output_port) = function.ports.iter().find(|port| {
-                symbol_table::get(port.symbol).is_some_and(|x| {
+                symbol_table::get_rc(port.symbol).is_some_and(|x| {
                     matches!(
                         x.kind,
                         SymbolKind::Port(ref p)
@@ -5294,12 +5304,66 @@ pub fn function_call(
     ret
 }
 
+/// Report a value of another type stored into a `string`. Like an enum, a
+/// `string` reads as bits but takes only a string. Returns whether it was
+/// reported.
+pub fn check_string_assignment(
+    context: &mut Context,
+    dst: &ir::Type,
+    src: &ir::Type,
+    token: &TokenRange,
+) -> bool {
+    if dst.is_string() && !src.is_string() && !src.is_unknown() && !src.is_systemverilog() {
+        context.insert_error(AnalyzerError::mismatch_type(
+            MismatchTypeKind::Assignment {
+                src: src.to_string(),
+                dst: dst.to_string(),
+            },
+            token,
+        ));
+        return true;
+    }
+    false
+}
+
+fn check_string_array_items(
+    context: &mut Context,
+    element_type: &ir::Type,
+    items: &[ir::ArrayLiteralItem],
+) {
+    for item in items {
+        let expr = match item {
+            ir::ArrayLiteralItem::Value(expr, _) | ir::ArrayLiteralItem::Defaul(expr) => expr,
+        };
+        if let ir::Expression::ArrayLiteral(items, _) = expr.as_ref() {
+            check_string_array_items(context, element_type, items);
+        } else {
+            check_string_assignment(
+                context,
+                element_type,
+                &expr.comptime().r#type,
+                &expr.token_range(),
+            );
+        }
+    }
+}
+
 pub fn check_compatibility(
     context: &mut Context,
     dst: &ir::Type,
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
+    // An output port's value flows from the port into the connected
+    // variable, the reverse of `dst`/`src` here.
+    let reported = if matches!(context.inst_port_kind, Some(VarKind::Output)) {
+        check_string_assignment(context, &src.r#type, dst, token)
+    } else {
+        check_string_assignment(context, dst, &src.r#type, token)
+    };
+    if reported {
+        return;
+    }
     if dst.is_positive
         && let Ok(value) = src.get_value()
         && !(src.r#type.is_positive && value.is_xz())
@@ -5425,8 +5489,8 @@ pub fn check_module_with_unevaluable_generic_parameters(ident: &Identifier) -> b
         let mut ret = false;
 
         for x in &x.generic_parameters {
-            let param = symbol_table::get(*x).unwrap();
-            if let SymbolKind::GenericParameter(x) = param.kind {
+            let param = symbol_table::get_rc(*x).unwrap();
+            if let SymbolKind::GenericParameter(x) = &param.kind {
                 let has_default = x.default_value.is_some();
                 ret |= match &x.bound {
                     GenericBoundKind::Type => false,
@@ -5506,6 +5570,12 @@ fn conv_external_method_call(
     position: TbMethodCallPosition,
     token: TokenRange,
 ) -> IrResult<(TbMethod, Option<u32>)> {
+    // The testbench runs the call; elsewhere (e.g. `always_ff`) it would be
+    // silently skipped.
+    if !context.in_tb_block {
+        context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+        return Err(ir_error!(token));
+    }
     // Only the exact `instance.method(...)` shape reaches the component;
     // extra path segments or generic arguments would otherwise be silently
     // dropped.
@@ -5525,11 +5595,8 @@ fn conv_external_method_call(
         ));
         return Err(ir_error!(token));
     }
-    let args: Vec<SystemFunctionInput> = match args {
-        Some(ir::Arguments::Positional(ref positional)) => positional
-            .iter()
-            .map(|arg| SystemFunctionInput(self_determined_arg(context, &arg.0)))
-            .collect(),
+    let positional = match args {
+        Some(ir::Arguments::Positional(positional)) => positional,
         None | Some(ir::Arguments::Null) => Vec::new(),
         // The ABI carries values only, no argument names.
         Some(ir::Arguments::Named(_)) | Some(ir::Arguments::Mixed(..)) => {
@@ -5542,6 +5609,12 @@ fn conv_external_method_call(
             return Err(ir_error!(token));
         }
     };
+    let mut args: Vec<ir::ComponentArg> = positional
+        .iter()
+        .map(|arg| {
+            ir::ComponentArg::Value(SystemFunctionInput(self_determined_arg(context, &arg.0)))
+        })
+        .collect();
     // The manifest keys methods by their unrawed name.
     let method = resource_table::canonical_str_id(path.paths[path.paths.len() - 1].base.text);
     let mut ret_width = None;
@@ -5628,7 +5701,16 @@ fn conv_external_method_call(
                     }
                 }
                 // A `Value` argument's width is inferred from the call-site
-                // expression, so there is nothing to check here.
+                // expression, so there is nothing to check here. A reference
+                // argument keeps the variables it names instead of a value.
+                for (index, (param, arg)) in m.args.iter().zip(&positional).enumerate() {
+                    if let Some(kind) = param.ref_kind()
+                        && let Some(r) =
+                            conv_component_ref(context, component, &name, kind, index, arg)
+                    {
+                        args[index] = ir::ComponentArg::Ref(r);
+                    }
+                }
             }
         }
     }
@@ -5731,8 +5813,9 @@ pub fn tb_method_call(
     let mut ret_width = None;
     let mut ret_signed = false;
     let mut ret_4state = false;
+    let mut ret_string = false;
     let method = match (tb_kind, method_name) {
-        (TbComponentKind::ClockGen, "next") => {
+        (TbComponentKind::ClockGen, "next" | "start") => {
             let count = if let Some(ir::Arguments::Positional(ref positional)) = args
                 && !positional.is_empty()
             {
@@ -5745,7 +5828,14 @@ pub fn tb_method_call(
                 .get(&inst_name)
                 .cloned()
                 .map(Box::new);
-            TbMethod::ClockNext { count, period }
+            if method_name == "next" {
+                TbMethod::ClockNext { count, period }
+            } else {
+                TbMethod::ClockStart {
+                    max_cycles: count,
+                    period,
+                }
+            }
         }
         (TbComponentKind::ResetGen, "assert") => {
             let clock = context
@@ -5852,6 +5942,47 @@ pub fn tb_method_call(
                 capacity,
             }
         }
+        (TbComponentKind::RuntimeArgs, "exists" | "get_int" | "get_string") => {
+            // Runtime arguments are read as the testbench runs, so the calls
+            // belong to `initial`/`final`; elsewhere (e.g. `always_ff`) they
+            // would be silently skipped.
+            if !context.in_tb_block {
+                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                return Err(ir_error!(token));
+            }
+            let arity = if method_name == "exists" { 1 } else { 2 };
+            let name = random_arg(context, &args, 0, method_name, arity, &token)?;
+            let op = match method_name {
+                "exists" => {
+                    ret_width = Some(1);
+                    RuntimeArgOp::Exists
+                }
+                "get_int" => {
+                    // The width is the destination's in the assignment form;
+                    // the expression-position temporary is an `i64`.
+                    ret_signed = true;
+                    let default = random_arg(context, &args, 1, method_name, arity, &token)?;
+                    RuntimeArgOp::GetInt { default }
+                }
+                _ => {
+                    ret_string = true;
+                    let default = random_arg(context, &args, 1, method_name, arity, &token)?;
+                    RuntimeArgOp::GetString { default }
+                }
+            };
+            if let Some(ir::Arguments::Positional(positional)) = &args
+                && positional.len() > arity
+            {
+                context.insert_error(AnalyzerError::mismatch_function_arity(
+                    method_name,
+                    arity,
+                    positional.len(),
+                    &token,
+                ));
+                return Err(ir_error!(token));
+            }
+            TbMethod::RuntimeArg { name, op }
+        }
         // Any method name is accepted on a user-defined component; the
         // component validates it at run time. With a manifest present the
         // name and arity are also diagnosed here.
@@ -5873,6 +6004,7 @@ pub fn tb_method_call(
         ret_width,
         ret_signed,
         ret_4state,
+        ret_string,
     })))
 }
 
@@ -5969,6 +6101,7 @@ fn hierarchical_component_method_call(
                     ret_width,
                     ret_signed: false,
                     ret_4state: false,
+                    ret_string: false,
                 })));
             }
             _ => return Ok(None),
@@ -6129,14 +6262,21 @@ pub fn hoist_component_method_call(
     let name = format!("__tb_method_ret_{}", context.tb_hoist_count);
     context.tb_hoist_count += 1;
     let path = VarPath::new(resource_table::insert_str(&name));
-    let kind = if method_call.ret_4state {
-        ir::TypeKind::Logic
+    let r#type = if method_call.ret_string {
+        // A string temporary; the simulator keeps its text in the
+        // testbench string table, so it has no fixed width.
+        ir::Type::new(ir::TypeKind::String)
     } else {
-        ir::TypeKind::Bit
+        let kind = if method_call.ret_4state {
+            ir::TypeKind::Logic
+        } else {
+            ir::TypeKind::Bit
+        };
+        let mut r#type = ir::Type::new(kind);
+        r#type.set_concrete_width(Shape::new(vec![Some(width)]));
+        r#type.signed = signed;
+        r#type
     };
-    let mut r#type = ir::Type::new(kind);
-    r#type.set_concrete_width(Shape::new(vec![Some(width)]));
-    r#type.signed = signed;
 
     let comptime = Comptime::from_type(r#type.clone(), ClockDomain::None, token);
     let id = context.insert_var_path(path.clone(), comptime.clone());

@@ -3,6 +3,7 @@
 //! component instance's vtable.
 
 use crate::component::loader::ComponentError;
+use std::cell::Cell;
 use std::ffi::c_void;
 use veryl_component_sys as sys;
 
@@ -43,7 +44,16 @@ struct HostPort {
     /// Four-state mask parallel to `words` (a set bit is X or Z). All-zero
     /// under a two-state simulation.
     mask_xz: Vec<u64>,
-    dirty: bool,
+    /// Set when the port is written. Boxed so the pointer direct writers and
+    /// the write-back cache stays valid across the host's own accesses to
+    /// `ports`.
+    dirty: Box<Cell<bool>>,
+    /// Description served by `port_desc`, for a port bound for a reference
+    /// argument; `None` for a connected port.
+    desc: Option<sys::PortDesc>,
+    /// The clock or reset event the port hears, as an index into
+    /// `HostContext::event_ports`.
+    event: Option<u32>,
 }
 
 /// A component-internal signal registered for waveform dumping.
@@ -58,9 +68,18 @@ pub struct HostTraceVar {
 /// Host-side value for parameters, method arguments and returns.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum HostValue {
-    Bits { words: Vec<u64>, width: u32 },
+    Bits {
+        words: Vec<u64>,
+        width: u32,
+    },
     Str(String),
     Unit,
+    /// A reference argument: the ports bound for it (one for a signal, one
+    /// per member for a modport) and its `VRL_REF_*` kind.
+    Ref {
+        kind: u32,
+        ports: Vec<u64>,
+    },
 }
 
 impl HostValue {
@@ -98,6 +117,14 @@ impl HostValue {
                 str_: sys::VrlStr::from_str(s),
             },
             HostValue::Unit => sys::VrlValue::unit(),
+            HostValue::Ref { kind, ports } => sys::VrlValue {
+                kind: sys::VRL_VALUE_REF,
+                width: *kind,
+                words: ports.as_ptr(),
+                nwords: ports.len(),
+                mask_xz: std::ptr::null(),
+                str_: sys::VrlStr::from_str(""),
+            },
         }
     }
 }
@@ -120,6 +147,11 @@ pub struct HostContext {
     pub time: u64,
     pub seed: u64,
     pub fired_clock: u32,
+    /// For each clock or reset event, the port identifying it to the
+    /// component (`port_event`, `fired_clock`): the first one asked about.
+    event_ports: Vec<Option<u32>>,
+    /// Runtime arguments of the run (`veryl test --runtime-arg`).
+    pub runtime_args: crate::runtime_arg::RuntimeArgs,
     /// Whether the simulation is four-state, surfaced to the component via
     /// `is_4state` so it can gate X/Z checks.
     pub use_4state: bool,
@@ -167,11 +199,48 @@ impl HostContext {
             width,
             words: vec![0; words_for(width)],
             mask_xz: vec![0; words_for(width)],
-            dirty: false,
+            dirty: Box::new(Cell::new(false)),
+            desc: None,
+            event: None,
         });
         self.touched.push(false);
         self.resolved_role.push(None);
         (self.ports.len() - 1) as u32
+    }
+
+    /// Adds a port bound for a reference argument, which `port_desc`
+    /// describes with `desc`. It is resolved by index, so it counts as
+    /// touched, and a clock or a reset resolves with its role.
+    pub fn add_ref_port(&mut self, dir: PortDir, role: PortRole, desc: sys::PortDesc) -> u32 {
+        let idx = self.add_port_role(&format!("@ref{}", self.ports.len()), dir, role, desc.width);
+        if role != PortRole::Data {
+            self.resolved_role[idx as usize] = Some(role);
+        }
+        self.touched[idx as usize] = true;
+        self.ports[idx as usize].desc = Some(desc);
+        idx
+    }
+
+    /// Records that port `idx` hears clock or reset event `event`, numbered
+    /// densely by the caller, so ports hearing one event share its index.
+    pub fn set_port_event(&mut self, idx: u32, event: u32) {
+        self.ports[idx as usize].event = Some(event);
+        if self.event_ports.len() <= event as usize {
+            self.event_ports.resize(event as usize + 1, None);
+        }
+    }
+
+    /// Loads an output port with the value of the variable it drives, so a
+    /// partial write keeps the other bits.
+    pub fn load_output(&mut self, idx: u32, words: &[u64], mask_xz: Option<&[u64]>) {
+        let port = &mut self.ports[idx as usize];
+        debug_assert_eq!(port.dir, PortDir::Output);
+        let n = port.words.len();
+        port.words.copy_from_slice(&words[..n]);
+        match mask_xz {
+            Some(mask_xz) => port.mask_xz.copy_from_slice(&mask_xz[..n]),
+            None => port.mask_xz.fill(0),
+        }
     }
 
     pub fn port_touched(&self, idx: u32) -> bool {
@@ -190,13 +259,9 @@ impl HostContext {
         self.ports
             .iter()
             .zip(&self.touched)
-            .filter(|(_, touched)| **touched)
+            .filter(|(p, touched)| **touched && p.desc.is_none())
             .map(|(p, _)| (p.name.clone(), p.dir))
             .collect()
-    }
-
-    pub fn output_dirty_idx(&self, idx: u32) -> bool {
-        self.ports[idx as usize].dirty
     }
 
     fn decorate(&self, msg: &str) -> String {
@@ -259,12 +324,12 @@ impl HostContext {
         let idx = self
             .port_position(name, PortDir::Output)
             .expect("unknown output port");
-        self.ports[idx as usize].dirty
+        self.ports[idx as usize].dirty.get()
     }
 
     pub fn clear_output_dirty(&mut self) {
         for port in &mut self.ports {
-            port.dirty = false;
+            port.dirty.set(false);
         }
     }
 
@@ -361,7 +426,54 @@ impl HostContext {
             Some(mask_xz) => port.mask_xz.copy_from_slice(mask_xz),
             None => port.mask_xz.iter_mut().for_each(|m| *m = 0),
         }
-        port.dirty = true;
+        port.dirty.set(true);
+    }
+
+    pub(crate) fn svc_port_event(&mut self, idx: u32) -> u32 {
+        match self.ports.get(idx as usize).and_then(|p| p.event) {
+            Some(event) => *self.event_ports[event as usize].get_or_insert(idx),
+            None => idx,
+        }
+    }
+
+    pub(crate) fn svc_port_desc(&self, idx: u32) -> Option<String> {
+        Some(self.ports.get(idx as usize)?.desc.as_ref()?.encode())
+    }
+
+    /// Writes `width` bits from `lsb` of an output port, leaving the other
+    /// bits as they are. `None` if the port is not an output or the range
+    /// is out of it.
+    pub(crate) fn svc_write_output_bits(
+        &mut self,
+        idx: u32,
+        lsb: u32,
+        width: u32,
+        words: &[u64],
+        mask_xz: Option<&[u64]>,
+    ) -> Option<()> {
+        let port = self.ports.get_mut(idx as usize)?;
+        if port.dir != PortDir::Output || lsb.checked_add(width)? > port.width {
+            return None;
+        }
+        for i in 0..width {
+            let src = |w: &[u64]| {
+                w.get((i / 64) as usize)
+                    .is_some_and(|x| x >> (i % 64) & 1 != 0)
+            };
+            let bit = lsb + i;
+            let (word, shift) = ((bit / 64) as usize, bit % 64);
+            let set = |dst: &mut u64, on: bool| {
+                if on {
+                    *dst |= 1 << shift;
+                } else {
+                    *dst &= !(1 << shift);
+                }
+            };
+            set(&mut port.words[word], src(words));
+            set(&mut port.mask_xz[word], mask_xz.is_some_and(src));
+        }
+        port.dirty.set(true);
+        Some(())
     }
 
     pub(crate) fn svc_is_4state(&self) -> bool {
@@ -376,7 +488,7 @@ impl HostContext {
     pub(crate) fn svc_port_direct(&mut self, idx: u32) -> Option<sys::VrlPortDirect> {
         let port = self.ports.get_mut(idx as usize)?;
         let dirty = if port.dir == PortDir::Output {
-            &mut port.dirty as *mut bool as *mut u8
+            port.dirty.as_ptr().cast::<u8>()
         } else {
             std::ptr::null_mut()
         };
@@ -389,6 +501,20 @@ impl HostContext {
 
     pub(crate) fn svc_param(&self, name: &str) -> Option<&HostValue> {
         self.params.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    pub(crate) fn svc_runtime_arg_count(&self) -> u32 {
+        self.runtime_args.len() as u32
+    }
+
+    pub(crate) fn svc_runtime_arg_name(&self, idx: u32) -> Option<&str> {
+        self.runtime_args.get(idx as usize).map(|x| x.name.as_str())
+    }
+
+    pub(crate) fn svc_runtime_arg_value(&self, idx: u32) -> Option<&str> {
+        self.runtime_args
+            .get(idx as usize)
+            .and_then(|x| x.value.as_deref())
     }
 
     pub(crate) fn svc_fail(&mut self, msg: &str) {
@@ -694,6 +820,77 @@ extern "C" fn host_trace_write(ctx: *mut sys::VrlCtx, handle: i32, words: *const
     host.svc_trace_write(handle, words);
 }
 
+/// Copies `text` into the guest buffer when it fits, returning its length
+/// (or -1 for `None`), per the `runtime_arg_name`/`runtime_arg_value`
+/// contract.
+fn copy_runtime_arg_text(text: Option<&str>, buf: *mut u8, cap: usize) -> i64 {
+    let Some(text) = text else {
+        return -1;
+    };
+    if !text.is_empty() && text.len() <= cap {
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
+    }
+    text.len() as i64
+}
+
+extern "C" fn host_runtime_arg_count(ctx: *mut sys::VrlCtx) -> u32 {
+    unsafe { host(ctx) }.svc_runtime_arg_count()
+}
+
+extern "C" fn host_runtime_arg_name(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let host = unsafe { host(ctx) };
+    copy_runtime_arg_text(host.svc_runtime_arg_name(idx), buf, cap)
+}
+
+extern "C" fn host_runtime_arg_value(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let host = unsafe { host(ctx) };
+    copy_runtime_arg_text(host.svc_runtime_arg_value(idx), buf, cap)
+}
+
+extern "C" fn host_port_desc(ctx: *mut sys::VrlCtx, idx: u32, buf: *mut u8, cap: usize) -> i64 {
+    let host = unsafe { host(ctx) };
+    let Some(desc) = host.svc_port_desc(idx) else {
+        return -1;
+    };
+    let n = desc.len().min(cap);
+    if n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(desc.as_ptr(), buf, n) };
+    }
+    desc.len() as i64
+}
+
+extern "C" fn host_write_output_bits(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    lsb: u32,
+    width: u32,
+    words: *const u64,
+    mask_xz: *const u64,
+) -> i32 {
+    let host = unsafe { host(ctx) };
+    let n = (width as usize).div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, n) };
+    let mask_xz = (!mask_xz.is_null()).then(|| unsafe { std::slice::from_raw_parts(mask_xz, n) });
+    match host.svc_write_output_bits(idx, lsb, width, words, mask_xz) {
+        Some(()) => 0,
+        None => -1,
+    }
+}
+
+extern "C" fn host_port_event(ctx: *mut sys::VrlCtx, idx: u32) -> u32 {
+    unsafe { host(ctx) }.svc_port_event(idx)
+}
+
 static HOST_API: sys::VrlHostApi = sys::VrlHostApi {
     size: size_of::<sys::VrlHostApi>(),
     port_index: host_port_index,
@@ -717,6 +914,12 @@ static HOST_API: sys::VrlHostApi = sys::VrlHostApi {
     trace_write: host_trace_write,
     is_4state: host_is_4state,
     port_direct: host_port_direct,
+    runtime_arg_count: host_runtime_arg_count,
+    runtime_arg_name: host_runtime_arg_name,
+    runtime_arg_value: host_runtime_arg_value,
+    port_desc: host_port_desc,
+    write_output_bits: host_write_output_bits,
+    port_event: host_port_event,
 };
 
 /// Capacity of the method return buffer; larger than the 64-bit values the
