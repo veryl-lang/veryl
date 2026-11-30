@@ -288,7 +288,7 @@ jobs:
       - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: veryl-release-verylup
           path: target/release-verylup
@@ -313,7 +313,7 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - uses: actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: veryl-release-verylup
           path: target/release-verylup
@@ -333,7 +333,7 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - uses: actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: veryl-release-verylup
           path: target/release-verylup
@@ -349,7 +349,7 @@ jobs:
       - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: veryl-release-verylup
           path: target/release-verylup
