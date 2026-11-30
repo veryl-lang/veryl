@@ -1,10 +1,15 @@
 //! Analysis pipeline (parse → pass1 → post_pass1 → pass2 → post_pass2) shared by
 //! every command that analyzes Veryl: build/check/test/publish/doc/dump/synth.
 //!
-//! With `fail_fast` the first fatal error short-circuits to `Err`; otherwise an
-//! `Ok` still carries any warnings in `check_error` for the caller's failure
-//! policy. The fragment cache is keyed on a binary fingerprint plus the build
-//! config, so a toolchain or config change discards it wholesale.
+//! With `fail_fast` a stage that ends with an error short-circuits to `Err`
+//! before the next one starts. Each stage still covers every file, so the
+//! errors of all files are reported together, while a later stage never runs
+//! on a tree it would only report knock-on errors for. Otherwise an `Ok` still
+//! carries any warnings in `check_error` for the caller's failure policy. A
+//! syntax error stops the analysis after parsing either way.
+//!
+//! The fragment cache is keyed on a binary fingerprint plus the build config,
+//! so a toolchain or config change discards it wholesale.
 
 use crate::StopWatch;
 use crate::context::Context;
@@ -24,14 +29,16 @@ use veryl_analyzer::symbol_table;
 use veryl_analyzer::{Analyzer, AnalyzerError, CachedDiagnostic};
 use veryl_metadata::Metadata;
 use veryl_parser::resource_table::PathId;
-use veryl_parser::{Parser, resource_table};
+use veryl_parser::{Parser, ParserError, resource_table};
 use veryl_path::PathSet;
 
-/// A diagnostic in [`CheckError`]: freshly produced this build (`Analyzer`),
-/// or restored from the cache (`Cached`) and re-reported on a warm run.
+/// A diagnostic in [`CheckError`]: freshly produced this build (`Analyzer`
+/// or `Parser`), or restored from the cache (`Cached`) and re-reported on a
+/// warm run.
 #[derive(Debug)]
 pub enum Diag {
     Analyzer(AnalyzerError),
+    Parser(Box<ParserError>),
     Cached(CachedDiagnostic),
 }
 
@@ -44,6 +51,7 @@ impl Diag {
     fn is_error(&self) -> bool {
         match self {
             Diag::Analyzer(x) => x.is_error(),
+            Diag::Parser(_) => true,
             Diag::Cached(x) => x.is_error(),
         }
     }
@@ -55,6 +63,7 @@ impl Diag {
                 .token_source()
                 .get_path()
                 .and_then(resource_table::get_path_value),
+            Diag::Parser(_) => None,
             Diag::Cached(x) => x.token_path().map(PathBuf::from),
         }
     }
@@ -75,6 +84,7 @@ impl Diag {
     fn as_diagnostic(&self) -> &dyn Diagnostic {
         match self {
             Diag::Analyzer(x) => x,
+            Diag::Parser(x) => x.as_ref(),
             Diag::Cached(x) => x,
         }
     }
@@ -84,6 +94,7 @@ impl fmt::Display for Diag {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Diag::Analyzer(x) => write!(f, "{x}"),
+            Diag::Parser(x) => write!(f, "{x}"),
             Diag::Cached(x) => write!(f, "{x}"),
         }
     }
@@ -146,6 +157,15 @@ impl CheckError {
             }
         }
         self
+    }
+
+    fn push_parser_error(&mut self, x: ParserError) {
+        if self.error_count_limit == 0 {
+            self.related.push(Diag::Parser(Box::new(x)));
+        } else if self.error_count < self.error_count_limit {
+            self.related.push(Diag::Parser(Box::new(x)));
+            self.error_count += 1;
+        }
     }
 
     /// Appends diagnostics restored from the incremental cache. These are
@@ -211,8 +231,7 @@ pub struct AnalyzeOptions<'a> {
     /// `false` for doc/dump/synth: they need every file's full pass2 IR/tables,
     /// which a restore (pass2 skipped) would leave incomplete.
     pub incremental: bool,
-    /// `false` for `dump` and `check --format json`, which analyze a broken
-    /// tree best-effort.
+    /// `false` only for `dump`, which analyzes a broken tree best-effort.
     pub fail_fast: bool,
 }
 
@@ -270,6 +289,7 @@ fn pass1_phase(
             .collect(),
     );
 
+    let mut syntax_error = false;
     for path in paths {
         info!("Processing file ({})", path.src.to_string_lossy());
 
@@ -289,7 +309,14 @@ fn pass1_phase(
         let watermark = incremental
             .as_ref()
             .map(|_| veryl_analyzer::fragment_cache::watermark());
-        let parser = Parser::parse(&input, &path.src)?;
+        let parser = match Parser::parse(&input, &path.src) {
+            Ok(x) => x,
+            Err(x) => {
+                check_error.push_parser_error(x);
+                syntax_error = true;
+                continue;
+            }
+        };
 
         let mut errors = analyzer.analyze_pass1(&path.prj, &parser.veryl);
         if let (Some(x), Some(watermark)) = (incremental.as_mut(), watermark.as_ref()) {
@@ -300,13 +327,17 @@ fn pass1_phase(
                 !errors.iter().any(|x| x.is_error()),
             );
         }
-        check_error = check_error
-            .append(&mut errors)
-            .check_err_if(opts.fail_fast)?;
+        check_error = check_error.append(&mut errors);
 
         let context = Context::new(path.clone(), input, parser, analyzer.clone())?;
         contexts.push(context);
     }
+
+    // The files left out by a syntax error would be missing from every later stage.
+    if syntax_error {
+        return Err(check_error.into());
+    }
+    check_error = check_error.check_err_if(opts.fail_fast)?;
 
     // Re-report warnings cached for restored files (their pass2 didn't run).
     if let Some(x) = incremental.as_mut() {
@@ -465,7 +496,6 @@ pub fn analyze(
         analyzer_context.enable_conv_profiler();
 
         let mut pass2_errors = Vec::new();
-        let mut failed = false;
         for context in &contexts {
             if !context.skip {
                 let path = &context.path;
@@ -475,16 +505,13 @@ pub fn analyze(
                     &mut analyzer_context,
                     Some(ir_for_pass2),
                 );
-                failed = opts.fail_fast && errors.iter().any(|x| x.is_error());
                 pass2_errors.push(errors);
-                if failed {
-                    break;
-                }
             }
         }
 
         debug!("Executed analyze_pass2 ({} milliseconds)", stopwatch.lap());
         analyzer_context.finalize_conv_profiler()?;
+        let failed = opts.fail_fast && pass2_errors.iter().flatten().any(|x| x.is_error());
         if failed {
             break (pass2_errors, Vec::new());
         }
@@ -500,10 +527,9 @@ pub fn analyze(
         *ir_for_pass2 = veryl_analyzer::ir::Ir::default();
     };
     for mut errors in pass2_errors {
-        check_error = check_error
-            .append(&mut errors)
-            .check_err_if(opts.fail_fast)?;
+        check_error = check_error.append(&mut errors);
     }
+    check_error = check_error.check_err_if(opts.fail_fast)?;
     check_error = check_error.append(&mut post_pass2_errors);
 
     // After all passes, so the re-derived diagnostics are present to dedup against.
