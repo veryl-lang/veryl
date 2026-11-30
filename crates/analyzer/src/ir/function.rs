@@ -769,19 +769,9 @@ impl Arguments {
                             &expr_type,
                             &expr_token,
                         ) {
-                            if !arg_type.array.is_empty()
-                                && (arg_type.is_string()
-                                    || (arg_type.is_enum() && arg_type.width().is_empty()))
-                                && let Expression::ArrayLiteral(items, _) = &expr
-                            {
-                                let mut element_type = arg_type.clone();
-                                element_type.array.clear();
-                                crate::conv::utils::check_strict_array_items(
-                                    context,
-                                    &element_type,
-                                    items,
-                                );
-                            }
+                            crate::conv::utils::check_strict_array_literal(
+                                context, arg_type, &expr,
+                            );
                             check_function_arg_aggregate(
                                 context,
                                 arg_type,

@@ -203,14 +203,8 @@ pub fn eval_expr(
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
             check_compatibility(context, &dst_type, &comptime, &token);
-            if !matches!(context.inst_port_kind, Some(VarKind::Output))
-                && !dst_type.array.is_empty()
-                && (dst_type.is_string() || (dst_type.is_enum() && dst_type.width().is_empty()))
-                && let ir::Expression::ArrayLiteral(items, _) = &expr
-            {
-                let mut element_type = dst_type.clone();
-                element_type.array.clear();
-                check_strict_array_items(context, &element_type, items);
+            if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
+                check_strict_array_literal(context, &dst_type, &expr);
             }
 
             comptime.r#type = dst_type;
@@ -805,11 +799,7 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
     if dst.select.is_empty() {
         return full;
     }
-    if full.is_enum()
-        && !full.width().is_empty()
-        && dst.select.1.is_none()
-        && dst.select.0.len() >= full.width().dims()
-    {
+    if full.writes_packed_enum_element(&dst.select) {
         full.set_concrete_width(Shape::default());
         return full;
     }
@@ -2739,11 +2729,7 @@ pub fn to_hier_assign_destination(
     let _ = array_select.eval_comptime(context, &comptime.r#type, true);
     comptime.member_enum = if let Some(part_select) = &part_select {
         part_select.selected_enum_write(&width_select)
-    } else if comptime.r#type.is_enum()
-        && !comptime.r#type.width().is_empty()
-        && width_select.1.is_none()
-        && width_select.0.len() >= comptime.r#type.width().dims()
-    {
+    } else if comptime.r#type.writes_packed_enum_element(&width_select) {
         let mut elem = comptime.r#type.clone();
         elem.array.drain(0..array_select.dimension());
         elem.set_concrete_width(Shape::default());
@@ -2974,14 +2960,9 @@ fn eval_factor_path_inner(
                 comptime.r#type.set_concrete_width(width);
             }
             comptime.r#type.signed = member_signed;
-            if let Some(enum_kind) = packed_enum_elem {
-                comptime.r#type.kind = ir::TypeKind::Enum(enum_kind);
-                comptime.r#type.set_concrete_width(Shape::default());
-            } else if let Some(member_type) = member_enum {
-                let member_width = member_type.width().clone();
-                comptime.r#type.kind = member_type.kind;
-                comptime.r#type.set_concrete_width(member_width);
-            }
+            comptime
+                .r#type
+                .restore_selected_enum(packed_enum_elem, member_enum.as_ref());
         }
         comptime.token = token;
 
@@ -3172,10 +3153,7 @@ fn reduce_unevaluable_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
-        if let Some(enum_kind) = enum_elem {
-            comptime.r#type.kind = ir::TypeKind::Enum(enum_kind);
-            comptime.r#type.set_concrete_width(Shape::default());
-        }
+        comptime.r#type.restore_selected_enum(enum_elem, None);
     }
     comptime.token = token;
 }
@@ -3219,10 +3197,7 @@ fn fold_symbol_select(
         comptime
             .r#type
             .restore_member(comptime.member_signed, clock_reset.as_ref());
-        if let Some(enum_kind) = enum_elem {
-            comptime.r#type.kind = ir::TypeKind::Enum(enum_kind);
-            comptime.r#type.set_concrete_width(Shape::default());
-        }
+        comptime.r#type.restore_selected_enum(enum_elem, None);
     }
 
     let flat = array.calc_index(&indices)?;
@@ -5381,8 +5356,9 @@ pub fn check_strict_type_assignment(
     if mismatch {
         context.insert_error(AnalyzerError::mismatch_type(
             MismatchTypeKind::Assignment {
-                src: src.to_string(),
-                dst: dst.to_string(),
+                src: strict_assignment_type_name(src),
+                dst: strict_assignment_type_name(dst),
+                to_enum: dst.is_enum(),
             },
             token,
         ));
@@ -5391,7 +5367,45 @@ pub fn check_strict_type_assignment(
     false
 }
 
-pub fn check_strict_array_items(
+/// An enum reads as its base type in `Type`'s own text, which leaves two
+/// different enums indistinguishable, so it is named here. A bare `'0`/`'x`
+/// is typed with an internal width of zero, which is not shown either.
+fn strict_assignment_type_name(r#type: &ir::Type) -> String {
+    let name = match &r#type.kind {
+        ir::TypeKind::Enum(x) => {
+            symbol_table::get(x.id).map(|symbol| format!("enum {}", symbol.token))
+        }
+        ir::TypeKind::Bit | ir::TypeKind::Logic if r#type.total_width() == Some(0) => {
+            return "fill literal".to_string();
+        }
+        _ => None,
+    };
+    let Some(mut name) = name else {
+        return r#type.to_string();
+    };
+    if !r#type.width().is_empty() {
+        name.push_str(&format!("<{}>", r#type.width()));
+    }
+    if !r#type.array.is_empty() {
+        name.push_str(&format!("[{}]", r#type.array));
+    }
+    name
+}
+
+/// Check each element of an array literal stored into an array of `string`
+/// or enum, which the whole-array check can't see through.
+pub fn check_strict_array_literal(context: &mut Context, dst: &ir::Type, expr: &ir::Expression) {
+    if dst.array.is_empty() || !(dst.is_string() || dst.is_scalar_enum()) {
+        return;
+    }
+    if let ir::Expression::ArrayLiteral(items, _) = expr {
+        let mut element_type = dst.clone();
+        element_type.array.clear();
+        check_strict_array_items(context, &element_type, items);
+    }
+}
+
+fn check_strict_array_items(
     context: &mut Context,
     element_type: &ir::Type,
     items: &[ir::ArrayLiteralItem],

@@ -941,6 +941,12 @@ impl Type {
         matches!(&self.kind, TypeKind::Enum(_))
     }
 
+    /// An enum that is not a packed array of it (`E`, `E [N]`), which takes
+    /// only a value of the same enum.
+    pub fn is_scalar_enum(&self) -> bool {
+        self.is_enum() && self.width.is_empty()
+    }
+
     pub fn is_interface(&self) -> bool {
         match &self.kind {
             TypeKind::Instance(_, kind) => *kind == InstanceKind::Interface,
@@ -1085,6 +1091,31 @@ impl Type {
             Some(enum_kind.clone())
         } else {
             None
+        }
+    }
+
+    /// Whether a write through `select` targets one element of a packed enum
+    /// array (`arr[i]`) or bits within it, which take only that enum.
+    pub fn writes_packed_enum_element(&self, select: &VarSelect) -> bool {
+        self.is_enum()
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() >= self.width.dims()
+    }
+
+    /// Restore the enum type that flattening for a select dropped: the
+    /// element of a packed enum array, or else a selected enum member.
+    pub fn restore_selected_enum(
+        &mut self,
+        packed_element: Option<Arc<TypeKindEnum>>,
+        member: Option<&Type>,
+    ) {
+        if let Some(element) = packed_element {
+            self.kind = TypeKind::Enum(element);
+            self.set_concrete_width(Shape::default());
+        } else if let Some(member) = member {
+            self.kind = member.kind.clone();
+            self.set_concrete_width(member.width.clone());
         }
     }
 

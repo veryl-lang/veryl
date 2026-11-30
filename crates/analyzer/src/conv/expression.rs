@@ -148,13 +148,7 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
                 comptime.member_signed,
                 comptime.select_clock_reset().as_ref(),
             );
-            if let Some(enum_kind) = enum_elem {
-                r#type.kind = TypeKind::Enum(enum_kind);
-                r#type.set_concrete_width(Shape::default());
-            } else if let Some(member_enum) = &comptime.member_enum {
-                r#type.kind = member_enum.kind.clone();
-                r#type.set_concrete_width(member_enum.width().clone());
-            }
+            r#type.restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
             Some(r#type)
         }
         _ => None,

@@ -412,7 +412,7 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             && let Some(src) = src.to_expression(context)
                         {
                             let ctx_type = assign_rhs_context_type(context, &dst);
-                            let is_strict_enum = ctx_type.is_enum() && ctx_type.width().is_empty();
+                            let is_strict_enum = ctx_type.is_scalar_enum();
                             let rhs_ctx = if is_strict_enum {
                                 let mut flat = ctx_type.clone();
                                 flat.flatten_struct_union_enum();
