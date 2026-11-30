@@ -442,20 +442,21 @@ impl Ir {
         let &ptr = var.current_values.first()?;
         let mut found: Option<bool> = None;
         let mut disagree = false;
-        self.module_variables.for_each_storage(|r#type, _, ptrs| {
-            if ptrs.first() != Some(&ptr) {
-                return;
-            }
-            let active_low = match r#type.kind {
-                air::TypeKind::ResetAsyncHigh | air::TypeKind::ResetSyncHigh => false,
-                air::TypeKind::ResetAsyncLow | air::TypeKind::ResetSyncLow => true,
-                _ => return,
-            };
-            match found {
-                None => found = Some(active_low),
-                Some(prev) => disagree |= prev != active_low,
-            }
-        });
+        self.module_variables
+            .for_each_first_storage(|r#type, first| {
+                if first != ptr {
+                    return;
+                }
+                let active_low = match r#type.kind {
+                    air::TypeKind::ResetAsyncHigh | air::TypeKind::ResetSyncHigh => false,
+                    air::TypeKind::ResetAsyncLow | air::TypeKind::ResetSyncLow => true,
+                    _ => return,
+                };
+                match found {
+                    None => found = Some(active_low),
+                    Some(prev) => disagree |= prev != active_low,
+                }
+            });
         if disagree {
             return None;
         }

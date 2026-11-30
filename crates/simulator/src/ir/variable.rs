@@ -878,6 +878,62 @@ impl ModuleVariables {
         );
     }
 
+    /// How many addresses `for_each_storage` passes in total, without
+    /// computing them.
+    pub(crate) fn storage_len(&self) -> usize {
+        fn walk(metas: &[ModuleVariableMeta]) -> usize {
+            metas
+                .iter()
+                .map(|m| {
+                    let own: usize = m
+                        .variable_meta
+                        .values()
+                        .map(|meta| {
+                            meta.elements.len() + meta.elements.iter().filter(|e| e.is_ff()).count()
+                        })
+                        .sum();
+                    own + walk(&m.children)
+                })
+                .sum()
+        }
+        let own: usize = self
+            .variables
+            .values()
+            .map(|var| var.current_values.len() + var.next_values.len())
+            .sum();
+        own + walk(&self.children)
+    }
+
+    /// Every variable here and in the descendants, as its type and the address
+    /// of its first current element.  Unlike `for_each_storage` it costs one
+    /// step per variable, not per element, so it suits a lookup by address.
+    pub(crate) fn for_each_first_storage(&self, mut f: impl FnMut(&Type, *mut u8)) {
+        fn walk(
+            metas: &[ModuleVariableMeta],
+            ff_base: *mut u8,
+            comb_base: *mut u8,
+            f: &mut impl FnMut(&Type, *mut u8),
+        ) {
+            for m in metas {
+                for meta in m.variable_meta.values() {
+                    if let Some(element) = meta.elements.first() {
+                        let base = if element.is_ff() { ff_base } else { comb_base };
+                        f(&meta.r#type, unsafe {
+                            base.add(element.current_offset() as usize)
+                        });
+                    }
+                }
+                walk(&m.children, ff_base, comb_base, f);
+            }
+        }
+        for var in self.variables.values() {
+            if let Some(&ptr) = var.current_values.first() {
+                f(&var.r#type, ptr);
+            }
+        }
+        walk(&self.children, self.ff_base, self.comb_base, &mut f);
+    }
+
     pub fn children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
         self.children
             .iter()
