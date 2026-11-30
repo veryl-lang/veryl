@@ -926,6 +926,11 @@ impl Factor {
 
                 if !comptime.evaluated {
                     let clock_reset = comptime.select_clock_reset();
+                    let enum_elem = if comptime.part_select.is_none() {
+                        comptime.r#type.selected_packed_enum(select)
+                    } else {
+                        None
+                    };
 
                     // Struct/Union/Enum should be treated as flatten bit/logic when it is bit-selected
                     if !select.is_empty() {
@@ -945,6 +950,17 @@ impl Factor {
                         comptime
                             .r#type
                             .restore_member(comptime.member_signed, clock_reset.as_ref());
+                        if let Some(enum_kind) = enum_elem {
+                            comptime.r#type.kind = TypeKind::Enum(enum_kind);
+                            comptime
+                                .r#type
+                                .set_concrete_width(crate::ir::Shape::default());
+                        } else if let Some(member_enum) = &comptime.member_enum {
+                            comptime.r#type.kind = member_enum.kind.clone();
+                            comptime
+                                .r#type
+                                .set_concrete_width(member_enum.width().clone());
+                        }
                     }
 
                     // A select/index expression is a data-dependent read: an
@@ -1430,6 +1446,11 @@ impl Factor {
         if is_string {
             // Keep a string slice's bounds check typed as a string expression.
             invalid.comptime_mut().r#type.kind = TypeKind::String;
+        } else if let TypeKind::Enum(x) = &self.comptime().r#type.kind {
+            // Keep an enum slice's bounds check typed as the same enum.
+            let invalid_type = &mut invalid.comptime_mut().r#type;
+            invalid_type.kind = TypeKind::Enum(x.clone());
+            invalid_type.set_concrete_width(self.comptime().r#type.width().clone());
         }
         if let Some(valid) = &mut valid {
             valid.eval_comptime(context, None);

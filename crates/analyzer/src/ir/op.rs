@@ -501,11 +501,28 @@ impl Op {
 
         if y.r#type.is_unknown() | y.r#type.is_systemverilog() {
             dst.r#type.kind = z.r#type.kind.clone();
+            if z.r#type.is_enum() {
+                dst.r#type.set_concrete_width(z.r#type.width().clone());
+            }
         } else if z.r#type.is_unknown() | z.r#type.is_systemverilog() {
             dst.r#type.kind = y.r#type.kind.clone();
+            if y.r#type.is_enum() {
+                dst.r#type.set_concrete_width(y.r#type.width().clone());
+            }
         } else if y.r#type.is_string() && z.r#type.is_string() {
             // A choice between strings is a string, as in SystemVerilog.
             dst.r#type.kind = TypeKind::String;
+        } else if let (TypeKind::Enum(ey), TypeKind::Enum(ez)) = (&y.r#type.kind, &z.r#type.kind)
+            && ey.id == ez.id
+            && y.r#type.width() == z.r#type.width()
+        {
+            // A choice between values of the same enum stays that enum, as in SystemVerilog.
+            dst.r#type.kind = if y.r#type.is_4state() {
+                y.r#type.kind.clone()
+            } else {
+                z.r#type.kind.clone()
+            };
+            dst.r#type.set_concrete_width(y.r#type.width().clone());
         } else if y.r#type.is_2state() && z.r#type.is_2state() {
             dst.r#type.kind = TypeKind::Bit;
         } else {

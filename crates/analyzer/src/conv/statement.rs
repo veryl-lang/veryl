@@ -351,7 +351,11 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             // Testbench write into a child instance; the RHS is
                             // evaluated against the target's type exactly as a
                             // local destination's would be.
-                            let ctx_type = hier_dst.comptime.r#type.clone();
+                            let ctx_type = hier_dst
+                                .comptime
+                                .member_enum
+                                .clone()
+                                .unwrap_or_else(|| hier_dst.comptime.r#type.clone());
                             let (_, expr) = eval_expr(
                                 context,
                                 Some(ctx_type),
@@ -408,18 +412,30 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             && let Some(src) = src.to_expression(context)
                         {
                             let ctx_type = assign_rhs_context_type(context, &dst);
-                            let (_, expr) = eval_expr(
-                                context,
-                                Some(ctx_type),
-                                &x.assignment.expression,
-                                false,
-                            )?;
+                            let is_strict_enum = ctx_type.is_enum() && ctx_type.width().is_empty();
+                            let rhs_ctx = if is_strict_enum {
+                                let mut flat = ctx_type.clone();
+                                flat.flatten_struct_union_enum();
+                                flat
+                            } else {
+                                ctx_type.clone()
+                            };
+                            let (_, expr) =
+                                eval_expr(context, Some(rhs_ctx), &x.assignment.expression, false)?;
 
                             let width = dst.total_width(context);
                             let comptime = Box::new(Comptime::create_unknown(token));
                             let mut expr =
                                 ir::Expression::Binary(Box::new(src), op, Box::new(expr), comptime);
-                            let _ = expr.eval_comptime(context, width);
+                            let result_comptime = expr.eval_comptime(context, width);
+                            if is_strict_enum {
+                                crate::conv::utils::check_strict_type_assignment(
+                                    context,
+                                    &ctx_type,
+                                    &result_comptime.r#type,
+                                    &token,
+                                );
+                            }
 
                             let statement = ir::AssignStatement {
                                 hier_dst: None,
