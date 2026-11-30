@@ -136,11 +136,17 @@ struct Census {
     dyn_spans: Vec<(isize, isize)>,
     /// A statement kind the census cannot bound was seen; the pass bails.
     bail: bool,
+    /// Added to every comb offset noted: a template class's statements are
+    /// walked at the template's offsets for one instance.
+    shift: isize,
 }
 
 impl Census {
     fn var(&mut self, off: isize) -> &mut VarInfo {
-        self.vars.entry(off).or_default()
+        self.vars.entry(off + self.shift).or_default()
+    }
+    fn dyn_span(&mut self, lo: isize, hi: isize) {
+        self.dyn_spans.push((lo + self.shift, hi + self.shift));
     }
     fn disq(&mut self, off: isize) {
         self.disq_why(off, "dynamic-or-unbounded access");
@@ -223,6 +229,19 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             census_expr(x, c, poison)
         }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            census_expr(x, c, poison);
+            if let Some(d) = dynamic_select {
+                census_expr(&d.index_expr, c, poison);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                census_expr(x, c, poison);
+            }
+        }
         ProtoExpression::Binary { x, y, .. } => {
             census_expr(x, c, poison);
             census_expr(y, c, poison);
@@ -259,7 +278,7 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
                 } else {
                     *o
                 };
-                c.dyn_spans.push((base, base + span as isize));
+                c.dyn_span(base, base + span as isize);
             }
             census_expr(index_expr, c, poison);
             if let Some(ds) = dynamic_select {
@@ -300,7 +319,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                     + native_bytes(a.dst_width).max(1);
                 let base =
                     o.min(o + a.dst_stride * (a.dst_num_elements.saturating_sub(1) as isize));
-                c.dyn_spans.push((base, base + span as isize));
+                c.dyn_span(base, base + span as isize);
             }
             census_expr(&a.dst_index_expr, c, poison);
             census_expr(&a.expr, c, poison);
@@ -365,7 +384,10 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                     census_expr(a, c, poison);
                 }
             }
-            ProtoSystemFunctionCall::Readmemh { elements, .. } => {
+            ProtoSystemFunctionCall::Readmemh {
+                filename, elements, ..
+            } => {
+                census_expr(&filename.0, c, poison);
                 for e in elements {
                     if let VarOffset::Comb(o) = e.current {
                         c.disq(o);
@@ -377,9 +399,12 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
         // Executes a pre-compiled artifact with baked offsets; the original
         // statements say what it touches, and none of that may move.
         ProtoStatement::CompiledBlock(x) => {
-            for s in x.original_stmts.iter() {
+            let (stmts, _, comb_delta) = x.unshifted_originals();
+            c.shift += comb_delta;
+            for s in stmts {
                 census_stmt(s, c, true);
             }
+            c.shift -= comb_delta;
         }
         // The ARGUMENT expressions can carry hierarchically-resolved DUT
         // comb reads no blocklist covers, and the interpreter evaluates
@@ -388,9 +413,13 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
         // in the comb list the call still reaches state the census cannot
         // bound, so it bails there as before.
         ProtoStatement::TbMethodCall { method, .. } => {
-            use crate::ir::statement::{ProtoComponentArg, ProtoTbMethodKind as K};
+            use crate::ir::statement::ProtoTbMethodKind as K;
             match method {
-                K::ClockNext { count, period } => {
+                K::ClockNext { count, period }
+                | K::ClockStart {
+                    max_cycles: count,
+                    period,
+                } => {
                     for e in count.iter().chain(period.iter()) {
                         census_expr(e, c, poison);
                     }
@@ -407,7 +436,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 }
                 K::Component { args, .. } => {
                     for a in args {
-                        if let ProtoComponentArg::Expr(e) = a {
+                        for e in a.exprs() {
                             census_expr(e, c, poison);
                         }
                     }
@@ -422,11 +451,16 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                     census_expr(min, c, poison);
                     census_expr(max, c, poison);
                 }
-                K::FileOpen { .. }
-                | K::FileClose
-                | K::FileFlush
-                | K::RandomGet { .. }
-                | K::RandomGetSeed { .. } => {}
+                K::FileOpen { path, .. } => {
+                    census_expr(&path.0, c, poison);
+                }
+                K::RuntimeArg { name, op, .. } => {
+                    census_expr(&name.0, c, poison);
+                    if let Some(e) = op.default_expr() {
+                        census_expr(e, c, poison);
+                    }
+                }
+                K::FileClose | K::FileFlush | K::RandomGet { .. } | K::RandomGetSeed { .. } => {}
             }
             if !poison {
                 c.bail = true;
@@ -435,6 +469,9 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
         ProtoStatement::Break => {}
         ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+        }
+        ProtoStatement::HierEvents(_) => {
+            unreachable!("template events are expanded by expand_hier_events")
         }
     }
 }
@@ -583,6 +620,19 @@ impl Rewriter<'_> {
             }
             ProtoExpression::Value { .. } => {}
             ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => self.expr(x),
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                self.expr(x);
+                if let Some(d) = dynamic_select {
+                    self.expr(&mut d.index_expr);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    self.expr(x);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 self.expr(x);
                 self.expr(y);
@@ -708,13 +758,17 @@ impl Rewriter<'_> {
                         self.expr(a);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } | ProtoSystemFunctionCall::Finish => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => self.expr(&mut filename.0),
+                ProtoSystemFunctionCall::Finish => {}
             },
             ProtoStatement::CompiledBlock(_)
             | ProtoStatement::TbMethodCall { .. }
             | ProtoStatement::Break => {}
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }

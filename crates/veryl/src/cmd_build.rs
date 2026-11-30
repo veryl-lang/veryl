@@ -682,6 +682,7 @@ incremental = true
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -709,6 +710,7 @@ incremental = true
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -721,7 +723,10 @@ incremental = true
     fn run_check(metadata: &mut Metadata) -> Result<bool> {
         Analyzer::new(metadata).clear();
 
-        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck { files: Vec::new() });
+        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck {
+            files: Vec::new(),
+            ..Default::default()
+        });
         let ret = check.exec(metadata);
 
         Analyzer::new(metadata).clear();
@@ -1933,6 +1938,7 @@ exclude_std = true
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,

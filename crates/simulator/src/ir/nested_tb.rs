@@ -29,6 +29,13 @@ pub struct TbVariable {
     pub handle: Option<StrId>,
 }
 
+/// A nested reset's event identity, storage, and declared kind.
+pub struct ResetNet {
+    pub id: air::VarId,
+    pub offset: VarOffset,
+    pub kind: air::TypeKind,
+}
+
 /// The event a `$tb` clock or reset handle fires.
 pub fn handle_event(id: air::VarId, r#type: &air::Type) -> Event {
     if r#type.is_clock() {
@@ -139,7 +146,8 @@ pub fn remap_returns(
                     | ProtoTbMethodKind::RandomGet { ret, .. }
                     | ProtoTbMethodKind::RandomGetRange { ret, .. }
                     | ProtoTbMethodKind::RandomGetSeed { ret }
-                    | ProtoTbMethodKind::Queue { ret, .. } => ret,
+                    | ProtoTbMethodKind::Queue { ret, .. }
+                    | ProtoTbMethodKind::RuntimeArg { ret, .. } => ret,
                     _ => return,
                 };
                 if let Some((id, _)) = ret {
@@ -150,7 +158,10 @@ pub fn remap_returns(
     }
 }
 
-fn walk_mut(stmts: &mut [ProtoStatement], f: &mut impl FnMut(&mut StrId, &mut ProtoTbMethodKind)) {
+pub(crate) fn walk_mut(
+    stmts: &mut [ProtoStatement],
+    f: &mut impl FnMut(&mut StrId, &mut ProtoTbMethodKind),
+) {
     for stmt in stmts {
         match stmt {
             ProtoStatement::TbMethodCall { inst, method } => f(inst, method),

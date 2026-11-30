@@ -86,6 +86,9 @@ const CELL_CAP_STMTS: u32 = 64;
 /// A byte range and the cells that read it.
 pub type Readers = Vec<(u32, u32, Vec<u32>)>;
 
+/// A byte range and the `(word, mask)` of the cells reading it.
+type MarkedSpan = (u32, u32, Vec<(u32, u64)>);
+
 #[derive(Clone, Debug, Default, Hash)]
 pub struct DataflowPlan {
     /// Statement indices per cell, in execution order.  Cells are numbered
@@ -95,6 +98,8 @@ pub struct DataflowPlan {
     pub boundary: Vec<Vec<(u32, u32)>>,
     /// `(word, mask)` of the cells reading each cell's boundary outputs.
     pub consumers: Vec<Vec<(u32, u64)>>,
+    /// Per boundary range, the `(word, mask)` of the cells reading it.
+    pub range_consumers: Vec<Vec<Vec<(u32, u64)>>>,
     /// Cells holding a print, assert or `$finish`: dirty at every settle.
     pub always_run: Vec<u32>,
     /// Cells that write FF storage another cell reads (a comb assignment to
@@ -106,9 +111,9 @@ pub struct DataflowPlan {
     pub comb_readers: Readers,
     /// `comb_readers` plus the cells writing each range: an outside write
     /// also has to rerun a co-writer, or the outside value stands.
-    pub comb_marked: Readers,
+    pub comb_marked: std::sync::Arc<Readers>,
     /// The FF counterpart.
-    pub ff_marked: Readers,
+    pub ff_marked: std::sync::Arc<Readers>,
     /// Every comb range a cell writes, sorted, with its writing cell.
     pub written: Vec<(u32, u32)>,
     /// Every FF range a cell writes, sorted (checked by `VERYL_DATAFLOW_CHECK`).
@@ -134,6 +139,124 @@ impl DataflowPlan {
             .sum();
         self.words() + shadow.div_ceil(8)
     }
+}
+
+/// One instance of a cell set: where its storage starts and which words of
+/// the dirty buffer it owns.  The set's code addresses storage and dirty
+/// words relative to these bases.
+#[derive(Clone, Debug)]
+pub struct Partition {
+    /// Index of the compiled set in `CellSpace::sets`; `None` for a
+    /// hierarchy template instance, which runs from its class blocks.
+    pub set: Option<u32>,
+    pub ff_base: isize,
+    pub comb_base: isize,
+    /// First dirty word: the cell bits, then the set's own state (a
+    /// dataflow set's boundary shadow, a template's input copies).
+    pub word_base: u32,
+    pub cells: u32,
+}
+
+impl Partition {
+    pub fn cell_words(&self) -> std::ops::Range<usize> {
+        let w = self.word_base as usize;
+        w..w + (self.cells as usize).div_ceil(64)
+    }
+}
+
+/// What `CellLayout::new` places: a set's tables in its own coordinates.
+pub struct PartitionSpec<'a> {
+    pub set: Option<u32>,
+    pub comb_marked: &'a std::sync::Arc<Readers>,
+    pub ff_marked: &'a std::sync::Arc<Readers>,
+    pub always_run: &'a [u32],
+    pub cells: u32,
+    pub words: usize,
+    pub ff_base: isize,
+    pub comb_base: isize,
+}
+
+impl<'a> PartitionSpec<'a> {
+    /// A dataflow plan run once at the storage origin.
+    pub fn root(plan: &'a DataflowPlan, set: u32) -> Self {
+        PartitionSpec {
+            set: Some(set),
+            comb_marked: &plan.comb_marked,
+            ff_marked: &plan.ff_marked,
+            always_run: &plan.always_run,
+            cells: plan.cells.len() as u32,
+            words: plan.buffer_words(),
+            ff_base: 0,
+            comb_base: 0,
+        }
+    }
+}
+
+/// The dirty buffer of a dataflow settle: the partitions it holds and, over
+/// all of them, which dirty bits each storage byte's readers and co-writers
+/// own.  Bit numbers here are absolute in the buffer.
+#[derive(Clone, Debug)]
+pub struct CellLayout {
+    pub partitions: Vec<Partition>,
+    pub words: usize,
+    pub comb_marked: std::sync::Arc<Readers>,
+    pub ff_marked: std::sync::Arc<Readers>,
+    pub always_run: Vec<u32>,
+}
+
+impl CellLayout {
+    /// Place the partitions one after another in the dirty buffer, in run
+    /// order.  A range more than one partition reads (a port the parent
+    /// writes and a child instance reads) marks the readers of both.
+    pub fn new(specs: &[PartitionSpec]) -> Self {
+        let mut partitions = Vec::with_capacity(specs.len());
+        let mut words = 0usize;
+        for spec in specs {
+            partitions.push(Partition {
+                set: spec.set,
+                ff_base: spec.ff_base,
+                comb_base: spec.comb_base,
+                word_base: words as u32,
+                cells: spec.cells,
+            });
+            words += spec.words;
+        }
+        let expand = |ff: bool| {
+            fn table<'a>(s: &PartitionSpec<'a>, ff: bool) -> &'a std::sync::Arc<Readers> {
+                if ff { s.ff_marked } else { s.comb_marked }
+            }
+            if let [s] = specs
+                && s.ff_base == 0
+                && s.comb_base == 0
+            {
+                return std::sync::Arc::clone(table(s, ff));
+            }
+            let mut out: Readers = Vec::new();
+            for (p, s) in partitions.iter().zip(specs) {
+                let base = if ff { p.ff_base } else { p.comb_base };
+                let at = |o: u32| (o as isize + base) as u32;
+                let bit = p.word_base * 64;
+                out.extend(table(s, ff).iter().map(|(a, b, cells)| {
+                    (at(*a), at(*b), cells.iter().map(|c| c + bit).collect())
+                }));
+            }
+            std::sync::Arc::new(merge_overlaps(out))
+        };
+        let comb_marked = expand(false);
+        let ff_marked = expand(true);
+        let always_run = partitions
+            .iter()
+            .zip(specs)
+            .flat_map(|(p, s)| s.always_run.iter().map(|k| k + p.word_base * 64))
+            .collect();
+        CellLayout {
+            partitions,
+            words,
+            comb_marked,
+            ff_marked,
+            always_run,
+        }
+    }
 
     /// `comb_marked` with each cell list folded to `(word, mask)` pairs, for
     /// code that marks them at a store.
@@ -145,6 +268,122 @@ impl DataflowPlan {
     pub fn ff_store_marks(&self) -> MarkTable {
         fold_marks(&self.ff_marked)
     }
+
+    /// The `h`-th hierarchy template instance's partition.
+    pub fn hier_partition(&self, h: usize) -> Option<&Partition> {
+        self.partitions.iter().filter(|p| p.set.is_none()).nth(h)
+    }
+
+    /// The partitions a dataflow set runs, with that set.
+    pub fn set_partitions(&self) -> impl Iterator<Item = (usize, &Partition, u32)> + '_ {
+        self.partitions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.set.map(|s| (i, p, s)))
+    }
+}
+
+/// A module's dataflow settle: its compiled cell sets, indexed like the
+/// partitions' `set`, and the layout of their instances.  With no set, only
+/// hierarchy template instances use the marks.
+pub struct CellSpace {
+    pub sets: Vec<std::sync::Arc<DataflowRt>>,
+    pub layout: CellLayout,
+}
+
+impl CellSpace {
+    /// The set at the storage origin, which owns the settle's mode.
+    pub fn root_set(&self) -> Option<&DataflowRt> {
+        self.sets.first().map(|s| &**s)
+    }
+}
+
+/// Have each root cell mark the template instance cells reading its
+/// boundary outputs, as the instances' class runs no longer compare the
+/// inputs their parent writes.  The root partition is the layout's first.
+pub fn mark_instance_readers(plan: &mut DataflowPlan, layout: &CellLayout) {
+    let Some(root) = layout.partitions.first().filter(|p| p.set.is_some()) else {
+        return;
+    };
+    let first_other = layout
+        .partitions
+        .get(1)
+        .map_or(u32::MAX, |p| p.word_base * 64);
+    debug_assert_eq!(root.word_base, 0);
+    let table = &layout.comb_marked;
+    for (k, watch) in plan.boundary.iter().enumerate() {
+        let list = &mut plan.consumers[k];
+        let per_range = &mut plan.range_consumers[k];
+        for (r, &(a, b)) in watch.iter().enumerate() {
+            let first = table.partition_point(|t| t.1 <= a);
+            for (_, _, cells) in table[first..].iter().take_while(|t| t.0 < b) {
+                for &c in cells.iter().filter(|&&c| c >= first_other) {
+                    add_mark(list, c);
+                    add_mark(&mut per_range[r], c);
+                }
+            }
+            per_range[r].sort_unstable();
+        }
+        list.sort_unstable();
+    }
+}
+
+fn add_word_mask(list: &mut Vec<(u32, u64)>, w: u32, m: u64) {
+    match list.iter_mut().find(|x| x.0 == w) {
+        Some(x) => x.1 |= m,
+        None => list.push((w, m)),
+    }
+}
+
+fn add_mark(list: &mut Vec<(u32, u64)>, cell: u32) {
+    add_word_mask(list, cell / 64, 1u64 << (cell % 64));
+}
+
+/// `v` sorted and cut into disjoint ranges, each with every reader of the
+/// input ranges covering it.
+pub(crate) fn merge_overlaps(mut v: Readers) -> Readers {
+    v.sort_unstable_by_key(|r| (r.0, r.1));
+    if v.windows(2).all(|w| w[0].1 <= w[1].0) {
+        return v;
+    }
+    let mut out: Readers = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        let mut end = v[i].1;
+        let mut j = i + 1;
+        while j < v.len() && v[j].0 < end {
+            end = end.max(v[j].1);
+            j += 1;
+        }
+        if j == i + 1 {
+            out.push(std::mem::take(&mut v[i]));
+            i = j;
+            continue;
+        }
+        let cluster = &v[i..j];
+        let mut cuts: Vec<u32> = cluster.iter().flat_map(|r| [r.0, r.1]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (lo, hi) = (w[0], w[1]);
+            let mut cells: Vec<u32> = cluster
+                .iter()
+                .filter(|r| r.0 <= lo && hi <= r.1)
+                .flat_map(|r| r.2.iter().copied())
+                .collect();
+            if cells.is_empty() {
+                continue;
+            }
+            cells.sort_unstable();
+            cells.dedup();
+            match out.last_mut() {
+                Some(last) if last.1 == lo && last.2 == cells => last.1 = hi,
+                _ => out.push((lo, hi, cells)),
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 fn fold_marks(table: &Readers) -> MarkTable {
@@ -250,7 +489,9 @@ fn value_range(e: &ProtoExpression) -> Option<ValueRange> {
         | ProtoExpression::Binary { expr_context, .. }
         | ProtoExpression::Concatenation { expr_context, .. }
         | ProtoExpression::Ternary { expr_context, .. }
-        | ProtoExpression::DynamicVariable { expr_context, .. } => expr_context.signed,
+        | ProtoExpression::DynamicVariable { expr_context, .. }
+        | ProtoExpression::StringBytes { expr_context, .. }
+        | ProtoExpression::StringConcat { expr_context, .. } => expr_context.signed,
         ProtoExpression::HierVariable(_) => true,
     };
     let boolean = Some((0, 1));
@@ -409,6 +650,17 @@ fn expr_read_bits(e: &ProtoExpression, out: &mut Reads) -> bool {
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             expr_read_bits(x, out)
         }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            expr_read_bits(x, out)
+                && dynamic_select
+                    .as_ref()
+                    .is_none_or(|d| expr_read_bits(&d.index_expr, out))
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            elements.iter().all(|(x, _)| expr_read_bits(x, out))
+        }
         ProtoExpression::Binary { x, y, .. } => expr_read_bits(x, out) && expr_read_bits(y, out),
         ProtoExpression::Ternary {
             cond,
@@ -462,6 +714,62 @@ fn read_bits(s: &ProtoStatement, out: &mut Reads) -> bool {
     }
 }
 
+/// The `[lo, hi]` bit ranges of a whole-variable assign that can change: a
+/// concatenation element copying the destination's own bits back to where
+/// they sit, as in `x = {x[7:4], y}`, leaves those bits as they were.
+fn changed_bits(
+    x: &crate::ir::statement::ProtoAssignStatement,
+    lo: usize,
+    hi: usize,
+) -> Vec<(usize, usize)> {
+    let whole = vec![(lo, hi)];
+    if x.select.is_some() || x.dynamic_select.is_some() || x.rhs_select.is_some() {
+        return whole;
+    }
+    let ProtoExpression::Concatenation { elements, .. } = &x.expr else {
+        return whole;
+    };
+    let total: usize = elements.iter().map(|(_, r, w)| r * w).sum();
+    if total != x.dst_width {
+        return whole;
+    }
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut top = total;
+    for (e, repeat, width) in elements {
+        let span = repeat * width;
+        let (el, eh) = (top - span, top - 1);
+        top -= span;
+        if *repeat == 1
+            && let ProtoExpression::Variable {
+                var_offset,
+                select: Some((sh, sl)),
+                dynamic_select: None,
+                ..
+            } = e.as_ref()
+            && *var_offset == x.dst
+            && (*sl, *sh) == (el, eh)
+        {
+            kept.push((el, eh));
+        }
+    }
+    if kept.is_empty() {
+        return whole;
+    }
+    let mut out = Vec::new();
+    let mut at = lo;
+    kept.sort_unstable();
+    for (kl, kh) in kept {
+        if kl > at {
+            out.push((at, kl - 1));
+        }
+        at = kh + 1;
+    }
+    if at <= hi {
+        out.push((at, hi));
+    }
+    out
+}
+
 /// The bits each assignment in `s` writes, `(target, lo, hi)` relative to the
 /// target, from the assignment's own width and select.  False when a write
 /// cannot be bounded that way (a runtime index).
@@ -469,7 +777,9 @@ fn write_bits(s: &ProtoStatement, out: &mut Vec<(VarOffset, usize, usize)>) -> b
     match s {
         ProtoStatement::Assign(x) => {
             let (hi, lo) = x.select.unwrap_or((x.dst_width.max(1) - 1, 0));
-            out.push((x.dst, lo, hi));
+            for (l, h) in changed_bits(x, lo, hi) {
+                out.push((x.dst, l, h));
+            }
             true
         }
         ProtoStatement::If(x) => x
@@ -541,7 +851,23 @@ fn output_effects_only(s: &ProtoStatement) -> bool {
         ProtoStatement::SystemFunctionCall(f) => {
             !matches!(f, ProtoSystemFunctionCall::Readmemh { .. })
         }
+        // A template class runs its own cells, which skip what nothing
+        // marked, so the cell holding it runs at every settle.
+        ProtoStatement::CompiledBlock(cb) => cb.hier.is_some(),
         _ => false,
+    }
+}
+
+/// A hierarchy class block's instance: its template's cells and comb base.
+fn hier_instance(s: &ProtoStatement) -> Option<(usize, isize)> {
+    match s {
+        ProtoStatement::CompiledBlock(cb) => cb.hier.as_ref().map(|h| {
+            (
+                std::sync::Arc::as_ptr(&h.cells) as usize,
+                cb.comb_delta_bytes,
+            )
+        }),
+        _ => None,
     }
 }
 
@@ -594,6 +920,17 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
         (x < e).then_some((s, e))
     };
     let fold = BigArrayFold::from_statements(stmts.iter());
+    // What each template instance's classes write: a class reading it is
+    // marked by the instance's own cells, not the root's.
+    let mut instance_writes: HashMap<(usize, isize), HashSet<VarOffset>> = HashMap::default();
+    for s in stmts {
+        if let (Some(key), ProtoStatement::CompiledBlock(cb)) = (hier_instance(s), s) {
+            instance_writes
+                .entry(key)
+                .or_default()
+                .extend(cb.output_offsets.iter().copied());
+        }
+    }
     let mut ins: Vec<VarOffset> = Vec::new();
     let mut outs: Vec<VarOffset> = Vec::new();
     let mut io = Vec::with_capacity(stmts.len());
@@ -606,8 +943,20 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
         }
         ins.clear();
         outs.clear();
-        s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-        loop_vars(s, &mut outs);
+        // A class's storage no owner covers is its template's own: no root
+        // statement reads it, or that read declines below.
+        let class = hier_instance(s).is_some();
+        match (hier_instance(s), s) {
+            (Some(key), ProtoStatement::CompiledBlock(cb)) => {
+                let own = &instance_writes[&key];
+                ins.extend(cb.input_offsets.iter().filter(|o| !own.contains(o)));
+                outs.extend(cb.output_offsets.iter().copied());
+            }
+            _ => {
+                s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
+                loop_vars(s, &mut outs);
+            }
+        }
         let mut x = StmtIo {
             in_comb: Vec::new(),
             in_ff: Vec::new(),
@@ -620,6 +969,7 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
             match o {
                 VarOffset::Comb(off) if *off >= 0 => match span_in(*off as usize) {
                     Some(sp) => x.out_comb.push(sp),
+                    None if class => {}
                     None => untracked.push((*off as usize, i, true)),
                 },
                 VarOffset::Ff(off) if *off >= 0 => {
@@ -651,6 +1001,7 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
             match o {
                 VarOffset::Comb(off) if *off >= 0 => match span_in(*off as usize) {
                     Some(sp) => x.in_comb.push(sp),
+                    None if class => {}
                     None => untracked.push((*off as usize, i, false)),
                 },
                 VarOffset::Ff(off) if *off >= 0 => match inputs.ff_owner.span(*off as usize) {
@@ -1147,10 +1498,10 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
     }
     let comb_readers = finish(comb_map);
     let ff_readers = finish(ff_map);
-    let comb_marked = finish(comb_out);
-    let ff_marked = finish(ff_out);
+    let comb_marked = std::sync::Arc::new(finish(comb_out));
+    let ff_marked = std::sync::Arc::new(finish(ff_out));
 
-    let mut boundary: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ncells];
+    let mut spans_of: Vec<Vec<MarkedSpan>> = vec![Vec::new(); ncells];
     let mut consumers: Vec<Vec<(u32, u64)>> = vec![Vec::new(); ncells];
     let mut mark_always = vec![false; ncells];
     let spans = comb_readers
@@ -1167,43 +1518,48 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             continue;
         };
         let wcell = cell_of[wc as usize];
-        let mut any = false;
+        let mut span_marks: Vec<(u32, u64)> = Vec::new();
         for &rc in readers {
             // An earlier cell reads only bits this one leaves alone (see
             // `unordered`): nothing to mark.
             if rc <= wcell {
                 continue;
             }
-            any = true;
-            let (w, m) = (rc / 64, 1u64 << (rc % 64));
-            let list = &mut consumers[wcell as usize];
-            match list.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => list.push((w, m)),
-            }
+            add_mark(&mut span_marks, rc);
+            add_mark(&mut consumers[wcell as usize], rc);
         }
-        if any {
+        if !span_marks.is_empty() {
             if is_ff {
                 mark_always[wcell as usize] = true;
             } else {
-                boundary[wcell as usize].push((*a, *b));
+                spans_of[wcell as usize].push((*a, *b, span_marks));
             }
         }
     }
     for c in &mut consumers {
         c.sort_unstable();
     }
-    // Abutting spans compare as one: the marks are per cell, not per span.
-    for b in &mut boundary {
-        b.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(b.len());
-        for &(lo, hi) in b.iter() {
+    // Abutting spans compare as one when they mark the same cells.
+    let mut boundary: Vec<Vec<(u32, u32)>> = Vec::with_capacity(ncells);
+    let mut range_consumers: Vec<Vec<Vec<(u32, u64)>>> = Vec::with_capacity(ncells);
+    for mut spans in spans_of {
+        spans.sort_unstable_by_key(|s| (s.0, s.1));
+        let mut merged: Vec<MarkedSpan> = Vec::with_capacity(spans.len());
+        for (lo, hi, mut marks) in spans {
+            marks.sort_unstable();
             match merged.last_mut() {
-                Some(last) if last.1 >= lo => last.1 = last.1.max(hi),
-                _ => merged.push((lo, hi)),
+                Some(last) if last.1 > lo || (last.1 == lo && last.2 == marks) => {
+                    last.1 = last.1.max(hi);
+                    for (w, m) in marks {
+                        add_word_mask(&mut last.2, w, m);
+                    }
+                    last.2.sort_unstable();
+                }
+                _ => merged.push((lo, hi, marks)),
             }
         }
-        *b = merged;
+        boundary.push(merged.iter().map(|m| (m.0, m.1)).collect());
+        range_consumers.push(merged.into_iter().map(|m| m.2).collect());
     }
 
     let mut written: Vec<(u32, u32, u32)> = io
@@ -1240,6 +1596,7 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         cells,
         boundary,
         consumers,
+        range_consumers,
         mark_always,
         written_ff,
         always_run,
@@ -1359,8 +1716,37 @@ pub fn compile_jit(
 /// Dataflow settles by the comb pipeline's structural key: a module converted
 /// again (another test, another instance) reuses the plan and the compile.
 #[cfg(not(target_family = "wasm"))]
-static CACHE: std::sync::Mutex<Option<HashMap<u128, std::sync::Arc<DataflowRt>>>> =
-    std::sync::Mutex::new(None);
+static CACHE: std::sync::Mutex<Option<HashMap<u128, CacheSlot>>> = std::sync::Mutex::new(None);
+#[cfg(not(target_family = "wasm"))]
+static CACHE_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(not(target_family = "wasm"))]
+enum CacheSlot {
+    /// A build holds the `CacheClaim`; tests needing the same settle wait.
+    Computing,
+    Done(std::sync::Arc<DataflowRt>),
+    /// The claimant produced no settle; each build now decides for itself.
+    Abandoned,
+}
+
+/// Held by the build planning and compiling a settle until `cache_put`.
+#[cfg(not(target_family = "wasm"))]
+pub struct CacheClaim {
+    key: u128,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CacheClaim {
+    fn drop(&mut self) {
+        if let Ok(mut c) = CACHE.lock()
+            && let Some(slot) = c.as_mut().and_then(|m| m.get_mut(&self.key))
+            && matches!(slot, CacheSlot::Computing)
+        {
+            *slot = CacheSlot::Abandoned;
+            CACHE_READY.notify_all();
+        }
+    }
+}
 
 /// The `CACHE` key: the comb pipeline's key pins the statements and the plan,
 /// so this adds what the compile reads besides them.  The cache outlives a
@@ -1392,15 +1778,44 @@ pub fn cache_key(
     comb_key ^ u128::from(h.finish())
 }
 
+/// The settle another build stored under `key`, waiting for one in flight.
+/// `Err` carries the claim to compute it, or `None` when an earlier claimant
+/// gave up and the caller must decide alone.
 #[cfg(not(target_family = "wasm"))]
-pub fn cache_get(key: u128) -> Option<std::sync::Arc<DataflowRt>> {
-    CACHE.lock().ok()?.as_ref()?.get(&key).cloned()
+pub fn cache_get(key: u128) -> Result<std::sync::Arc<DataflowRt>, Option<CacheClaim>> {
+    let Ok(mut c) = CACHE.lock() else {
+        return Err(None);
+    };
+    loop {
+        match c.get_or_insert_with(HashMap::default).get(&key) {
+            Some(CacheSlot::Done(rt)) => return Ok(std::sync::Arc::clone(rt)),
+            Some(CacheSlot::Abandoned) => return Err(None),
+            Some(CacheSlot::Computing) => match CACHE_READY.wait(c) {
+                Ok(g) => c = g,
+                Err(_) => return Err(None),
+            },
+            None => {
+                c.as_mut().unwrap().insert(key, CacheSlot::Computing);
+                return Err(Some(CacheClaim { key }));
+            }
+        }
+    }
+}
+
+/// Forget every settle `cache_put` kept, so the next build compiles again.
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn cache_clear() {
+    if let Ok(mut c) = CACHE.lock() {
+        *c = None;
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 pub fn cache_put(key: u128, rt: std::sync::Arc<DataflowRt>) {
     if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::default).insert(key, rt);
+        c.get_or_insert_with(HashMap::default)
+            .insert(key, CacheSlot::Done(rt));
+        CACHE_READY.notify_all();
     }
 }
 
@@ -1508,7 +1923,7 @@ fn contains(s: &ProtoStatement, leaf: &dyn Fn(&ProtoStatement) -> bool) -> bool 
                 .any(|s| contains(s, leaf)),
             ProtoStatement::For(x) => x.body.iter().any(|s| contains(s, leaf)),
             ProtoStatement::SequentialBlock(v) => v.iter().any(|s| contains(s, leaf)),
-            ProtoStatement::CompiledBlock(x) => x.original_stmts.iter().any(|s| contains(s, leaf)),
+            ProtoStatement::CompiledBlock(x) => x.originals().iter().any(|s| contains(s, leaf)),
             _ => false,
         }
 }
@@ -1772,6 +2187,52 @@ mod tests {
         assert!(plan(&stmts, &inputs(3)).is_none());
     }
 
+    #[test]
+    fn a_read_of_bits_the_writer_copies_back_plans() {
+        // `b = a[4]` before `a = {a[7:4], x[3:0]}`: the writer only changes
+        // the low half, so bit 4 reads the same either side of it.
+        let (x, a, b) = (0, 8, 16);
+        let part = |off: isize, h: usize, l: usize| ProtoExpression::Variable {
+            var_offset: VarOffset::Comb(off),
+            select: Some((h, l)),
+            dynamic_select: None,
+            width: h - l + 1,
+            var_full_width: 8,
+            expr_context: ExpressionContext {
+                width: h - l + 1,
+                signed: false,
+            },
+        };
+        let read = assign_expr(b, part(a, 4, 4));
+        let concat = ProtoExpression::Concatenation {
+            elements: vec![
+                (Box::new(part(a, 7, 4)), 1, 4),
+                (Box::new(part(x, 3, 0)), 1, 4),
+            ],
+            width: 8,
+            expr_context: ExpressionContext {
+                width: 8,
+                signed: false,
+            },
+        };
+        let stmts = vec![read, assign_expr(a, concat)];
+        assert!(plan(&stmts, &inputs(3)).is_some());
+        // Copying the bits to another position changes them.
+        let shifted = ProtoExpression::Concatenation {
+            elements: vec![
+                (Box::new(part(x, 3, 0)), 1, 4),
+                (Box::new(part(a, 7, 4)), 1, 4),
+            ],
+            width: 8,
+            expr_context: ExpressionContext {
+                width: 8,
+                signed: false,
+            },
+        };
+        let stmts = vec![assign_expr(b, part(a, 4, 4)), assign_expr(a, shifted)];
+        assert!(plan(&stmts, &inputs(3)).is_none());
+    }
+
     fn ctx(width: usize) -> ExpressionContext {
         ExpressionContext {
             width,
@@ -1934,16 +2395,53 @@ mod tests {
                         .any(|&(w, m)| w == word && m & mask != 0),
                     "cell {wc} does not mark reader {r} of [{a}, {b})"
                 );
+                let range = p.boundary[wc as usize]
+                    .iter()
+                    .position(|&(lo, hi)| lo <= *a && *b <= hi);
+                let range = range.unwrap_or_else(|| panic!("cell {wc} does not watch [{a}, {b})"));
                 assert!(
-                    p.boundary[wc as usize]
+                    p.range_consumers[wc as usize][range]
                         .iter()
-                        .any(|&(lo, hi)| lo <= *a && *b <= hi),
-                    "cell {wc} does not watch [{a}, {b})"
+                        .any(|&(w, m)| w == word && m & mask != 0),
+                    "a change of [{a}, {b}) in cell {wc} does not mark reader {r}"
                 );
                 checked += 1;
             }
         }
         assert!(checked > 0, "one cell holds everything: {:?}", p.cells);
+    }
+
+    #[test]
+    fn a_change_marks_only_the_readers_of_the_changed_range() {
+        // `c` and `d` share their writer's inputs, so one cell writes both;
+        // `e` reads only `c` and `f` only `d`, each joined with another cell.
+        let (a, x, y, c, d, g, h, e, f) = (0, 8, 16, 24, 32, 40, 48, 56, 64);
+        let stmts = vec![
+            assign(c, a),
+            assign(d, a),
+            assign(g, x),
+            assign(h, y),
+            assign_expr(e, add(c, g)),
+            assign_expr(f, add(d, h)),
+        ];
+        let p = plan(&stmts, &inputs(9)).expect("plannable");
+        let cell = |s: u32| p.cells.iter().position(|c| c.contains(&s)).unwrap() as u32;
+        let (wc, ec, fc) = (cell(0), cell(4), cell(5));
+        assert_eq!(wc, cell(1), "{:?}", p.cells);
+        assert_ne!(ec, fc, "{:?}", p.cells);
+        let marks_of = |off: u32| {
+            let k = p.boundary[wc as usize]
+                .iter()
+                .position(|&(lo, hi)| lo <= off && off < hi)
+                .unwrap_or_else(|| panic!("{:?}", p.boundary));
+            let mut cells = Vec::new();
+            for &(w, m) in &p.range_consumers[wc as usize][k] {
+                cells.extend((0..64).filter(|b| m & (1u64 << b) != 0).map(|b| w * 64 + b));
+            }
+            cells
+        };
+        assert_eq!(marks_of(c as u32), vec![ec]);
+        assert_eq!(marks_of(d as u32), vec![fc]);
     }
 
     #[test]
@@ -2007,5 +2505,70 @@ mod tests {
         let row = p.comb_marked.iter().find(|r| r.0 == a as u32);
         let row = row.unwrap_or_else(|| panic!("{:?}", p.comb_marked));
         assert!(row.2.contains(&wc), "{:?}", p.comb_marked);
+    }
+
+    fn plan_with(cells: usize, comb: Readers, ff: Readers, always: Vec<u32>) -> DataflowPlan {
+        DataflowPlan {
+            cells: vec![vec![0]; cells],
+            boundary: vec![vec![(0, 9)]; cells],
+            comb_marked: std::sync::Arc::new(comb),
+            ff_marked: std::sync::Arc::new(ff),
+            always_run: always,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_lone_instance_at_the_origin_shares_its_plan_tables() {
+        let p = plan_with(3, vec![(4, 8, vec![1])], vec![(0, 2, vec![2])], vec![0]);
+        let l = CellLayout::new(&[PartitionSpec::root(&p, 0)]);
+        assert!(std::sync::Arc::ptr_eq(&l.comb_marked, &p.comb_marked));
+        assert!(std::sync::Arc::ptr_eq(&l.ff_marked, &p.ff_marked));
+        assert_eq!(l.words, p.buffer_words());
+        assert_eq!(l.always_run, vec![0]);
+        assert_eq!(l.store_marks(), vec![(4, 8, vec![(0, 0b10)])]);
+    }
+
+    #[test]
+    fn overlapping_reader_ranges_mark_every_reader() {
+        let merged = merge_overlaps(vec![(4, 12, vec![1]), (0, 2, vec![0]), (8, 16, vec![70])]);
+        assert_eq!(
+            merged,
+            vec![
+                (0, 2, vec![0]),
+                (4, 8, vec![1]),
+                (8, 12, vec![1, 70]),
+                (12, 16, vec![70]),
+            ]
+        );
+    }
+
+    #[test]
+    fn instances_mark_their_own_words_at_their_own_bytes() {
+        let a = plan_with(70, vec![(4, 8, vec![65])], vec![(0, 2, vec![3])], vec![]);
+        let b = plan_with(2, vec![(0, 4, vec![0, 1])], vec![(0, 1, vec![1])], vec![1]);
+        let l = CellLayout::new(&[
+            PartitionSpec::root(&a, 0),
+            PartitionSpec {
+                ff_base: 0x100,
+                comb_base: 0x200,
+                ..PartitionSpec::root(&b, 1)
+            },
+        ]);
+        // `a`: two cell words and a 70 * 9 byte shadow.
+        let b_word = 2 + (70 * 9usize).div_ceil(8);
+        assert_eq!(l.partitions[1].word_base as usize, b_word);
+        assert_eq!(l.partitions[1].cell_words(), b_word..b_word + 1);
+        assert_eq!(l.words, b_word + b.buffer_words());
+        let bit = b_word as u32 * 64;
+        assert_eq!(
+            *l.comb_marked,
+            vec![(4, 8, vec![65]), (0x200, 0x204, vec![bit, bit + 1])]
+        );
+        assert_eq!(
+            *l.ff_marked,
+            vec![(0, 2, vec![3]), (0x100, 0x101, vec![bit + 1])]
+        );
+        assert_eq!(l.always_run, vec![bit + 1]);
     }
 }

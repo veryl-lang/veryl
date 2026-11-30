@@ -11,6 +11,7 @@ use crate::ir::{
     read_native_value, write_native_value,
 };
 use crate::residency;
+use crate::sim_status::SimStatus;
 use crate::wave_dumper::{DumpVar, WaveDumper};
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap};
@@ -55,8 +56,13 @@ pub struct Simulator {
     pub time: u64,
     pub dump: Option<WaveDumper>,
     dump_vars: Vec<DumpVar>,
+    wave_clock_levels: SmallVec<[(VarId, bool); 4]>,
     pub mask_cache: MaskCache,
+    /// The end requests and assertion failures raised so far.
+    pub status: SimStatus,
     comb_dirty: bool,
+    /// Rising edges settled through the master clocks' cone alone.
+    pub(crate) master_cone_settles: u64,
     pub profile: SimProfile,
     /// Which testbench statements are known not to invalidate the comb.
     /// Empty (the default) settles after every testbench statement.
@@ -160,7 +166,7 @@ fn comb_element_cover(ir: &Ir) -> Vec<(usize, usize, usize)> {
     let comb_base = ir.comb_values.as_ptr() as usize;
     let comb_end = comb_base + ir.comb_values.len();
     let mut v: Vec<(usize, usize, usize)> = Vec::new();
-    let mut stack = vec![&ir.module_variables];
+    let mut stack = vec![ir.module_variables.clone()];
     while let Some(vars) = stack.pop() {
         for var in vars.variables.values() {
             // A 4-state element stores its mask bytes after the payload.
@@ -179,9 +185,7 @@ fn comb_element_cover(ir: &Ir) -> Vec<(usize, usize, usize)> {
                 }
             }
         }
-        for child in &vars.children {
-            stack.push(child);
-        }
+        stack.extend(vars.children());
     }
     v.sort_unstable();
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(v.len());
@@ -385,12 +389,14 @@ impl WriteLogDiag {
 fn run_event_gated(
     ir: &Ir,
     mask_cache: &mut MaskCache,
+    status: &mut SimStatus,
     statements: &[Statement],
     gates: &RtEventGates,
 ) {
     run_gate_children(
         ir,
         mask_cache,
+        status,
         statements,
         gates,
         &gates.roots,
@@ -400,9 +406,11 @@ fn run_event_gated(
 }
 
 /// `[lo, hi)` of the statements, with each of the `children` gates in place.
+#[allow(clippy::too_many_arguments)]
 fn run_gate_children(
     ir: &Ir,
     mask_cache: &mut MaskCache,
+    status: &mut SimStatus,
     statements: &[Statement],
     gates: &RtEventGates,
     children: &[usize],
@@ -413,19 +421,20 @@ fn run_gate_children(
     for &gi in children {
         let g = &gates.gates[gi];
         for s in &statements[pos..g.lo] {
-            dispatch_stmt_fast(s, mask_cache);
+            dispatch_stmt_fast(s, mask_cache, status);
         }
-        run_gate(ir, mask_cache, statements, gates, gi);
+        run_gate(ir, mask_cache, status, statements, gates, gi);
         pos = g.hi;
     }
     for s in &statements[pos..hi] {
-        dispatch_stmt_fast(s, mask_cache);
+        dispatch_stmt_fast(s, mask_cache, status);
     }
 }
 
 fn run_gate(
     ir: &Ir,
     mask_cache: &mut MaskCache,
+    status: &mut SimStatus,
     statements: &[Statement],
     gates: &RtEventGates,
     gi: usize,
@@ -439,7 +448,16 @@ fn run_gate(
     let entry = unsafe { g.enter(ff, comb, &ir.write_log_buffer) };
     match entry {
         GateEntry::Plain => {
-            run_gate_children(ir, mask_cache, statements, gates, &g.children, g.lo, g.hi);
+            run_gate_children(
+                ir,
+                mask_cache,
+                status,
+                statements,
+                gates,
+                &g.children,
+                g.lo,
+                g.hi,
+            );
         }
         GateEntry::Skip => {
             ir.event_gate_skips.set(ir.event_gate_skips.get() + 1);
@@ -449,15 +467,41 @@ fn run_gate(
                     ir.write_log_buffer.wide_count,
                 );
                 unsafe { g.snapshot_out_comb(comb) };
-                run_gate_children(ir, mask_cache, statements, gates, &g.children, g.lo, g.hi);
+                run_gate_children(
+                    ir,
+                    mask_cache,
+                    status,
+                    statements,
+                    gates,
+                    &g.children,
+                    g.lo,
+                    g.hi,
+                );
                 unsafe { g.check_skip(ff, comb, &ir.write_log_buffer, n0, w0) };
             }
         }
         GateEntry::Run { n0, w0, matched } => {
-            run_gate_children(ir, mask_cache, statements, gates, &g.children, g.lo, g.hi);
+            run_gate_children(
+                ir,
+                mask_cache,
+                status,
+                statements,
+                gates,
+                &g.children,
+                g.lo,
+                g.hi,
+            );
             unsafe { g.exit(ff, comb, &ir.write_log_buffer, n0, w0, matched) };
         }
     }
+}
+
+/// `VERYL_MASTER_CONE_CHECK=1`: follow every cone settle with a full settle
+/// and fail on any difference.
+fn master_cone_check() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| env::var("VERYL_MASTER_CONE_CHECK").is_ok());
+    *ON
 }
 
 impl Simulator {
@@ -470,8 +514,11 @@ impl Simulator {
             time: 0,
             dump: None,
             dump_vars: Vec::new(),
+            wave_clock_levels: SmallVec::new(),
             mask_cache: MaskCache::default(),
+            status: SimStatus::default(),
             comb_dirty: true,
+            master_cone_settles: 0,
             profile: Default::default(),
             tb_dirty: Default::default(),
             last_event: None,
@@ -523,7 +570,7 @@ impl Simulator {
             ret.watch_pool = info.watch_pool.clone();
             ret.comb_watch_scratch = vec![0u8; info.max_watch];
             if let Some(df) = ret.ir.dataflow.clone() {
-                let words = df.plan.words();
+                let words = df.layout.words;
                 for (event, writes) in &ret.ir.event_comb_writes {
                     let Some(offs) = writes else { continue };
                     if ret.event_comb_watch.contains_key(event) || !ret.dirty_events.contains(event)
@@ -536,7 +583,7 @@ impl Simulator {
                     let mut bits = vec![0u64; words];
                     for &(lo, hi) in offs {
                         crate::ir::mark_readers(
-                            &df.plan.comb_marked,
+                            &df.layout.comb_marked,
                             &mut bits,
                             lo as usize,
                             hi as usize + 1,
@@ -588,9 +635,9 @@ impl Simulator {
                         return Some(format!("{prefix}{}", v.path));
                     }
                 }
-                for child in &module.children {
+                for child in module.children() {
                     if let Some(n) =
-                        find_var_by_ptr(child, ptr, &format!("{prefix}{}.", child.name))
+                        find_var_by_ptr(&child, ptr, &format!("{prefix}{}.", child.name))
                     {
                         return Some(n);
                     }
@@ -626,8 +673,8 @@ impl Simulator {
                 for var in module.variables.values() {
                     eprintln!("[step_watch_list] {prefix}{}", var.path);
                 }
-                for child in &module.children {
-                    dump_tree(child, &format!("{prefix}{}.", child.name));
+                for child in module.children() {
+                    dump_tree(&child, &format!("{prefix}{}.", child.name));
                 }
             }
             dump_tree(&ret.ir.module_variables, "");
@@ -915,7 +962,8 @@ impl Simulator {
     /// Settle the comb list with whichever engine is configured.
     #[inline]
     fn do_settle_comb(&mut self) {
-        self.ir.settle_comb(&mut self.mask_cache, &mut self.profile);
+        self.ir
+            .settle_comb(&mut self.mask_cache, &mut self.status, &mut self.profile);
         self.comb_dirty = false;
     }
 
@@ -933,6 +981,7 @@ impl Simulator {
             match stmts.get(idx) {
                 Some(Statement::Compiled(_)) => "cb".into(),
                 Some(Statement::CompiledBatch(b)) => format!("batch(x{})", b.args.len()),
+                Some(Statement::HierClass(_)) => "hier".into(),
                 Some(Statement::Assign(_)) => "assign".into(),
                 Some(Statement::AssignDynamic(_)) => "assign_dyn".into(),
                 Some(Statement::If(_)) => "if".into(),
@@ -1033,10 +1082,10 @@ impl Simulator {
     ) -> Option<Value> {
         // If target has multiple segments, try matching child module by name first
         if target.0.len() > 1 {
-            for child in &module.children {
+            for child in module.children() {
                 if child.name == target.0[0] {
                     let sub = VarPath::from_slice(&target.0[1..]);
-                    if let Some(v) = Self::find_var_in_module(child, &sub, use_4state) {
+                    if let Some(v) = Self::find_var_in_module(&child, &sub, use_4state) {
                         return Some(v);
                     }
                 }
@@ -1071,9 +1120,9 @@ impl Simulator {
         out: &mut Vec<(*const u8, usize, u32)>,
     ) {
         if let Some((head, rest)) = target.split_once('.') {
-            for child in &module.children {
+            for child in module.children() {
                 if child.name.to_string() == head {
-                    Self::collect_var_meta_in_module(child, rest, elem, out);
+                    Self::collect_var_meta_in_module(&child, rest, elem, out);
                 }
             }
         }
@@ -1279,6 +1328,7 @@ impl Simulator {
         if self.state_digest.is_some() {
             self.fold_state_digest();
         }
+        self.status.latch();
         self.dump_variables();
     }
 
@@ -1329,6 +1379,9 @@ impl Simulator {
         }
         let mut components = build_components(&self.ir, seed_base, test_name)?;
         for c in &mut components {
+            c.resolve_output_marks(self.ir.use_4state, |ptr, len| {
+                self.ir.dataflow_output_marks(ptr, len)
+            });
             c.on_init();
             c.drain_logs();
             if c.apply_outputs(self.ir.use_4state) && self.dump.is_some() {
@@ -1376,27 +1429,34 @@ impl Simulator {
         }
         let mut components = std::mem::take(&mut self.components);
         let mut wrote = false;
+        let ir = &self.ir;
+        let mut all = false;
         for c in &mut components {
             if c.listens_to(event) {
                 c.fire(event, self.time);
                 c.drain_logs();
-                wrote |= c.apply_outputs(self.ir.use_4state);
+                wrote |= c.apply_outputs_marking(
+                    ir.use_4state,
+                    &mut ir.dataflow_dirty.borrow_mut(),
+                    &mut all,
+                );
+                if c.host.failed() || c.host.finish_requested() {
+                    self.status.request_stop();
+                }
             }
         }
         self.components = components;
+        if all {
+            self.ir.dataflow_mark_all();
+        }
         if wrote {
             self.comb_dirty = true;
-            self.ir.dataflow_mark_all();
             // A waveform's gate hears about writes only through the log.  The
             // test is what keeps a run without one off this path entirely.
             if self.dump.is_some() {
                 crate::wave_dumper::note_direct_write();
             }
         }
-    }
-
-    pub fn component_finish_requested(&self) -> bool {
-        self.components.iter().any(|c| c.host.finish_requested())
     }
 
     pub fn components_failed(&self) -> bool {
@@ -1409,6 +1469,21 @@ impl Simulator {
             msgs.extend(c.host.take_failures());
         }
         msgs
+    }
+
+    /// Hands the ports of a reference argument to a component instance for
+    /// a method call; see [`crate::component::runtime::RuntimeComponent::hand_over_refs`].
+    pub fn hand_over_component_refs(
+        &mut self,
+        inst: veryl_parser::resource_table::StrId,
+        kind: u32,
+        connects: &[u32],
+    ) -> Result<crate::component::host::HostValue, String> {
+        let Some(c) = self.components.iter_mut().find(|c| c.name_id == inst) else {
+            let name = veryl_parser::resource_table::get_str_value(inst).unwrap_or_default();
+            return Err(format!("unknown component instance `{name}`"));
+        };
+        Ok(c.hand_over_refs(kind, connects, &mut self.mask_cache))
     }
 
     /// Zero-time method call on a component instance. An `Err` carries the
@@ -1431,6 +1506,10 @@ impl Simulator {
         let result = c.instance.call_method(&mut c.host, &method_name, args);
         c.drain_logs();
         let failures = c.host.take_failures();
+        // A finish asked for in the call ends the run at the end of the cycle.
+        if c.host.finish_requested() {
+            self.status.request_stop();
+        }
         self.components = components;
         match result {
             Some(value) if failures.is_empty() => Ok(value),
@@ -1602,13 +1681,19 @@ impl Simulator {
             let statements: &Vec<Statement> = unsafe { &*stmts_ptr };
             if self.last_event_gates.is_null() {
                 for x in statements {
-                    dispatch_stmt_fast(x, &mut self.mask_cache);
+                    dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
                 }
             } else {
                 // SAFETY: as `stmts_ptr`; `event_gates` is never mutated after
                 // `Ir` construction.
                 let gates: &RtEventGates = unsafe { &*self.last_event_gates };
-                run_event_gated(&self.ir, &mut self.mask_cache, statements, gates);
+                run_event_gated(
+                    &self.ir,
+                    &mut self.mask_cache,
+                    &mut self.status,
+                    statements,
+                    gates,
+                );
             }
         }
 
@@ -1727,7 +1812,7 @@ impl Simulator {
                 &self.ir.write_log_buffer,
                 &mut |off, len| {
                     crate::ir::mark_readers(
-                        &df.plan.ff_marked,
+                        &df.layout.ff_marked,
                         &mut dirty.borrow_mut(),
                         off,
                         off + len,
@@ -1812,10 +1897,38 @@ impl Simulator {
 
         // Masters high → gated-clock exprs see the rising edge.  One settle
         // covers both this and whatever the previous step left stale.
+        // Raising a master marks the comb dirty; what matters is whether
+        // anything else changed since the last settle.
+        let settled_before = !self.comb_dirty;
         for &id in &masters {
             self.set_input_clock_bit(id, 1);
         }
-        self.do_settle_comb();
+        let coned = settled_before
+            && !masters.is_empty()
+            && self
+                .ir
+                .settle_master_cone(&mut self.mask_cache, &mut self.status);
+        if !coned {
+            self.do_settle_comb();
+        } else {
+            self.master_cone_settles += 1;
+            if master_cone_check() {
+                // Past the logic storage is bookkeeping a settle mutates.
+                let logic = self.ir.gate_state_base as usize;
+                let after_cone = self.ir.comb_values[..logic].to_vec();
+                self.do_settle_comb();
+                if let Some(i) = after_cone
+                    .iter()
+                    .zip(self.ir.comb_values[..logic].iter())
+                    .position(|(a, b)| a != b)
+                {
+                    panic!(
+                        "master cone diverges from the full settle at comb byte {i} ({:?})",
+                        self.ir.var_name_at(crate::ir::VarOffset::Comb(i as isize))
+                    );
+                }
+            }
+        }
         if watch_enabled {
             self.dump_watch("after_settle");
         }
@@ -1907,11 +2020,29 @@ impl Simulator {
                 .clocks
                 .iter()
                 .any(|c| c.current_offset.is_ff() || !c.master_gated);
+        // When only derived resets can gain an edge from the commit and none
+        // reads the master, the master=0 settle below serves both.
+        let low_first = !masters.is_empty()
+            && !self.ir.derived_clock_schedule.resets_read_master
+            && self
+                .ir
+                .derived_clock_schedule
+                .clocks
+                .iter()
+                .all(|c| !c.current_offset.is_ff() && c.master_gated);
+        if low_first {
+            for &id in &masters {
+                self.set_input_clock_bit(id, 0);
+            }
+        }
+        // Whether comb reflects every event fired so far.
+        let mut settled = false;
         loop {
             if !post_commit_sources {
                 break;
             }
             self.do_settle_comb();
+            settled = true;
             for (i, v) in new_values.iter_mut().enumerate().take(n) {
                 let clk = &self.ir.derived_clock_schedule.clocks[i];
                 *v = self.read_derived_clock_bit(clk);
@@ -1962,12 +2093,23 @@ impl Simulator {
             // seen once, and a level that fell back re-arms.  This is also
             // what makes the loop terminate.
             self.snapshot_derived_reset_levels();
+            settled = false;
 
             iters += 1;
             debug_assert!(
                 iters <= max_iters,
                 "derived clock fixpoint exceeded n+n_rst+1 iterations (n={n}, n_rst={n_rst})",
             );
+            // `low_first` lowered the masters for the detection only: the
+            // reset fires at their high phase, where the components it stages
+            // may read comb that follows them.
+            let raised = low_first && !rst_batch.is_empty();
+            if raised {
+                for &id in &masters {
+                    self.set_input_clock_bit(id, 1);
+                }
+                self.do_settle_comb();
+            }
 
             // One event region for the whole batch: stage, evaluate every
             // domain against the pre-edge state, then commit once.
@@ -2012,15 +2154,23 @@ impl Simulator {
                 }
                 fired_mask[i] = true;
             }
+            if raised {
+                for &id in &masters {
+                    self.set_input_clock_bit(id, 0);
+                }
+            }
         }
 
         // master=0 + resettle so the prev snapshot matches the next
         // step's starting baseline.
         if !masters.is_empty() {
-            for &id in &masters {
-                self.set_input_clock_bit(id, 0);
+            if !(low_first && settled) {
+                for &id in &masters {
+                    self.set_input_clock_bit(id, 0);
+                }
+                self.do_settle_comb();
+                settled = true;
             }
-            self.do_settle_comb();
             // A clock the master inverts -- `~clk`, or a `clock_negedge`
             // whose active level `read_derived_clock_bit` inverts -- reaches
             // its active level HERE.  The pre-commit phase fires on the
@@ -2042,6 +2192,7 @@ impl Simulator {
             }
             if !fall.is_empty() {
                 self.fire_derived_clock_batch(&fall, &mut fired_mask);
+                settled = false;
             }
         }
 
@@ -2055,10 +2206,11 @@ impl Simulator {
         self.snapshot_derived_reset_levels();
 
         clear_event_write_log();
-        self.comb_dirty = true;
+        self.comb_dirty = !settled;
         if self.state_digest.is_some() {
             self.fold_state_digest();
         }
+        self.status.latch();
         self.dump_variables();
     }
 
@@ -2203,7 +2355,7 @@ impl Simulator {
         if !stmts_ptr.is_null() {
             let statements: &Vec<Statement> = unsafe { &*stmts_ptr };
             for x in statements {
-                dispatch_stmt_fast(x, &mut self.mask_cache);
+                dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
             }
         }
         let cr_count = self.ir.write_log_buffer.narrow_count as usize;
@@ -2289,7 +2441,7 @@ impl Simulator {
     #[allow(clippy::too_many_arguments)]
     fn check_event_marks(
         &self,
-        df: &crate::ir::opt::dataflow::DataflowRt,
+        df: &crate::ir::opt::dataflow::CellSpace,
         marks: &[u64],
         comb_before: &[u8],
         comb_after: &[u8],
@@ -2297,7 +2449,7 @@ impl Simulator {
         ff_committed: &HashMap<u32, u8>,
         whole: &dyn CompiledWhole,
     ) {
-        let words = df.plan.words();
+        let words = df.layout.words;
         let mut need = vec![0u64; words];
         let logic = (self.ir.gate_state_base as usize).min(comb_after.len());
         for (off, (b, a)) in comb_before[..logic]
@@ -2306,14 +2458,14 @@ impl Simulator {
             .enumerate()
         {
             if b != a {
-                crate::ir::mark_readers(&df.plan.comb_marked, &mut need, off, off + 1);
+                crate::ir::mark_readers(&df.layout.comb_marked, &mut need, off, off + 1);
             }
         }
         if whole.dataflow_ff_marked() {
             for (&off, &v) in ff_committed {
                 if ff_before.get(off as usize) != Some(&v) {
                     let off = off as usize;
-                    crate::ir::mark_readers(&df.plan.ff_marked, &mut need, off, off + 1);
+                    crate::ir::mark_readers(&df.layout.ff_marked, &mut need, off, off + 1);
                 }
             }
         }
@@ -2334,6 +2486,15 @@ impl Simulator {
             );
             panic!("AOT-C event validate: the event left cells it changed unmarked (see above)");
         }
+    }
+
+    /// Width and signedness of a top-level variable.
+    pub fn var_shape_by_id(&self, var_id: &VarId) -> Option<(usize, bool)> {
+        self.ir
+            .module_variables
+            .variables
+            .get(var_id)
+            .map(|x| (x.width, x.r#type.signed))
     }
 
     /// Set a variable value by VarId. Used to write clock/reset signal values
@@ -2373,15 +2534,62 @@ impl Simulator {
         }
     }
 
+    pub(crate) fn set_wave_clock(&mut self, id: VarId, high: bool) {
+        if let Some((_, level)) = self
+            .wave_clock_levels
+            .iter_mut()
+            .find(|(clock, _)| *clock == id)
+        {
+            *level = high;
+        } else {
+            self.wave_clock_levels.push((id, high));
+        }
+    }
+
     pub fn dump_variables(&mut self) {
-        if self.dump.is_some() {
-            if self.comb_dirty {
-                self.do_settle_comb();
+        if self.dump.is_none() {
+            return;
+        }
+
+        // The testbench supplies clock levels for the trace. Restore the
+        // simulator's clock inputs so waveform sampling cannot drive the design.
+        let mut saved_clocks = SmallVec::<[(VarId, Value); 4]>::new();
+        for i in 0..self.wave_clock_levels.len() {
+            let (id, high) = self.wave_clock_levels[i];
+            let Some(var) = self.ir.variable(&id) else {
+                continue;
+            };
+            let saved = unsafe {
+                read_native_value(
+                    var.current_values[0],
+                    var.native_bytes,
+                    self.ir.use_4state,
+                    var.width as u32,
+                    false,
+                )
+            };
+            let level = Value::new(u64::from(high), 1, false);
+            if saved != level {
+                saved_clocks.push((id, saved));
+                self.set_var_by_id(&id, level);
             }
-            let dump = self.dump.as_mut().unwrap();
-            dump.timestamp(self.time);
-            dump.dump_all_vars(&self.dump_vars, self.ir.use_4state, false);
-            Self::dump_trace_vars(dump, &self.trace_dump_vars, &self.components);
+        }
+
+        if self.comb_dirty {
+            // Sampling can refresh the values, but a normal settle
+            // still has to run the combinational effects.
+            let _mute = crate::output_buffer::Mute::begin();
+            let mut sample_status = SimStatus::default();
+            self.ir
+                .settle_comb(&mut self.mask_cache, &mut sample_status, &mut self.profile);
+        }
+        let dump = self.dump.as_mut().unwrap();
+        dump.timestamp(self.time);
+        dump.dump_all_vars(&self.dump_vars, self.ir.use_4state, false);
+        Self::dump_trace_vars(dump, &self.trace_dump_vars, &self.components);
+
+        for (id, value) in saved_clocks.into_iter().rev() {
+            self.set_var_by_id(&id, value);
         }
     }
 

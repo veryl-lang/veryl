@@ -156,10 +156,19 @@ pub struct OptFmt {
 }
 
 /// Analyze the current project
-#[derive(Args)]
+#[derive(Args, Clone, Debug, Default)]
 pub struct OptCheck {
     /// Target files
     pub files: Vec<PathBuf>,
+
+    /// Output format: `pretty` (human-readable summary, default) or `json`
+    /// (machine-readable report on stdout)
+    #[arg(long, value_enum, default_value_t)]
+    pub format: Format,
+
+    /// Report format version (only with `--format json`; currently 1)
+    #[arg(long = "format-version")]
+    pub format_version: Option<u32>,
 }
 
 /// Build the target codes corresponding to the current project
@@ -284,6 +293,14 @@ pub struct OptTest {
     /// reproduce a previous run. Overrides `[test].seed` in Veryl.toml.
     #[arg(long)]
     pub seed: Option<u64>,
+
+    /// Runtime argument passed to every test run: `NAME` gives a flag,
+    /// `NAME=VALUE` a value (split at the first `=`). Can be specified
+    /// multiple times; the last one given for a name wins. Read with
+    /// `$tb::runtime_args`, by components, and passed to SystemVerilog
+    /// simulators as `+NAME` / `+NAME=VALUE`.
+    #[arg(long = "runtime-arg", value_name = "NAME[=VALUE]")]
+    pub runtime_arg: Vec<String>,
 
     /// Run native tests in four-state (X/Z) mode. Also settable via
     /// `[test].four_state`.
