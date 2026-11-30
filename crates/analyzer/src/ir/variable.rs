@@ -112,6 +112,9 @@ impl VarPathSelect {
                 ));
             }
 
+            if !width_select.is_empty() {
+                comptime.member_signed = None;
+            }
             let width_select = if let Some(part_select) = &comptime.part_select {
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;

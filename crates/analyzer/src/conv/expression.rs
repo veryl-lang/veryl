@@ -135,6 +135,16 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
             if select.is_empty() || comptime.evaluated {
                 return Some(comptime.r#type.clone());
             }
+            let enum_elem = if comptime.part_select.is_none()
+                && let TypeKind::Enum(enum_kind) = &comptime.r#type.kind
+                && !comptime.r#type.width().is_empty()
+                && select.1.is_none()
+                && select.0.len() == comptime.r#type.width().dims()
+            {
+                Some(enum_kind.clone())
+            } else {
+                None
+            };
             let (beg, end) = select.eval_value(context, &comptime.r#type, false)?;
             let mut r#type = comptime.r#type.clone();
             r#type.flatten_struct_union_enum();
@@ -143,6 +153,19 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
                 comptime.member_signed,
                 comptime.select_clock_reset().as_ref(),
             );
+            if let Some(enum_kind) = enum_elem {
+                r#type.kind = TypeKind::Enum(enum_kind);
+                r#type.set_concrete_width(Shape::default());
+            } else if comptime.member_signed.is_some()
+                && let Some(member) = comptime
+                    .part_select
+                    .as_ref()
+                    .and_then(|ps| ps.part_select.last())
+                && member.r#type.is_enum()
+            {
+                r#type.kind = member.r#type.kind.clone();
+                r#type.set_concrete_width(member.r#type.width().clone());
+            }
             Some(r#type)
         }
         _ => None,

@@ -6260,6 +6260,329 @@ fn mismatch_type() {
         assert_eq!(found, error, "{name}: {errors:?}");
     }
 
+    // Issue #3753: assigning a non-enum variable to an enum variable must error.
+    let code = r#"
+    package pkg {
+        enum e {
+            A,
+        }
+    }
+
+    module top (
+        i_a: input  logic ,
+        o_b: output pkg::e,
+    ) {
+        assign o_b = i_a;
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            AnalyzerError::MismatchType {
+                kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                ..
+            }
+        )),
+        "issue #3753: {errors:?}"
+    );
+
+    // An enum takes only a value of the same enum (or an explicit cast), while
+    // it reads as bits into a non-enum.
+    let enum_cases = [
+        ("assignment from logic", "e = x;", true),
+        ("assignment from constant", "e = 2'd0;", true),
+        ("assignment from different enum", "e = e2;", true),
+        (
+            "assignment from different enum variant",
+            "e = Pkg::E2::X;",
+            true,
+        ),
+        ("assignment from arithmetic on enum", "e = e + 1;", true),
+        ("compound assignment on enum", "e += 1;", true),
+        (
+            "compound assignment from same enum",
+            "e += Pkg::E1::A;",
+            true,
+        ),
+        ("bit select assignment", "e[0] = 1'b0;", true),
+        ("assignment from bit select of enum", "e = f[0];", true),
+        ("assignment from packed enum array", "e = packed_arr;", true),
+        ("input port from logic", "inst u: SubIn (i: x);", true),
+        (
+            "input port from different enum",
+            "inst u: SubIn (i: e2);",
+            true,
+        ),
+        (
+            "output port into enum from logic",
+            "inst u: SubOut (o: e);",
+            true,
+        ),
+        (
+            "numeric enum array element",
+            "inst u: SubArray (i: '{Pkg::E1::A, 2'd1});",
+            true,
+        ),
+        (
+            "different enum array default",
+            "inst u: SubArray (i: '{Pkg::E1::A, default: e2});",
+            true,
+        ),
+        (
+            "array assignment from numeric literal",
+            "arr = '{Pkg::E1::A, 2'd0};",
+            true,
+        ),
+        ("array assignment from logic array", "arr = x_arr;", true),
+        ("function input from logic", "f_in(x);", true),
+        ("function input from different enum", "f_in(e2);", true),
+        ("function output into enum from logic", "f_out(e);", true),
+        ("function inout from logic", "f_inout(x);", true),
+        ("struct member from logic", "s.e = x;", true),
+        ("struct member from different enum", "s.e = e2;", true),
+        (
+            "packed array element from logic",
+            "packed_arr[0] = x;",
+            true,
+        ),
+        (
+            "choice mixing enum and logic",
+            "e = if cond ? Pkg::E1::A : x;",
+            true,
+        ),
+        (
+            "choice mixing two enums",
+            "e = if cond ? Pkg::E1::A : Pkg::E2::X;",
+            true,
+        ),
+        ("same enum variable", "e = f;", false),
+        ("same enum variant", "e = Pkg::E1::B;", false),
+        ("typedef alias of same enum", "e = alias_e;", false),
+        ("explicit cast from logic", "e = x as Pkg::E1;", false),
+        ("explicit cast from other enum", "e = e2 as Pkg::E1;", false),
+        (
+            "choice of same enum",
+            "e = if cond ? Pkg::E1::A : f;",
+            false,
+        ),
+        (
+            "enum array elements",
+            "inst u: SubArray (i: '{Pkg::E1::A, default: f});",
+            false,
+        ),
+        ("enum array assignment", "arr = '{Pkg::E1::A, f};", false),
+        ("dynamic unpacked enum array read", "e = arr[idx];", false),
+        ("struct member read as same enum", "e = s.e;", false),
+        ("struct member write same enum", "s.e = f;", false),
+        (
+            "packed array element read as same enum",
+            "e = packed_arr[0];",
+            false,
+        ),
+        (
+            "packed array element write same enum",
+            "packed_arr[0] = f;",
+            false,
+        ),
+        ("read as bits", "x = e;", false),
+        (
+            "enum output port to logic",
+            "inst u: SubEnum (o: x);",
+            false,
+        ),
+        ("enum function output to logic", "f_enum(x);", false),
+        ("same enum function input", "f_in(f);", false),
+        ("same enum function inout", "f_inout(f);", false),
+    ];
+    for (name, stmt, error) in enum_cases {
+        let (decl, stmt) = if stmt.starts_with("inst") {
+            (stmt, "")
+        } else {
+            ("", stmt)
+        };
+        let code = format!(
+            r#"
+            package Pkg {{
+                enum E1: logic<2> {{
+                    A,
+                    B,
+                }}
+                enum E2: logic<2> {{
+                    X,
+                    Y,
+                }}
+                struct S {{
+                    v: logic<2>,
+                    e: E1,
+                }}
+            }}
+            module SubIn (i: input Pkg::E1) {{}}
+            module SubArray (i: input Pkg::E1 [2]) {{}}
+            module SubOut (o: output logic<2>) {{ assign o = 0; }}
+            module SubEnum (o: output Pkg::E1) {{ assign o = Pkg::E1::A; }}
+            function f_in (i: input Pkg::E1) {{}}
+            function f_out (o: output logic<2>) {{ o = 0; }}
+            function f_enum (o: output Pkg::E1) {{ o = Pkg::E1::A; }}
+            function f_inout (io: inout Pkg::E1) {{ io = Pkg::E1::A; }}
+            module ModuleA (
+                cond: input logic,
+                idx: input logic,
+            ) {{
+                type E1Alias = Pkg::E1;
+                var e: Pkg::E1;
+                var f: Pkg::E1;
+                var alias_e: E1Alias;
+                var e2: Pkg::E2;
+                var x: logic<2>;
+                var arr: Pkg::E1 [2];
+                var x_arr: logic<2> [2];
+                var packed_arr: Pkg::E1<2>;
+                var s: Pkg::S;
+                {decl}
+                initial {{
+                    f = Pkg::E1::A;
+                    alias_e = Pkg::E1::A;
+                    e2 = Pkg::E2::X;
+                    x = 2'd0;
+                    arr = '{{Pkg::E1::A, Pkg::E1::B}};
+                    x_arr = '{{2'd0, 2'd1}};
+                    packed_arr[0] = Pkg::E1::A;
+                    packed_arr[1] = Pkg::E1::B;
+                    s.v = 2'd0;
+                    s.e = Pkg::E1::A;
+                    {stmt}
+                }}
+            }}
+            "#
+        );
+        let errors = analyze(&code);
+        let found = errors.iter().any(|e| {
+            matches!(
+                e,
+                AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(found, error, "{name}: {errors:?}");
+    }
+
+    let enum_decl_cases = [
+        (
+            "let declaration from logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M (i: input logic<2>) { let _e: Pkg::E = i; }
+            "#,
+            true,
+        ),
+        (
+            "const declaration from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M { const C: Pkg::E = 0; }
+            "#,
+            true,
+        ),
+        (
+            "param default from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M #(param P: Pkg::E = 0) {}
+            "#,
+            true,
+        ),
+        (
+            "param override from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param P: Pkg::E = Pkg::E::A) {}
+            module M { inst u: Sub #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "port default from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M (i: input Pkg::E = 0) {}
+            "#,
+            true,
+        ),
+        (
+            "function return from logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M {
+                function f (i: input logic<2>) -> Pkg::E { return i; }
+            }
+            "#,
+            true,
+        ),
+        (
+            "function return from same enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M {
+                function f (i: input Pkg::E) -> Pkg::E { return i; }
+            }
+            "#,
+            false,
+        ),
+        (
+            "struct constructor field from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S { e: E }
+            }
+            module M (i: input logic<2>) {
+                let _s: Pkg::S = Pkg::S'{e: i};
+            }
+            "#,
+            true,
+        ),
+        (
+            "inout port enum connected to logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub (io: inout Pkg::E) {}
+            module M {
+                var x: logic<2>;
+                inst u: Sub (io: x);
+            }
+            "#,
+            true,
+        ),
+        (
+            "inout port logic connected to enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub (io: inout logic<2>) {}
+            module M {
+                var e: Pkg::E;
+                inst u: Sub (io: e);
+            }
+            "#,
+            true,
+        ),
+    ];
+    for (name, code, error) in enum_decl_cases {
+        let errors = analyze(code);
+        let found = errors.iter().any(|e| {
+            matches!(
+                e,
+                AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(found, error, "{name}: {errors:?}");
+    }
+
     let code = r#"
     module ModuleA {
         union UnionA {
@@ -16983,7 +17306,7 @@ fn invalid_select() {
             X,
             Y,
         }
-        let _a: EnumA = 0;
+        let _a: EnumA = EnumA::X;
         let _b: logic = _a[0];
     }
     "#;

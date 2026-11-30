@@ -5295,7 +5295,7 @@ pub enum MismatchTypeKind {
     },
     UnionConstructor,
     /// A value of another type assigned (or connected, or passed) to a
-    /// `string`, which takes only a string.
+    /// `string` or `enum`, which takes only a value of the same type.
     Assignment {
         src: String,
         dst: String,
