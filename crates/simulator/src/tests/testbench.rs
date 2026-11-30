@@ -4787,3 +4787,219 @@ fn tb_short_circuit_in_comb() {
         );
     }
 }
+
+#[test]
+fn tb_short_circuit_skipped_local_does_not_accumulate() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var y   : u32  ;
+
+        function f(x: input u32) -> u32 {
+            var acc: u32;
+            acc = acc + x;
+            return acc;
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                y    = if flag ? f(1) : 0;
+            }
+            $assert(y == 1, "skipped calls left acc behind: y=%d", y);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skipped_partial_and_branch_locals_do_not_accumulate() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var y   : u8   ;
+        var z   : u32  ;
+        var w   : u32  ;
+        var v   : u32  ;
+
+        function part(x: input u8) -> u8 {
+            var acc: u8;
+            acc[3:0] = x[3:0];
+            acc[7:4] = acc[7:4] + 1;
+            return acc;
+        }
+
+        function one_arm(x: input u32, c: input bbool) -> u32 {
+            var acc: u32;
+            if c {
+                acc = 0;
+            }
+            acc = acc + x;
+            return acc;
+        }
+
+        function no_default(x: input u32, s: input logic<2>) -> u32 {
+            var acc: u32;
+            case s {
+                2'd0: acc = 0;
+                2'd1: acc = 1;
+            }
+            acc = acc + x;
+            return acc;
+        }
+
+        function covered(x: input u8, s: input logic<2>) -> u8 {
+            var t: u8;
+            var r: u8;
+            t[7:4] = x[3:0];
+            t[3:0] = x[7:4];
+            if x[0] {
+                r = t;
+            } else {
+                r = ~t;
+            }
+            case s {
+                2'd0   : r = r + 1;
+                default: r = r - 1;
+            }
+            return r;
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                y    = if flag ? part(8'h01) : 0;
+                z    = if flag ? one_arm(1, 0) : 0;
+                w    = if flag ? no_default(1, 2'd3) : 0;
+            }
+            $assert(y == 8'h11, "partial write: y=%h", y);
+            $assert(z == 1, "one-armed if: z=%d", z);
+            $assert(w == 1, "case without default: w=%d", w);
+            flag = 1;
+            v    = if flag ? covered(8'h12, 2'd0) + covered(8'h35, 2'd1) : 0;
+            $assert(v == 32'h131, "covered locals: v=%h", v);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skipped_call_leaves_no_return_value() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var k   : bbool;
+        var y   : u32  ;
+        var z   : bbool;
+
+        function f(c: input bbool) -> u32 {
+            if c {
+                return 7;
+            }
+        }
+
+        function g(c: input bbool) -> bbool {
+            if c {
+                return 1;
+            }
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                k    = i != 5;
+                y    = if flag ? f(k) : 0;
+                z    = flag && g(k);
+            }
+            $assert(y == 0, "ternary: y=%d", y);
+            $assert(z == 0, "logical and: z=%d", z);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skips_dynamic_loop() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var n: u32;
+        var y: u32;
+
+        function g(m: input u32) -> u32 {
+            var s: u32;
+            s = 0;
+            for i in 0..m {
+                s = i + 1;
+            }
+            return s;
+        }
+
+        // An unguarded call would run 2^32 - 1 iterations.
+        initial {
+            n = 32'hFFFF_FFFF;
+            y = if n <: 4 ? g(n) : 0;
+            $assert(y == 0, "y=%d", y);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}

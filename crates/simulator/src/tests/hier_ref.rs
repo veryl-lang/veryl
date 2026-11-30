@@ -1349,3 +1349,22 @@ fn hier_ref_runtime_select_past_the_variable() {
     }
     assert!(ran.0 > 0 && ran.1 > 0, "both states must be covered");
 }
+
+#[test]
+fn hier_ref_call_argument_under_short_circuit() {
+    let code = hier_testbench(
+        r#"$assert(!(din == 4'h0 && g(dut.u_sub.internal_reg)), "and");
+           $assert(din == 4'h1 || g(dut.u_sub.internal_reg), "or");
+           $assert((if din == 4'h0 ? g(dut.u_sub.internal_reg) : 1'b1), "tern");"#,
+    )
+    .replace(
+        "initial {",
+        r#"function g (a: input logic<4>) -> logic {
+            return a == 4'h2;
+        }
+        initial {"#,
+    );
+    for (config, result, _) in run_hier_test(&code) {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
