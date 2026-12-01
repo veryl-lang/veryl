@@ -8608,6 +8608,89 @@ fn interface_function() {
 }
 
 #[test]
+fn function_calls_bind_their_generate_scope() {
+    // Every call below names `u_bus`/`get` alike; each must still read the
+    // declarations of its own generate block.
+    let code = r#"
+    interface BusIf {
+        var data: logic<8>;
+
+        function get() -> logic<8> {
+            return data;
+        }
+    }
+
+    module Top (
+        clk  : input  clock,
+        loop : output logic<3, 8>,
+        nest : output logic<2, 8>,
+        named: output logic<2, 8>,
+        outer: output logic<8>,
+        inner: output logic<8>,
+        after: output logic<8>,
+        funcs: output logic<3, 8>,
+    ) {
+        for i in 0..3 :g_loop {
+            inst u_bus: BusIf;
+            assign u_bus.data = 10 + i;
+            assign loop[i]    = u_bus.get();
+        }
+
+        for i in 0..2 :g_nest {
+            inst u_bus: BusIf;
+            assign u_bus.data = 50 + i;
+            :g_use {
+                assign nest[i] = u_bus.get();
+            }
+        }
+
+        :g_named0 {
+            inst u_bus: BusIf;
+            assign u_bus.data = 20;
+            assign named[0]   = u_bus.get();
+        }
+        :g_named1 {
+            inst u_bus: BusIf;
+            assign u_bus.data = 21;
+            assign named[1]   = u_bus.get();
+        }
+
+        inst u_bus: BusIf;
+        assign u_bus.data = 30;
+        assign outer      = u_bus.get();
+        :g_inner {
+            inst u_bus: BusIf;
+            assign u_bus.data = 31;
+            assign inner      = u_bus.get();
+        }
+        assign after = u_bus.get();
+
+        for i in 0..3 :g_local {
+            let value: logic<8> = 40 + i;
+            function get_value() -> logic<8> {
+                return value;
+            }
+            assign funcs[i] = get_value();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let mut get = |name: &str| sim.get(name).unwrap();
+        assert_eq!(get("loop"), Value::new(0x0c0b0a, 24, false), "{config:?}");
+        assert_eq!(get("nest"), Value::new(0x3332, 16, false), "{config:?}");
+        assert_eq!(get("named"), Value::new(0x1514, 16, false), "{config:?}");
+        assert_eq!(get("outer"), Value::new(30, 8, false), "{config:?}");
+        assert_eq!(get("inner"), Value::new(31, 8, false), "{config:?}");
+        assert_eq!(get("after"), Value::new(30, 8, false), "{config:?}");
+        assert_eq!(get("funcs"), Value::new(0x2a2928, 24, false), "{config:?}");
+    }
+}
+
+#[test]
 fn modport_function_reads_interface_struct_const() {
     // Unlike a scalar, a struct constant's member is read from storage.
     let code = r#"
