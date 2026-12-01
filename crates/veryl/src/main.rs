@@ -99,7 +99,7 @@ fn main() -> Result<ExitCode> {
     }
 
     let (mut metadata, dot_build_lock) = match command {
-        Commands::New(_) | Commands::Init(_) | Commands::Translate(_) => {
+        Commands::New(_) | Commands::Init(_) | Commands::Translate(_) | Commands::Explain(_) => {
             // dummy metadata
             (Metadata::create_default("dummy").unwrap(), None)
         }
@@ -156,6 +156,7 @@ fn main() -> Result<ExitCode> {
         }
         Commands::Synth(x) => cmd_synth::CmdSynth::new(x).exec(&mut metadata),
         Commands::Translate(x) => cmd_translate::CmdTranslate::new(x).exec(),
+        Commands::Explain(x) => cmd_explain::CmdExplain::new(x).exec(),
         Commands::External(_) => unreachable!(),
     };
 
