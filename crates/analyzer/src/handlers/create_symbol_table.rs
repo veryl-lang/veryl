@@ -939,7 +939,7 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
@@ -1091,7 +1091,7 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
@@ -1131,7 +1131,7 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
@@ -1571,10 +1571,9 @@ impl VerylGrammarTrait for CreateSymbolTable {
             let clock_domain = if let Some(ref x) = inst.component_instantiation_opt {
                 self.insert_clock_domain(&x.clock_domain)
             } else if affiliation == Affiliation::Module {
-                // Interface members inherit this domain, and None is compatible with
-                // every domain — default to Implicit (like unannotated vars) so crossings
-                // through an interface are still inferred/checked. Module instances ignore it.
-                SymClockDomain::Implicit
+                // Interface members inherit this domain, and None would match every
+                // domain, so infer it like an unannotated var. Module instances ignore it.
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };

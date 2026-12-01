@@ -33668,8 +33668,8 @@ fn a_derived_clock_fires_once_per_step_when_the_master_also_drives_an_inversion(
     "#;
 
     for (label, companion) in [
-        ("clock_negedge", "let cki: '_ clock_negedge = clk;"),
-        ("inverted clock", "let cki: '_ clock = ~clk;"),
+        ("clock_negedge", "let cki: 'm clock_negedge = clk;"),
+        ("inverted clock", "let cki: 'm clock = ~clk;"),
     ] {
         let code = template.replace("COMPANION", companion);
 
@@ -39393,8 +39393,8 @@ fn a_clock_event_and_a_reset_event_in_one_commit_keep_their_write_order() {
         j:    input 'd logic<3>,
         a:    input 'd logic<70>,
         b:    input 'd logic<30>,
-        q:    output logic<100>,
-        y:    output logic<100>,
+        q:    output 'd logic<100>,
+        y:    output 'd logic<100>,
     ) {
         var x: 'd logic<100>;
         var m: 'd logic<8> [4];

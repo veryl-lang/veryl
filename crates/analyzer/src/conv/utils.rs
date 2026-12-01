@@ -27,6 +27,8 @@ use crate::symbol_path::{
     GenericSymbolPath, GenericSymbolPathKind, SymbolPath, SymbolPathNamespace,
 };
 use crate::symbol_table::{self, ResolveResult};
+use crate::r#unsafe::Unsafe;
+use crate::unsafe_table;
 use crate::value::Value;
 use crate::{HashMap, HashSet, ir_error};
 use std::rc::Rc;
@@ -667,7 +669,7 @@ pub fn eval_size(
 }
 
 /// Per-destination clock/CDC checks for an assignment (invalid clock assign,
-/// Implicit-domain inference, dst-vs-RHS and dst-vs-always_ff domain). Shared
+/// domain inference, dst-vs-RHS and dst-vs-always_ff domain). Shared
 /// by the scalar and concatenation-LHS paths, which build AssignStatement directly.
 pub fn check_assign_clock_domain(
     context: &mut Context,
@@ -684,12 +686,15 @@ pub fn check_assign_clock_domain(
         ));
     }
 
-    if dst.comptime.clock_domain == ClockDomain::Implicit {
+    if dst.comptime.clock_domain == ClockDomain::Inferable {
         let inferred = if context.is_affiliated(Affiliation::AlwaysFf) {
             context
                 .current_clock
                 .as_ref()
                 .and_then(|c| c.clock_domain.domain_id())
+        } else if unsafe_table::contains(&token.beg, Unsafe::Cdc) {
+            // A declared crossing does not move the destination into the source domain
+            None
         } else {
             comptime.clock_domain.domain_id()
         };
