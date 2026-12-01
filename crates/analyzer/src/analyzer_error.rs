@@ -1320,7 +1320,7 @@ pub enum AnalyzerError {
         severity(Error),
         code(implicit_clock_conversion),
         help(
-            "clock/reset-ness can be conferred only at a declaration: bind the value to a clock/reset-typed signal in the parent (e.g. `let g: '_ clock = expr;`) and connect that signal"
+            "clock/reset-ness can be conferred only at a declaration: bind the value to a clock/reset-typed signal in the parent (e.g. `let g: clock = expr;`) and connect that signal"
         ),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
@@ -1343,7 +1343,7 @@ pub enum AnalyzerError {
         severity(Error),
         code(invalid_clock_assignment),
         help(
-            "toggle a logic variable in always_ff and bind it to a clock/reset-typed signal instead (e.g. `var t: logic;` ... `let d: '_ clock = t;`)"
+            "toggle a logic variable in always_ff and bind it to a clock/reset-typed signal instead (e.g. `var t: logic;` ... `let d: clock = t;`)"
         ),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]

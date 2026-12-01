@@ -33668,8 +33668,8 @@ fn a_derived_clock_fires_once_per_step_when_the_master_also_drives_an_inversion(
     "#;
 
     for (label, companion) in [
-        ("clock_negedge", "let cki: '_ clock_negedge = clk;"),
-        ("inverted clock", "let cki: '_ clock = ~clk;"),
+        ("clock_negedge", "let cki: clock_negedge = clk;"),
+        ("inverted clock", "let cki: clock = ~clk;"),
     ] {
         let code = template.replace("COMPANION", companion);
 

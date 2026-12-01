@@ -370,9 +370,9 @@ impl CreateSymbolTable {
     }
 
     fn insert_clock_domain(&mut self, clock_domain: &ClockDomain) -> SymClockDomain {
-        // '_ is implicit clock domain
+        // '_ is implicit clock domain; written explicitly, it is excluded from inference
         if clock_domain.identifier.identifier_token.to_string() == "_" {
-            return SymClockDomain::Implicit;
+            return SymClockDomain::ExplicitDefault;
         }
 
         let token = &clock_domain.identifier.identifier_token.token;

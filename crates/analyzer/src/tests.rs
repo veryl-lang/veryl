@@ -1,6 +1,6 @@
 use crate::conv::Context;
 use crate::ir::Ir;
-use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table};
+use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table, unsafe_table};
 use std::collections::HashMap;
 use std::thread;
 use veryl_metadata::{Lint, Metadata, NonPortableItem, ProjectProperty};
@@ -44,6 +44,7 @@ fn analyze(code: &str) -> Vec<AnalyzerError> {
     symbol_table::clear();
     attribute_table::clear();
     doc_comment_table::clear();
+    unsafe_table::clear();
 
     let metadata = Metadata::create_default("prj").unwrap();
     let parser = Parser::parse(code, &"").unwrap();
@@ -19411,6 +19412,114 @@ fn clock_domain() {
     ));
 
     let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var _a: logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var rst_a: '_ default reset;
+        unsafe (cdc) { assign rst_a = i_rst_b; }
+
+        var _a: logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    // Unannotated variable infers its domain from the RHS
+    let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_d_b  : input 'b logic,
+    ) {
+        var d : logic;
+        assign d = i_d_b;
+        var _q: logic;
+        always_ff (i_clk_a) {
+            _q = d;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // Explicit '_ is not inferred, so the assignment itself is a crossing
+    let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_d_b  : input 'b logic,
+    ) {
+        var d: '_ logic;
+        assign d = i_d_b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // Explicit '_ stays '_ even when assigned from another domain
+    let code = r#"
+    module Module (
+        i_clk_a: input    clock,
+        i_d_b  : input 'b logic,
+    ) {
+        var d : '_ logic;
+        unsafe (cdc) {
+            assign d = i_d_b;
+        }
+        var _q: logic;
+        always_ff (i_clk_a) {
+            _q = d;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
     module ModuleL (
         i_clk_a: input 'a clock,
         i_rst_a: input 'a reset,
@@ -19457,7 +19566,14 @@ fn clock_domain() {
     module ModuleO (
         i_clk_a: input 'a clock,
         i_rst_b: input 'b reset,
-    ) {}
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);
@@ -19472,7 +19588,14 @@ fn clock_domain() {
         i_rst_a: input 'a         reset,
         i_clk_b: input 'b         clock,
         i_rst_b: input 'b default reset,
-    ) {}
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);

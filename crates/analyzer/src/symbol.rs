@@ -2553,6 +2553,8 @@ pub enum ClockDomain {
     Explicit(SymbolId),
     Inferred(SymbolId),
     Implicit,
+    /// `'_` written explicitly: same as `Implicit` but never inferred from assignments
+    ExplicitDefault,
     #[default]
     None,
 }
@@ -2598,7 +2600,7 @@ impl fmt::Display for ClockDomain {
             ClockDomain::Explicit(x) | ClockDomain::Inferred(x) => {
                 format!("'{}", symbol_table::get_rc(*x).unwrap().token)
             }
-            ClockDomain::Implicit => "'_".to_string(),
+            ClockDomain::Implicit | ClockDomain::ExplicitDefault => "'_".to_string(),
             ClockDomain::None => "".to_string(),
         };
         text.fmt(f)
