@@ -894,8 +894,8 @@ impl Ir {
                 space
                     .sets
                     .iter()
-                    .flat_map(|s| s.plan.cells.iter())
-                    .map(Vec::len)
+                    .flat_map(|s| s.plan.cell_weight.iter())
+                    .map(|&w| w as usize)
                     .sum()
             })
         } else {
@@ -1060,7 +1060,7 @@ impl Ir {
                             *bits.add(w) = b & (b - 1);
                             let k = w * 64 + b.trailing_zeros() as usize;
                             if count_jit {
-                                counts[0] += rt.plan.cells[k].len() as u64;
+                                counts[0] += rt.plan.cell_weight[k] as u64;
                                 counts[1] += 1;
                             }
                             match j.funcs[k] {
@@ -1886,10 +1886,11 @@ impl DataflowMode {
     const MAX_PERIOD_LOG2: u32 = 26;
 
     /// What a cell call costs beyond its statements, in statements: the
-    /// dirty-bit scan, the call and the boundary compare.  Calibrated on
-    /// forced runs of both entries: on every reference CPU core and GPU design
-    /// measured, any value from 17 to 40 picks the entry that ran fewer
-    /// instructions.
+    /// dirty-bit scan, the call and the boundary compare.  The whole-settle
+    /// entry wins when the statements of the cells a settle leaves idle cost
+    /// less than these calls.  Calibrated on forced runs of both entries: on
+    /// every reference CPU core and GPU design measured, any value from 17 to
+    /// 40 picks the entry that ran fewer instructions.
     const CALL_COST: f64 = 24.0;
 
     /// This settle's mode, and whether it is a probe.

@@ -12346,11 +12346,12 @@ fn emit_dataflow_cells(
     }
     // A counting copy for the runtime to weigh against the whole-settle
     // entry; only probes take it, as counting costs every call.
+    debug_assert_eq!(plan.cell_weight.len(), n);
     body.push_str(&format!(
         "static const uint32_t veryl_cell_stmts[{n}] = {{{}}};\n",
-        cells
+        plan.cell_weight
             .iter()
-            .map(|c| c.len().to_string())
+            .map(|w| w.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -13556,6 +13557,7 @@ mod tests {
             ];
             let plan = crate::ir::opt::dataflow::DataflowPlan {
                 cells: vec![vec![0, 1]],
+                cell_weight: vec![2],
                 boundary: vec![Vec::new()],
                 consumers: vec![Vec::new()],
                 mark_always: vec![false],
@@ -13611,6 +13613,7 @@ mod tests {
             .collect();
         let n = cells.len();
         let plan = crate::ir::opt::dataflow::DataflowPlan {
+            cell_weight: cells.iter().map(|c| c.len() as u32).collect(),
             cells,
             boundary: vec![Vec::new(); n],
             consumers: vec![Vec::new(); n],

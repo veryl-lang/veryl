@@ -94,6 +94,10 @@ pub struct DataflowPlan {
     /// Statement indices per cell, in execution order.  Cells are numbered
     /// in a topological order: a cell only marks cells after it.
     pub cells: Vec<Vec<u32>>,
+    /// Statements a run of each cell executes at most (see `stmt_weight`),
+    /// the unit the settle-entry choice weighs work in: an unrolled loop is
+    /// one top-level statement.
+    pub cell_weight: Vec<u32>,
     /// Comb ranges each cell writes that a later cell reads.
     pub boundary: Vec<Vec<(u32, u32)>>,
     /// `(word, mask)` of the cells reading each cell's boundary outputs.
@@ -1176,6 +1180,28 @@ fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Statements one run of `s` executes at most: a branch counts its longest
+/// arm, an unrolled loop every statement in it.  A template call counts as
+/// one, which undercounts it under the whole-settle entry, where it runs every
+/// cell of the template.
+fn stmt_weight(s: &ProtoStatement) -> u32 {
+    let sum = |b: &[ProtoStatement]| b.iter().map(stmt_weight).sum::<u32>();
+    match s {
+        ProtoStatement::For(x) => 1 + sum(&x.body),
+        ProtoStatement::If(x) => 1 + sum(&x.true_side).max(sum(&x.false_side)),
+        ProtoStatement::Case(x) => {
+            1 + x
+                .arms
+                .iter()
+                .map(|a| sum(&a.body))
+                .fold(sum(&x.default), u32::max)
+        }
+        ProtoStatement::SequentialBlock(b) => sum(b),
+        ProtoStatement::CompiledBlock(cb) if cb.hier.is_none() => sum(&cb.original_stmts).max(1),
+        _ => 1,
+    }
+}
+
 /// Groups `stmts` into cells, or `None` when the comb falls outside what the
 /// plan can track.
 ///
@@ -1294,6 +1320,7 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         .max()
         .unwrap_or(0);
     let comp: Vec<u32> = node.iter().map(|&v| comp_of_node[v as usize]).collect();
+    let weight: Vec<u32> = stmts.iter().map(stmt_weight).collect();
     let mut csize = vec![0u32; nc];
     let mut cfirst = vec![u32::MAX; nc];
     for (i, &c) in comp.iter().enumerate() {
@@ -1592,8 +1619,13 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         c.sort_unstable();
         c.dedup();
     }
+    let cell_weight = cells
+        .iter()
+        .map(|c| c.iter().map(|&i| weight[i as usize]).sum())
+        .collect();
     Some(DataflowPlan {
         cells,
+        cell_weight,
         boundary,
         consumers,
         range_consumers,
@@ -2177,6 +2209,26 @@ mod tests {
         let p = plan(&stmts, &inputs(12)).expect("plannable");
         let k = cell_of(&p, 0);
         assert_eq!(p.cells[k], vec![0, 1, 2], "{:?}", p.cells);
+    }
+
+    #[test]
+    fn a_cell_weighs_the_statements_nested_in_it() {
+        // A block of three writes is one top-level statement but three
+        // statements of work, as an unrolled loop is.
+        let v = |i: isize| i * 8;
+        let stmts = vec![
+            ProtoStatement::SequentialBlock(vec![
+                assign(v(3), v(0)),
+                assign(v(4), v(1)),
+                assign(v(5), v(2)),
+            ]),
+            assign(v(6), v(3)),
+        ];
+        let p = plan(&stmts, &inputs(7)).expect("plannable");
+        let total: u32 = p.cell_weight.iter().sum();
+        assert_eq!(p.cell_weight.len(), p.cells.len());
+        assert_eq!(total, 4, "{:?} {:?}", p.cells, p.cell_weight);
+        assert!(p.cell_weight[cell_of(&p, 0)] >= 3);
     }
 
     #[test]
