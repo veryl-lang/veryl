@@ -26,7 +26,7 @@ use thiserror::Error;
 use veryl_analyzer::conv::unit_cache;
 use veryl_analyzer::symbol::TestType;
 use veryl_analyzer::symbol_table;
-use veryl_analyzer::{Analyzer, AnalyzerError, CachedDiagnostic};
+use veryl_analyzer::{Analyzer, AnalyzerError, CachedDiagnostic, SuggestedFix};
 use veryl_metadata::Metadata;
 use veryl_parser::resource_table::PathId;
 use veryl_parser::{Parser, ParserError, resource_table};
@@ -48,7 +48,7 @@ pub enum Diag {
 type DiagKey = (Option<PathBuf>, Option<String>, String, Vec<(usize, usize)>);
 
 impl Diag {
-    fn is_error(&self) -> bool {
+    pub fn is_error(&self) -> bool {
         match self {
             Diag::Analyzer(x) => x.is_error(),
             Diag::Parser(_) => true,
@@ -65,6 +65,13 @@ impl Diag {
                 .and_then(resource_table::get_path_value),
             Diag::Parser(_) => None,
             Diag::Cached(x) => x.token_path().map(PathBuf::from),
+        }
+    }
+
+    pub fn suggested_fix(&self) -> Option<SuggestedFix> {
+        match self {
+            Diag::Analyzer(x) => x.suggested_fix(),
+            Diag::Parser(_) | Diag::Cached(_) => None,
         }
     }
 
@@ -136,6 +143,7 @@ pub struct CheckError {
     pub related: Vec<Diag>,
     error_count: u32,
     error_count_limit: u32,
+    dropped_errors: bool,
 }
 
 impl CheckError {
@@ -144,6 +152,7 @@ impl CheckError {
             related: Vec::new(),
             error_count: 0,
             error_count_limit,
+            dropped_errors: false,
         }
     }
 
@@ -154,6 +163,8 @@ impl CheckError {
             } else if self.error_count < self.error_count_limit {
                 self.related.push(Diag::Analyzer(x));
                 self.error_count += 1;
+            } else {
+                self.dropped_errors = true;
             }
         }
         self
@@ -165,7 +176,14 @@ impl CheckError {
         } else if self.error_count < self.error_count_limit {
             self.related.push(Diag::Parser(Box::new(x)));
             self.error_count += 1;
+        } else {
+            self.dropped_errors = true;
         }
+    }
+
+    /// Whether errors past the error-count limit were left out of `related`.
+    pub fn dropped_errors(&self) -> bool {
+        self.dropped_errors
     }
 
     /// Appends diagnostics restored from the incremental cache. These are

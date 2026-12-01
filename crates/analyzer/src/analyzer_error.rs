@@ -2416,6 +2416,7 @@ pub enum AnalyzerError {
     #[error("\"{identifier}\" is unused")]
     UnusedVariable {
         identifier: String,
+        renamed: Option<String>,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -2582,6 +2583,13 @@ mod ordered_context_tests {
         assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
         assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedFix {
+    pub location: SourceSpan,
+    pub token_source: TokenSource,
+    pub replacement: String,
 }
 
 /// Where the instance a diagnostic arose in was instantiated: the diagnostic
@@ -3069,6 +3077,31 @@ impl AnalyzerError {
             AnalyzerError::WrongSeparator { input, .. } => input,
             AnalyzerError::ZeroWidthNumber { input, .. } => input,
         }
+    }
+
+    /// A rewrite of the error location that resolves this diagnostic without
+    /// changing the design's behavior, so it is safe to apply unattended.
+    pub fn suggested_fix(&self) -> Option<SuggestedFix> {
+        let (location, token_source, replacement) = match self {
+            AnalyzerError::UnusedVariable {
+                renamed: Some(renamed),
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, renamed),
+            AnalyzerError::WrongSeparator {
+                valid_separator,
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, valid_separator),
+            _ => return None,
+        };
+        Some(SuggestedFix {
+            location: *location,
+            token_source: *token_source,
+            replacement: replacement.clone(),
+        })
     }
 
     /// A diagnostic reached through another instance is not a new one.
@@ -4854,9 +4887,10 @@ impl AnalyzerError {
             instance: None,
         }
     }
-    pub fn unused_variable(identifier: &str, token: &TokenRange) -> Self {
+    pub fn unused_variable(identifier: &str, renamed: Option<String>, token: &TokenRange) -> Self {
         AnalyzerError::UnusedVariable {
             identifier: identifier.to_string(),
+            renamed,
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),

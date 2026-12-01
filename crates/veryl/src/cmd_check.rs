@@ -2,14 +2,17 @@ use crate::incremental::OutputIntent;
 use crate::pipeline::{self, AnalyzeOptions, AnalyzeOutput, CheckError, Diag};
 use crate::utils;
 use crate::{Format, OptCheck, check_format_version};
-use log::info;
+use log::{info, warn};
 use miette::{Diagnostic, IntoDiagnostic, Report, Result, Severity, WrapErr};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use veryl_analyzer::AnalyzerError;
+use veryl_analyzer::SuggestedFix;
 use veryl_metadata::Metadata;
+use veryl_parser::resource_table;
+
 /// One diagnostic in the report of `veryl check --format json`.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 struct CheckDiagnostic {
@@ -35,6 +38,17 @@ struct CheckDiagnostic {
     /// generic instance it was reported in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<CheckDiagnostic>,
+    /// A fix that `veryl check --fix` applies unattended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<CheckFix>,
+}
+
+/// Replaces `length` bytes at byte `offset` of the diagnostic's file.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+struct CheckFix {
+    offset: usize,
+    length: usize,
+    replacement: String,
 }
 
 /// Emitted by `veryl check --format json`.
@@ -109,6 +123,7 @@ impl CheckDiagnostic {
             help: diag.help().map(|x| x.to_string()).filter(|x| !x.is_empty()),
             url: diag.url().map(|x| x.to_string()),
             related,
+            fix: None,
         }
     }
 }
@@ -132,7 +147,14 @@ impl CheckReport {
             check_error
                 .related
                 .iter()
-                .map(|x| CheckDiagnostic::new(x, x.path(), root))
+                .map(|x| CheckDiagnostic {
+                    fix: x.suggested_fix().map(|x| CheckFix {
+                        offset: x.location.offset(),
+                        length: x.location.len(),
+                        replacement: x.replacement,
+                    }),
+                    ..CheckDiagnostic::new(x, x.path(), root)
+                })
                 .collect(),
         )
     }
@@ -171,31 +193,19 @@ impl CmdCheck {
         check_format_version(self.opt.format, self.opt.format_version)?;
 
         if self.opt.fix {
-            let paths = metadata.paths(&self.opt.files, true, true)?;
-            let check_error = self.analyze(metadata)?;
-            let patches = collect_patches(&check_error);
-            let count = apply_patches(patches)?;
-            if count > 0 {
-                info!("Applied {count} fixes");
-                veryl_analyzer::Analyzer::new(metadata).clear();
-                // Re-run check after applying fixes to verify
-                let recheck_options = AnalyzeOptions {
-                    defines: &[],
-                    output_intent: OutputIntent::Never,
-                    incremental: false,
-                    fail_fast: true,
-                };
-                let recheck_output =
-                    pipeline::analyze(metadata, &paths, recheck_options, None, None)?;
-                let _ = recheck_output.check_error.check_all()?;
-                return Ok(true);
+            // Fixing needs every diagnostic, not just those before the first error.
+            // A failed analysis is left to the check below, which reports it in
+            // the requested format.
+            if let Ok(check_error) = self.analyze(metadata, false) {
+                apply_fixes(&check_error, &metadata.project_path())?;
             }
+            veryl_analyzer::Analyzer::new(metadata).clear();
         }
 
         match self.opt.format {
             Format::Pretty => {
                 // check fails on warnings, not just errors.
-                let _ = self.analyze(metadata)?.check_all()?;
+                let _ = self.analyze(metadata, true)?.check_all()?;
                 Ok(true)
             }
             Format::Json => {
@@ -208,7 +218,7 @@ impl CmdCheck {
     }
 
     fn report(&self, metadata: &mut Metadata) -> CheckReport {
-        let result = self.analyze(metadata);
+        let result = self.analyze(metadata, true);
         let root = metadata.project_path();
         match &result {
             Ok(x) => CheckReport::from_check_error(x, &root),
@@ -216,14 +226,14 @@ impl CmdCheck {
         }
     }
 
-    fn analyze(&self, metadata: &mut Metadata) -> Result<CheckError> {
+    fn analyze(&self, metadata: &mut Metadata, fail_fast: bool) -> Result<CheckError> {
         let paths = metadata.paths(&self.opt.files, true, true)?;
 
         let options = AnalyzeOptions {
             defines: &[],
             output_intent: OutputIntent::Never,
             incremental: true,
-            fail_fast: true,
+            fail_fast,
         };
         let AnalyzeOutput {
             incremental,
@@ -240,105 +250,76 @@ impl CmdCheck {
     }
 }
 
-struct Patch {
-    offset: usize,
-    len: usize,
-    replacement: String,
-}
+/// Rewrites the sources with every suggested fix. Nothing is applied while an
+/// error without a fix remains: analysis past such an error can miss
+/// references, so a variable reported unused may in fact be used.
+fn apply_fixes(check_error: &CheckError, project_path: &Path) -> Result<()> {
+    if check_error.dropped_errors()
+        || check_error
+            .related
+            .iter()
+            .any(|x| x.is_error() && x.suggested_fix().is_none())
+    {
+        warn!("No fix applied: resolve the errors without an automatic fix first");
+        return Ok(());
+    }
 
-fn collect_patches(check_error: &CheckError) -> HashMap<PathBuf, Vec<Patch>> {
-    let mut patches: HashMap<PathBuf, Vec<Patch>> = HashMap::new();
-    for diag in &check_error.related {
-        if let Diag::Analyzer(error) = diag {
-            match error {
-                AnalyzerError::UnusedVariable {
-                    identifier,
-                    error_location,
-                    token_source,
-                    ..
-                } => {
-                    if can_rename_unused_variable(identifier, error_location, token_source)
-                        && let Some(path) = token_source
-                            .get_path()
-                            .and_then(veryl_parser::resource_table::get_path_value)
-                    {
-                        patches.entry(path).or_default().push(Patch {
-                            offset: error_location.offset(),
-                            len: error_location.len(),
-                            replacement: format!("_{identifier}"),
-                        });
-                    }
-                }
-                AnalyzerError::WrongSeparator {
-                    valid_separator,
-                    error_location,
-                    token_source,
-                    ..
-                } => {
-                    if let Some(path) = token_source
-                        .get_path()
-                        .and_then(veryl_parser::resource_table::get_path_value)
-                    {
-                        patches.entry(path).or_default().push(Patch {
-                            offset: error_location.offset(),
-                            len: error_location.len(),
-                            replacement: valid_separator.clone(),
-                        });
-                    }
-                }
-                _ => {}
-            }
+    let mut fixes_by_file: HashMap<PathBuf, Vec<SuggestedFix>> = HashMap::new();
+    for fix in check_error.related.iter().filter_map(Diag::suggested_fix) {
+        if let Some(path) = fix
+            .token_source
+            .get_path()
+            .and_then(resource_table::get_path_value)
+        {
+            fixes_by_file.entry(path).or_default().push(fix);
         }
     }
-    patches
-}
 
-fn apply_patches(patches_by_file: HashMap<PathBuf, Vec<Patch>>) -> Result<usize> {
-    let mut total_applied = 0;
-    for (path, mut file_patches) in patches_by_file {
-        if file_patches.is_empty() {
-            continue;
-        }
-        // Sort descending by offset so edits at end of file preserve earlier offsets
-        file_patches.sort_by_key(|p| std::cmp::Reverse(p.offset));
+    for (path, mut fixes) in fixes_by_file {
+        // From the end of the file, so pending offsets stay valid.
+        fixes.sort_by_key(|x| Reverse(x.location.offset()));
+        fixes.dedup_by_key(|x| x.location.offset());
 
-        let content = fs::read_to_string(&path)
+        let original = fs::read_to_string(&path)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to read file: {}", path.to_string_lossy()))?;
-        let mut modified = content;
+        let mut modified = original.clone();
+        let mut unpatched_end = original.len();
+        let mut applied = Vec::new();
 
-        for patch in &file_patches {
-            if patch.offset <= modified.len() && patch.offset + patch.len <= modified.len() {
-                modified.replace_range(patch.offset..patch.offset + patch.len, &patch.replacement);
-                total_applied += 1;
+        for fix in fixes {
+            let range = fix.location.offset()..fix.location.offset() + fix.location.len();
+            let Some(before) = original.get(range.clone()) else {
+                continue;
+            };
+            if range.end > unpatched_end {
+                continue;
             }
+            let (line, column) = line_column(&original, range.start);
+            applied.push(format!(
+                "Fixed {}:{line}:{column}: `{before}` -> `{}`",
+                display_path(&path, project_path),
+                fix.replacement
+            ));
+            unpatched_end = range.start;
+            modified.replace_range(range, &fix.replacement);
+        }
+        for message in applied.iter().rev() {
+            info!("{message}");
         }
 
         utils::write_file_if_changed(&path, modified.as_bytes())?;
     }
-    Ok(total_applied)
+    Ok(())
 }
 
-fn can_rename_unused_variable(
-    identifier: &str,
-    error_location: &miette::SourceSpan,
-    token_source: &veryl_parser::veryl_token::TokenSource,
-) -> bool {
-    let renamed = format!("_{identifier}");
-    let renamed_id = veryl_parser::resource_table::insert_str(&renamed);
-    let path = veryl_analyzer::symbol_path::SymbolPath::new(&[renamed_id]);
-    let offset = error_location.offset() as u32;
-
-    let all_symbols = veryl_analyzer::symbol_table::get_all();
-    let Some(symbol) = all_symbols
-        .iter()
-        .find(|s| s.token.source == *token_source && s.token.pos == offset)
-    else {
-        return true;
-    };
-
-    // Reject the rename if `_<identifier>` is already visible in this scope.
-    veryl_analyzer::symbol_table::resolve((&path, &symbol.namespace)).is_err()
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |x| x + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
 }
 
 #[cfg(test)]
@@ -651,5 +632,120 @@ module ModuleA (
             content.contains("let a: logic = 0;"),
             "colliding rename should be skipped, content was: {content}"
         );
+    }
+
+    fn fix(source: &str, format: Format) -> (Result<bool>, String) {
+        let (mut metadata, _tempdir, _) = check(source, format);
+        let cmd = CmdCheck::new(OptCheck {
+            files: Vec::new(),
+            fix: true,
+            format,
+            format_version: None,
+        });
+        let ret = cmd.exec(&mut metadata);
+        let path = metadata.project_path().join("src").join("a.veryl");
+        (ret, fs::read_to_string(path).unwrap())
+    }
+
+    #[test]
+    fn check_fix_without_anything_to_fix_succeeds() {
+        let source = "module ModuleA (\n    o: output logic,\n) {\n    assign o = 0;\n}\n";
+        let (ret, content) = fix(source, Format::Pretty);
+        assert!(ret.is_ok(), "{:?}", ret.err());
+        assert_eq!(content, source);
+    }
+
+    #[test]
+    fn check_fix_drops_raw_identifier_prefix() {
+        let (ret, content) = fix(
+            "module ModuleA {\n    let r#inst: logic = 0;\n}\n",
+            Format::Pretty,
+        );
+        assert!(ret.is_ok(), "{:?}", ret.err());
+        assert!(content.contains("let _inst: logic = 0;"), "{content}");
+    }
+
+    #[test]
+    fn check_fix_applies_separator_and_rename_together() {
+        let (ret, content) = fix(
+            r#"
+package PkgA {
+    const C: u32 = 1;
+}
+module ModuleA (
+    o: output logic,
+) {
+    let a: logic = 0;
+    assign o = PkgA.C;
+}
+"#,
+            Format::Pretty,
+        );
+        assert!(ret.is_ok(), "{:?}", ret.err());
+        assert!(content.contains("let _a: logic = 0;"), "{content}");
+        assert!(content.contains("assign o = PkgA::C;"), "{content}");
+    }
+
+    #[test]
+    fn check_fix_skips_when_error_has_no_fix() {
+        let source = r#"
+module ModuleA (
+    o: output logic,
+) {
+    let a: logic = 0;
+    assign o = undefined_x;
+}
+"#;
+        let (ret, content) = fix(source, Format::Pretty);
+        assert!(ret.is_err());
+        assert_eq!(content, source);
+    }
+
+    #[test]
+    fn json_reports_fix() {
+        let report = report("module ModuleA {\n    let a: logic = 0;\n}\n");
+        let fix = report.diagnostics[0].fix.as_ref().unwrap();
+        assert_eq!(fix.replacement, "_a");
+        assert_eq!(fix.length, 1);
+    }
+
+    #[test]
+    fn json_with_fix_reports_the_fixed_sources() {
+        let (ret, content) = fix("module ModuleA {\n    let a: logic = 0;\n}\n", Format::Json);
+        assert!(ret.unwrap());
+        assert!(content.contains("let _a: logic = 0;"), "{content}");
+    }
+
+    #[test]
+    fn json_with_fix_reports_a_failed_analysis() {
+        let (ret, _) = fix("module ModuleA {\n    let _a: logic =\n}\n", Format::Json);
+        assert!(!ret.unwrap());
+    }
+
+    #[test]
+    fn check_fix_skips_when_errors_were_dropped() {
+        let source = r#"
+package PkgA {
+    const C: u32 = 1;
+}
+module ModuleA (
+    o: output logic,
+    p: output logic,
+) {
+    assign o = PkgA.C;
+    assign p = PkgA.C;
+}
+"#;
+        let (mut metadata, _tempdir, _) = check(source, Format::Pretty);
+        metadata.build.error_count_limit = 1;
+        let cmd = CmdCheck::new(OptCheck {
+            files: Vec::new(),
+            fix: true,
+            format: Format::Pretty,
+            format_version: None,
+        });
+        assert!(cmd.exec(&mut metadata).is_err());
+        let path = metadata.project_path().join("src").join("a.veryl");
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
     }
 }
