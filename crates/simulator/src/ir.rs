@@ -1885,13 +1885,11 @@ impl DataflowMode {
     const MIN_PERIOD_LOG2: u32 = 18;
     const MAX_PERIOD_LOG2: u32 = 26;
 
-    /// What a cell call costs beyond its statements, in statements: the
-    /// dirty-bit scan, the call and the boundary compare.  The whole-settle
-    /// entry wins when the statements of the cells a settle leaves idle cost
-    /// less than these calls.  Calibrated on forced runs of both entries: on
-    /// every reference CPU core and GPU design measured, any value from 17 to
-    /// 40 picks the entry that ran fewer instructions.
-    const CALL_COST: f64 = 24.0;
+    /// The whole-settle entry wins when the statements of the cells a settle
+    /// leaves idle cost less than the calls.  Calibrated on forced runs of
+    /// both entries: on every reference CPU core and GPU design measured, any
+    /// call cost from 17 to 40 picks the entry that ran fewer instructions.
+    const CALL_COST: f64 = crate::ir::opt::dataflow::CELL_CALL_COST as f64;
 
     /// This settle's mode, and whether it is a probe.
     fn next(&self, stmts: impl FnOnce() -> usize) -> (bool, bool) {

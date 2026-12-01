@@ -83,6 +83,10 @@ pub(crate) fn decline_reason(
 /// Statements a cell may hold before it stops absorbing co-active nodes.
 const CELL_CAP_STMTS: u32 = 64;
 
+/// What a cell call costs beyond its statements, in statements: the dirty-bit
+/// scan, the call and the boundary compare.
+pub(crate) const CELL_CALL_COST: u32 = 24;
+
 /// A byte range and the cells that read it.
 pub type Readers = Vec<(u32, u32, Vec<u32>)>;
 
@@ -1322,9 +1326,11 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
     let comp: Vec<u32> = node.iter().map(|&v| comp_of_node[v as usize]).collect();
     let weight: Vec<u32> = stmts.iter().map(stmt_weight).collect();
     let mut csize = vec![0u32; nc];
+    let mut cweight = vec![0u32; nc];
     let mut cfirst = vec![u32::MAX; nc];
     for (i, &c) in comp.iter().enumerate() {
         csize[c as usize] += 1;
+        cweight[c as usize] += weight[i];
         cfirst[c as usize] = cfirst[c as usize].min(i as u32);
     }
 
@@ -1445,6 +1451,11 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
     let mut cell_of = vec![u32::MAX; nc];
     let mut cell_size: Vec<u32> = Vec::new();
     let mut open: HashMap<u64, u32> = HashMap::default();
+    // A shared signature makes components likely, not certain, to run
+    // together.  One whose work outweighs a call costs less alone than run
+    // idle with its cell, so it joins only components reading exactly its
+    // inputs: no input change then runs it for a co-member.
+    let mut open_heavy: HashMap<&[u64], u32> = HashMap::default();
     // A component with an effect runs every settle, so it gets a cell of its
     // own rather than dragging co-active statements along.
     let mut c_effect = vec![false; nc];
@@ -1463,7 +1474,13 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             .filter_map(|x| span_writer.get(x))
             .map(|&w| cell_of[w as usize])
             .max();
-        let k = match open.get(&sig[cu]) {
+        let heavy = cweight[cu] >= CELL_CALL_COST;
+        let slot = if heavy {
+            open_heavy.get(c_in[cu].as_slice())
+        } else {
+            open.get(&sig[cu])
+        };
+        let k = match slot {
             Some(&k)
                 if floor.is_none_or(|f| f <= k)
                     && cell_size[k as usize] + csize[cu] <= CELL_CAP_STMTS =>
@@ -1473,7 +1490,11 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             _ => {
                 let k = cell_size.len() as u32;
                 cell_size.push(0);
-                open.insert(sig[cu], k);
+                if heavy {
+                    open_heavy.insert(&c_in[cu], k);
+                } else {
+                    open.insert(sig[cu], k);
+                }
                 k
             }
         };
@@ -2229,6 +2250,30 @@ mod tests {
         assert_eq!(p.cell_weight.len(), p.cells.len());
         assert_eq!(total, 4, "{:?} {:?}", p.cells, p.cell_weight);
         assert!(p.cell_weight[cell_of(&p, 0)] >= 3);
+    }
+
+    #[test]
+    fn a_heavy_node_shares_a_cell_only_with_its_exact_inputs() {
+        let v = |i: isize| i * 8;
+        let block = |base: isize, rhs: &dyn Fn() -> ProtoExpression| {
+            let n = CELL_CALL_COST as isize;
+            ProtoStatement::SequentialBlock(
+                (0..n).map(|j| assign_expr(v(base + j), rhs())).collect(),
+            )
+        };
+        let n = CELL_CALL_COST as isize;
+        let stmts = vec![
+            block(2, &|| cvar(v(0))),
+            block(2 + n, &|| add(v(0), v(1))),
+            block(2 + 2 * n, &|| cvar(v(0))),
+            block(2 + 3 * n, &|| cvar(v(1))),
+        ];
+        let p = plan(&stmts, &inputs(2 + 4 * n as usize)).expect("plannable");
+        // The middle block shares its signature with one of the single-input
+        // blocks, whichever input hashes lower.
+        assert_eq!(cell_of(&p, 0), cell_of(&p, 2), "{:?}", p.cells);
+        assert_ne!(cell_of(&p, 1), cell_of(&p, 0), "{:?}", p.cells);
+        assert_ne!(cell_of(&p, 1), cell_of(&p, 3), "{:?}", p.cells);
     }
 
     #[test]
