@@ -522,7 +522,7 @@ impl VarIndex {
     }
 
     pub fn to_select(self) -> VarSelect {
-        VarSelect(self.indices, self.range.map(|range| *range))
+        VarSelect(self.indices, self.range.map(|range| *range), None)
     }
 
     /// Shape of an unpacked selection, retaining a range's dimension even
@@ -941,7 +941,11 @@ impl VarSelectOp {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct VarSelect(pub Vec<Expression>, pub Option<(VarSelectOp, Expression)>);
+pub struct VarSelect(
+    pub Vec<Expression>,
+    pub Option<(VarSelectOp, Expression)>,
+    pub Option<usize>,
+);
 
 impl VarSelect {
     pub fn set_instance(&mut self, instance: &InstanceIndex) {
@@ -986,7 +990,7 @@ impl VarSelect {
             (self, VarSelect::default())
         } else {
             let x = self.0.drain(0..i).collect();
-            (VarSelect(x, None), self)
+            (VarSelect(x, None, None), self)
         }
     }
 
@@ -1048,7 +1052,7 @@ impl VarSelect {
                 .iter()
                 .take_while(|expression| expression.comptime().is_const)
                 .count();
-            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None);
+            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
             prefix.eval_value(context, r#type, false).or_else(|| {
                 r#type
                     .total_width()

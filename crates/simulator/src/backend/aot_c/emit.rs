@@ -963,6 +963,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                     || dyn_sel.window <= 128
                     || dyn_sel.elem_width == 0
                     || dyn_sel.num_elements == 0
+                    || dyn_sel.limit.is_some()
                 {
                     return None;
                 }
@@ -3894,6 +3895,9 @@ fn emit_event_ff_assign_wide_dynsel(
 /// Event-path FF write (static dst): pushes a WriteLogEntry at the
 /// canonical current offset.  2-state narrow packed FFs only.
 fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Option<String> {
+    if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) {
+        return None;
+    }
     if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
         return selection::assign(a);
     }
@@ -4042,6 +4046,9 @@ fn dyn_ff_span(a: &ProtoAssignDynamicStatement, cur_base: isize, nb: usize) -> O
 /// AssignDynamicStatement::eval_step: merge into the NEXT slot, since
 /// same-event prior writes must be visible, and push the merged element.
 fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<String> {
+    if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) {
+        return None;
+    }
     if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
         return selection::assign_dynamic(a);
     }
@@ -9078,6 +9085,19 @@ fn df_wrap_store(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<Option<
 }
 
 fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
+    match stmt {
+        ProtoStatement::Assign(a)
+            if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) =>
+        {
+            return None;
+        }
+        ProtoStatement::AssignDynamic(a)
+            if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
     if !DF_WRAPPING.with(|w| w.get())
         && let Some(marks) = df_marks()
         && let Some(wrapped) = df_wrap_store(stmt, &marks)
@@ -10930,6 +10950,18 @@ pub fn emit_expr_root(expr: &ProtoExpression) -> Option<String> {
 }
 
 fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> {
+    if let ProtoExpression::Variable {
+        dynamic_select: Some(dyn_sel),
+        ..
+    }
+    | ProtoExpression::DynamicVariable {
+        dynamic_select: Some(dyn_sel),
+        ..
+    } = expr
+        && dyn_sel.limit.is_some()
+    {
+        return None;
+    }
     if selection::handles(expr) {
         let mut pre = String::new();
         let value = selection::read(expr, &mut pre)?;
@@ -13779,6 +13811,7 @@ mod tests {
                 elem_width: 1,
                 window,
                 num_elements: if rows { 2 * 8192 } else { width },
+                limit: None,
             };
             let write = ProtoStatement::Assign(ProtoAssignStatement {
                 dst: VarOffset::Comb(0),
@@ -13899,6 +13932,7 @@ mod tests {
                         elem_width: 1,
                         window: 8,
                         num_elements: width,
+                        limit: None,
                     };
                     let stmt = if dynamic {
                         ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
@@ -14014,6 +14048,7 @@ mod tests {
                             elem_width: 1,
                             window: 8,
                             num_elements: width,
+                            limit: None,
                         })),
                         rhs_select: None,
                         expr: const_expr(0, 8),
@@ -14032,6 +14067,7 @@ mod tests {
                             elem_width: 1,
                             window: 8,
                             num_elements: width,
+                            limit: None,
                         })),
                         rhs_select: None,
                         expr: const_expr(0, 8),
@@ -14129,6 +14165,7 @@ mod tests {
                 elem_width: 1,
                 window: 8,
                 num_elements: 64,
+                limit: None,
             })),
             rhs_select: None,
             expr: var_expr(VarOffset::Comb(32), 128),
@@ -14405,6 +14442,7 @@ mod tests {
                 elem_width: 4,
                 window: 4,
                 num_elements: 10,
+                limit: None,
             })),
             rhs_select: None,
             expr: const_expr(0xa, 4),
@@ -15177,6 +15215,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 72,
+                limit: None,
             })),
             rhs_select: None,
             expr: const_expr(1, 1),
@@ -15220,6 +15259,7 @@ mod tests {
                 elem_width: 1,
                 window: 8,
                 num_elements: 72,
+                limit: None,
             })),
             rhs_select: None,
             expr: const_expr(0xff, 8),
@@ -15520,6 +15560,7 @@ mod tests {
                 elem_width: 8,
                 window: 8,
                 num_elements: 17,
+                limit: None,
             })),
             rhs_select: None,
             expr: const_expr(0xff, 8),
@@ -17052,6 +17093,7 @@ mod tests {
                     elem_width: ew,
                     window: ew,
                     num_elements: ne,
+                    limit: None,
                 })),
                 width: ew,
                 var_full_width: vfw,
@@ -17190,6 +17232,7 @@ mod tests {
                 elem_width: 192,
                 window: 192,
                 num_elements: 3,
+                limit: None,
             })),
             width: 192,
             var_full_width: 576,
@@ -17356,6 +17399,7 @@ mod tests {
                 elem_width: 4,
                 window: 4,
                 num_elements: 8,
+                limit: None,
             })),
             width: 4,
             var_full_width: 32,
@@ -17385,6 +17429,7 @@ mod tests {
                 elem_width: 4,
                 window: 4,
                 num_elements: 4,
+                limit: None,
             })),
             width: 4,
             var_full_width: 96,
@@ -17412,6 +17457,7 @@ mod tests {
                 elem_width: 8,
                 window: 8,
                 num_elements: 16,
+                limit: None,
             })),
             width: 8,
             var_full_width: 256,
@@ -17467,6 +17513,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 32,
+                limit: None,
             })),
             width: 1,
             expr_context: ctx(1, false),
@@ -17505,6 +17552,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: bits,
+                limit: None,
             })),
             width: 1,
             expr_context: ctx(1, false),

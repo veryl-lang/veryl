@@ -2122,6 +2122,7 @@ mod tests {
                 elem_width: 8,
                 window: 1,
                 num_elements: 4,
+                limit: None,
             })),
             width: 8,
             expr_context: ctx(8),

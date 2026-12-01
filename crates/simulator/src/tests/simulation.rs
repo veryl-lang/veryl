@@ -2527,6 +2527,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
             elem_width: 92,
             window: 92,
             num_elements: 64,
+            limit: None,
         })),
         rhs_select: None,
         expr: val(92),
@@ -2549,6 +2550,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
             elem_width: 1,
             window: 32,
             num_elements: 1536,
+            limit: None,
         })),
         rhs_select: None,
         expr: val(32),
@@ -29725,6 +29727,7 @@ fn wide_dynamic_bit_select_store_gate() {
             elem_width: 1,
             window,
             num_elements,
+            limit: None,
         })),
         rhs_select: None,
         expr: ProtoExpression::Value {

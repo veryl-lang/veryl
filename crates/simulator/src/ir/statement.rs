@@ -3189,6 +3189,7 @@ impl ProtoStatement {
                             elem_width: dyn_sel.elem_width,
                             window: dyn_sel.window,
                             num_elements: dyn_sel.num_elements,
+                            limit: dyn_sel.limit,
                         });
                     Statement::AssignDynamic(AssignDynamicStatement {
                         dst_base_ptr,
@@ -4143,6 +4144,7 @@ impl ProtoAssignStatement {
                     elem_width: dyn_sel.elem_width,
                     window: dyn_sel.window,
                     num_elements: dyn_sel.num_elements,
+                    limit: dyn_sel.limit,
                 });
 
             // FF write log offset = canonical current byte offset.
@@ -5852,9 +5854,10 @@ impl ProtoStatement {
         // interpreter's `Value::assign` masks to the width on its own, but the
         // compiling backends shift by the window's position, which wraps once
         // it passes the register and lands on bits that do exist.
+        let top = dst.select.2.map_or(dst_width, |limit| limit.min(dst_width));
         let select = match select {
-            Some((beg, end)) if beg >= dst_width => {
-                let Some(clipped) = clip_select_to_width(beg, end, dst_width) else {
+            Some((beg, end)) if beg >= top => {
+                let Some(clipped) = clip_select_to_width(beg, end, top) else {
                     return Ok(ProtoStatement::SequentialBlock(Vec::new()));
                 };
                 Some(clipped)

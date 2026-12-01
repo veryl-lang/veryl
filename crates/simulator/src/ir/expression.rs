@@ -1331,6 +1331,7 @@ pub struct ProtoDynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 /// Runtime dynamic bit selection (after apply_values_ptr).
@@ -1342,6 +1343,7 @@ pub struct DynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 impl DynamicBitSelect {
@@ -1365,6 +1367,7 @@ impl DynamicBitSelect {
     }
 
     pub fn write_bounds(&self, index: usize, width: usize) -> Option<(usize, usize, usize)> {
+        let width = self.limit.map_or(width, |limit| width.min(limit as usize));
         if self.row_elements.is_some() && index >= self.num_elements {
             return None;
         }
@@ -3021,6 +3024,10 @@ pub fn build_dynamic_bit_select(
     };
 
     let num_elements: usize = consumed_dims.iter().product();
+    let limit = select
+        .2
+        .filter(|_| kind_width == 1 && select_dims == 1)
+        .and_then(|limit| u32::try_from(limit).ok());
 
     if select_dims > 1 && select.1.is_none() {
         let dimensions: Vec<_> = consumed_dims.iter().copied().map(Some).collect();
@@ -3034,6 +3041,7 @@ pub fn build_dynamic_bit_select(
             elem_width,
             window: elem_width,
             num_elements,
+            limit,
         });
     }
 
@@ -3184,6 +3192,7 @@ pub fn build_dynamic_bit_select(
         elem_width,
         window,
         num_elements,
+        limit,
     })
 }
 
@@ -3989,6 +3998,7 @@ impl ProtoDynamicBitSelect {
             elem_width: self.elem_width,
             window: self.window,
             num_elements: self.num_elements,
+            limit: self.limit,
         }
     }
 
@@ -4000,12 +4010,14 @@ impl ProtoDynamicBitSelect {
             elem_width,
             window,
             num_elements,
+            limit,
         } = self;
         *low_adjust == other.low_adjust
             && *row_elements == other.row_elements
             && *elem_width == other.elem_width
             && *window == other.window
             && *num_elements == other.num_elements
+            && *limit == other.limit
             && index_expr.same_structure(&other.index_expr)
     }
 
@@ -4039,7 +4051,7 @@ pub(crate) fn build_packed_range_select(
         .filter(|rows| *rows != 0)
         .ok_or_else(invalid)?;
     let row = build_linear_index_expr(context, shape, &air::VarIndex::new(select.0))?;
-    let local = air::VarSelect(vec![last], select.1);
+    let local = air::VarSelect(vec![last], select.1, None);
     let mut result = build_dynamic_read_select(context, row_type.width(), &local, 1, true)?;
     let elements = result.num_elements;
     let stride = elements
@@ -4487,6 +4499,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                         .unwrap()
                         .r#type
                         .clone();
+                    let limit = select.2;
                     let (select_val, dynamic_select) =
                         conv_packed_select(context, select, &var_type)?;
                     let use_4state = context.config.use_4state;
@@ -4518,7 +4531,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            var_full_width,
+                            limit.map_or(var_full_width, |limit| limit.min(var_full_width)),
                             width,
                             expr_context,
                             use_4state,
@@ -4562,7 +4575,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            element_width,
+                            limit.map_or(element_width, |limit| limit.min(element_width)),
                             width,
                             expr_context,
                             use_4state,

@@ -380,7 +380,7 @@ impl ArrayLiteralExpression {
             );
             ret.push(expr);
         }
-        VarSelect(ret, None)
+        VarSelect(ret, None, None)
     }
 }
 
