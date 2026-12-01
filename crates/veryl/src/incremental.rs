@@ -485,6 +485,8 @@ fn generic_instance_hashes() -> HashMap<PathBuf, String> {
 fn global_key(metadata: &Metadata, defines: &[String]) -> Option<String> {
     let build = toml::to_string(&metadata.build).ok()?;
     let lint = toml::to_string(&metadata.lint).ok()?;
+    // Whether `#[export]` has somewhere to be written is checked in pass1.
+    let exports = (!metadata.exports.is_empty()).to_string();
     let lockfile = fs::read_to_string(&metadata.lockfile_path).unwrap_or_default();
     let defines = defines.join("\x1f");
     // Keyed on the binary itself, not just the version (see binary_fingerprint).
@@ -495,6 +497,7 @@ fn global_key(metadata: &Metadata, defines: &[String]) -> Option<String> {
         &metadata.project.name,
         &build,
         &lint,
+        &exports,
         &lockfile,
         &defines,
     ]))

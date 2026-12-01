@@ -1,5 +1,4 @@
 use crate::conv::checker::alias::{AliasType, check_alias_target};
-use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::generic::check_generic_bound;
 use crate::conv::checker::proto::check_proto;
 use crate::conv::utils::{
@@ -332,18 +331,6 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             for mut block in blocks {
                 declarations.append(&mut block);
             }
-        }
-
-        // This check must be after default clock/reset are registered in context
-        if let (Some(clock), Some(reset)) =
-            (context.get_default_clock(), context.get_default_reset())
-        {
-            check_clock_domain(
-                &mut context,
-                &clock.0.comptime,
-                &reset.0.comptime,
-                &module_declaration.module.module_token.token,
-            );
         }
 
         declarations.retain(|x| !x.is_null());

@@ -116,20 +116,6 @@ fn main() -> Result<ExitCode> {
 
     let mut stopwatch = StopWatch::new();
 
-    // `veryl test` builds its own components; the other analyzing
-    // commands freshen their manifests here.
-    if matches!(
-        command,
-        Commands::Check(_)
-            | Commands::Build(_)
-            | Commands::Doc(_)
-            | Commands::Dump(_)
-            | Commands::Synth(_)
-            | Commands::Publish(_)
-    ) {
-        cmd_test::build_component_manifests(&metadata);
-    }
-
     let ret = match command {
         Commands::New(x) => cmd_new::CmdNew::new(x).exec(),
         Commands::Init(x) => cmd_init::CmdInit::new(x).exec(),
@@ -137,15 +123,19 @@ fn main() -> Result<ExitCode> {
         // check emits nothing, so it writes no info.toml.
         Commands::Check(x) => cmd_check::CmdCheck::new(x).exec(&mut metadata),
         Commands::Build(x) => {
-            let ret = cmd_build::CmdBuild::new(x).exec(
-                &mut metadata,
-                false,
-                opt.quiet,
-                None,
-                None,
-                &[],
-                cmd_build::EmitPolicy::Always,
-            );
+            // The components' manifests are freshened during the analysis,
+            // after the description they may import is written.
+            let ret = cmd_build::CmdBuild::new(x)
+                .with_component_build(cmd_test::build_component_manifests)
+                .exec(
+                    &mut metadata,
+                    false,
+                    opt.quiet,
+                    None,
+                    None,
+                    &[],
+                    cmd_build::EmitPolicy::Always,
+                );
             metadata.save_build_info()?;
             ret
         }
@@ -158,7 +148,9 @@ fn main() -> Result<ExitCode> {
         Commands::Metadata(x) => cmd_metadata::CmdMetadata::new(x).exec(&mut metadata),
         Commands::Dump(x) => cmd_dump::CmdDump::new(x).exec(&mut metadata),
         Commands::Test(x) => {
-            let ret = cmd_test::CmdTest::new(x).exec(&mut metadata);
+            let ret = cmd_test::CmdTest::new(x)
+                .leave_builds_to_os()
+                .exec(&mut metadata);
             metadata.save_build_info()?;
             ret
         }
@@ -174,9 +166,12 @@ fn main() -> Result<ExitCode> {
     debug!("Elapsed time ({} milliseconds)", stopwatch.lap());
 
     let exit_success = std::env::var("VERYL_FORCE_SUCCESS").is_ok();
-    if exit_success || ret? {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    let success = exit_success || ret?;
+    // Every command ends the process here, so the analyzer's thread-local
+    // tables and the IR are left to the OS: tearing them down takes seconds
+    // on a large design.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(if success { 0 } else { 1 });
 }

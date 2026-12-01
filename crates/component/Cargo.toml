@@ -9,6 +9,8 @@ license.workspace     = true
 readme.workspace      = true
 description.workspace = true
 edition.workspace     = true
+# The description `tests/import.rs` imports; a crate using `import!` has its own.
+exclude               = ["veryl.types.json"]
 
 [package.metadata.release]
 # Block the release if the public API broke without a version bump.
@@ -16,6 +18,7 @@ pre-release-hook = ["cargo", "semver-checks", "check-release", "--package", "ver
 
 [dependencies]
 anyhow                 = {workspace = true}
+num-bigint             = {workspace = true}
 smallvec               = {workspace = true}
 veryl-component-macros = {version = "0.1.2", path = "macros"}
 veryl-component-sys    = {version = "0.1.2", path = "sys"}

@@ -8,6 +8,7 @@ use crate::analyzer_error::DuplicatedIdentifierKind;
 use crate::attribute::IfdefCondition;
 use crate::attribute_table;
 use crate::namespace::{DefineContext, Namespace};
+use crate::post_pass1_scope::{self, PostPass1Scope};
 use crate::scope;
 use crate::sv_system_function;
 use crate::symbol::{
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use veryl_parser::resource_table::{self, PathId, StrId};
+use veryl_parser::resource_table::{self, PathId, StrId, TokenId};
 use veryl_parser::token_collector::TokenCollector;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::{Expression, ExpressionIdentifier, HierarchicalIdentifier};
@@ -78,6 +79,18 @@ pub struct Import {
     pub path: GenericSymbolPathNamespace,
     pub namespace: Namespace,
     pub wildcard: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ImportTarget {
+    Explicit {
+        name: StrId,
+        id: SymbolId,
+    },
+    Wildcard {
+        scope: scope::ScopeId,
+        context: DefineContext,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1619,7 +1632,7 @@ impl SymbolTable {
                 vec![collect_generic_params(self, &x.generic_parameters)]
             }
             SymbolKind::GenericInstance(x) => {
-                let symbol = self.get(x.base).unwrap();
+                let symbol = self.get_rc(x.base).unwrap();
                 self.collect_generic_bounds(&symbol)
             }
             SymbolKind::Function(x) if !x.is_proto => {
@@ -1753,12 +1766,52 @@ impl SymbolTable {
 
         let prj = prj.map(resource_table::canonical_str_id);
 
-        let drop_list: Vec<_> = self
+        let mut drop_list: HashSet<_> = self
             .symbol_table
             .iter()
             .filter(|x| is_drop_symbol(x.1, file_path, prj))
             .map(|x| *x.0)
             .collect();
+
+        // A specialization can be registered by a different file than its base.
+        let mut dropped_instance_scopes = HashSet::default();
+        loop {
+            let mut changed = false;
+            for (id, symbol) in &self.symbol_table {
+                let SymbolKind::GenericInstance(instance) = &symbol.kind else {
+                    continue;
+                };
+                let mut enclosing = Some(symbol.scope);
+                let mut dropped_parent = false;
+                while !dropped_instance_scopes.is_empty()
+                    && let Some(scope) = enclosing
+                {
+                    if dropped_instance_scopes.contains(&scope) {
+                        dropped_parent = true;
+                        break;
+                    }
+                    enclosing = scope::parent(scope);
+                }
+                if drop_list.contains(&instance.base) || dropped_parent {
+                    changed |= drop_list.insert(*id);
+                }
+                if drop_list.contains(id)
+                    && let Some(inner) = scope::child(symbol.scope, symbol.token.text)
+                    && scope::owner_of(inner) == Some(*id)
+                {
+                    changed |= dropped_instance_scopes.insert(inner);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        GENERIC_INSTANCE_INDEX.with(|index| {
+            index.borrow_mut().retain(|(_, base, _), instance| {
+                !drop_list.contains(base) && !drop_list.contains(instance)
+            });
+        });
 
         // Read while the symbols are still in the table.
         let dropped: Vec<_> = drop_list
@@ -1786,6 +1839,29 @@ impl SymbolTable {
 
         for symbols in self.name_table.values_mut() {
             symbols.retain(|x| !drop_list.contains(x));
+        }
+
+        for symbol in self.symbol_table.values_mut() {
+            if symbol
+                .generic_instances
+                .iter()
+                .any(|id| drop_list.contains(id))
+            {
+                Rc::make_mut(symbol)
+                    .generic_instances
+                    .retain(|id| !drop_list.contains(id));
+            }
+            if let SymbolKind::GenericInstance(instance) = &symbol.kind
+                && instance
+                    .affiliation_symbols
+                    .iter()
+                    .any(|id| drop_list.contains(id))
+                && let SymbolKind::GenericInstance(instance) = &mut Rc::make_mut(symbol).kind
+            {
+                instance
+                    .affiliation_symbols
+                    .retain(|id| !drop_list.contains(id));
+            }
         }
 
         for tokens in self.reference_table.values_mut() {
@@ -1969,57 +2045,132 @@ impl SymbolTable {
         self.import_list.push(import);
     }
 
-    pub fn apply_import(&mut self) {
-        // Set skip_generic_args to true to skip applying generic args during resolving the path.
-        // symbol_table::get is used when applying generic args but it is forbidden in
-        // apply import which borrows `&mut self`.
+    pub fn apply_import(&mut self, scope: PostPass1Scope) {
+        let mut list = std::mem::take(&mut self.import_list);
+        let imports = scope.take(&mut list, |x| {
+            post_pass1_scope::in_exported_namespace_by(&x.namespace, &|id| self.is_exported(id))
+        });
+        self.import_list = list;
+        self.apply_imports(&imports);
+    }
+
+    fn apply_imports(&mut self, imports: &[Import]) {
+        // Resolving generic arguments can borrow the symbol table again.
         self.skip_generic_args = true;
-
-        let import_list: Vec<_> = std::mem::take(&mut self.import_list);
-        for import in &import_list {
-            let context = ResolveContext::new(&import.path.1);
-            let Ok((symbol, imported)) = self
-                .resolve(&import.path.0.generic_path(), &[], context)
-                .map(|x| ((*x.found).clone(), x.imported))
-            else {
-                continue;
-            };
-
-            // The import target scope records the binding; resolution and
-            // imported-path expansion read it from the scope tree.
-            let target_scope = scope::intern_namespace(&import.namespace);
-            let define_context = import.namespace.define_context.clone();
-
-            if import.wildcard {
-                let wildcard_target = if matches!(symbol.kind, SymbolKind::Enum(_)) {
-                    Some(symbol.clone())
-                } else {
-                    self.get_package(&symbol, false, imported)
-                };
-                if let Some(target_symbol) = wildcard_target {
-                    let target = target_symbol.inner_namespace();
-                    let source_scope = scope::intern_namespace(&target);
-                    scope::add_wildcard(
-                        target_scope,
-                        source_scope,
-                        define_context,
-                        target.define_context.clone(),
-                        import.path.0.clone(),
-                    );
-                }
-            } else if !matches!(symbol.kind, SymbolKind::SystemVerilog) {
-                let mut package_path = import.path.0.clone();
-                package_path.paths.pop();
-                scope::add_import(
-                    target_scope,
-                    symbol.token.text,
-                    symbol.id,
-                    define_context,
-                    package_path,
-                );
+        for import in imports {
+            if let Some(target) = self.resolve_import(import) {
+                Self::install_import(import, &target);
             }
         }
+        self.skip_generic_args = false;
+    }
 
+    fn resolve_import(&self, import: &Import) -> Option<ImportTarget> {
+        let context = ResolveContext::new(&import.path.1);
+        let result = self
+            .resolve(&import.path.0.generic_path(), &[], context)
+            .ok()?;
+        let symbol = &result.found;
+        if import.wildcard {
+            let target = if matches!(symbol.kind, SymbolKind::Enum(_)) {
+                symbol.inner_namespace()
+            } else {
+                self.get_package(symbol, false, result.imported)?
+                    .inner_namespace()
+            };
+            Some(ImportTarget::Wildcard {
+                scope: scope::intern_namespace(&target),
+                context: target.define_context,
+            })
+        } else if matches!(symbol.kind, SymbolKind::SystemVerilog) {
+            None
+        } else {
+            Some(ImportTarget::Explicit {
+                name: symbol.token.text,
+                id: symbol.id,
+            })
+        }
+    }
+
+    fn install_import(import: &Import, target: &ImportTarget) {
+        let target_scope = scope::intern_namespace(&import.namespace);
+        let define_context = import.namespace.define_context.clone();
+        match target {
+            ImportTarget::Wildcard { scope, context } => scope::add_wildcard(
+                target_scope,
+                *scope,
+                define_context,
+                context.clone(),
+                import.path.0.clone(),
+            ),
+            ImportTarget::Explicit { name, id } => {
+                let mut package_path = import.path.0.clone();
+                package_path.paths.pop();
+                scope::add_import(target_scope, *name, *id, define_context, package_path);
+            }
+        }
+    }
+
+    fn reapply_imports(
+        &mut self,
+        imports: &[&Import],
+        by_scope: &HashMap<scope::ScopeId, HashSet<TokenId>>,
+    ) {
+        self.skip_generic_args = true;
+        let mut targets = vec![None; imports.len()];
+        let mut history = HashMap::default();
+        let mut cyclic = HashSet::default();
+
+        loop {
+            // Evaluate against the previous round as a whole. A successful
+            // lookup can change when a later binding shadows its fallback.
+            let next: Vec<_> = imports
+                .iter()
+                .enumerate()
+                .map(|(i, import)| {
+                    if cyclic.contains(&i) {
+                        None
+                    } else {
+                        self.resolve_import(import)
+                    }
+                })
+                .collect();
+            if next == targets {
+                break;
+            }
+
+            if let Some(&cycle_start) = history.get(&next) {
+                // Invalid cyclic imports can oscillate. Drop the bindings that
+                // vary across the cycle and resolve the remaining imports again.
+                for state in history
+                    .iter()
+                    .filter(|&(_, &round)| round >= cycle_start)
+                    .map(|(state, _)| state)
+                    .chain(std::iter::once(&targets))
+                {
+                    cyclic.extend(
+                        state
+                            .iter()
+                            .zip(&next)
+                            .enumerate()
+                            .filter_map(|(i, (old, new))| (old != new).then_some(i)),
+                    );
+                }
+                history.clear();
+                targets.fill(None);
+            } else {
+                let round = history.len();
+                history.insert(targets, round);
+                targets = next;
+            }
+
+            scope::remove_imports(by_scope);
+            for (import, target) in imports.iter().zip(&targets) {
+                if let Some(target) = target {
+                    Self::install_import(import, target);
+                }
+            }
+        }
         self.skip_generic_args = false;
     }
 
@@ -2044,7 +2195,7 @@ impl SymbolTable {
                 }
             }
             SymbolKind::GenericInstance(x) => {
-                let symbol = self.get(x.base).unwrap();
+                let symbol = self.get_rc(x.base).unwrap();
                 return self.get_package(&symbol, false, false);
             }
             SymbolKind::GenericParameter(x) => {
@@ -2063,15 +2214,25 @@ impl SymbolTable {
         None
     }
 
-    pub fn resolve_interfaces(&mut self) -> Vec<AnalyzerError> {
+    pub fn resolve_interfaces(&mut self, scope: PostPass1Scope) -> Vec<AnalyzerError> {
         let mut errors = Vec::new();
-        let mut visited = Vec::new();
+        // An interface resolved by the export run is not resolved again,
+        // even as the mixin source of another.
+        let mut visited: Vec<_> = if scope == PostPass1Scope::Rest {
+            self.symbol_table
+                .values()
+                .filter(|x| matches!(x.kind, SymbolKind::Interface(_)) && x.exported)
+                .map(|x| x.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let interface_list: Vec<_> = self
             .symbol_table
             .values()
             .filter_map(|x| {
-                if matches!(x.kind, SymbolKind::Interface(_)) {
+                if matches!(x.kind, SymbolKind::Interface(_)) && scope.includes_symbol(x) {
                     Some(x.id)
                 } else {
                     None
@@ -2081,7 +2242,7 @@ impl SymbolTable {
 
         self.skip_generic_args = true;
         for id in interface_list {
-            let if_symbol = self.get(id).unwrap();
+            let if_symbol = self.get_rc(id).unwrap();
             self.resolve_interface(&if_symbol, &mut errors, &mut visited);
         }
         self.skip_generic_args = false;
@@ -2253,7 +2414,7 @@ impl SymbolTable {
     }
 
     fn link_modport_members(&mut self, modport: SymbolId, members: &HashMap<StrId, SymbolId>) {
-        let mp_symbol = self.get(modport).unwrap();
+        let mp_symbol = self.get_rc(modport).unwrap();
         let SymbolKind::Modport(mp) = &mp_symbol.kind else {
             unreachable!();
         };
@@ -2311,7 +2472,7 @@ impl SymbolTable {
                 // guarded one there would strand the previous member's comma.
                 // Same rule `last_item_with_define` applies to a written list.
                 if let Some(last) = mp_members.last()
-                    && let Some(last_symbol) = self.get(*last)
+                    && let Some(last_symbol) = self.get_rc(*last)
                     && matches!(last_symbol.token.source, TokenSource::Generated(_))
                     && let Some(source) = self.guard_source(&last_symbol)
                 {
@@ -2351,7 +2512,7 @@ impl SymbolTable {
             return;
         }
 
-        if let Some(mp_symbol) = self.get(mp_id)
+        if let Some(mp_symbol) = self.get_rc(mp_id)
             && let SymbolKind::Modport(mp) = &mp_symbol.kind
             && let Some(ModportDefault::Same(targets) | ModportDefault::Converse(targets)) =
                 &mp.default
@@ -2444,7 +2605,9 @@ impl SymbolTable {
                         generated_from,
                     })
                 };
-                let symbol = Symbol::new(&token, kind, &namespace, false, DocComment::default());
+                let mut symbol =
+                    Symbol::new(&token, kind, &namespace, false, DocComment::default());
+                symbol.exported = modport_symbol.exported;
                 if let Some(id) = symbol_table.insert(&token, symbol) {
                     ret.push(id);
                 }
@@ -2469,15 +2632,15 @@ impl SymbolTable {
                     let Some(mp_id) = members.get(&target.text) else {
                         continue;
                     };
-                    let Some(mp_symbol) = self.get(*mp_id) else {
+                    let Some(mp_symbol) = self.get_rc(*mp_id) else {
                         continue;
                     };
-                    let SymbolKind::Modport(mp) = mp_symbol.kind else {
+                    let SymbolKind::Modport(mp) = &mp_symbol.kind else {
                         continue;
                     };
 
                     for member in &mp.members {
-                        let Some(member_symbol) = self.get(*member) else {
+                        let Some(member_symbol) = self.get_rc(*member) else {
                             continue;
                         };
 
@@ -2507,10 +2670,14 @@ impl SymbolTable {
         self.bind_list.push(bind);
     }
 
-    pub fn apply_bind(&mut self) -> Vec<AnalyzerError> {
+    pub fn apply_bind(&mut self, scope: PostPass1Scope) -> Vec<AnalyzerError> {
         let mut errors = Vec::new();
 
-        let bind_list: Vec<Bind> = std::mem::take(&mut self.bind_list);
+        let mut list = std::mem::take(&mut self.bind_list);
+        let bind_list: Vec<Bind> = scope.take(&mut list, |x| {
+            post_pass1_scope::in_exported_namespace_by(&x.target.1, &|id| self.is_exported(id))
+        });
+        self.bind_list = list;
         for bind in bind_list {
             let Ok(target) = self.resolve_generic_path(&bind.target.0, &bind.target.1) else {
                 continue;
@@ -2554,16 +2721,35 @@ impl SymbolTable {
         self.msb_list.push(msb);
     }
 
-    fn get_msb(&mut self) -> Vec<Msb> {
-        std::mem::take(&mut self.msb_list)
+    fn get_msb(&mut self, scope: PostPass1Scope) -> Vec<Msb> {
+        let mut list = std::mem::take(&mut self.msb_list);
+        let ret = scope.take(&mut list, |x| {
+            post_pass1_scope::in_exported_namespace_by(&x.path.1, &|id| self.is_exported(id))
+        });
+        self.msb_list = list;
+        ret
+    }
+
+    /// Whether a symbol is declared in an exported package or interface.
+    fn is_exported(&self, id: SymbolId) -> bool {
+        self.symbol_table.get(&id).is_some_and(|x| x.exported)
     }
 
     fn add_connect(&mut self, connect: Connect) {
         self.connect_list.push(connect);
     }
 
-    fn get_connect(&mut self) -> Vec<Connect> {
-        std::mem::take(&mut self.connect_list)
+    fn get_connect(&mut self, scope: PostPass1Scope) -> Vec<Connect> {
+        let mut list = std::mem::take(&mut self.connect_list);
+        let ret = scope.take(&mut list, |x| {
+            let token = match x {
+                Connect::Statement(x, _) => x.scoped_identifier.identifier().token,
+                Connect::Declaration(x, _) => x.identifier.identifier_token.token,
+            };
+            post_pass1_scope::in_exported_token_by(&token, &|id| self.is_exported(id))
+        });
+        self.connect_list = list;
+        ret
     }
 
     fn resolve_generic_path(
@@ -2608,10 +2794,11 @@ impl SymbolTable {
         }
     }
 
-    pub fn resolve_user_defined(&self) -> Vec<(SymbolId, SymbolId)> {
+    pub fn resolve_user_defined(&self, scope: PostPass1Scope) -> Vec<(SymbolId, SymbolId)> {
         let mut resolved = Vec::new();
         for symbol in self.symbol_table.values() {
-            if let Some(x) = symbol.kind.get_type()
+            if scope.includes_symbol(symbol)
+                && let Some(x) = symbol.kind.get_type()
                 && let TypeKind::UserDefined(x) = &x.kind
             {
                 let context = ResolveContext::new(&symbol.namespace);
@@ -2636,29 +2823,13 @@ impl SymbolTable {
         }
     }
 
-    pub fn get_function_symbols(&self) -> Vec<Symbol> {
+    /// The symbols satisfying `f`, shared with the table: what is updated
+    /// after leaves them as they were taken.
+    pub fn get_filtered(&self, f: impl Fn(&Symbol) -> bool) -> Vec<Rc<Symbol>> {
         self.symbol_table
             .values()
-            .filter_map(|symbol| {
-                if matches!(symbol.kind, SymbolKind::Function(_)) {
-                    Some((**symbol).clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    pub fn get_enum_symbols(&self) -> Vec<Symbol> {
-        self.symbol_table
-            .values()
-            .filter_map(|symbol| {
-                if matches!(symbol.kind, SymbolKind::Enum(_)) {
-                    Some((**symbol).clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|x| f(x))
+            .cloned()
             .collect()
     }
 
@@ -2700,26 +2871,20 @@ impl SymbolTable {
         self.clone_from(&Self::new());
     }
 
-    fn check_unused_variable(&self) -> Vec<AnalyzerError> {
-        let mut ret = vec![];
-        for symbol in self.symbol_table.values() {
-            if let SymbolKind::Variable(_) = symbol.kind
-                && self
-                    .reference_table
-                    .get(&symbol.id)
-                    .is_none_or(|v| v.is_empty())
-                && !symbol.allow_unused
-            {
-                let name = symbol.token.to_string();
-                if !name.starts_with('_') {
-                    ret.push(AnalyzerError::unused_variable(
-                        &symbol.token.to_string(),
-                        &symbol.token.into(),
-                    ));
-                }
-            }
-        }
-        ret
+    fn unused_variables(&self) -> Vec<Rc<Symbol>> {
+        self.symbol_table
+            .values()
+            .filter(|symbol| {
+                matches!(symbol.kind, SymbolKind::Variable(_))
+                    && self
+                        .reference_table
+                        .get(&symbol.id)
+                        .is_none_or(|v| v.is_empty())
+                    && !symbol.allow_unused
+                    && !symbol.token.to_string().starts_with('_')
+            })
+            .cloned()
+            .collect()
     }
 
     fn get_tests(&self, project_name: &str) -> Vec<(StrId, TestProperty)> {
@@ -3244,6 +3409,10 @@ thread_local!(static SYMBOL_ERR_CACHE: RefCell<HashMap<ResolveCacheKey, ResolveE
 type GenericInstanceKey = (scope::ScopeId, SymbolId, Vec<SymbolPath>);
 thread_local!(static GENERIC_INSTANCE_INDEX: RefCell<HashMap<GenericInstanceKey, SymbolId>> = RefCell::new(HashMap::default()));
 
+pub(crate) fn generic_instance_count() -> usize {
+    GENERIC_INSTANCE_INDEX.with(|index| index.borrow().len())
+}
+
 fn generic_instance_key(
     enclosing: scope::ScopeId,
     base: SymbolId,
@@ -3320,6 +3489,10 @@ pub fn insert_sv_member(token: &Token, symbol: Symbol) {
 
 pub fn get(id: SymbolId) -> Option<Symbol> {
     SYMBOL_TABLE.with(|f| f.borrow().get(id))
+}
+
+pub fn get_shared(id: SymbolId) -> Option<Rc<Symbol>> {
+    SYMBOL_TABLE.with(|table| table.borrow().symbol_table.get(&id).cloned())
 }
 
 /// The declarations whose guards a modport member is subject to, outermost
@@ -3495,14 +3668,14 @@ pub fn resolve_base_path(
 
 /// Resolve the symbol that `namespace` points to (its deepest segment resolved
 /// in the enclosing namespace).
-pub fn get_namespace_symbol(namespace: &Namespace) -> Option<Symbol> {
+pub fn get_namespace_symbol(namespace: &Namespace) -> Option<std::rc::Rc<Symbol>> {
     let mut namespace = namespace.clone();
     namespace.strip_anonymous_path();
 
     if let Some(path) = namespace.pop()
         && namespace.depth() >= 1
     {
-        resolve((path, &namespace)).map(|x| (*x.found).clone()).ok()
+        resolve((path, &namespace)).map(|x| x.found.clone()).ok()
     } else {
         None
     }
@@ -3514,6 +3687,12 @@ pub fn get_generic_instance_owners() -> Vec<Symbol> {
 
 pub fn get_all() -> Vec<Symbol> {
     SYMBOL_TABLE.with(|f| f.borrow().get_all())
+}
+
+/// The symbols satisfying `f`, shared with the table: what is updated
+/// after leaves them as they were taken.
+pub fn get_filtered(f: impl Fn(&Symbol) -> bool) -> Vec<Rc<Symbol>> {
+    SYMBOL_TABLE.with(|t| t.borrow().get_filtered(f))
 }
 
 pub fn get_test_files(prj: &Namespace) -> HashSet<PathId> {
@@ -3551,14 +3730,46 @@ pub fn add_import(import: Import) {
     SYMBOL_TABLE.with(|f| f.borrow_mut().add_import(import))
 }
 
-pub fn apply_import() {
+pub fn apply_import(scope: PostPass1Scope) {
     clear_resolve_caches();
-    SYMBOL_TABLE.with(|f| f.borrow_mut().apply_import());
+    SYMBOL_TABLE.with(|f| f.borrow_mut().apply_import(scope));
 }
 
-pub fn resolve_interfaces() -> Vec<AnalyzerError> {
+fn import_tokens_by_scope<'a>(
+    imports: impl IntoIterator<Item = &'a Import>,
+) -> HashMap<scope::ScopeId, HashSet<TokenId>> {
+    let mut by_scope = HashMap::<_, HashSet<_>>::default();
+    for import in imports {
+        let target = scope::intern_namespace(&import.namespace);
+        by_scope
+            .entry(target)
+            .or_default()
+            .insert(import.path.0.range.beg.id);
+    }
+    by_scope
+}
+
+/// Removes the resolved bindings of these import statements.
+pub fn remove_imports<'a>(imports: impl IntoIterator<Item = &'a Import>) {
     clear_resolve_caches();
-    SYMBOL_TABLE.with(|f| f.borrow_mut().resolve_interfaces())
+    scope::remove_imports(&import_tokens_by_scope(imports));
+}
+
+/// Rebinds a batch of imports after declarations have been replaced.
+pub fn reapply_imports(imports: Vec<&Import>) {
+    let by_scope = import_tokens_by_scope(imports.iter().copied());
+    clear_resolve_caches();
+    scope::remove_imports(&by_scope);
+    SYMBOL_TABLE.with(|table| table.borrow_mut().reapply_imports(&imports, &by_scope));
+}
+
+pub fn export_imports_since(watermark: PendingWatermark) -> Vec<Import> {
+    SYMBOL_TABLE.with(|table| table.borrow().import_list[watermark.import..].to_vec())
+}
+
+pub fn resolve_interfaces(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    clear_resolve_caches();
+    SYMBOL_TABLE.with(|f| f.borrow_mut().resolve_interfaces(scope))
 }
 
 pub fn add_bind(bind: Bind) {
@@ -3566,17 +3777,17 @@ pub fn add_bind(bind: Bind) {
     SYMBOL_TABLE.with(|f| f.borrow_mut().add_bind(bind))
 }
 
-pub fn apply_bind() -> Vec<AnalyzerError> {
+pub fn apply_bind(scope: PostPass1Scope) -> Vec<AnalyzerError> {
     clear_resolve_caches();
-    SYMBOL_TABLE.with(|f| f.borrow_mut().apply_bind())
+    SYMBOL_TABLE.with(|f| f.borrow_mut().apply_bind(scope))
 }
 
 pub fn add_msb(msb: Msb) {
     SYMBOL_TABLE.with(|f| f.borrow_mut().add_msb(msb))
 }
 
-pub fn apply_msb() -> Vec<AnalyzerError> {
-    let msb_list = SYMBOL_TABLE.with(|f| f.borrow_mut().get_msb());
+pub fn apply_msb(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    let msb_list = SYMBOL_TABLE.with(|f| f.borrow_mut().get_msb(scope));
     check_msb(msb_list)
 }
 
@@ -3584,24 +3795,29 @@ pub fn add_connect(connect: Connect) {
     SYMBOL_TABLE.with(|f| f.borrow_mut().add_connect(connect))
 }
 
-pub fn apply_connect() -> Vec<AnalyzerError> {
-    let connect_list = SYMBOL_TABLE.with(|f| f.borrow_mut().get_connect());
+pub fn apply_connect(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    let connect_list = SYMBOL_TABLE.with(|f| f.borrow_mut().get_connect(scope));
     check_connect(connect_list)
 }
 
-pub fn resolve_user_defined() {
+pub fn resolve_user_defined(scope: PostPass1Scope) {
     clear_resolve_caches();
-    let resolved = SYMBOL_TABLE.with(|f| f.borrow().resolve_user_defined());
+    let resolved = SYMBOL_TABLE.with(|f| f.borrow().resolve_user_defined(scope));
     SYMBOL_TABLE.with(|f| f.borrow_mut().set_user_defined(resolved));
 }
 
-pub fn resolve_function() -> Vec<AnalyzerError> {
-    let list = SYMBOL_TABLE.with(|f| f.borrow().get_function_symbols());
-    function::resolve_function(&list)
+pub fn resolve_function(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    // Side effects propagate from callees, which the rest may find among
+    // the exported functions; the exported ones call no others.
+    let effects = get_filtered(|x| {
+        matches!(x.kind, SymbolKind::Function(_))
+            && (scope != PostPass1Scope::Export || scope.includes_symbol(x))
+    });
+    function::resolve_function(&effects, |x| scope.includes_symbol(x))
 }
 
-pub fn resolve_enum() -> Vec<AnalyzerError> {
-    let list = SYMBOL_TABLE.with(|f| f.borrow().get_enum_symbols());
+pub fn resolve_enum(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    let list = get_filtered(|x| matches!(x.kind, SymbolKind::Enum(_)) && scope.includes_symbol(x));
     r#enum::resolve_enum(&list)
 }
 
@@ -3621,6 +3837,17 @@ pub fn get_reference_functions(id: SymbolId) -> Option<Vec<GenericSymbolPath>> {
 
 pub fn get_references(id: SymbolId) -> Option<Vec<Token>> {
     SYMBOL_TABLE.with(|f| f.borrow().get_references(id))
+}
+
+/// The callback runs with the symbol table borrowed and must not mutate it.
+pub fn for_each_symbol_with_references(mut visit: impl FnMut(&Symbol, &[Token])) {
+    SYMBOL_TABLE.with(|table| {
+        let table = table.borrow();
+        for (id, symbol) in &table.symbol_table {
+            let references = table.reference_table.get(id).map_or(&[][..], Vec::as_slice);
+            visit(symbol, references);
+        }
+    });
 }
 
 /// See [`SymbolTable::pending_watermark`].
@@ -3673,7 +3900,28 @@ pub fn clear() {
 }
 
 pub fn check_unused_variable() -> Vec<AnalyzerError> {
-    SYMBOL_TABLE.with(|f| f.borrow().check_unused_variable())
+    // Collected before resolving, since `resolve` borrows the table again.
+    let unused = SYMBOL_TABLE.with(|f| f.borrow().unused_variables());
+    unused
+        .iter()
+        .map(|symbol| {
+            let name = symbol.token.to_string();
+            AnalyzerError::unused_variable(
+                &name,
+                unused_variable_rename(&name, &symbol.namespace),
+                &symbol.token.into(),
+            )
+        })
+        .collect()
+}
+
+/// The `_`-prefixed name for an unused variable, or `None` when that name is
+/// already visible from the declaring scope and renaming would capture
+/// references to the existing symbol.
+fn unused_variable_rename(name: &str, namespace: &Namespace) -> Option<String> {
+    let renamed = format!("_{}", name.strip_prefix("r#").unwrap_or(name));
+    let path = SymbolPath::new(&[resource_table::insert_str(&renamed)]);
+    resolve((&path, namespace)).is_err().then_some(renamed)
 }
 
 pub fn get_tests(project_name: &str) -> Vec<(StrId, TestProperty)> {

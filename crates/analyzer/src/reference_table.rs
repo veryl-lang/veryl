@@ -1,6 +1,7 @@
 use crate::AnalyzerError;
 use crate::generic_inference_table;
 use crate::namespace::{DefineContext, Namespace};
+use crate::post_pass1_scope::{self, PostPass1Scope};
 use crate::scope;
 use crate::symbol::{Direction, GenericMap, Symbol, SymbolId, SymbolKind, TbComponentKind};
 use crate::symbol_path::{GenericSymbol, GenericSymbolPath, SymbolPath, SymbolPathNamespace};
@@ -58,6 +59,26 @@ pub enum ReferenceCandidate {
         arg: ExpressionIdentifier,
         function: ExpressionIdentifier,
     },
+}
+
+impl ReferenceCandidate {
+    /// The first token of the reference, where it is written.
+    fn location(&self) -> Token {
+        let range: TokenRange = match self {
+            ReferenceCandidate::Identifier { arg } => arg.into(),
+            ReferenceCandidate::HierarchicalIdentifier { arg } => arg.into(),
+            ReferenceCandidate::ScopedIdentifier { arg, .. } => arg.into(),
+            ReferenceCandidate::ExpressionIdentifier { arg } => arg.into(),
+            ReferenceCandidate::GenericArgIdentifier { arg } => arg.into(),
+            ReferenceCandidate::ImportItem { arg, .. } => arg.into(),
+            ReferenceCandidate::ModportItem { arg } => arg.into(),
+            ReferenceCandidate::InstParameterItem { arg } => arg.into(),
+            ReferenceCandidate::InstPortItem { arg } => arg.into(),
+            ReferenceCandidate::StructConstructorItem { arg, .. } => arg.into(),
+            ReferenceCandidate::NamedArgument { arg, .. } => arg.into(),
+        };
+        range.beg
+    }
 }
 
 impl From<&Identifier> for ReferenceCandidate {
@@ -125,6 +146,7 @@ impl From<&InstPortItem> for ReferenceCandidate {
 pub struct ReferenceTable {
     candidates: Vec<ReferenceCandidate>,
     errors: Vec<AnalyzerError>,
+    collected_references: Option<Vec<(SymbolId, Token)>>,
     /// Alias symbols currently being expanded, to break cyclic alias chains.
     alias_stack: Vec<SymbolId>,
     /// Begin token of the expression-position candidate path currently
@@ -233,6 +255,44 @@ fn is_testbench_hier_ref(
 }
 
 impl ReferenceTable {
+    fn record_reference(&mut self, id: SymbolId, token: Token) {
+        if let Some(references) = self.collected_references.as_mut() {
+            references.push((id, token));
+        } else {
+            self.check_exported_reference(id, &token);
+            symbol_table::add_reference(id, &token);
+        }
+    }
+
+    /// A package or an interface marked `#[export]` refers to exported
+    /// packages only. Its members are reached through the package (a path
+    /// or an import), so a reference to a package, an interface or a module
+    /// not exported is the breach to report.
+    fn check_exported_reference(&mut self, id: SymbolId, token: &Token) {
+        let Some(target) = symbol_table::get_shared(id) else {
+            return;
+        };
+        let item = target.namespace.depth() == 1
+            && matches!(
+                target.kind,
+                SymbolKind::Package(_)
+                    | SymbolKind::Interface(_)
+                    | SymbolKind::Module(_)
+                    | SymbolKind::AliasPackage(_)
+                    | SymbolKind::AliasInterface(_)
+                    | SymbolKind::AliasModule(_)
+            );
+        if item && !target.exported && post_pass1_scope::in_exported_token(token) {
+            self.errors.push(AnalyzerError::invalid_export(
+                &format!(
+                    "package or interface can refer to packages with #[export] only, but refers to \"{}\"",
+                    target.token
+                ),
+                &token.into(),
+            ));
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -443,7 +503,7 @@ impl ReferenceTable {
                                 define_context,
                             );
                         }
-                        symbol_table::add_reference(symbol.found.id, &path.paths[0].base);
+                        self.record_reference(symbol.found.id, path.paths[i].base);
                     }
 
                     // A user-defined component takes its parameters as
@@ -549,7 +609,8 @@ impl ReferenceTable {
                     }
 
                     if (params.len() + n_args) == 0 {
-                        if symbol.found.is_global_function() {
+                        if self.collected_references.is_none() && symbol.found.is_global_function()
+                        {
                             // A non-generic global function may call generic global functions.
                             // `insert_subordinate_generic_instances` is used to connect the current namespace
                             // and such functions.
@@ -592,7 +653,9 @@ impl ReferenceTable {
 
                     path.paths[i].arguments.append(&mut args);
                     if path.is_generic_reference() {
-                        Self::add_generic_reference(&target_symbol, &namespace, &path, i);
+                        if self.collected_references.is_none() {
+                            Self::add_generic_reference(&target_symbol, &namespace, &path, i);
+                        }
                     } else {
                         Self::insert_generic_instance(
                             &path,
@@ -713,15 +776,17 @@ impl ReferenceTable {
             } else {
                 symbol.get_generic_instance(
                     target,
-                    affiliation_symbol.get_parent_component().as_ref(),
+                    affiliation_symbol.get_parent_component().as_deref(),
                 )
             }
         } else if let Some(namespace_symbol) = symbol_table::get_namespace_symbol(namespace) {
             if namespace_symbol.is_component(true) {
                 symbol.get_generic_instance(target, Some(&namespace_symbol))
             } else {
-                symbol
-                    .get_generic_instance(target, namespace_symbol.get_parent_component().as_ref())
+                symbol.get_generic_instance(
+                    target,
+                    namespace_symbol.get_parent_component().as_deref(),
+                )
             }
         } else {
             symbol.get_generic_instance(target, None)
@@ -785,13 +850,22 @@ impl ReferenceTable {
                         affiliation_symbol,
                     );
                 } else {
+                    // A generic function's own references belong to the
+                    // component the function instance belongs to, not to the
+                    // function instance: the emitter keeps an instance in a
+                    // generic component only if it is affiliated with it.
+                    let affiliation = if matches!(target.kind, SymbolKind::Function(_)) {
+                        affiliation_symbol
+                    } else {
+                        inst_symbol
+                    };
                     Self::insert_generic_instance(
                         path,
                         ith,
                         target_namespace,
                         &path_symbol.found,
                         &mut generic_maps.to_vec(),
-                        inst_symbol,
+                        affiliation,
                     );
                 }
             }
@@ -807,7 +881,7 @@ impl ReferenceTable {
         fn get_parent_generic_component(namespace: &Namespace) -> Option<Symbol> {
             let target = symbol_table::get_namespace_symbol(namespace)?;
             if target.has_generic_paramters() || target.has_generic_consts() {
-                Some(target)
+                Some((*target).clone())
             } else {
                 get_parent_generic_component(&target.namespace)
             }
@@ -899,7 +973,7 @@ impl ReferenceTable {
                     self.check_declaration_order(&symbol.found, token, scope, &define_context);
                 }
                 for id in symbol.full_path.iter().copied() {
-                    symbol_table::add_reference(id, &token.beg);
+                    self.record_reference(id, token.beg);
                 }
             }
             Err(err) => {
@@ -957,12 +1031,21 @@ impl ReferenceTable {
         self.declaration_order_root = None;
     }
 
-    pub fn apply(&mut self) -> Vec<AnalyzerError> {
+    pub fn apply(&mut self, scope: PostPass1Scope) -> Vec<AnalyzerError> {
+        let candidates = scope.take(&mut self.candidates, |x| {
+            post_pass1_scope::in_exported_token(&x.location())
+        });
+        self.apply_candidates(&candidates)
+    }
+
+    fn apply_candidates<'a>(
+        &mut self,
+        candidates: impl IntoIterator<Item = &'a ReferenceCandidate>,
+    ) -> Vec<AnalyzerError> {
         symbol_table::suppress_cache_clear();
         EXPANDED.with(|e| e.borrow_mut().clear());
-        let candidates: Vec<_> = std::mem::take(&mut self.candidates);
 
-        for x in &candidates {
+        for x in candidates {
             match x {
                 ReferenceCandidate::Identifier { arg } => {
                     self.check_simple_identifier(&arg.into(), &arg.into(), None, false);
@@ -1136,6 +1219,24 @@ pub fn export_candidates_since(watermark: usize) -> Vec<ReferenceCandidate> {
     REFERENCE_TABLE.with(|f| f.borrow().candidates[watermark..].to_vec())
 }
 
-pub fn apply() -> Vec<AnalyzerError> {
-    REFERENCE_TABLE.with(|f| f.borrow_mut().apply())
+pub fn apply(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    REFERENCE_TABLE.with(|f| f.borrow_mut().apply(scope))
+}
+
+/// Resolves the candidates against current declarations without replacing analyzed references.
+pub fn collect_references<'a>(
+    candidates: impl Iterator<Item = &'a ReferenceCandidate> + Clone,
+) -> Vec<(SymbolId, Token)> {
+    loop {
+        let instances = symbol_table::generic_instance_count();
+        let mut table = ReferenceTable {
+            collected_references: Some(Vec::new()),
+            ..ReferenceTable::new()
+        };
+        table.apply_candidates(candidates.clone());
+        // Resolving one file can restore a specialization another file needs.
+        if symbol_table::generic_instance_count() == instances {
+            return table.collected_references.unwrap();
+        }
+    }
 }

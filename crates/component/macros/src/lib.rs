@@ -33,6 +33,10 @@
 //! }
 //! ```
 
+mod case;
+mod import;
+mod modport;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -258,8 +262,9 @@ fn value_conversion(ty: &Type) -> syn::Result<(String, TokenStream2)> {
     };
     let ty_str = match seg.as_str() {
         "String" => "str".to_string(),
-        "Value" => "value".to_string(),
-        other => other.to_string(),
+        "u64" | "u8" | "u16" | "u32" | "i64" | "i8" | "i16" | "i32" | "bool" => seg,
+        // The width of the argument is taken from the call site.
+        _ => "value".to_string(),
     };
     Ok((ty_str, conv))
 }
@@ -461,15 +466,10 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
 
-    // A `ClockPort` field is what makes a component clocked, so the kind is
-    // inferred from it; an explicit declaration must agree.
+    // A `ClockPort` field makes a component clocked, so the kind is inferred
+    // from it. A clocked component may also take its clocks only through
+    // methods (a `ClockPort` argument), so it declares the kind explicitly.
     let (kind_variant, kind_str) = match declared_kind.as_deref() {
-        Some("clocked") if !has_clock_port => {
-            return Err(syn::Error::new(
-                spec.kind.unwrap().span(),
-                "clocked components declare their clock with a ClockPort field",
-            ));
-        }
         Some("clocked") => (quote!(Clocked), "clocked"),
         Some("method_only") => (quote!(MethodOnly), "method_only"),
         None if has_clock_port => (quote!(Clocked), "clocked"),
@@ -543,6 +543,10 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             #[doc(hidden)]
             pub const __COMPONENT_KIND: ::veryl_component::ComponentKind =
                 ::veryl_component::ComponentKind::#kind_variant;
+            /// Whether a `ClockPort` field can fire `on_clock`; checked by
+            /// `#[component_impl]`, which sees the methods.
+            #[doc(hidden)]
+            pub const __COMPONENT_HAS_CLOCK_PORT: bool = #has_clock_port;
             #[doc(hidden)]
             pub const __COMPONENT_DECL_JSON: &'static str = #decl_json;
             #[doc(hidden)]
@@ -683,6 +687,69 @@ fn expand_interface(input: DeriveInput) -> syn::Result<TokenStream2> {
 }
 
 // ---------------------------------------------------------------------------
+// #[modport] / import!
+// ---------------------------------------------------------------------------
+
+/// Declares the members of an interface's modport as the fields of a
+/// struct: an `#[input]` field is read by `Modport::load`, an `#[output]`
+/// field is driven by `Modport::store` when it changed. A field binds to the
+/// member of its name, or of `#[input(name = "..")]`. Its type implements
+/// `Packed` and `Default`, which the field starts at.
+///
+/// ```ignore
+/// #[modport]
+/// struct BusMaster {
+///     #[output]
+///     valid: bool,
+///     #[output]
+///     addr: u8,
+///     #[input]
+///     ready: bool,
+/// }
+///
+/// let mut bus = BusMaster::bind(&modport_ref)?;
+/// bus.load(ctx)?;
+/// bus.valid = true;
+/// bus.store(ctx);
+/// ```
+#[proc_macro_attribute]
+pub fn modport(attr: TokenStream, item: TokenStream) -> TokenStream {
+    modport::expand_attribute(attr.into(), item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Imports a package or an interface marked `#[export]` as a public
+/// module named after it in `snake_case`, from the description `veryl build`
+/// writes next to the crate's `Cargo.toml` (`veryl.types.json`) when the
+/// crate is declared in `[[exports]]` of Veryl.toml.
+///
+/// - A package gives its constants, type aliases, enums and structs, which
+///   implement `Packed` (and `FixedWidth`, enums and structs) to convert to
+///   and from Veryl's packed bits.
+/// - An interface gives a `Modport` struct per modport, as `#[modport]`
+///   declares it; clock and reset members are left out.
+///
+/// Names follow Rust's conventions: types and variants in
+/// `UpperCamelCase`, fields in `snake_case`, constants in
+/// `SCREAMING_SNAKE_CASE`.
+///
+/// A type of another package is named through where that package is
+/// imported, given with `use(..)`:
+///
+/// ```ignore
+/// veryl_component::import!(bus_vip_pkg);
+/// veryl_component::import!(regblock_pkg, use(bus_vip_pkg = vip_bus_tb::bus_vip_pkg));
+/// ```
+#[proc_macro]
+pub fn import(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as import::ImportInput);
+    import::expand(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
 // #[component_impl]
 // ---------------------------------------------------------------------------
 
@@ -817,8 +884,8 @@ fn arg_conversion(ty: &Type, idx: usize) -> syn::Result<(String, TokenStream2)> 
     if let Type::Reference(r) = ty {
         let seg = last_segment(&r.elem).unwrap_or_default();
         return match seg.as_str() {
-            "str" => Ok(("str".to_string(), quote!(args[#idx].as_str()?))),
-            "Value" => Ok(("value".to_string(), quote!(&args[#idx]))),
+            "str" => Ok(("str".to_string(), quote!(args[#idx].as_value()?.as_str()?))),
+            "Value" => Ok(("value".to_string(), quote!(args[#idx].as_value()?))),
             _ => Err(syn::Error::new(
                 ty.span(),
                 "unsupported method argument type",
@@ -826,20 +893,30 @@ fn arg_conversion(ty: &Type, idx: usize) -> syn::Result<(String, TokenStream2)> 
         };
     }
     let seg = last_segment(ty).unwrap_or_default();
+    // References to design variables: the host binds a port for each when the
+    // method is called, and `SimCtx` turns the argument into a handle.
+    let reference = match seg.as_str() {
+        "InputPort" => Some(("input", quote!(ctx.input_ref(&args[#idx])?))),
+        "OutputPort" => Some(("output", quote!(ctx.output_ref(&args[#idx])?))),
+        "ClockPort" => Some(("clock", quote!(ctx.clock_ref(&args[#idx])?))),
+        "ResetPort" => Some(("reset", quote!(ctx.reset_ref(&args[#idx])?))),
+        "ModportRef" => Some(("modport", quote!(ctx.modport_ref(&args[#idx])?))),
+        _ => None,
+    };
+    if let Some((ty_str, conv)) = reference {
+        return Ok((ty_str.to_string(), conv));
+    }
     let conv = match seg.as_str() {
-        "String" => quote!(args[#idx].as_str()?.to_string()),
-        "u64" => quote!(args[#idx].as_u64()?),
-        "u8" | "u16" | "u32" => quote!(<#ty>::try_from(args[#idx].as_u64()?)?),
-        "i64" => quote!(args[#idx].as_i64()?),
-        "i8" | "i16" | "i32" => quote!(<#ty>::try_from(args[#idx].as_i64()?)?),
-        "bool" => quote!(args[#idx].as_bool_strict()?),
-        "Value" => quote!(args[#idx].clone()),
-        _ => {
-            return Err(syn::Error::new(
-                ty.span(),
-                "unsupported method argument type; use &str, String, an integer, bool or Value",
-            ));
-        }
+        "String" => quote!(args[#idx].as_value()?.as_str()?.to_string()),
+        "u64" => quote!(args[#idx].as_value()?.as_u64()?),
+        "u8" | "u16" | "u32" => quote!(<#ty>::try_from(args[#idx].as_value()?.as_u64()?)?),
+        "i64" => quote!(args[#idx].as_value()?.as_i64()?),
+        "i8" | "i16" | "i32" => quote!(<#ty>::try_from(args[#idx].as_value()?.as_i64()?)?),
+        "bool" => quote!(args[#idx].as_value()?.as_bool_strict()?),
+        "Value" => quote!(args[#idx].as_value()?.clone()),
+        // Any other type converts from the argument's bits: a type
+        // `import!` generates, `BigUint`, an array, ..
+        _ => quote!(<#ty as ::veryl_component::Packed>::from_value(args[#idx].as_value()?)?),
     };
     let ty_str = match seg.as_str() {
         "String" => "str".to_string(),
@@ -1119,7 +1196,7 @@ fn method_dispatch(self_ty: &Type, methods: &[MethodSpec]) -> TokenStream2 {
         fn method(
             &mut self,
             name: &str,
-            args: &[::veryl_component::Value],
+            args: &[::veryl_component::MethodArg],
             ctx: &mut ::veryl_component::SimCtx,
         ) -> ::veryl_component::Result<::veryl_component::Value> {
             match name {
@@ -1160,12 +1237,32 @@ fn expand_component_impl(mut item_impl: ItemImpl) -> syn::Result<TokenStream2> {
     let hook_forwards = hook_forwards(self_ty, &hooks);
     let dispatch = method_dispatch(self_ty, &methods);
 
+    // A clocked component takes a clock through a `ClockPort` field, or a
+    // `ClockPort` or `ModportRef` method argument (a modport carries the
+    // clocks among its members); with none, `on_clock` could never fire.
+    // The derive knows the fields and this block the methods, so the check
+    // runs where `KIND` is evaluated, which exporting the component always does.
+    let has_clock_arg = methods
+        .iter()
+        .any(|m| m.args.iter().any(|a| a.ty == "clock" || a.ty == "modport"));
+
     let (impl_generics, _, where_clause) = item_impl.generics.split_for_impl();
     Ok(quote! {
         #item_impl
 
         impl #impl_generics ::veryl_component::Component for #self_ty #where_clause {
-            const KIND: ::veryl_component::ComponentKind = <#self_ty>::__COMPONENT_KIND;
+            const KIND: ::veryl_component::ComponentKind = {
+                ::core::assert!(
+                    !::core::matches!(
+                        <#self_ty>::__COMPONENT_KIND,
+                        ::veryl_component::ComponentKind::Clocked
+                    ) || <#self_ty>::__COMPONENT_HAS_CLOCK_PORT
+                        || #has_clock_arg,
+                    "clocked components take a clock through a ClockPort field, or a ClockPort \
+                     or ModportRef method argument"
+                );
+                <#self_ty>::__COMPONENT_KIND
+            };
 
             const MANIFEST_JSON: ::core::option::Option<&'static str> = {
                 const PARTS: &[&str] =
@@ -1199,15 +1296,20 @@ mod tests {
 
     #[test]
     fn kind_must_agree_with_port_fields() {
-        let err = expand_derive(parse_quote! {
+        // Without a `ClockPort` field a clocked component takes its clocks
+        // through methods; `#[component_impl]` checks that it has one.
+        let ok = expand_derive(parse_quote! {
             #[component(kind = clocked)]
             struct C {
                 d: InputPort,
             }
         })
-        .unwrap_err()
+        .unwrap()
         .to_string();
-        assert!(err.contains("ClockPort field"), "{err}");
+        assert!(
+            ok.contains("__COMPONENT_HAS_CLOCK_PORT : bool = false"),
+            "{ok}"
+        );
 
         let err = expand_derive(parse_quote! {
             #[component(kind = method_only)]

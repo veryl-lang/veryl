@@ -117,6 +117,9 @@ fn walk_stmt(s: &ProtoStatement, idx: usize, reads: &mut FutureReads) {
         &ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
+        &ProtoStatement::HierEvents(_) => {
+            unreachable!("template events are expanded by expand_hier_events")
+        }
     }
 }
 
@@ -154,6 +157,19 @@ fn walk_expr(expr: &ProtoExpression, idx: usize, reads: &mut FutureReads) {
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             walk_expr(x, idx, reads)
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            walk_expr(x, idx, reads);
+            if let Some(d) = dynamic_select {
+                walk_expr(&d.index_expr, idx, reads);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                walk_expr(x, idx, reads);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             walk_expr(x, idx, reads);

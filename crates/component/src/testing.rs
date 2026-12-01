@@ -21,13 +21,17 @@
 //! the unit test.
 
 use crate::value::words_for;
-use crate::{BuildCtx, Component, Result, SimCtx, Value, sys};
+use crate::{BuildCtx, Component, MethodArg, RefArg, Result, SimCtx, Value, sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
     Input,
     Output,
 }
+
+/// The direction of a member of a modport reference, from the
+/// component's side; see [`MockSim::modport_ref`].
+pub use sys::PortDescDir as RefDir;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Role {
@@ -45,8 +49,12 @@ struct MockPort {
     words: Vec<u64>,
     mask_xz: Vec<u64>,
     /// Set by the direct scalar write path so its pointer is valid; the mock
-    /// reads output words directly, so the flag is otherwise unused.
-    dirty: bool,
+    /// reads output words directly, so the flag is otherwise unused. Boxed
+    /// so its address survives `ports` growth, as reference ports are added
+    /// after `create`.
+    dirty: Box<std::cell::Cell<bool>>,
+    /// Description served by `port_desc` for a reference port.
+    desc: Option<String>,
 }
 
 struct MockTraceVar {
@@ -72,6 +80,7 @@ pub struct MockSim {
     pub time: u64,
     pub seed: u64,
     pub fired_clock: u32,
+    runtime_args: Vec<(String, Option<String>)>,
 }
 
 impl MockSim {
@@ -82,6 +91,19 @@ impl MockSim {
     /// Declares an elaboration parameter (`#()` equivalent).
     pub fn param(mut self, name: &str, value: impl Into<Value>) -> Self {
         self.params.push((name.to_string(), value.into()));
+        self
+    }
+
+    /// Gives a runtime argument as a flag (`--runtime-arg NAME`).
+    pub fn runtime_flag(mut self, name: &str) -> Self {
+        self.runtime_args.push((name.to_string(), None));
+        self
+    }
+
+    /// Gives a runtime argument with a value (`--runtime-arg NAME=VALUE`).
+    pub fn runtime_arg(mut self, name: &str, value: &str) -> Self {
+        self.runtime_args
+            .push((name.to_string(), Some(value.to_string())));
         self
     }
 
@@ -126,8 +148,101 @@ impl MockSim {
             width,
             words: vec![0; words_for(width)],
             mask_xz: vec![0; words_for(width)],
-            dirty: false,
+            dirty: Box::new(std::cell::Cell::new(false)),
+            desc: None,
         });
+    }
+
+    /// Binds a port named `name` for a signal reference argument, as the
+    /// host does when a testbench passes `dut.<name>`, and returns the
+    /// argument to give [`Self::call_with_refs`]. `dims` are the packed dimensions,
+    /// outermost first (`&[8]` for `logic<8>`). Drive and observe it with
+    /// [`Self::set`] and [`Self::get`] like any port.
+    pub fn signal_ref(&mut self, name: &str, output: bool, dims: &[u32]) -> MethodArg {
+        let dir = if output {
+            RefDir::Output
+        } else {
+            RefDir::Input
+        };
+        let port = self.add_ref_port(name, dir, dims, "", "", "");
+        MethodArg::Ref(RefArg::new(sys::VRL_REF_SIGNAL, vec![port]))
+    }
+
+    /// Binds a clock port named `name` for a clock reference argument and
+    /// returns the argument to give [`Self::call_with_refs`]. Fire it with
+    /// [`Self::set_fired_clock`] and [`Self::clock`] like a connected clock.
+    pub fn clock_ref(&mut self, name: &str) -> MethodArg {
+        let port = self.add_ref_port(name, RefDir::Clock, &[1], "", "", "");
+        MethodArg::Ref(RefArg::new(sys::VRL_REF_SIGNAL, vec![port]))
+    }
+
+    /// Binds a reset port named `name` for a reset reference argument and
+    /// returns the argument to give [`Self::call_with_refs`]. Fire it with
+    /// [`Self::set_fired_clock`] and [`Self::reset`] like a connected reset.
+    pub fn reset_ref(&mut self, name: &str) -> MethodArg {
+        let port = self.add_ref_port(name, RefDir::Reset, &[1], "", "", "");
+        MethodArg::Ref(RefArg::new(sys::VRL_REF_SIGNAL, vec![port]))
+    }
+
+    /// Binds the members of a modport for a modport reference argument and
+    /// returns the argument to give [`Self::call_with_refs`]. Each member is
+    /// `(name, direction, packed dims)` from the component's side; its port
+    /// is named `<instance>.<name>` for [`Self::set`] and [`Self::get`], and
+    /// a clock or reset member is fired by that name like a clock or reset
+    /// reference.
+    pub fn modport_ref(
+        &mut self,
+        instance: &str,
+        interface: &str,
+        modport: &str,
+        members: &[(&str, RefDir, &[u32])],
+    ) -> MethodArg {
+        let ports = members
+            .iter()
+            .map(|(member, dir, dims)| {
+                self.add_ref_port(
+                    &format!("{instance}.{member}"),
+                    *dir,
+                    dims,
+                    member,
+                    interface,
+                    modport,
+                )
+            })
+            .collect();
+        MethodArg::Ref(RefArg::new(sys::VRL_REF_MODPORT, ports))
+    }
+
+    fn add_ref_port(
+        &mut self,
+        name: &str,
+        dir: RefDir,
+        dims: &[u32],
+        member: &str,
+        interface: &str,
+        modport: &str,
+    ) -> u32 {
+        let width = dims.iter().product::<u32>().max(1);
+        let (port_dir, role) = match dir {
+            RefDir::Input => (Dir::Input, Role::Data),
+            RefDir::Output => (Dir::Output, Role::Data),
+            RefDir::Clock => (Dir::Input, Role::Clock),
+            RefDir::Reset => (Dir::Input, Role::Reset),
+        };
+        self.add_port(name, port_dir, role, width);
+        let idx = (self.ports.len() - 1) as u32;
+        let desc = sys::PortDesc {
+            dir,
+            width,
+            dims: dims.to_vec(),
+            unpacked_dims: vec![],
+            path: name.to_string(),
+            member: member.to_string(),
+            interface: interface.to_string(),
+            modport: modport.to_string(),
+        };
+        self.ports.last_mut().expect("just added").desc = Some(desc.encode());
+        idx
     }
 
     fn port_position(&self, name: &str, dir: Dir) -> Option<usize> {
@@ -183,8 +298,8 @@ impl MockSim {
         component.on_clock(&mut ctx)
     }
 
-    /// Selects which port `SimCtx::clock`/`SimCtx::fired` report for
-    /// subsequent hooks.
+    /// Selects which clock or reset port `SimCtx::clock`/`SimCtx::fired`
+    /// report for subsequent hooks.
     pub fn set_fired_clock(&mut self, name: &str) {
         self.fired_clock =
             self.port_position(name, Dir::Input)
@@ -215,6 +330,18 @@ impl MockSim {
         component: &mut T,
         name: &str,
         args: &[Value],
+    ) -> Result<Value> {
+        let mut ctx = unsafe { SimCtx::new(self.as_ctx(), &MOCK_API, self.four_state) };
+        let args: Vec<MethodArg> = args.iter().cloned().map(MethodArg::from).collect();
+        component.method(name, &args, &mut ctx)
+    }
+
+    /// Calls a method with references and ordinary values.
+    pub fn call_with_refs<T: Component>(
+        &mut self,
+        component: &mut T,
+        name: &str,
+        args: &[MethodArg],
     ) -> Result<Value> {
         let mut ctx = unsafe { SimCtx::new(self.as_ctx(), &MOCK_API, self.four_state) };
         component.method(name, args, &mut ctx)
@@ -324,6 +451,59 @@ extern "C" fn mock_write_output(
     }
 }
 
+/// Mock ports never share an event, so a port fires only itself.
+extern "C" fn mock_port_event(_: *mut sys::VrlCtx, idx: u32) -> u32 {
+    idx
+}
+
+extern "C" fn mock_port_desc(ctx: *mut sys::VrlCtx, idx: u32, buf: *mut u8, cap: usize) -> i64 {
+    let sim = unsafe { mock(ctx) };
+    let Some(desc) = sim.ports.get(idx as usize).and_then(|p| p.desc.as_deref()) else {
+        return -1;
+    };
+    let n = desc.len().min(cap);
+    if n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(desc.as_ptr(), buf, n) };
+    }
+    desc.len() as i64
+}
+
+extern "C" fn mock_write_output_bits(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    lsb: u32,
+    width: u32,
+    words: *const u64,
+    mask_xz: *const u64,
+) -> i32 {
+    let sim = unsafe { mock(ctx) };
+    let Some(port) = sim.ports.get_mut(idx as usize) else {
+        return -1;
+    };
+    if port.dir != Dir::Output || lsb.checked_add(width).is_none_or(|end| end > port.width) {
+        return -1;
+    }
+    let n = (width as usize).div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, n) };
+    let mask_xz = (!mask_xz.is_null()).then(|| unsafe { std::slice::from_raw_parts(mask_xz, n) });
+    for i in 0..width {
+        let src = |w: &[u64]| w[(i / 64) as usize] >> (i % 64) & 1 != 0;
+        let bit = lsb + i;
+        let (word, shift) = ((bit / 64) as usize, bit % 64);
+        let set = |dst: &mut u64, on: bool| {
+            if on {
+                *dst |= 1 << shift;
+            } else {
+                *dst &= !(1 << shift);
+            }
+        };
+        set(&mut port.words[word], src(words));
+        set(&mut port.mask_xz[word], mask_xz.is_some_and(src));
+    }
+    port.dirty.set(true);
+    0
+}
+
 extern "C" fn mock_port_direct(
     ctx: *mut sys::VrlCtx,
     idx: u32,
@@ -334,7 +514,7 @@ extern "C" fn mock_port_direct(
         return 0;
     };
     let dirty = if port.dir == Dir::Output {
-        &mut port.dirty as *mut bool as *mut u8
+        port.dirty.as_ptr().cast::<u8>()
     } else {
         std::ptr::null_mut()
     };
@@ -535,6 +715,41 @@ extern "C" fn mock_trace_write(ctx: *mut sys::VrlCtx, handle: i32, words: *const
     }
 }
 
+fn copy_to_buf(text: &str, buf: *mut u8, cap: usize) -> i64 {
+    if text.len() <= cap && !text.is_empty() {
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
+    }
+    text.len() as i64
+}
+
+extern "C" fn mock_runtime_arg_count(ctx: *mut sys::VrlCtx) -> u32 {
+    unsafe { mock(ctx) }.runtime_args.len() as u32
+}
+
+extern "C" fn mock_runtime_arg_name(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    match unsafe { mock(ctx) }.runtime_args.get(idx as usize) {
+        Some((name, _)) => copy_to_buf(name, buf, cap),
+        None => -1,
+    }
+}
+
+extern "C" fn mock_runtime_arg_value(
+    ctx: *mut sys::VrlCtx,
+    idx: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    match unsafe { mock(ctx) }.runtime_args.get(idx as usize) {
+        Some((_, Some(value))) => copy_to_buf(value, buf, cap),
+        _ => -1,
+    }
+}
+
 static MOCK_API: sys::VrlHostApi = sys::VrlHostApi {
     size: size_of::<sys::VrlHostApi>(),
     port_index: mock_port_index,
@@ -558,6 +773,12 @@ static MOCK_API: sys::VrlHostApi = sys::VrlHostApi {
     trace_write: mock_trace_write,
     is_4state: mock_is_4state,
     port_direct: mock_port_direct,
+    runtime_arg_count: mock_runtime_arg_count,
+    runtime_arg_name: mock_runtime_arg_name,
+    runtime_arg_value: mock_runtime_arg_value,
+    port_desc: mock_port_desc,
+    write_output_bits: mock_write_output_bits,
+    port_event: mock_port_event,
 };
 
 #[cfg(test)]
@@ -599,7 +820,7 @@ mod tests {
             Ok(())
         }
 
-        fn method(&mut self, name: &str, _args: &[Value], ctx: &mut SimCtx) -> Result<Value> {
+        fn method(&mut self, name: &str, _args: &[MethodArg], ctx: &mut SimCtx) -> Result<Value> {
             match name {
                 "cycle" => Ok(Value::from_u64(ctx.cycle(), 64)),
                 _ => bail!("unknown method: {name}"),
@@ -630,6 +851,79 @@ mod tests {
 
         let cycle = sim.call(&mut c, "cycle", &[]).unwrap();
         assert_eq!(cycle.as_u64().unwrap(), 2);
+    }
+
+    /// Reads runtime arguments while built and from a method.
+    struct ArgReader {
+        rounds: u32,
+    }
+
+    impl Component for ArgReader {
+        const KIND: ComponentKind = ComponentKind::MethodOnly;
+
+        fn new(ctx: &mut BuildCtx) -> Result<Self> {
+            Ok(Self {
+                rounds: ctx.runtime_arg_value("ROUNDS")?.unwrap_or(2),
+            })
+        }
+
+        fn method(&mut self, name: &str, _args: &[MethodArg], ctx: &mut SimCtx) -> Result<Value> {
+            match name {
+                "rounds" => Ok(Value::from_u64(self.rounds as u64, 32)),
+                "verbose" => Ok(Value::from_u64(ctx.runtime_arg_exists("VERBOSE") as u64, 1)),
+                "test" => {
+                    let test: String = ctx
+                        .runtime_arg_value("TESTNAME")?
+                        .unwrap_or("basic_test".into());
+                    Ok(Value::from_u64(test.len() as u64, 32))
+                }
+                "count" => Ok(Value::from_u64(ctx.runtime_args().len() as u64, 32)),
+                _ => bail!("unknown method: {name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mock_sim_gives_runtime_args() {
+        let mut sim = MockSim::new()
+            .runtime_arg("ROUNDS", "1")
+            .runtime_flag("VERBOSE")
+            .runtime_arg("ROUNDS", "0x10")
+            .runtime_arg("TESTNAME", "random:test");
+        let mut c = sim.build::<ArgReader>().unwrap();
+        let call = |sim: &mut MockSim, c: &mut ArgReader, name| {
+            sim.call(c, name, &[]).unwrap().as_u64().unwrap()
+        };
+        assert_eq!(call(&mut sim, &mut c, "rounds"), 16);
+        assert_eq!(call(&mut sim, &mut c, "verbose"), 1);
+        assert_eq!(call(&mut sim, &mut c, "test"), "random:test".len() as u64);
+        assert_eq!(call(&mut sim, &mut c, "count"), 4);
+
+        let mut sim = MockSim::new();
+        let mut c = sim.build::<ArgReader>().unwrap();
+        assert_eq!(call(&mut sim, &mut c, "rounds"), 2);
+        assert_eq!(call(&mut sim, &mut c, "verbose"), 0);
+        assert_eq!(call(&mut sim, &mut c, "test"), "basic_test".len() as u64);
+
+        let mut sim = MockSim::new().runtime_flag("ROUNDS");
+        let err = match sim.build::<ArgReader>() {
+            Err(e) => e,
+            Ok(_) => unreachable_panic(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "runtime argument `ROUNDS`: given as a flag, without a value"
+        );
+
+        let mut sim = MockSim::new().runtime_arg("ROUNDS", "-1");
+        let err = match sim.build::<ArgReader>() {
+            Err(e) => e,
+            Ok(_) => unreachable_panic(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "runtime argument `ROUNDS`: value `-1` does not fit `u32`"
+        );
     }
 
     #[test]
@@ -787,6 +1081,27 @@ mod tests {
         assert!(err.to_string().contains("expects 1 argument(s)"));
         let err = sim.call(&mut c, "nope", &[]).unwrap_err();
         assert!(err.to_string().contains("unknown method: nope"));
+    }
+
+    #[derive(veryl_component::Component)]
+    struct RefReader {}
+
+    #[veryl_component::component_impl]
+    impl RefReader {
+        fn read(&mut self, ctx: &mut SimCtx, port: InputPort, addend: u64) -> Result<u64> {
+            Ok(ctx.read_u64(port) + addend)
+        }
+    }
+
+    #[test]
+    fn mock_method_accepts_references_and_values() {
+        let mut sim = MockSim::new();
+        let mut component = sim.build::<RefReader>().unwrap();
+        let reference = sim.signal_ref("signal", false, &[8]);
+        sim.set("signal", 10u64);
+        let args = [reference, Value::from(2u64).into()];
+        let result = sim.call_with_refs(&mut component, "read", &args).unwrap();
+        assert_eq!(result.as_u64().unwrap(), 12);
     }
 
     #[test]

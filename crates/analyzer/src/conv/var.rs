@@ -173,6 +173,15 @@ fn fold_generate_block_index(
     if !matches!(block.kind, SymbolKind::Block) {
         return None;
     }
+    const_generate_block_label(context, base_token, selects)
+}
+
+/// `label[index]` for a hop whose subscript is a constant.
+fn const_generate_block_label(
+    context: &mut Context,
+    base_token: &Token,
+    selects: &[ExpressionIdentifierList0List],
+) -> Option<StrId> {
     // A generate block has one index dimension and no range.
     let [select] = selects else {
         return None;
@@ -189,6 +198,41 @@ fn fold_generate_block_index(
     }
     let index = comptime.get_value().ok()?.to_usize()?;
     Some(generate_block_label(base_token.text, index))
+}
+
+/// Whether the instance reached by `prefix` (from a testbench instance) holds
+/// a generate block `label` right below it, or `None` while the testbench
+/// instance is not converted yet.
+fn elaborated_generate_block(context: &Context, prefix: &[StrId], label: StrId) -> Option<bool> {
+    let (&head, mut rest) = prefix.split_first()?;
+    let component = context.inst_components.get(&head)?;
+    let mut component = component.as_ref();
+    loop {
+        let ir::Component::Module(module) = component else {
+            return Some(false);
+        };
+        let opens_block = |path: &[StrId]| {
+            path.len() > rest.len() && path[..rest.len()] == *rest && path[rest.len()] == label
+        };
+        if module.variables.values().any(|x| opens_block(&x.path.0))
+            || module.declarations.iter().any(|x| match x {
+                ir::Declaration::Inst(x) => opens_block(&x.hierarchy),
+                _ => false,
+            })
+        {
+            return Some(true);
+        }
+        let child = module.declarations.iter().find_map(|x| match x {
+            ir::Declaration::Inst(x) => ir::qualified_prefix_len(&x.hierarchy, x.name, rest)
+                .map(|consumed| (&x.component, consumed)),
+            _ => None,
+        });
+        let Some((child, consumed)) = child else {
+            return Some(false);
+        };
+        component = child.as_ref();
+        rest = &rest[consumed..];
+    }
 }
 
 impl Conv<&ExpressionIdentifier> for VarPathSelect {
@@ -273,6 +317,10 @@ fn conv_expression_identifier(
     }
 
     let mut current_scope: Option<Namespace> = None;
+    // The symbol table names only the first branch of an `if` generate after
+    // its label, so below one the symbols may describe a branch that is not
+    // live; the elaborated DUT decides there instead.
+    let mut below_if_generate = false;
     for x in &value.expression_identifier_list0 {
         let base_token = x.identifier.identifier_token.token;
         path.push(base_token.text);
@@ -289,10 +337,27 @@ fn conv_expression_identifier(
             None
         };
 
+        let indexed = !x.expression_identifier_list0_list.is_empty();
+        let elaborated = if below_if_generate && indexed {
+            const_generate_block_label(context, &base_token, &x.expression_identifier_list0_list)
+                .and_then(|folded| {
+                    let prefix = &path.0[..path.0.len() - 1];
+                    elaborated_generate_block(context, prefix, folded).map(|x| (folded, x))
+                })
+        } else {
+            None
+        };
+        if let Some((folded, true)) = elaborated {
+            *path.0.last_mut().unwrap() = folded;
+            current_scope = None;
+            continue;
+        }
+
         // Generate-block hop: absorb `[0]` into the segment, then descend so a
         // nested generate hop resolves in the block's scope.
-        if let Some(symbol) = &hop
-            && !x.expression_identifier_list0_list.is_empty()
+        if elaborated.is_none()
+            && let Some(symbol) = &hop
+            && indexed
             && let Some(folded) = fold_generate_block_index(
                 context,
                 symbol,
@@ -305,12 +370,21 @@ fn conv_expression_identifier(
             continue;
         }
 
-        // Plain-instance hop: descend into the instantiated module so a
-        // following generate hop resolves there; any other node ends the chain.
-        current_scope = hop.as_ref().and_then(instance_module_scope);
+        // An unindexed generate-block hop (`if` generate) descends into the
+        // block; a plain-instance hop into the instantiated module, so a
+        // following generate hop resolves there. Any other node ends the chain.
+        current_scope = hop.as_ref().and_then(|symbol| {
+            if matches!(symbol.kind, SymbolKind::Block) && !indexed {
+                below_if_generate = true;
+                Some(symbol.inner_namespace())
+            } else {
+                instance_module_scope(symbol)
+            }
+        });
 
         // Same scalar rule for a selected member (`s.x[0]` on a scalar `x`).
-        if !x.expression_identifier_list0_list.is_empty()
+        if indexed
+            && !below_if_generate
             && let Ok(symbol) = symbol_table::resolve_base_path(
                 &generic_path,
                 generic_path.paths.len() - 1,

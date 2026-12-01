@@ -91,10 +91,13 @@ impl Conv<&GenerateItem> for ir::DeclarationBlock {
             GenerateItem::GenerateForDeclaration(x) => {
                 Conv::conv(context, x.generate_for_declaration.as_ref())
             }
-            GenerateItem::GenerateBlockDeclaration(x) => Conv::conv(
-                context,
-                x.generate_block_declaration.generate_named_block.as_ref(),
-            ),
+            GenerateItem::GenerateBlockDeclaration(x) => {
+                let block = x.generate_block_declaration.generate_named_block.as_ref();
+                context.push_hierarchy(block.identifier.text());
+                let ret = context.block(|c| Conv::conv(c, block));
+                context.pop_hierarchy();
+                ret
+            }
             GenerateItem::ConstDeclaration(x) => Ok(ir::DeclarationBlock::new(Conv::conv(
                 context,
                 x.const_declaration.as_ref(),
@@ -1183,7 +1186,10 @@ fn conv_function(
     if context.converting_funcs.contains(&symbol.id) {
         return Ok(());
     }
-    let id = context.insert_func_path(path.clone());
+    let in_generate_block = crate::scope::owner_of(symbol.scope)
+        .and_then(symbol_table::get)
+        .is_none_or(|x| matches!(x.kind, SymbolKind::Block));
+    let id = context.insert_func_path(path.clone(), in_generate_block);
 
     let proeprty = match &symbol.kind {
         SymbolKind::Function(x) => x,
@@ -1220,7 +1226,7 @@ fn conv_function(
     // kept below the `?`-bearing setup so an early error leaves no stale entry.
     context.converting_funcs.push(symbol.id);
     context.push_affiliation(Affiliation::Function);
-    context.push_hierarchy(name);
+    context.push_function_hierarchy(name);
     context.push_namespace(namespace);
 
     let token: TokenRange = symbol.token.into();

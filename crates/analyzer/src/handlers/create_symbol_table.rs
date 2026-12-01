@@ -32,8 +32,6 @@ use crate::symbol_table::Import as SymImport;
 use crate::symbol_table::Msb as SymMsb;
 use crate::type_dag::{self, Context, TypeDagCandidate};
 use std::collections::{HashMap, HashSet};
-use veryl_metadata::ClockType;
-use veryl_metadata::{Build, ResetType};
 use veryl_parser::ParolError;
 use veryl_parser::doc_comment_table;
 use veryl_parser::resource_table::{self, StrId};
@@ -148,11 +146,12 @@ impl GenericContext {
 #[derive(Default)]
 pub struct CreateSymbolTable {
     pub errors: Vec<AnalyzerError>,
-    build_opt: Build,
     project_name: StrId,
     point: HandlerPoint,
     module_namspace_depth: usize,
-    default_block: Option<StrId>,
+    /// Labels of the enclosing `if` generates; an unlabeled `else` branch
+    /// takes the innermost one.
+    if_generate_labels: Vec<StrId>,
     for_identifier: Option<Token>,
     anonymous_block: usize,
     in_deferred_block_header: bool,
@@ -204,7 +203,7 @@ enum StructOrUnion {
 }
 
 impl CreateSymbolTable {
-    pub fn new(build_opt: &Build, project_name: StrId) -> Self {
+    pub fn new(project_name: StrId) -> Self {
         // Anchor the scope tree and the initial namespace at the project root
         // before the walk begins, so file-scope references resolve from the same
         // scope as pass1 without consulting a mutable global default.
@@ -212,7 +211,6 @@ impl CreateSymbolTable {
         namespace.push(project_name);
         scope::set_current(scope::intern_namespace(&namespace));
         Self {
-            build_opt: build_opt.clone(),
             project_name,
             ..Default::default()
         }
@@ -291,9 +289,12 @@ impl CreateSymbolTable {
         let mut symbol = Symbol::new(token, kind, &self.get_namespace(token), public, doc_comment);
         let scope = symbol.scope;
 
-        if attribute_table::contains(token, Attr::Allow(AllowItem::UnusedVariable)) {
+        let attrs = attribute_table::get(token);
+        if attrs.contains(&Attr::Allow(AllowItem::UnusedVariable)) {
             symbol.allow_unused = true;
         }
+        // The attribute covers the whole package or interface.
+        symbol.exported = attrs.iter().any(|x| x.is_export());
 
         let id = symbol_table::insert(token, symbol);
         if let Some(id) = id {
@@ -411,37 +412,6 @@ impl CreateSymbolTable {
             }
         };
         SymClockDomain::Explicit(id)
-    }
-
-    fn get_signal_prefix_suffix(&self, kind: TypeKind) -> (Option<String>, Option<String>) {
-        match kind {
-            TypeKind::Clock => match self.build_opt.clock_type {
-                ClockType::PosEdge => {
-                    let prefix = self.build_opt.clock_posedge_prefix.clone();
-                    let suffix = self.build_opt.clock_posedge_suffix.clone();
-                    return (prefix, suffix);
-                }
-                ClockType::NegEdge => {
-                    let prefix = self.build_opt.clock_negedge_prefix.clone();
-                    let suffix = self.build_opt.clock_negedge_suffix.clone();
-                    return (prefix, suffix);
-                }
-            },
-            TypeKind::Reset => match self.build_opt.reset_type {
-                ResetType::AsyncHigh | ResetType::SyncHigh => {
-                    let prefix = self.build_opt.reset_high_prefix.clone();
-                    let suffix = self.build_opt.reset_high_suffix.clone();
-                    return (prefix, suffix);
-                }
-                ResetType::AsyncLow | ResetType::SyncLow => {
-                    let prefix = self.build_opt.reset_low_prefix.clone();
-                    let suffix = self.build_opt.reset_low_suffix.clone();
-                    return (prefix, suffix);
-                }
-            },
-            _ => {}
-        }
-        (None, None)
     }
 
     fn push_default_clock_reset(&mut self, identifier: &Token, id: SymbolId, kind: &SymbolKind) {
@@ -963,22 +933,19 @@ impl VerylGrammarTrait for CreateSymbolTable {
 
             r#type.is_const = true;
             let affiliation = self.affiliation.last().cloned().unwrap();
-            let (prefix, suffix) = self.get_signal_prefix_suffix(r#type.kind.clone());
             let clock_domain = if let Some(ref x) = arg.let_statement_opt
                 && let Some(ref y) = x.let_statement_opt0
             {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
             let property = VariableProperty {
                 r#type,
                 affiliation,
-                prefix,
-                suffix,
                 clock_domain,
                 loop_variable: false,
             };
@@ -1092,8 +1059,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 let property = VariableProperty {
                     r#type,
                     affiliation,
-                    prefix: None,
-                    suffix: None,
                     clock_domain: SymClockDomain::None,
                     loop_variable: true,
                 };
@@ -1120,22 +1085,19 @@ impl VerylGrammarTrait for CreateSymbolTable {
 
             r#type.is_const = true;
             let affiliation = self.affiliation.last().cloned().unwrap();
-            let (prefix, suffix) = self.get_signal_prefix_suffix(r#type.kind.clone());
             let clock_domain = if let Some(ref x) = arg.let_declaration_opt
                 && let Some(ref y) = x.let_declaration_opt0
             {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
             let property = VariableProperty {
                 r#type,
                 affiliation,
-                prefix,
-                suffix,
                 clock_domain,
                 loop_variable: false,
             };
@@ -1163,22 +1125,19 @@ impl VerylGrammarTrait for CreateSymbolTable {
             }
 
             let affiliation = self.affiliation.last().cloned().unwrap();
-            let (prefix, suffix) = self.get_signal_prefix_suffix(r#type.kind.clone());
             let clock_domain = if let Some(ref x) = arg.var_declaration_opt
                 && let Some(ref y) = x.var_declaration_opt0
             {
                 self.insert_clock_domain(&y.clock_domain)
             } else if affiliation == Affiliation::Module {
                 self.check_missing_clock_domain(&arg.identifier.identifier_token.token, &r#type);
-                SymClockDomain::Implicit
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
             let property = VariableProperty {
                 r#type,
                 affiliation,
-                prefix,
-                suffix,
                 clock_domain,
                 loop_variable: false,
             };
@@ -1612,10 +1571,9 @@ impl VerylGrammarTrait for CreateSymbolTable {
             let clock_domain = if let Some(ref x) = inst.component_instantiation_opt {
                 self.insert_clock_domain(&x.clock_domain)
             } else if affiliation == Affiliation::Module {
-                // Interface members inherit this domain, and None is compatible with
-                // every domain — default to Implicit (like unannotated vars) so crossings
-                // through an interface are still inferred/checked. Module instances ignore it.
-                SymClockDomain::Implicit
+                // Interface members inherit this domain, and None would match every
+                // domain, so infer it like an unannotated var. Module instances ignore it.
+                SymClockDomain::Inferable
             } else {
                 SymClockDomain::None
             };
@@ -1880,7 +1838,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                     }
 
                     let direction: SymDirection = x.direction.as_ref().into();
-                    let (prefix, suffix) = self.get_signal_prefix_suffix(r#type.kind.clone());
                     let clock_domain = if let Some(ref x) = x.port_type_concrete_opt {
                         self.insert_clock_domain(&x.clock_domain)
                     } else if affiliation == Affiliation::Module {
@@ -1900,8 +1857,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                         token,
                         r#type,
                         direction,
-                        prefix,
-                        suffix,
                         clock_domain,
                         default_value,
                         is_proto: self.in_proto,
@@ -1940,8 +1895,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                         token,
                         r#type,
                         direction: SymDirection::Interface,
-                        prefix: None,
-                        suffix: None,
                         clock_domain,
                         default_value: None,
                         is_proto: self.in_proto,
@@ -2047,7 +2000,7 @@ impl VerylGrammarTrait for CreateSymbolTable {
 
                 if let Some(id) = self.insert_symbol(
                     &arg.identifier.identifier_token.token,
-                    SymbolKind::Function(property),
+                    SymbolKind::Function(Box::new(property)),
                     false,
                 ) {
                     self.push_declaration_item(id);
@@ -2280,7 +2233,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 );
 
                 let name = arg.identifier.text();
-                self.default_block = Some(name);
                 self.push_namespace(name);
 
                 if let Some(x) = self.for_identifier {
@@ -2290,6 +2242,19 @@ impl VerylGrammarTrait for CreateSymbolTable {
             }
             HandlerPoint::After => {
                 self.pop_namespace();
+            }
+        }
+        Ok(())
+    }
+
+    fn generate_if_declaration(&mut self, arg: &GenerateIfDeclaration) -> Result<(), ParolError> {
+        match self.point {
+            HandlerPoint::Before => {
+                let label = arg.generate_named_block.identifier.text();
+                self.if_generate_labels.push(label);
+            }
+            HandlerPoint::After => {
+                self.if_generate_labels.pop();
             }
         }
         Ok(())
@@ -2309,7 +2274,8 @@ impl VerylGrammarTrait for CreateSymbolTable {
                     );
                     x.identifier.text()
                 } else {
-                    let (_, name) = self.get_anonymous_block_name(self.default_block);
+                    let label = self.if_generate_labels.last().copied();
+                    let (_, name) = self.get_anonymous_block_name(label);
                     name
                 };
 
@@ -2733,7 +2699,7 @@ impl VerylGrammarTrait for CreateSymbolTable {
 
                 if let Some(id) = self.insert_symbol(
                     &arg.identifier.identifier_token.token,
-                    SymbolKind::Function(property),
+                    SymbolKind::Function(Box::new(property)),
                     false,
                 ) {
                     self.push_declaration_item(id);

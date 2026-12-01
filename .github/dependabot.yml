@@ -11,3 +11,16 @@ updates:
   groups:
     minor-patch:
       update-types: ["minor", "patch"]
+# Each bump also regenerates the matching actions.lock entries.
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+    day: "monday"
+    time: "20:00"
+  # a hijacked release is usually caught and pulled upstream within days
+  cooldown:
+    default-days: 7
+  groups:
+    minor-patch:
+      update-types: ["minor", "patch"]

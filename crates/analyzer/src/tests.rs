@@ -1,6 +1,6 @@
 use crate::conv::Context;
 use crate::ir::Ir;
-use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table};
+use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table, unsafe_table};
 use std::collections::HashMap;
 use std::thread;
 use veryl_metadata::{Lint, Metadata, NonPortableItem, ProjectProperty};
@@ -44,6 +44,7 @@ fn analyze(code: &str) -> Vec<AnalyzerError> {
     symbol_table::clear();
     attribute_table::clear();
     doc_comment_table::clear();
+    unsafe_table::clear();
 
     let metadata = Metadata::create_default("prj").unwrap();
     let parser = Parser::parse(code, &"").unwrap();
@@ -58,6 +59,48 @@ fn analyze(code: &str) -> Vec<AnalyzerError> {
     errors.append(&mut Analyzer::analyze_post_pass2(&ir));
     dbg!(&errors);
     errors
+}
+
+/// The metadata of a project declaring an `[[exports]]` package.
+fn export_metadata() -> Metadata {
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata
+        .exports
+        .push(veryl_metadata::Export { path: ".".into() });
+    metadata
+}
+
+/// Like [`analyze`] in a project declaring an `[[exports]]` package,
+/// returning the descriptions of the exported packages and interfaces as
+/// well.
+#[track_caller]
+fn analyze_export(
+    code: &str,
+) -> (
+    Vec<AnalyzerError>,
+    HashMap<String, veryl_metadata::ExportDescription>,
+) {
+    symbol_table::clear();
+    attribute_table::clear();
+    doc_comment_table::clear();
+
+    let metadata = export_metadata();
+    let parser = Parser::parse(code, &"").unwrap();
+    let analyzer = Analyzer::new(&metadata);
+    let mut context = Context::default();
+    let mut ir = Ir::default();
+    let mut descriptions = HashMap::new();
+
+    let mut errors = vec![];
+    errors.append(&mut analyzer.analyze_pass1("prj", &parser.veryl));
+    errors.append(&mut Analyzer::analyze_post_pass1_scoped(
+        crate::post_pass1_scope::PostPass1Scope::All,
+        Some(&mut descriptions),
+    ));
+    errors.append(&mut analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
+    errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+    dbg!(&errors);
+    (errors, descriptions)
 }
 
 #[test]
@@ -441,6 +484,26 @@ fn clock_check() {
     assert!(matches!(errors[0], AnalyzerError::InvalidClock { .. }));
 
     let code = r#"
+    package PackageA {
+        struct Clocks {
+            clk_a: clock,
+            clk_b: clock,
+        }
+    }
+    module ModuleA (
+        clk: input PackageA::Clocks,
+    ) {
+        var a: logic;
+        always_ff (clk) {
+            a = 0;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidClock { .. }));
+
+    let code = r#"
     module ModuleA (
         i_clk_a: input 'a default clock,
         i_clk_b: input 'b default clock,
@@ -636,6 +699,29 @@ fn reset_check() {
         always_ff (clk_b, rst_b[POS]) {
             if_reset {
                 b = 0;
+            }
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidReset { .. }));
+
+    let code = r#"
+    package PackageA {
+        struct Resets {
+            rst_a: reset,
+            rst_b: reset,
+        }
+    }
+    module ModuleA (
+        clk: input clock,
+        rst: input PackageA::Resets,
+    ) {
+        var a: logic;
+        always_ff (clk, rst) {
+            if_reset {
+                a = 0;
             }
         }
     }
@@ -6133,6 +6219,655 @@ fn incompat_proto() {
 
 #[test]
 fn mismatch_type() {
+    // Like an enum, a `string` takes only a string, while it reads as bits
+    // into a non-string.
+    let string_cases = [
+        ("assignment", "s = x;", true),
+        ("constant", "s = 8'h41;", true),
+        ("select", "s[7:0] = x;", true),
+        ("input port", "inst u: SubIn (i: x);", true),
+        (
+            "numeric string array element",
+            r#"inst u: SubArray (i: '{"a", 8'h41});"#,
+            true,
+        ),
+        (
+            "numeric string array default",
+            r#"inst u: SubArray (i: '{"a", default: x});"#,
+            true,
+        ),
+        (
+            "numeric nested string array element",
+            r#"inst u: SubNested (i: '{'{"a", "b"}, '{"c", 8'h41}});"#,
+            true,
+        ),
+        (
+            "string array elements",
+            r#"inst u: SubArray (i: '{"a", default: t});"#,
+            false,
+        ),
+        ("output port", "inst u: SubOut (o: s);", true),
+        ("function input", "f_in(x);", true),
+        ("function output", "f_out(s);", true),
+        ("string", "s = t;", false),
+        ("literal", "s = \"a\";", false),
+        (
+            "choice of strings",
+            "s = if x == 0 ? \"a\" : \"bb\";",
+            false,
+        ),
+        ("concatenation of strings", "s = {t, \"a\"};", false),
+        ("concatenation with bits", "s = {t, x};", true),
+        ("read as bits", "x = s;", false),
+        ("string output port", "inst u: SubStr (o: x);", false),
+        ("string function output", "f_str(x);", false),
+    ];
+    for (name, stmt, error) in string_cases {
+        let (decl, stmt) = if stmt.starts_with("inst") {
+            (stmt, "")
+        } else {
+            ("", stmt)
+        };
+        let code = format!(
+            r#"
+            module SubIn (i: input string) {{}}
+            module SubArray (i: input string [2]) {{}}
+            module SubNested (i: input string [2, 2]) {{}}
+            module SubOut (o: output logic<8>) {{ assign o = 0; }}
+            module SubStr (o: output string) {{ assign o = "a"; }}
+            function f_in (i: input string) {{}}
+            function f_out (o: output logic<8>) {{ o = 0; }}
+            function f_str (o: output string) {{ o = "a"; }}
+            module ModuleA {{
+                var s: string;
+                var t: string;
+                var x: logic<8>;
+                {decl}
+                initial {{
+                    t = "b";
+                    {stmt}
+                }}
+            }}
+            "#
+        );
+        let errors = analyze(&code);
+        let found = errors.iter().any(|e| {
+            matches!(
+                e,
+                AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(found, error, "{name}: {errors:?}");
+    }
+
+    // Issue #3753: assigning a non-enum variable to an enum variable must error.
+    let code = r#"
+    package pkg {
+        enum e {
+            A,
+        }
+    }
+
+    module top (
+        i_a: input  logic ,
+        o_b: output pkg::e,
+    ) {
+        assign o_b = i_a;
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            AnalyzerError::MismatchType {
+                kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                ..
+            }
+        )),
+        "issue #3753: {errors:?}"
+    );
+
+    // An enum takes only a value of the same enum (or an explicit cast), while
+    // it reads as bits into a non-enum.
+    let enum_cases = [
+        ("assignment from logic", "e = x;", true),
+        ("assignment from constant", "e = 2'd0;", true),
+        ("assignment from different enum", "e = e2;", true),
+        (
+            "assignment from different enum variant",
+            "e = Pkg::E2::X;",
+            true,
+        ),
+        ("assignment from arithmetic on enum", "e = e + 1;", true),
+        ("compound assignment on enum", "e += 1;", true),
+        (
+            "compound assignment from same enum",
+            "e += Pkg::E1::A;",
+            true,
+        ),
+        ("bit select assignment", "e[0] = 1'b0;", true),
+        ("assignment from bit select of enum", "e = f[0];", true),
+        ("assignment from packed enum array", "e = packed_arr;", true),
+        ("input port from logic", "inst u: SubIn (i: x);", true),
+        (
+            "input port from different enum",
+            "inst u: SubIn (i: e2);",
+            true,
+        ),
+        (
+            "output port into enum from logic",
+            "inst u: SubOut (o: e);",
+            true,
+        ),
+        (
+            "numeric enum array element",
+            "inst u: SubArray (i: '{Pkg::E1::A, 2'd1});",
+            true,
+        ),
+        (
+            "different enum array default",
+            "inst u: SubArray (i: '{Pkg::E1::A, default: e2});",
+            true,
+        ),
+        (
+            "array assignment from numeric literal",
+            "arr = '{Pkg::E1::A, 2'd0};",
+            true,
+        ),
+        ("array assignment from logic array", "arr = x_arr;", true),
+        ("function input from logic", "f_in(x);", true),
+        ("function input from different enum", "f_in(e2);", true),
+        ("function output into enum from logic", "f_out(e);", true),
+        ("function inout from logic", "f_inout(x);", true),
+        ("struct member from logic", "s.e = x;", true),
+        ("struct member from different enum", "s.e = e2;", true),
+        (
+            "packed array element from logic",
+            "packed_arr[0] = x;",
+            true,
+        ),
+        (
+            "choice mixing enum and logic",
+            "e = if cond ? Pkg::E1::A : x;",
+            true,
+        ),
+        (
+            "choice mixing two enums",
+            "e = if cond ? Pkg::E1::A : Pkg::E2::X;",
+            true,
+        ),
+        ("same enum variable", "e = f;", false),
+        ("same enum variant", "e = Pkg::E1::B;", false),
+        ("typedef alias of same enum", "e = alias_e;", false),
+        ("explicit cast from logic", "e = x as Pkg::E1;", false),
+        ("explicit cast from other enum", "e = e2 as Pkg::E1;", false),
+        (
+            "choice of same enum",
+            "e = if cond ? Pkg::E1::A : f;",
+            false,
+        ),
+        (
+            "enum array elements",
+            "inst u: SubArray (i: '{Pkg::E1::A, default: f});",
+            false,
+        ),
+        ("enum array assignment", "arr = '{Pkg::E1::A, f};", false),
+        ("dynamic unpacked enum array read", "e = arr[idx];", false),
+        ("struct member read as same enum", "e = s.e;", false),
+        ("struct member write same enum", "s.e = f;", false),
+        (
+            "packed struct array enum member read",
+            "e = s_packed[0].e;",
+            false,
+        ),
+        (
+            "packed struct array enum member write same enum",
+            "s_packed[0].e = f;",
+            false,
+        ),
+        (
+            "packed struct array enum member write logic",
+            "s_packed[0].e = x;",
+            true,
+        ),
+        (
+            "packed struct array enum member bit select read",
+            "e = s_packed[0].e[0];",
+            true,
+        ),
+        (
+            "struct packed enum array member element read",
+            "e = s.arr[0];",
+            false,
+        ),
+        (
+            "struct packed enum array member element write same enum",
+            "s.arr[0] = f;",
+            false,
+        ),
+        (
+            "struct packed enum array member element write logic",
+            "s.arr[0] = x;",
+            true,
+        ),
+        (
+            "struct packed enum array member element bit select read",
+            "e = s.arr[0][0];",
+            true,
+        ),
+        (
+            "struct packed enum array member whole write",
+            "s.arr = 4'b0;",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element read",
+            "e = s_packed[0].arr[1];",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element write same enum",
+            "s_packed[0].arr[1] = f;",
+            false,
+        ),
+        (
+            "packed struct array packed enum member element write logic",
+            "s_packed[0].arr[1] = x;",
+            true,
+        ),
+        (
+            "unpacked array of packed enum arrays into unpacked enum array",
+            "arr = packed_arr_unpacked;",
+            true,
+        ),
+        (
+            "packed array element read as same enum",
+            "e = packed_arr[0];",
+            false,
+        ),
+        (
+            "packed array element write same enum",
+            "packed_arr[0] = f;",
+            false,
+        ),
+        ("read as bits", "x = e;", false),
+        (
+            "enum output port to logic",
+            "inst u: SubEnum (o: x);",
+            false,
+        ),
+        ("enum function output to logic", "f_enum(x);", false),
+        ("same enum function input", "f_in(f);", false),
+        ("same enum function inout", "f_inout(f);", false),
+    ];
+    for (name, stmt, error) in enum_cases {
+        let (decl, stmt) = if stmt.starts_with("inst") {
+            (stmt, "")
+        } else {
+            ("", stmt)
+        };
+        let code = format!(
+            r#"
+            package Pkg {{
+                enum E1: logic<2> {{
+                    A,
+                    B,
+                }}
+                enum E2: logic<2> {{
+                    X,
+                    Y,
+                }}
+                struct S {{
+                    v: logic<2>,
+                    e: E1,
+                    arr: E1<2>,
+                }}
+            }}
+            module SubIn (i: input Pkg::E1) {{}}
+            module SubArray (i: input Pkg::E1 [2]) {{}}
+            module SubOut (o: output logic<2>) {{ assign o = 0; }}
+            module SubEnum (o: output Pkg::E1) {{ assign o = Pkg::E1::A; }}
+            function f_in (i: input Pkg::E1) {{}}
+            function f_out (o: output logic<2>) {{ o = 0; }}
+            function f_enum (o: output Pkg::E1) {{ o = Pkg::E1::A; }}
+            function f_inout (io: inout Pkg::E1) {{ io = Pkg::E1::A; }}
+            module ModuleA (
+                cond: input logic,
+                idx: input logic,
+            ) {{
+                type E1Alias = Pkg::E1;
+                var e: Pkg::E1;
+                var f: Pkg::E1;
+                var alias_e: E1Alias;
+                var e2: Pkg::E2;
+                var x: logic<2>;
+                var arr: Pkg::E1 [2];
+                var x_arr: logic<2> [2];
+                var packed_arr: Pkg::E1<2>;
+                var packed_arr_unpacked: Pkg::E1<2> [2];
+                var s: Pkg::S;
+                var s_packed: Pkg::S<2>;
+                {decl}
+                initial {{
+                    f = Pkg::E1::A;
+                    alias_e = Pkg::E1::A;
+                    e2 = Pkg::E2::X;
+                    x = 2'd0;
+                    arr = '{{Pkg::E1::A, Pkg::E1::B}};
+                    x_arr = '{{2'd0, 2'd1}};
+                    packed_arr[0] = Pkg::E1::A;
+                    packed_arr[1] = Pkg::E1::B;
+                    packed_arr_unpacked[0][0] = Pkg::E1::A;
+                    packed_arr_unpacked[0][1] = Pkg::E1::B;
+                    packed_arr_unpacked[1][0] = Pkg::E1::A;
+                    packed_arr_unpacked[1][1] = Pkg::E1::B;
+                    s.v = 2'd0;
+                    s.e = Pkg::E1::A;
+                    s.arr[0] = Pkg::E1::A;
+                    s.arr[1] = Pkg::E1::B;
+                    s_packed[0].v = 2'd0;
+                    s_packed[0].e = Pkg::E1::A;
+                    s_packed[0].arr[0] = Pkg::E1::A;
+                    s_packed[0].arr[1] = Pkg::E1::B;
+                    s_packed[1].v = 2'd0;
+                    s_packed[1].e = Pkg::E1::B;
+                    s_packed[1].arr[0] = Pkg::E1::A;
+                    s_packed[1].arr[1] = Pkg::E1::B;
+                    {stmt}
+                }}
+            }}
+            "#
+        );
+        let errors = analyze(&code);
+        let found = errors.iter().any(|e| {
+            matches!(
+                e,
+                AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(found, error, "{name}: {errors:?}");
+    }
+
+    let enum_decl_cases = [
+        (
+            "let declaration from logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M (i: input logic<2>) { let _e: Pkg::E = i; }
+            "#,
+            true,
+        ),
+        (
+            "const declaration from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M { const C: Pkg::E = 0; }
+            "#,
+            true,
+        ),
+        (
+            "param default from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M #(param P: Pkg::E = 0) {}
+            "#,
+            true,
+        ),
+        (
+            "param override from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param P: Pkg::E = Pkg::E::A) {}
+            module M { inst u: Sub #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "port default from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M (i: input Pkg::E = 0) {}
+            "#,
+            true,
+        ),
+        (
+            "function return from logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M {
+                function f (i: input logic<2>) -> Pkg::E { return i; }
+            }
+            "#,
+            true,
+        ),
+        (
+            "function return from same enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module M {
+                function f (i: input Pkg::E) -> Pkg::E { return i; }
+            }
+            "#,
+            false,
+        ),
+        (
+            "struct constructor field from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S { e: E }
+            }
+            module M (i: input logic<2>) {
+                let _s: Pkg::S = Pkg::S'{e: i};
+            }
+            "#,
+            true,
+        ),
+        (
+            "inout port enum connected to logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub (io: inout Pkg::E) {}
+            module M {
+                var x: logic<2>;
+                inst u: Sub (io: x);
+            }
+            "#,
+            true,
+        ),
+        (
+            "inout port logic connected to enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub (io: inout logic<2>) {}
+            module M {
+                var e: Pkg::E;
+                inst u: Sub (io: e);
+            }
+            "#,
+            true,
+        ),
+        (
+            "package const packed enum array element read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                const ARR: E<2> = {E::A, E::B};
+            }
+            module M {
+                let _e: Pkg::E = Pkg::ARR[0];
+            }
+            "#,
+            false,
+        ),
+        (
+            "package const packed enum array bit select read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                const ARR: E<2> = {E::A, E::B};
+            }
+            module M {
+                let _e: Pkg::E = Pkg::ARR[0][0];
+            }
+            "#,
+            true,
+        ),
+        (
+            "proto package const packed enum array element read",
+            r#"
+            package Types {
+                enum E: logic<2> { A, B }
+            }
+            proto package ProtoPkg {
+                const ARR: Types::E<2>;
+            }
+            module M::<P: ProtoPkg> {
+                let _e: Types::E = P::ARR[0];
+            }
+            "#,
+            false,
+        ),
+        (
+            "hierarchical testbench packed struct array and enum array member read",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S {
+                    e: E,
+                    arr: E<2>,
+                }
+            }
+            module Dut {
+                var s: Pkg::S;
+                var s_packed: Pkg::S<2>;
+                always_comb {
+                    s.e = Pkg::E::A;
+                    s.arr[0] = Pkg::E::A;
+                    s.arr[1] = Pkg::E::B;
+                    s_packed[0].e = Pkg::E::A;
+                    s_packed[0].arr[0] = Pkg::E::A;
+                    s_packed[0].arr[1] = Pkg::E::B;
+                    s_packed[1].e = Pkg::E::B;
+                    s_packed[1].arr[0] = Pkg::E::A;
+                    s_packed[1].arr[1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var e1: Pkg::E;
+                var e2: Pkg::E;
+                initial {
+                    e1 = dut.s_packed[0].e;
+                    e2 = dut.s.arr[0];
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "hierarchical testbench enum array member write from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+                struct S {
+                    arr: E<2>,
+                }
+            }
+            module Dut {
+                var s: Pkg::S;
+                always_comb {
+                    s.arr[0] = Pkg::E::A;
+                    s.arr[1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var x: logic<2>;
+                initial {
+                    x = 2'd0;
+                    dut.s.arr[0] = x;
+                }
+            }
+            "#,
+            true,
+        ),
+        (
+            "hierarchical testbench unpacked array of packed enum arrays write from logic",
+            r#"
+            package Pkg {
+                enum E: logic<2> { A, B }
+            }
+            module Dut {
+                var packed_arr_unpacked: Pkg::E<2> [2];
+                always_comb {
+                    packed_arr_unpacked[0][0] = Pkg::E::A;
+                    packed_arr_unpacked[0][1] = Pkg::E::B;
+                    packed_arr_unpacked[1][0] = Pkg::E::A;
+                    packed_arr_unpacked[1][1] = Pkg::E::B;
+                }
+            }
+            #[test(tb)]
+            module Tb {
+                inst dut: Dut;
+                var x: logic<2>;
+                initial {
+                    x = 2'd0;
+                    dut.packed_arr_unpacked[0][0] = x;
+                }
+            }
+            "#,
+            true,
+        ),
+    ];
+    for (name, code, error) in enum_decl_cases {
+        let errors = analyze(code);
+        let found = errors.iter().any(|e| {
+            matches!(
+                e,
+                AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::Assignment { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(found, error, "{name}: {errors:?}");
+    }
+
+    // Valid hierarchical testbench write to an unpacked array of packed enum arrays
+    // must produce no diagnostics (neither MismatchType nor MismatchAssignment::ArrayShape).
+    let code = r#"
+    package Pkg {
+        enum E: logic<2> { A, B }
+    }
+    module Dut {
+        var packed_arr_unpacked: Pkg::E<2> [2];
+        always_comb {
+            packed_arr_unpacked[0][0] = Pkg::E::A;
+            packed_arr_unpacked[0][1] = Pkg::E::B;
+            packed_arr_unpacked[1][0] = Pkg::E::A;
+            packed_arr_unpacked[1][1] = Pkg::E::B;
+        }
+    }
+    #[test(tb)]
+    module Tb {
+        inst dut: Dut;
+        initial {
+            dut.packed_arr_unpacked[0][0] = Pkg::E::A;
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+
     let code = r#"
     module ModuleA {
         union UnionA {
@@ -7359,6 +8094,71 @@ fn mismatch_type() {
 
     let errors = analyze(code);
     assert!(errors.is_empty());
+}
+
+#[test]
+fn mismatch_type_enum_assignment_names() {
+    use miette::Diagnostic;
+
+    let code = r#"
+    package Pkg {
+        enum E1: logic<2> { A, B }
+        enum E2: logic<2> { X, Y }
+    }
+    module ModuleA (
+        i_clk: input clock,
+        i_rst: input reset,
+    ) {
+        var a: Pkg::E1;
+        var b: Pkg::E2;
+        var c: Pkg::E1;
+        assign b = Pkg::E2::X;
+        assign a = b;
+        always_ff {
+            if_reset {
+                c = '0;
+            } else {
+                c = Pkg::E1::A;
+            }
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    let assignments: Vec<_> = errors
+        .iter()
+        .filter_map(|e| match e {
+            AnalyzerError::MismatchType {
+                kind: kind @ crate::analyzer_error::MismatchTypeKind::Assignment { src, dst, .. },
+                ..
+            } => Some((
+                src.as_str(),
+                dst.as_str(),
+                kind.to_string(),
+                e.help().map(|x| x.to_string()),
+            )),
+            _ => None,
+        })
+        .collect();
+    let help =
+        Some("use a variant of the enum, or convert the value explicitly with `as`".to_string());
+    assert_eq!(
+        assignments,
+        vec![
+            (
+                "enum E2",
+                "enum E1",
+                "\"enum E2\" can't be assigned to \"enum E1\"".to_string(),
+                help.clone(),
+            ),
+            (
+                "fill literal",
+                "enum E1",
+                "\"fill literal\" can't be assigned to \"enum E1\"".to_string(),
+                help,
+            ),
+        ],
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -10563,6 +11363,494 @@ fn unknown_attribute() {
 
     let errors = analyze(code);
     assert!(matches!(errors[0], AnalyzerError::UnknownAttribute { .. }));
+}
+
+#[test]
+fn invalid_export() {
+    let code = r#"
+    #[export]
+    module ModuleA {}
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    module ModuleA {
+        #[export]
+        const a: u32 = 1;
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export(rust)]
+    package PackageA {}
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+
+    let code = r#"
+    #[export]
+    package PackageA::<W: u32> {
+        struct StructA {
+            a: logic<W>,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    package PackageA {
+        union UnionA {
+            a: logic<8>,
+            b: logic<8>,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    package PackageA {
+        struct StructA {
+            a: logic<8>,
+        }
+    }
+    #[export]
+    package PackageB {
+        struct StructB {
+            a: PackageA::StructA,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    package PackageA {
+        const W: u32 = 8;
+    }
+    #[export]
+    package PackageB {
+        struct StructB {
+            a: logic<PackageA::W>,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    package PackageA {
+        type Word = logic<8>;
+    }
+    #[export]
+    package PackageB {
+        import PackageA::*;
+        struct StructB {
+            a: Word,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    package PackageA {
+        const W: u32 = 8;
+    }
+    #[export]
+    interface InterfaceA {
+        var a: logic<PackageA::W>;
+        modport mp {
+            a: input,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    package PackageA {
+        enum EnumA: logic<2> {
+            A = 2'bx0,
+            B = 2'b01,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    package PackageA {
+        const A: logic<200> = 1;
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    interface InterfaceA #(
+        param W: u32 = 8,
+    ) {
+        var a: logic<W>;
+        modport mp {
+            a: input,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    interface InterfaceA {
+        var a: logic<8>;
+        modport mp {
+            a: inout,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    let code = r#"
+    #[export]
+    interface InterfaceA {
+        var a: logic<8> [2];
+        modport mp {
+            a: input,
+        }
+    }
+    "#;
+    let (errors, _) = analyze_export(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+
+    // Without an `[[exports]]` package, the description is written nowhere.
+    let code = r#"
+    #[export]
+    package PackageA {}
+    "#;
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
+}
+
+#[test]
+fn export_description() {
+    use veryl_metadata::export_description::*;
+
+    let code = r#"
+    #[export]
+    package PackageA {
+        const REGS: u32 = 8;
+        const NEG: i8 = -2;
+        const WIDTH: u32 = REGS * 2;
+        type Word = logic<WIDTH>;
+        enum Mode: logic<2> {
+            Master,
+            Slave = 2,
+        }
+        struct Config {
+            mode: Mode,
+            regs: logic<REGS>,
+            words: Word<3>,
+            delta: signed logic<4>,
+        }
+        const DEFAULT_MODE: Mode = Mode::Slave;
+        const NAME: string = "bus\tvip";
+        const DEFAULT_CONFIG: Config = Config'{
+            mode : Mode::Master,
+            regs : 3,
+            words: {16'd1, 16'd2, 16'd3},
+            delta: -1,
+        };
+        function f() -> u32 {
+            return 1;
+        }
+    }
+    #[export]
+    package PackageB {
+        struct Outer {
+            cfg: PackageA::Config,
+            flag: logic,
+        }
+    }
+    #[export]
+    interface InterfaceA {
+        var clk: clock;
+        var valid: logic;
+        var cfg: PackageA::Config;
+        modport master {
+            clk: input,
+            valid: output,
+            cfg: output,
+        }
+        modport slave {
+            ..converse(master)
+        }
+    }
+    "#;
+    let (errors, descriptions) = analyze_export(code);
+    assert!(errors.is_empty());
+
+    let bits = |width, signed| ExportType::Bits { width, signed };
+    let value = |width, signed, value: &str| ExportValue::Bits {
+        width,
+        signed,
+        value: value.to_string(),
+    };
+    let variant = |name: &str| ExportValue::Variant {
+        package: "PackageA".to_string(),
+        r#enum: "Mode".to_string(),
+        variant: name.to_string(),
+    };
+    let user = |package: &str, name: &str| ExportType::User {
+        package: package.to_string(),
+        name: name.to_string(),
+    };
+
+    let description = &descriptions["prj"];
+    let package = &description.packages["PackageA"];
+    assert_eq!(
+        package.consts,
+        vec![
+            ExportConst {
+                name: "REGS".to_string(),
+                r#type: bits(32, false),
+                value: value(32, false, "8"),
+            },
+            ExportConst {
+                name: "NEG".to_string(),
+                r#type: bits(8, true),
+                value: value(8, true, "-2"),
+            },
+            ExportConst {
+                name: "WIDTH".to_string(),
+                r#type: bits(32, false),
+                value: value(32, false, "16"),
+            },
+            ExportConst {
+                name: "DEFAULT_MODE".to_string(),
+                r#type: user("PackageA", "Mode"),
+                value: variant("Slave"),
+            },
+            ExportConst {
+                name: "NAME".to_string(),
+                r#type: ExportType::String,
+                value: ExportValue::String("bus\tvip".to_string()),
+            },
+            ExportConst {
+                name: "DEFAULT_CONFIG".to_string(),
+                r#type: user("PackageA", "Config"),
+                value: ExportValue::Struct {
+                    package: "PackageA".to_string(),
+                    name: "Config".to_string(),
+                    fields: vec![
+                        ExportFieldValue {
+                            name: "mode".to_string(),
+                            value: variant("Master"),
+                        },
+                        ExportFieldValue {
+                            name: "regs".to_string(),
+                            value: value(8, false, "3"),
+                        },
+                        ExportFieldValue {
+                            name: "words".to_string(),
+                            // By index: `16'd3` is `words[0]`.
+                            value: ExportValue::Array(vec![
+                                value(16, false, "3"),
+                                value(16, false, "2"),
+                                value(16, false, "1"),
+                            ]),
+                        },
+                        ExportFieldValue {
+                            name: "delta".to_string(),
+                            value: value(4, true, "-1"),
+                        },
+                    ],
+                },
+            },
+        ]
+    );
+    assert_eq!(
+        package.types,
+        vec![ExportTypeAlias {
+            name: "Word".to_string(),
+            r#type: bits(16, false),
+        }]
+    );
+    assert_eq!(
+        package.enums,
+        vec![ExportEnum {
+            name: "Mode".to_string(),
+            width: 2,
+            variants: vec![
+                ExportVariant {
+                    name: "Master".to_string(),
+                    value: "0".to_string(),
+                },
+                ExportVariant {
+                    name: "Slave".to_string(),
+                    value: "2".to_string(),
+                },
+            ],
+        }]
+    );
+    assert_eq!(
+        package.structs,
+        vec![ExportStruct {
+            name: "Config".to_string(),
+            fields: vec![
+                ExportField {
+                    name: "mode".to_string(),
+                    r#type: user("PackageA", "Mode"),
+                },
+                ExportField {
+                    name: "regs".to_string(),
+                    r#type: bits(8, false),
+                },
+                ExportField {
+                    name: "words".to_string(),
+                    r#type: ExportType::Array {
+                        len: 3,
+                        elem: Box::new(bits(16, false)),
+                    },
+                },
+                ExportField {
+                    name: "delta".to_string(),
+                    r#type: bits(4, true),
+                },
+            ],
+        }]
+    );
+
+    let package = &description.packages["PackageB"];
+    assert_eq!(
+        package.structs[0].fields[0].r#type,
+        user("PackageA", "Config")
+    );
+    assert_eq!(package.structs[0].fields[1].r#type, bits(1, false));
+
+    let interface = &description.interfaces["InterfaceA"];
+    let master = &interface.modports[0];
+    assert_eq!(master.name, "master");
+    assert_eq!(
+        master.members,
+        vec![
+            ExportMember {
+                name: "clk".to_string(),
+                direction: ExportDirection::Input,
+                r#type: ExportType::Clock,
+            },
+            ExportMember {
+                name: "valid".to_string(),
+                direction: ExportDirection::Output,
+                r#type: bits(1, false),
+            },
+            ExportMember {
+                name: "cfg".to_string(),
+                direction: ExportDirection::Output,
+                r#type: user("PackageA", "Config"),
+            },
+        ]
+    );
+    let slave = &interface.modports[1];
+    assert_eq!(slave.name, "slave");
+    let directions: Vec<_> = slave.members.iter().map(|x| x.direction).collect();
+    assert_eq!(
+        directions,
+        vec![
+            ExportDirection::Output,
+            ExportDirection::Input,
+            ExportDirection::Input
+        ]
+    );
+}
+
+#[test]
+fn export_description_before_the_rest() {
+    use crate::post_pass1_scope::PostPass1Scope;
+
+    let code = r#"
+    #[export]
+    package PackageA {
+        const W: u32 = 8;
+        enum Mode {
+            A,
+            B,
+        }
+        struct Config {
+            mode: Mode,
+            data: logic<W>,
+        }
+        function f(a: input logic<W>) -> logic<W> {
+            return a;
+        }
+    }
+    #[export]
+    interface InterfaceA {
+        var cfg: PackageA::Config;
+        modport mp {
+            cfg: output,
+        }
+        modport mon {
+            ..converse(mp)
+        }
+    }
+    module ModuleA (
+        bus: modport InterfaceA::mon,
+        o  : output logic<PackageA::W>,
+    ) {
+        import PackageA::*;
+        assign o = f(bus.cfg.data);
+    }
+    "#;
+
+    // At once.
+    let (errors, mut descriptions) = analyze_export(code);
+    assert!(errors.is_empty());
+    let expected = descriptions.remove("prj").unwrap();
+    assert_eq!(expected.packages.len(), 1);
+    assert_eq!(
+        expected.interfaces["InterfaceA"].modports[1].members.len(),
+        1
+    );
+
+    // The exported part first.
+    symbol_table::clear();
+    attribute_table::clear();
+    doc_comment_table::clear();
+    let metadata = export_metadata();
+    let parser = Parser::parse(code, &"").unwrap();
+    let analyzer = Analyzer::new(&metadata);
+    let mut context = Context::default();
+    let mut ir = Ir::default();
+    let mut descriptions = HashMap::new();
+    let mut errors = analyzer.analyze_pass1("prj", &parser.veryl);
+    errors.append(&mut Analyzer::analyze_post_pass1_scoped(
+        PostPass1Scope::Export,
+        Some(&mut descriptions),
+    ));
+    assert!(errors.is_empty());
+    assert_eq!(descriptions["prj"], expected);
+
+    errors.append(&mut Analyzer::analyze_post_pass1_scoped(
+        PostPass1Scope::Rest,
+        None,
+    ));
+    errors.append(&mut analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
+    errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+    dbg!(&errors);
+    assert!(errors.is_empty());
 }
 
 #[test]
@@ -16856,7 +18144,7 @@ fn invalid_select() {
             X,
             Y,
         }
-        let _a: EnumA = 0;
+        let _a: EnumA = EnumA::X;
         let _b: logic = _a[0];
     }
     "#;
@@ -18166,11 +19454,40 @@ fn clock_domain() {
         AnalyzerError::MismatchClockDomain { .. }
     ));
 
+    // A default clock/reset pair across domains is checked where an always_ff
+    // uses it, not at the declaration
     let code = r#"
     module ModuleO (
         i_clk_a: input 'a clock,
         i_rst_b: input 'b reset,
     ) {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
+    module ModuleO (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
+    module ModuleO (
+        i_clk_a: input 'a clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);
@@ -18185,7 +19502,14 @@ fn clock_domain() {
         i_rst_a: input 'a         reset,
         i_clk_b: input 'b         clock,
         i_rst_b: input 'b default reset,
-    ) {}
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);
@@ -18193,6 +19517,100 @@ fn clock_domain() {
         errors[0],
         AnalyzerError::MismatchClockDomain { .. }
     ));
+
+    // An unannotated variable infers its domain from the RHS
+    let code = r#"
+    module ModuleInfer (
+        i_clk_a: input  'a clock,
+        i_clk_b: input  'b clock,
+        i_dat_b: input  'b logic,
+        o_dat_b: output 'b logic,
+    ) {
+        var d: logic;
+        assign d       = i_dat_b;
+        assign o_dat_b = d;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    // An explicit '_ is the default domain and is not inferred
+    let code = r#"
+    module ModuleExplicitDefault (
+        i_clk  : input     clock,
+        i_dat_b: input  'b logic,
+    ) {
+        let _d: '_ logic = i_dat_b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // An unannotated port is the default domain and is not inferred, so a
+    // crossing cannot hide behind it from the parent
+    let code = r#"
+    module ModulePort (
+        i_clk  : input     clock,
+        i_dat_b: input  'b logic,
+        o_dat  : output    logic,
+    ) {
+        assign o_dat = i_dat_b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // A declared crossing leaves an unannotated destination in the default domain
+    let code = r#"
+    module ModuleUnsafeCdc (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var rst_a: default reset;
+        unsafe (cdc) {
+            assign rst_a = i_rst_b;
+        }
+
+        var _a: logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    // An always_ff clock still infers the domain inside unsafe (cdc)
+    let code = r#"
+    module ModuleUnsafeCdcFf (
+        i_clk_a: input  'a clock,
+        i_dat_b: input  'b logic,
+        o_dat_a: output 'a logic,
+    ) {
+        var sync: logic;
+        unsafe (cdc) {
+            always_ff (i_clk_a) {
+                sync = i_dat_b;
+            }
+        }
+        assign o_dat_a = sync;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
 
     // A clock domain must survive a binary operation. Previously the result of
     // any binary/unary/ternary operation defaulted to ClockDomain::None, which
@@ -23101,6 +24519,36 @@ fn analyze_pass1_only(code: &str) {
 }
 
 #[test]
+fn unlabeled_else_generate_scope_is_named_after_if_label() {
+    let code = r#"
+    module Top #(
+        param P: u32 = 0,
+    ) {
+        if P == 0 :g {
+            for i in 0..1 :g_for {
+                var a: logic;
+            }
+        } else if P == 1 {
+            :g_named {
+                var b: logic;
+            }
+        } else {
+            var in_else: logic;
+        }
+    }
+    "#;
+
+    analyze_pass1_only(code);
+
+    let symbol = symbol_table::get_all()
+        .into_iter()
+        .find(|x| x.token.text.to_string() == "in_else")
+        .unwrap();
+    let block = symbol.namespace.paths.last().unwrap().to_string();
+    assert!(block.starts_with("g@"), "{}", symbol.namespace);
+}
+
+#[test]
 fn scope_tree_matches_namespace() {
     use crate::scope;
     use crate::symbol::SymbolKind;
@@ -24735,7 +26183,12 @@ fn tb_queue_arity() {
 #[test]
 fn tb_var_component_as_inst() {
     // `var`-form `$tb` components are rejected when declared with `inst`.
-    for ty in ["$tb::file", "$tb::random::<u32>", "$tb::queue::<u32>"] {
+    for ty in [
+        "$tb::file",
+        "$tb::random::<u32>",
+        "$tb::queue::<u32>",
+        "$tb::runtime_args",
+    ] {
         let code = format!(
             r#"
     #[test(t)]
@@ -24755,6 +26208,87 @@ fn tb_var_component_as_inst() {
             "`inst x: {ty}` should be rejected, got: {errors:?}"
         );
     }
+}
+
+#[test]
+fn tb_runtime_args_analyze() {
+    let code = r#"
+    #[test(test_args)]
+    module test_args {
+        var args: $tb::runtime_args;
+        var name: string;
+        var rounds: u32;
+        var verbose: bbool;
+        initial {
+            verbose = args.exists("VERBOSE");
+            rounds = args.get_int("ROUNDS", 2) + 1;
+            name = args.get_string("TESTNAME", "basic_test");
+            $display("%s %d %d", name, rounds, verbose);
+            $finish();
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Each method takes its fixed number of arguments.
+    let code = r#"
+    #[test(test_args)]
+    module test_args {
+        var args: $tb::runtime_args;
+        var name: string;
+        var rounds: u32;
+        initial {
+            rounds = args.exists();
+            rounds = args.get_int("ROUNDS");
+            name = args.get_string("A", "b", "c");
+            $display("%s %d", name, rounds);
+            $finish();
+        }
+    }
+    "#;
+    let count = analyze(code)
+        .iter()
+        .filter(|e| matches!(e, AnalyzerError::MismatchFunctionArity { .. }))
+        .count();
+    assert_eq!(count, 3);
+
+    // Read only by the testbench, never by RTL processes.
+    let code = r#"
+    #[test(test_args)]
+    module test_args {
+        inst clk: $tb::clock_gen;
+        var args: $tb::runtime_args;
+        var rounds: u32;
+        always_ff (clk) {
+            rounds = args.get_int("ROUNDS", 2);
+        }
+        initial {
+            clk.next();
+            $finish();
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::InvalidTbUsage { .. })),
+        "{errors:?}"
+    );
+
+    let code = r#"
+    module ModuleA {
+        var _args: $tb::runtime_args;
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::InvalidTbUsage { .. })),
+        "{errors:?}"
+    );
 }
 
 #[test]

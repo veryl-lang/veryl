@@ -1,6 +1,8 @@
+use crate::runtime_arg::{self, ArgError, ArgValue, RuntimeArg};
 use crate::value::words_for;
-use crate::{Result, Value, bail, sys};
+use crate::{EventId, EventPort, Result, Value, bail, sys};
 use smallvec::SmallVec;
+use std::cell::OnceCell;
 
 /// Handle to a component input port, resolved once in [`BuildCtx::input`].
 /// Its identity is the port index; the cached pointer is an implementation
@@ -96,6 +98,7 @@ impl OutputPort {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ClockPort {
     pub(crate) idx: u32,
+    pub(crate) event: u32,
 }
 
 /// Handle to a reset input port, resolved once in [`BuildCtx::reset`].
@@ -104,6 +107,7 @@ pub struct ClockPort {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ResetPort {
     pub(crate) idx: u32,
+    pub(crate) event: u32,
 }
 
 impl From<ClockPort> for InputPort {
@@ -140,12 +144,82 @@ impl TraceVar {
     }
 }
 
-struct RawCtx {
+pub(crate) struct RawCtx {
     ctx: *mut sys::VrlCtx,
     api: *const sys::VrlHostApi,
+    /// Runtime arguments, fetched from the host on first use.
+    runtime_args: OnceCell<Vec<RuntimeArg>>,
 }
 
 impl RawCtx {
+    fn new(ctx: *mut sys::VrlCtx, api: *const sys::VrlHostApi) -> Self {
+        Self {
+            ctx,
+            api,
+            runtime_args: OnceCell::new(),
+        }
+    }
+
+    fn runtime_args(&self) -> &[RuntimeArg] {
+        self.runtime_args.get_or_init(|| {
+            // A host that predates runtime arguments has none to give.
+            if self.api().size < sys::VRL_HOST_API_RUNTIME_ARG_SIZE {
+                return Vec::new();
+            }
+            let api = self.api();
+            let count = unsafe { (api.runtime_arg_count)(self.ctx) };
+            (0..count)
+                .filter_map(|idx| {
+                    let name = self.read_text(idx, api.runtime_arg_name)?;
+                    let value = match self.read_text(idx, api.runtime_arg_value) {
+                        Some(x) => ArgValue::Text(x),
+                        None => ArgValue::Flag,
+                    };
+                    Some(RuntimeArg { name, value })
+                })
+                .collect()
+        })
+    }
+
+    /// Reads a text through a `runtime_arg_name`/`runtime_arg_value` style
+    /// entry, growing the buffer until the text fits.
+    fn read_text(
+        &self,
+        idx: u32,
+        f: unsafe extern "C" fn(*mut sys::VrlCtx, u32, *mut u8, usize) -> i64,
+    ) -> Option<String> {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let len = unsafe { f(self.ctx, idx, buf.as_mut_ptr(), buf.len()) };
+            if len < 0 {
+                return None;
+            }
+            let len = len as usize;
+            if len <= buf.len() {
+                buf.truncate(len);
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            buf.resize(len, 0);
+        }
+    }
+
+    fn runtime_arg(&self, name: &str) -> Option<&ArgValue> {
+        runtime_arg::find(self.runtime_args(), name)
+    }
+
+    fn runtime_arg_value<T>(&self, name: &str) -> Result<Option<T>>
+    where
+        T: for<'a> TryFrom<&'a ArgValue, Error = ArgError>,
+    {
+        match self.runtime_arg(name) {
+            Some(value) => match T::try_from(value) {
+                Ok(x) => Ok(Some(x)),
+                Err(e) => bail!("runtime argument `{name}`: {e}"),
+            },
+            None => Ok(None),
+        }
+    }
+
     fn api(&self) -> &sys::VrlHostApi {
         unsafe { &*self.api }
     }
@@ -171,6 +245,64 @@ impl RawCtx {
         Some((idx as u32, width))
     }
 
+    /// Whether the host provides the reference entries (`port_desc`,
+    /// `write_output_bits`, `port_event`).
+    fn has_ref_api(&self) -> bool {
+        self.api().size >= sys::VRL_HOST_API_REF_SIZE
+    }
+
+    pub(crate) fn port_width(&self, idx: u32) -> u32 {
+        unsafe { (self.api().port_width)(self.ctx, idx) }
+    }
+
+    /// The event that clock or reset port `idx` hears, as `fired_clock` reports
+    /// it. A host without the reference entries binds no port sharing
+    /// another's event, so each port is its own.
+    pub(crate) fn port_event(&self, idx: u32) -> u32 {
+        if self.has_ref_api() {
+            unsafe { (self.api().port_event)(self.ctx, idx) }
+        } else {
+            idx
+        }
+    }
+
+    /// Description of a port bound for a reference, or `None` for another
+    /// port or a host without the entry.
+    pub(crate) fn port_desc(&mut self, idx: u32) -> Option<String> {
+        if !self.has_ref_api() {
+            return None;
+        }
+        let mut buf = vec![0u8; 256];
+        loop {
+            let len = unsafe { (self.api().port_desc)(self.ctx, idx, buf.as_mut_ptr(), buf.len()) };
+            let len = usize::try_from(len).ok()?;
+            if len <= buf.len() {
+                buf.truncate(len);
+                return String::from_utf8(buf).ok();
+            }
+            buf.resize(len, 0);
+        }
+    }
+
+    /// Writes `width` bits from `lsb` of an output port; false if the host
+    /// rejects the range or lacks the entry.
+    pub(crate) fn write_output_bits(
+        &mut self,
+        idx: u32,
+        lsb: u32,
+        width: u32,
+        words: &[u64],
+        mask_xz: Option<&[u64]>,
+    ) -> bool {
+        if !self.has_ref_api() {
+            return false;
+        }
+        let mask_xz = mask_xz.map_or(std::ptr::null(), |m| m.as_ptr());
+        unsafe {
+            (self.api().write_output_bits)(self.ctx, idx, lsb, width, words.as_ptr(), mask_xz) == 0
+        }
+    }
+
     /// Whether the host provides the trace entries (`VrlHostApi` is
     /// append-only, so a host that omits later entries reports a smaller
     /// `size`). Compared against the trace entries' extent, not the current
@@ -183,7 +315,7 @@ impl RawCtx {
     /// transport cannot share memory (wasm) or the host omits the entry.
     /// Queried once per port at `create`, so the null check is off the hot
     /// path.
-    fn port_direct(&self, idx: u32) -> sys::VrlPortDirect {
+    pub(crate) fn port_direct(&self, idx: u32) -> sys::VrlPortDirect {
         #[cfg(target_family = "wasm")]
         {
             let _ = idx;
@@ -214,7 +346,7 @@ impl BuildCtx {
     /// `create` call.
     pub(crate) unsafe fn new(ctx: *mut sys::VrlCtx, api: *const sys::VrlHostApi) -> Self {
         Self {
-            raw: RawCtx { ctx, api },
+            raw: RawCtx::new(ctx, api),
         }
     }
 
@@ -263,7 +395,10 @@ impl BuildCtx {
     /// A clock input port; the connection must be a clock.
     pub fn clock(&mut self, name: &str) -> Result<ClockPort> {
         match self.raw.port(name, sys::VRL_DIR_CLOCK) {
-            Some((idx, _)) => Ok(ClockPort { idx }),
+            Some((idx, _)) => Ok(ClockPort {
+                idx,
+                event: self.raw.port_event(idx),
+            }),
             None if self.raw.port(name, sys::VRL_DIR_INPUT).is_some() => {
                 bail!("port `{name}` is connected, but not with a clock")
             }
@@ -274,7 +409,10 @@ impl BuildCtx {
     /// A reset input port; the connection must be a reset.
     pub fn reset(&mut self, name: &str) -> Result<ResetPort> {
         match self.raw.port(name, sys::VRL_DIR_RESET) {
-            Some((idx, _)) => Ok(ResetPort { idx }),
+            Some((idx, _)) => Ok(ResetPort {
+                idx,
+                event: self.raw.port_event(idx),
+            }),
             None if self.raw.port(name, sys::VRL_DIR_INPUT).is_some() => {
                 bail!("port `{name}` is connected, but not with a reset")
             }
@@ -304,10 +442,50 @@ impl BuildCtx {
     }
 }
 
+/// Runtime argument accessors, shared by [`BuildCtx`] and [`SimCtx`].
+macro_rules! impl_runtime_args {
+    ($ctx:ty) => {
+        impl $ctx {
+            /// The value of the runtime argument `name` that wins (the last
+            /// one given), or `None` if it was not given.
+            pub fn runtime_arg(&self, name: &str) -> Option<&ArgValue> {
+                self.raw.runtime_arg(name)
+            }
+
+            /// Whether the runtime argument `name` was given, as a flag or
+            /// a value.
+            pub fn runtime_arg_exists(&self, name: &str) -> bool {
+                self.runtime_arg(name).is_some()
+            }
+
+            /// The value of the runtime argument `name` read as `T`, or
+            /// `None` if it was not given. An error if it was given as a
+            /// flag, or its value cannot be read as `T`.
+            pub fn runtime_arg_value<T>(&self, name: &str) -> Result<Option<T>>
+            where
+                T: for<'a> TryFrom<&'a ArgValue, Error = ArgError>,
+            {
+                self.raw.runtime_arg_value(name)
+            }
+
+            /// Every runtime argument as given, in order, overridden ones
+            /// included.
+            pub fn runtime_args(&self) -> &[RuntimeArg] {
+                self.raw.runtime_args()
+            }
+        }
+    };
+}
+
+impl_runtime_args!(BuildCtx);
+impl_runtime_args!(SimCtx);
+
 /// Context passed to every hook after construction.
 pub struct SimCtx {
-    raw: RawCtx,
+    pub(crate) raw: RawCtx,
     four_state: bool,
+    /// `fired_clock`, asked once per hook.
+    fired: OnceCell<u32>,
 }
 
 impl SimCtx {
@@ -320,8 +498,9 @@ impl SimCtx {
         four_state: bool,
     ) -> Self {
         Self {
-            raw: RawCtx { ctx, api },
+            raw: RawCtx::new(ctx, api),
             four_state,
+            fired: OnceCell::new(),
         }
     }
 
@@ -399,6 +578,7 @@ impl SimCtx {
     /// the `Value`/mask marshalling of [`Self::read`]. X/Z is dropped, so this
     /// is for the common two-state scalar case (or a four-state port whose X/Z
     /// the component ignores).
+    #[inline]
     pub fn read_u64(&mut self, port: impl Into<InputPort>) -> u64 {
         let port = port.into();
         debug_assert!(port.width <= 64, "read_u64 on a port wider than 64 bits");
@@ -415,6 +595,7 @@ impl SimCtx {
     /// Writes a scalar (≤ 64-bit) output port straight from a `u64`, skipping
     /// the `Value`/mask marshalling of [`Self::write`]. The value is masked to
     /// the port width; X/Z is not driven.
+    #[inline]
     pub fn write_u64(&mut self, port: OutputPort, value: u64) {
         debug_assert!(port.width <= 64, "write_u64 on a port wider than 64 bits");
         let word = if port.width >= 64 {
@@ -485,6 +666,36 @@ impl SimCtx {
         };
     }
 
+    /// Reads a port of 64 bits at most as a two-state word: X and Z read as
+    /// 0. Under a two-state simulation it is [`Self::read_u64`] alone.
+    #[inline]
+    pub(crate) fn read_two_state_u64(&mut self, port: InputPort) -> u64 {
+        if self.four_state {
+            let value = self.read(port);
+            let mask = value.mask_xz().first().copied().unwrap_or(0);
+            value.as_slice().first().copied().unwrap_or(0) & !mask
+        } else {
+            self.read_u64(port)
+        }
+    }
+
+    /// Reads a port's payload words (LSB-first) into `out` as two-state
+    /// bits: X and Z read as 0, as SystemVerilog converts four-state values
+    /// to two-state types.
+    pub(crate) fn read_two_state(&mut self, port: InputPort, out: &mut [u64]) {
+        if self.four_state {
+            let value = self.read(port);
+            let mask = value.mask_xz();
+            for (i, (out, word)) in out.iter_mut().zip(value.as_slice()).enumerate() {
+                *out = word & !mask.get(i).copied().unwrap_or(0);
+            }
+        } else if port.width <= 64 {
+            out[0] = self.read_u64(port);
+        } else {
+            self.read_words(port, out);
+        }
+    }
+
     /// True when the simulation is four-state, so input X/Z masks are
     /// meaningful and driven X/Z propagates. A component gates its X/Z checks
     /// on this: under a two-state simulation there is nothing to check.
@@ -534,9 +745,9 @@ impl SimCtx {
         unsafe { (self.raw.api().sim_time)(self.raw.ctx) }
     }
 
-    /// The clock port that fired the current hook.
+    /// A port hearing the clock or reset that fired the current hook.
     pub fn clock(&self) -> InputPort {
-        let idx = unsafe { (self.raw.api().fired_clock)(self.raw.ctx) };
+        let idx = self.fired_clock();
         let width = unsafe { (self.raw.api().port_width)(self.raw.ctx, idx) };
         InputPort {
             idx,
@@ -545,11 +756,17 @@ impl SimCtx {
         }
     }
 
-    /// Whether the given clock port fired the current hook. Distinguishes
-    /// the source on components connected to several clocks.
-    pub fn fired(&self, clock: ClockPort) -> bool {
-        let idx = unsafe { (self.raw.api().fired_clock)(self.raw.ctx) };
-        idx == clock.idx
+    /// Whether the given clock or reset port fired the current hook.
+    /// Distinguishes the source on components hearing several clocks or
+    /// resets; ports hearing one clock or reset all report it.
+    pub fn fired(&self, port: impl EventPort) -> bool {
+        EventId(self.fired_clock()) == port.event()
+    }
+
+    fn fired_clock(&self) -> u32 {
+        *self
+            .fired
+            .get_or_init(|| unsafe { (self.raw.api().fired_clock)(self.raw.ctx) })
     }
 
     /// Opens a file for reading through the host. Host-mediated file I/O

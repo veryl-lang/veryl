@@ -4,6 +4,8 @@ mod component;
 pub mod component_manifest;
 mod condition;
 mod doc;
+mod export;
+pub mod export_description;
 mod format;
 mod git;
 mod lint;
@@ -27,11 +29,13 @@ pub use component::{
     Component, component_crate_name, read_committed_manifests, sidecar_manifest_path,
 };
 pub use component_manifest::{
-    COMMITTED_MANIFEST_FILE, ComponentManifest, WidthExpr, eval_width_expr, parse_library_manifest,
-    parse_width_expr,
+    COMMITTED_MANIFEST_FILE, ComponentManifest, ManifestRefKind, WidthExpr, eval_width_expr,
+    parse_library_manifest, parse_width_expr,
 };
 pub use condition::Condition;
 pub use doc::Doc;
+pub use export::Export;
+pub use export_description::{EXPORT_DESCRIPTION_FILE, ExportDescription};
 pub use format::{Format, NewlineStyle};
 pub use git::Git;
 pub use lint::{Case, Lint, LintPortability, NonPortableItem};

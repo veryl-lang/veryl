@@ -209,7 +209,7 @@ impl Git {
         .map_err(GitoxideError::from)?;
 
         index
-            .write(Default::default())
+            .write(Default::default(), repo.refs.shared_repository_permissions)
             .map_err(GitoxideError::from)?;
 
         // Detach HEAD at the checked out commit, matching `git checkout <rev>`,
@@ -324,7 +324,7 @@ impl Git {
         }
 
         index
-            .write(Default::default())
+            .write(Default::default(), repo.refs.shared_repository_permissions)
             .map_err(GitoxideError::from)?;
 
         Ok(())
