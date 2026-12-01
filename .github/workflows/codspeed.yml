@@ -51,6 +51,11 @@ jobs:
 
       - name: Setup rust toolchain, cache and cargo-codspeed binary
         uses: moonrepo/setup-rust@v1.3.0
+        env:
+          # Unauthenticated release lookups hit the shared runner rate limit,
+          # and cargo-binstall then falls back to a guessed URL whose response
+          # may not be the binary.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           channel: stable
           cache: false
@@ -123,6 +128,8 @@ jobs:
 
       - name: Setup rust toolchain, cache and cargo-codspeed binary
         uses: moonrepo/setup-rust@v1.3.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           channel: stable
           cache: false
