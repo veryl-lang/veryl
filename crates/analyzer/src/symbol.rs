@@ -2552,7 +2552,11 @@ impl From<&syntax_tree::GenericProtoBound> for Type {
 pub enum ClockDomain {
     Explicit(SymbolId),
     Inferred(SymbolId),
+    /// The module's default domain: `'_`, or a port without annotation
     Implicit,
+    /// A variable, `let` or instance without annotation: the default domain
+    /// until an assignment infers a named one
+    Inferable,
     #[default]
     None,
 }
@@ -2598,7 +2602,7 @@ impl fmt::Display for ClockDomain {
             ClockDomain::Explicit(x) | ClockDomain::Inferred(x) => {
                 format!("'{}", symbol_table::get_rc(*x).unwrap().token)
             }
-            ClockDomain::Implicit => "'_".to_string(),
+            ClockDomain::Implicit | ClockDomain::Inferable => "'_".to_string(),
             ClockDomain::None => "".to_string(),
         };
         text.fmt(f)

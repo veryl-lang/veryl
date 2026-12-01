@@ -1,6 +1,6 @@
 use crate::conv::Context;
 use crate::ir::Ir;
-use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table};
+use crate::{Analyzer, AnalyzerError, attribute_table, symbol_table, unsafe_table};
 use std::collections::HashMap;
 use std::thread;
 use veryl_metadata::{Lint, Metadata, NonPortableItem, ProjectProperty};
@@ -44,6 +44,7 @@ fn analyze(code: &str) -> Vec<AnalyzerError> {
     symbol_table::clear();
     attribute_table::clear();
     doc_comment_table::clear();
+    unsafe_table::clear();
 
     let metadata = Metadata::create_default("prj").unwrap();
     let parser = Parser::parse(code, &"").unwrap();
@@ -19453,11 +19454,40 @@ fn clock_domain() {
         AnalyzerError::MismatchClockDomain { .. }
     ));
 
+    // A default clock/reset pair across domains is checked where an always_ff
+    // uses it, not at the declaration
     let code = r#"
     module ModuleO (
         i_clk_a: input 'a clock,
         i_rst_b: input 'b reset,
     ) {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
+    module ModuleO (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    let code = r#"
+    module ModuleO (
+        i_clk_a: input 'a clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);
@@ -19472,7 +19502,14 @@ fn clock_domain() {
         i_rst_a: input 'a         reset,
         i_clk_b: input 'b         clock,
         i_rst_b: input 'b default reset,
-    ) {}
+    ) {
+        var _a: 'a logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
     "#;
 
     let errors = analyze(code);
@@ -19480,6 +19517,100 @@ fn clock_domain() {
         errors[0],
         AnalyzerError::MismatchClockDomain { .. }
     ));
+
+    // An unannotated variable infers its domain from the RHS
+    let code = r#"
+    module ModuleInfer (
+        i_clk_a: input  'a clock,
+        i_clk_b: input  'b clock,
+        i_dat_b: input  'b logic,
+        o_dat_b: output 'b logic,
+    ) {
+        var d: logic;
+        assign d       = i_dat_b;
+        assign o_dat_b = d;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    // An explicit '_ is the default domain and is not inferred
+    let code = r#"
+    module ModuleExplicitDefault (
+        i_clk  : input     clock,
+        i_dat_b: input  'b logic,
+    ) {
+        let _d: '_ logic = i_dat_b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // An unannotated port is the default domain and is not inferred, so a
+    // crossing cannot hide behind it from the parent
+    let code = r#"
+    module ModulePort (
+        i_clk  : input     clock,
+        i_dat_b: input  'b logic,
+        o_dat  : output    logic,
+    ) {
+        assign o_dat = i_dat_b;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchClockDomain { .. }
+    ));
+
+    // A declared crossing leaves an unannotated destination in the default domain
+    let code = r#"
+    module ModuleUnsafeCdc (
+        i_clk_a: input    clock,
+        i_rst_b: input 'b reset,
+    ) {
+        var rst_a: default reset;
+        unsafe (cdc) {
+            assign rst_a = i_rst_b;
+        }
+
+        var _a: logic;
+        always_ff {
+            if_reset {
+                _a = 0;
+            }
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
+
+    // An always_ff clock still infers the domain inside unsafe (cdc)
+    let code = r#"
+    module ModuleUnsafeCdcFf (
+        i_clk_a: input  'a clock,
+        i_dat_b: input  'b logic,
+        o_dat_a: output 'a logic,
+    ) {
+        var sync: logic;
+        unsafe (cdc) {
+            always_ff (i_clk_a) {
+                sync = i_dat_b;
+            }
+        }
+        assign o_dat_a = sync;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty());
 
     // A clock domain must survive a binary operation. Previously the result of
     // any binary/unary/ternary operation defaulted to ClockDomain::None, which
