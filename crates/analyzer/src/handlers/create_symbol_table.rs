@@ -149,7 +149,9 @@ pub struct CreateSymbolTable {
     project_name: StrId,
     point: HandlerPoint,
     module_namspace_depth: usize,
-    default_block: Option<StrId>,
+    /// Labels of the enclosing `if` generates; an unlabeled `else` branch
+    /// takes the innermost one.
+    if_generate_labels: Vec<StrId>,
     for_identifier: Option<Token>,
     anonymous_block: usize,
     in_deferred_block_header: bool,
@@ -2232,7 +2234,6 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 );
 
                 let name = arg.identifier.text();
-                self.default_block = Some(name);
                 self.push_namespace(name);
 
                 if let Some(x) = self.for_identifier {
@@ -2242,6 +2243,19 @@ impl VerylGrammarTrait for CreateSymbolTable {
             }
             HandlerPoint::After => {
                 self.pop_namespace();
+            }
+        }
+        Ok(())
+    }
+
+    fn generate_if_declaration(&mut self, arg: &GenerateIfDeclaration) -> Result<(), ParolError> {
+        match self.point {
+            HandlerPoint::Before => {
+                let label = arg.generate_named_block.identifier.text();
+                self.if_generate_labels.push(label);
+            }
+            HandlerPoint::After => {
+                self.if_generate_labels.pop();
             }
         }
         Ok(())
@@ -2261,7 +2275,8 @@ impl VerylGrammarTrait for CreateSymbolTable {
                     );
                     x.identifier.text()
                 } else {
-                    let (_, name) = self.get_anonymous_block_name(self.default_block);
+                    let label = self.if_generate_labels.last().copied();
+                    let (_, name) = self.get_anonymous_block_name(label);
                     name
                 };
 

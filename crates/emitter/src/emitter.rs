@@ -1589,11 +1589,6 @@ impl Emitter {
     fn emit_generate_named_block(&mut self, arg: &GenerateNamedBlock, prefix: &str) {
         self.in_generate_block.push(());
 
-        self.default_block = Some(emitting_identifier_token(
-            &arg.identifier.identifier_token,
-            None,
-            &self.build_opt,
-        ));
         // The brace carries the comments written at the top of the block, and
         // emitting them with it would put them between `begin` and the label.
         let mut begin = arg.l_brace.l_brace_token.replace(&format!("{prefix}begin"));
@@ -6933,7 +6928,16 @@ impl VerylWalker for Emitter {
         self.str(")");
         self.space(1);
         self.generate_named_block(&arg.generate_named_block);
+        // An unlabeled branch takes the label of this `if`, not that of a
+        // block nested in the previous branch. Comments stay with the `if`.
+        let mut label = emitting_identifier_token(
+            &arg.generate_named_block.identifier.identifier_token,
+            None,
+            &self.build_opt,
+        );
+        label.comments.clear();
         for x in &arg.generate_if_declaration_list {
+            self.default_block = Some(label.clone());
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
@@ -6946,6 +6950,7 @@ impl VerylWalker for Emitter {
             self.generate_optional_named_block(&x.generate_optional_named_block);
         }
         if let Some(ref x) = arg.generate_if_declaration_opt {
+            self.default_block = Some(label);
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
