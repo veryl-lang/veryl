@@ -584,6 +584,121 @@ fn hier_ref_generate_block_through_if_generate() {
 }
 
 #[test]
+fn hier_ref_generate_block_through_else_branch() {
+    // Every branch of an `if` generate is addressed by the first branch's
+    // label; the generate block below must fold whichever branch is live.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GEmpty (
+        clk: input clock,
+    ) {{
+        #[allow(unused_variable)]
+        var mem: logic<32>;
+        assign mem = 32'hdead_beef;
+    }}
+
+    module GElseTop (
+        clk: input clock,
+    ) {{
+        for v in 0..3 :g_v {{
+            if v == 2 :g {{
+                inst u: GEmpty (clk);
+            }} else if v == 1 {{
+                inst u: GMid (clk);
+            }} else {{
+                inst u: GMid (clk);
+            }}
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GElseTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else");
+            $assert(dut.g_v[1].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else if");
+            $assert(dut.g_v[2].g.u.mem == 32'hdead_beef, "if");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_below_else_branch_ignores_first_branch_symbols() {
+    // The first branch declares a generate block and a scalar under the names
+    // the live branch uses for an array and a vector; the references must
+    // follow the live branch.
+    let code = r#"
+    module FirstBranch (
+        clk: input clock,
+    ) {
+        for i in 0..2 :g_mem {
+            #[allow(unused_variable)]
+            var x: logic<8>;
+            assign x = i;
+        }
+        #[allow(unused_variable)]
+        var flag: logic;
+        assign flag = 1;
+    }
+
+    module LiveBranch (
+        clk: input clock,
+    ) {
+        #[allow(unused_variable)]
+        var g_mem: logic<8> [2];
+        assign g_mem[0] = 8'h10;
+        assign g_mem[1] = 8'h11;
+        #[allow(unused_variable)]
+        var flag: logic<8>;
+        assign flag = 8'h02;
+    }
+
+    module ElseTop (
+        clk: input clock,
+    ) {
+        for v in 0..1 :g_v {
+            if v == 1 :g {
+                inst u: FirstBranch (clk);
+            } else {
+                inst u: LiveBranch (clk);
+            }
+        }
+    }
+
+    #[test(hier_test)]
+    module hier_test {
+        inst clk: $tb::clock_gen;
+        inst dut: ElseTop (clk);
+
+        initial {
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_mem[1] == 8'h11, "array");
+            $assert(dut.g_v[0].g.u.flag[1] == 1'b1, "vector");
+            $finish();
+        }
+    }
+    "#;
+    let results = run_hier_test(code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
 fn hier_ref_named_generate_block() {
     // A plain named block is a scope of its own, as in SystemVerilog: two
     // blocks may declare the same names, reached as `dut.g_a.x`/`dut.g_b.x`.
