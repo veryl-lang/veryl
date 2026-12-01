@@ -192,6 +192,10 @@ impl CmdCheck {
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
         check_format_version(self.opt.format, self.opt.format_version)?;
 
+        if let Some(code) = self.opt.explain.as_deref() {
+            return crate::explain::exec(code, self.opt.format);
+        }
+
         if self.opt.fix {
             // Fixing needs every diagnostic, not just those before the first error.
             // A failed analysis is left to the check below, which reports it in
@@ -360,6 +364,7 @@ version = "0.1.0"
             fix: false,
             format,
             format_version: None,
+            explain: None,
         });
         (metadata, tempdir, cmd)
     }
@@ -508,6 +513,7 @@ version = "0.1.0"
             fix: false,
             format: Format::Json,
             format_version: None,
+            explain: None,
         });
         let report = cmd.report(&mut metadata);
         assert_eq!(report.error_count, 1);
@@ -550,6 +556,7 @@ module ModuleB (
             fix: false,
             format: Format::Json,
             format_version: Some(2),
+            explain: None,
         });
         let err = cmd.exec(&mut metadata).unwrap_err();
         assert!(err.to_string().contains("unsupported --format-version 2"));
@@ -559,6 +566,7 @@ module ModuleB (
             fix: false,
             format: Format::Pretty,
             format_version: Some(1),
+            explain: None,
         });
         let err = cmd.exec(&mut metadata).unwrap_err();
         assert!(
@@ -586,6 +594,7 @@ module ModuleUnused {
             fix: true,
             format: Format::Pretty,
             format_version: None,
+            explain: None,
         };
         let cmd = CmdCheck::new(opt);
         let ret = cmd.exec(&mut metadata);
@@ -624,6 +633,7 @@ module ModuleA (
             fix: true,
             format: Format::Pretty,
             format_version: None,
+            explain: None,
         };
         let cmd = CmdCheck::new(opt);
         let ret = cmd.exec(&mut metadata);
@@ -646,6 +656,7 @@ module ModuleA (
             fix: true,
             format,
             format_version: None,
+            explain: None,
         });
         let ret = cmd.exec(&mut metadata);
         let path = metadata.project_path().join("src").join("a.veryl");
@@ -748,9 +759,21 @@ module ModuleA (
             fix: true,
             format: Format::Pretty,
             format_version: None,
+            explain: None,
         });
         assert!(cmd.exec(&mut metadata).is_err());
         let path = metadata.project_path().join("src").join("a.veryl");
         assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn check_explain_with_dummy_metadata_succeeds() {
+        let mut metadata = Metadata::create_default("dummy").unwrap();
+        let cmd = CmdCheck::new(OptCheck {
+            explain: Some("unused_variable".to_string()),
+            format: Format::Json,
+            ..Default::default()
+        });
+        assert!(cmd.exec(&mut metadata).unwrap());
     }
 }

@@ -45,3 +45,6 @@ miette = {workspace = true, features = ["fancy", "serde"]}
 [dev-dependencies]
 similar = {workspace = true}
 toml    = {workspace = true}
+
+[build-dependencies]
+syn = { version = "2.0", default-features = false, features = ["parsing", "full"] }

@@ -22,6 +22,7 @@ pub mod component_publish;
 pub mod context;
 pub mod diff;
 pub mod doc;
+mod explain;
 pub mod export_types;
 pub mod external_subcommand;
 pub mod incremental;
@@ -174,6 +175,10 @@ pub struct OptCheck {
     /// Report format version (only with `--format json`; currently 1)
     #[arg(long = "format-version")]
     pub format_version: Option<u32>,
+
+    /// Explain an analyzer diagnostic code (e.g. `unused_variable` or `list`)
+    #[arg(long, value_name = "CODE")]
+    pub explain: Option<String>,
 }
 
 /// Build the target codes corresponding to the current project
