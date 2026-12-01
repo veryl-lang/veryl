@@ -105,6 +105,17 @@ impl GenericArgumentKey {
     }
 }
 
+/// Function conversions cached within one generate block. A body converted
+/// there binds that block's declarations, so the entry must not outlive it,
+/// and an outer entry hidden by a re-declared name comes back on exit.
+#[derive(Default)]
+struct ScopedFunctions {
+    /// A function body, which declares no function or instance of its own.
+    is_function_body: bool,
+    inserted: Vec<FuncPath>,
+    shadowed: Vec<(FuncPath, VarId)>,
+}
+
 #[derive(Clone, Debug)]
 struct FunctionEffectFrame {
     path: FuncPath,
@@ -239,7 +250,7 @@ pub struct Context {
     analysis_transactions: Vec<AnalysisTransaction>,
     hierarchy: Vec<StrId>,
     hierarchical_variables: Vec<Vec<VarPath>>,
-    hierarchical_functions: Vec<Vec<FuncPath>>,
+    hierarchical_functions: Vec<ScopedFunctions>,
     shadowed_variables: HashMap<VarPath, Vec<(VarId, Comptime)>>,
     affiliation: Vec<Affiliation>,
     overrides: Vec<ParameterOverride>,
@@ -785,6 +796,7 @@ impl Context {
 
         // store variable shadowed by inner-scope variable
         if let Some(x) = shadowed {
+            self.shadow_member_functions(&path);
             self.shadowed_variables
                 .entry(path)
                 .and_modify(|v| v.push(x.clone()))
@@ -792,11 +804,64 @@ impl Context {
         }
     }
 
-    pub fn insert_func_path(&mut self, path: FuncPath) -> VarId {
+    /// `in_generate_block` tells whether the function is declared inside a
+    /// generate block rather than directly in its component.
+    pub fn insert_func_path(&mut self, path: FuncPath, in_generate_block: bool) -> VarId {
         let id = self.var_id;
-        self.func_paths.insert(path, id);
+        if path.path.0.is_empty() && !in_generate_block {
+            self.func_paths.insert(path, id);
+        } else {
+            self.insert_scoped_func_path(path, id);
+        }
         self.var_id.inc();
         id
+    }
+
+    fn insert_scoped_func_path(&mut self, path: FuncPath, id: VarId) {
+        if self.func_paths.insert(path.clone(), id).is_some() {
+            return;
+        }
+        // A member function lives as long as its instance, which may be
+        // declared outside the current block; keeping it there lets every
+        // iteration of a generate loop share one conversion.
+        let declared = if path.path.0.is_empty() {
+            None
+        } else {
+            self.hierarchical_variables
+                .iter()
+                .rposition(|x| x.iter().any(|x| x.starts_with(&path.path.0)))
+        };
+        let scope = declared.or_else(|| {
+            self.hierarchical_functions
+                .iter()
+                .rposition(|x| !x.is_function_body)
+        });
+        if let Some(scope) = scope {
+            self.hierarchical_functions[scope].inserted.push(path);
+        }
+    }
+
+    /// Hide the cached member functions of an outer instance whose name `path`
+    /// now re-declares, so that a call in this scope converts against the inner one.
+    fn shadow_member_functions(&mut self, path: &VarPath) {
+        // An instance member path has the instance name and the member.
+        if path.0.len() < 2 {
+            return;
+        }
+        let Some(scope) = self.hierarchical_functions.last_mut() else {
+            return;
+        };
+        let hidden: Vec<_> = self
+            .func_paths
+            .keys()
+            .filter(|x| !x.path.0.is_empty() && path.starts_with(&x.path.0))
+            .cloned()
+            .collect();
+        for x in hidden {
+            if let Some(id) = self.func_paths.remove(&x) {
+                scope.shadowed.push((x, id));
+            }
+        }
     }
 
     pub fn insert_variable(&mut self, id: VarId, mut variable: Variable) {
@@ -962,7 +1027,12 @@ impl Context {
             if !path.path.starts_with(&base.0) {
                 path.path.add_prelude(&base.0);
             }
-            self.func_paths.insert(path, id);
+            // Package functions bind nothing of the calling scope.
+            if base.0.is_empty() {
+                self.func_paths.insert(path, id);
+            } else {
+                self.insert_scoped_func_path(path, id);
+            }
         }
 
         // A package function converted along does not touch the members, so
@@ -1256,7 +1326,14 @@ impl Context {
     pub fn push_hierarchy(&mut self, x: StrId) {
         self.hierarchy.push(x);
         self.hierarchical_variables.push(vec![]);
-        self.hierarchical_functions.push(vec![]);
+        self.hierarchical_functions.push(ScopedFunctions::default());
+    }
+
+    pub fn push_function_hierarchy(&mut self, x: StrId) {
+        self.push_hierarchy(x);
+        if let Some(scope) = self.hierarchical_functions.last_mut() {
+            scope.is_function_body = true;
+        }
     }
 
     /// The current generate-block prefix (e.g. `["g_leaf[0]"]`), the same prefix
@@ -1279,10 +1356,12 @@ impl Context {
                 }
             }
         }
-        let drops = self.hierarchical_functions.pop();
-        if let Some(drops) = drops {
-            for x in drops {
+        if let Some(scope) = self.hierarchical_functions.pop() {
+            for x in scope.inserted {
                 self.func_paths.remove(&x);
+            }
+            for (x, id) in scope.shadowed {
+                self.func_paths.insert(x, id);
             }
         }
     }

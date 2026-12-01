@@ -583,6 +583,54 @@ fn hier_ref_generate_block_through_if_generate() {
     }
 }
 
+#[test]
+fn hier_ref_named_generate_block() {
+    // A plain named block is a scope of its own, as in SystemVerilog: two
+    // blocks may declare the same names, reached as `dut.g_a.x`/`dut.g_b.x`.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GNamedTop (
+        clk: input clock,
+    ) {{
+        :g_a {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00aa;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00aa);
+        }}
+        :g_b {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00bb;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00bb);
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GNamedTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_a.x == 32'h0000_00aa, "a.x");
+            $assert(dut.g_b.x == 32'h0000_00bb, "b.x");
+            $assert(dut.g_a.u_leaf.mem == 32'hcafe_00aa, "a.mem");
+            $assert(dut.g_b.u_leaf.mem == 32'hcafe_00bb, "b.mem");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
 // A hierarchical read whose element index is a runtime value (a testbench
 // loop variable) must evaluate the index at simulation time, not fold it to
 // a compile-time constant. Each element carries a distinct value so a wrong
