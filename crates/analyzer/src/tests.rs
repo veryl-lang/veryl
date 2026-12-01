@@ -24388,6 +24388,36 @@ fn analyze_pass1_only(code: &str) {
 }
 
 #[test]
+fn unlabeled_else_generate_scope_is_named_after_if_label() {
+    let code = r#"
+    module Top #(
+        param P: u32 = 0,
+    ) {
+        if P == 0 :g {
+            for i in 0..1 :g_for {
+                var a: logic;
+            }
+        } else if P == 1 {
+            :g_named {
+                var b: logic;
+            }
+        } else {
+            var in_else: logic;
+        }
+    }
+    "#;
+
+    analyze_pass1_only(code);
+
+    let symbol = symbol_table::get_all()
+        .into_iter()
+        .find(|x| x.token.text.to_string() == "in_else")
+        .unwrap();
+    let block = symbol.namespace.paths.last().unwrap().to_string();
+    assert!(block.starts_with("g@"), "{}", symbol.namespace);
+}
+
+#[test]
 fn scope_tree_matches_namespace() {
     use crate::scope;
     use crate::symbol::SymbolKind;

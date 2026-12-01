@@ -6810,6 +6810,56 @@ endmodule
 }
 
 #[test]
+fn unlabeled_else_generate_takes_if_label() {
+    // A block nested in an earlier branch must not lend its label to a later
+    // unlabeled branch; only an explicit label overrides the `if` label.
+    let code = r#"module ModuleA #(
+    param P: u32 = 0,
+) {
+    if P == 0 :g /* label */ {
+        for i in 0..1 :g_for {
+            let _a: logic = i;
+        }
+    } else if P == 1 {
+        :g_named {
+            let _b: logic = 1;
+        }
+    } else if P == 2 :g_override {
+        let _c: logic = 1;
+    } else {
+        let _d: logic = 1;
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA #(
+    parameter int unsigned P = 0
+);
+    if (P == 0) begin :g /* label */
+        for (genvar i = 0; i < 1; i++) begin :g_for
+            logic _a; always_comb _a = i;
+        end
+    end else if (P == 1) begin :g
+        if (1) begin :g_named
+            logic _b; always_comb _b = 1;
+        end
+    end else if (P == 2) begin :g_override
+        logic _c; always_comb _c = 1;
+    end else begin :g
+        logic _d; always_comb _d = 1;
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn generate_block_label_and_leading_comment() {
     // A label written on an earlier line must not widen the gap below it.
     let code = r#"module ModuleA {
