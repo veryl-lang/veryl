@@ -161,6 +161,10 @@ pub struct OptCheck {
     /// Target files
     pub files: Vec<PathBuf>,
 
+    /// Automatically apply fixes for supported diagnostics (e.g. unused variables and wrong separators)
+    #[arg(long)]
+    pub fix: bool,
+
     /// Output format: `pretty` (human-readable summary, default) or `json`
     /// (machine-readable report on stdout)
     #[arg(long, value_enum, default_value_t)]
