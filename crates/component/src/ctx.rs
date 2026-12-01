@@ -578,6 +578,7 @@ impl SimCtx {
     /// the `Value`/mask marshalling of [`Self::read`]. X/Z is dropped, so this
     /// is for the common two-state scalar case (or a four-state port whose X/Z
     /// the component ignores).
+    #[inline]
     pub fn read_u64(&mut self, port: impl Into<InputPort>) -> u64 {
         let port = port.into();
         debug_assert!(port.width <= 64, "read_u64 on a port wider than 64 bits");
@@ -594,6 +595,7 @@ impl SimCtx {
     /// Writes a scalar (≤ 64-bit) output port straight from a `u64`, skipping
     /// the `Value`/mask marshalling of [`Self::write`]. The value is masked to
     /// the port width; X/Z is not driven.
+    #[inline]
     pub fn write_u64(&mut self, port: OutputPort, value: u64) {
         debug_assert!(port.width <= 64, "write_u64 on a port wider than 64 bits");
         let word = if port.width >= 64 {
@@ -662,6 +664,36 @@ impl SimCtx {
         unsafe {
             (self.raw.api().write_output)(self.raw.ctx, port.idx, buf.as_ptr(), std::ptr::null())
         };
+    }
+
+    /// Reads a port of 64 bits at most as a two-state word: X and Z read as
+    /// 0. Under a two-state simulation it is [`Self::read_u64`] alone.
+    #[inline]
+    pub(crate) fn read_two_state_u64(&mut self, port: InputPort) -> u64 {
+        if self.four_state {
+            let value = self.read(port);
+            let mask = value.mask_xz().first().copied().unwrap_or(0);
+            value.as_slice().first().copied().unwrap_or(0) & !mask
+        } else {
+            self.read_u64(port)
+        }
+    }
+
+    /// Reads a port's payload words (LSB-first) into `out` as two-state
+    /// bits: X and Z read as 0, as SystemVerilog converts four-state values
+    /// to two-state types.
+    pub(crate) fn read_two_state(&mut self, port: InputPort, out: &mut [u64]) {
+        if self.four_state {
+            let value = self.read(port);
+            let mask = value.mask_xz();
+            for (i, (out, word)) in out.iter_mut().zip(value.as_slice()).enumerate() {
+                *out = word & !mask.get(i).copied().unwrap_or(0);
+            }
+        } else if port.width <= 64 {
+            out[0] = self.read_u64(port);
+        } else {
+            self.read_words(port, out);
+        }
     }
 
     /// True when the simulation is four-state, so input X/Z masks are

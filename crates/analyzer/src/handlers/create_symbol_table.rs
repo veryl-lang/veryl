@@ -287,9 +287,12 @@ impl CreateSymbolTable {
         let mut symbol = Symbol::new(token, kind, &self.get_namespace(token), public, doc_comment);
         let scope = symbol.scope;
 
-        if attribute_table::contains(token, Attr::Allow(AllowItem::UnusedVariable)) {
+        let attrs = attribute_table::get(token);
+        if attrs.contains(&Attr::Allow(AllowItem::UnusedVariable)) {
             symbol.allow_unused = true;
         }
+        // The attribute covers the whole package or interface.
+        symbol.exported = attrs.iter().any(|x| x.is_export());
 
         let id = symbol_table::insert(token, symbol);
         if let Some(id) = id {

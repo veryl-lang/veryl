@@ -28,14 +28,26 @@ pub struct CheckAttribute {
     allow_in_dependencies: Vec<NonPortableItem>,
     is_dependency: bool,
     project_name: StrId,
+    /// Whether the attributes being checked belong to a package or an
+    /// interface declaration, the only places `#[export]` is allowed.
+    export_allowed: bool,
+    /// Whether the project declares an `[[exports]]` package, where the
+    /// description of what `#[export]` marks is written.
+    exports_declared: bool,
 }
 
 impl CheckAttribute {
-    pub fn new(lint_opt: &Lint, is_dependency: bool, project_name: StrId) -> Self {
+    pub fn new(
+        lint_opt: &Lint,
+        is_dependency: bool,
+        project_name: StrId,
+        exports_declared: bool,
+    ) -> Self {
         Self {
             allow_in_dependencies: lint_opt.portability.allow_in_dependencies.clone(),
             is_dependency,
             project_name,
+            exports_declared,
             ..Default::default()
         }
     }
@@ -72,6 +84,23 @@ impl CheckAttribute {
         ));
     }
 
+    /// `#[export]` is attached to a package or an interface, whose description
+    /// is written into an `[[exports]]` package. A dependency's own
+    /// `[[exports]]` is its author's, so it is not checked here.
+    fn check_export(&mut self, arg: &Attribute) {
+        let reason = if !self.export_allowed {
+            "can be attached to a package or an interface only"
+        } else if !self.is_dependency && !self.exports_declared {
+            "needs an [[exports]] entry in Veryl.toml, where its description is written"
+        } else {
+            return;
+        };
+        self.errors.push(AnalyzerError::invalid_export(
+            reason,
+            &arg.identifier.as_ref().into(),
+        ));
+    }
+
     fn gen_attrs(&mut self, args: &[&Attribute]) -> Vec<Option<(Attr, TokenRange)>> {
         let mut ret = Vec::new();
 
@@ -81,6 +110,9 @@ impl CheckAttribute {
             match attr {
                 Ok(attr) => {
                     self.check_portability(&attr, arg);
+                    if matches!(attr, Attr::Export) {
+                        self.check_export(arg);
+                    }
                     ret.push(Some((attr, arg.range())));
                 }
                 Err(err) => {
@@ -274,6 +306,23 @@ impl CheckAttribute {
             self.restore_ifdef(saved_ifdef);
         }
     }
+}
+
+/// Whether a description group is a single package or interface
+/// declaration.
+fn is_package_or_interface(group: &DescriptionGroup) -> bool {
+    let DescriptionGroupGroup::DescriptionItem(x) = group.description_group_group.as_ref() else {
+        return false;
+    };
+    let DescriptionItem::DescriptionItemOptPublicDescriptionItem(x) = x.description_item.as_ref()
+    else {
+        return false;
+    };
+    matches!(
+        x.public_description_item.as_ref(),
+        PublicDescriptionItem::PackageDeclaration(_)
+            | PublicDescriptionItem::InterfaceDeclaration(_)
+    )
 }
 
 impl Handler for CheckAttribute {
@@ -531,7 +580,9 @@ impl VerylGrammarTrait for CheckAttribute {
                     .iter()
                     .map(|x| x.attribute.as_ref())
                     .collect();
+                self.export_allowed = is_package_or_interface(x);
                 self.attrs(&attrs, x.range(), false);
+                self.export_allowed = false;
             }
         }
         Ok(())

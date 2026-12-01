@@ -32,9 +32,19 @@ pub struct Pass1Handlers {
 }
 
 impl Pass1Handlers {
-    pub fn new(lint_opt: &Lint, is_dependency: bool, project_name: StrId) -> Self {
+    pub fn new(
+        lint_opt: &Lint,
+        is_dependency: bool,
+        project_name: StrId,
+        exports_declared: bool,
+    ) -> Self {
         Self {
-            check_attribute: CheckAttribute::new(lint_opt, is_dependency, project_name),
+            check_attribute: CheckAttribute::new(
+                lint_opt,
+                is_dependency,
+                project_name,
+                exports_declared,
+            ),
             check_embed_include: CheckEmbedInclude::new(),
             check_identifier: CheckIdentifier::new(lint_opt, is_dependency),
             check_reset_value_literal: CheckResetValueLiteral::new(),

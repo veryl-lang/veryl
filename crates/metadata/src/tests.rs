@@ -32,6 +32,9 @@ path = "models/rv_iss"
 path = "models/golden"
 wasm = "prebuilt/golden.wasm"
 
+[[exports]]
+path = "models/types"
+
 [test]
 seed = 42
 component_backend = "wasm"
@@ -437,6 +440,8 @@ fn check_toml() {
     let golden = &metadata.components[1];
     assert_eq!(golden.path, PathBuf::from("models/golden"));
     assert_eq!(golden.wasm, Some(PathBuf::from("prebuilt/golden.wasm")));
+    assert_eq!(metadata.exports.len(), 1);
+    assert_eq!(metadata.exports[0].path, PathBuf::from("models/types"));
 }
 
 #[test]
@@ -904,6 +909,9 @@ publish_commit = true
 
 [[components]]
 path = "models/mirror"
+
+[[exports]]
+path = "models/types"
 
 [dependencies]
 trans = {git = "file://{}/trans", version = "0.1.0"}

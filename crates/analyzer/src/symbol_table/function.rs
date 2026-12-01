@@ -12,20 +12,27 @@ use crate::symbol::{
 use crate::symbol_path::GenericSymbolPath;
 use crate::symbol_table;
 use crate::{HashMap, HashSet, scope};
+use std::rc::Rc;
 use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::{
     FunctionDeclaration, Statement, StatementBlockGroupGroup, StatementBlockItem,
 };
 
-pub fn resolve_function(list: &[Symbol]) -> Vec<AnalyzerError> {
+/// Resolves the functions of `effects` which are `covered`, and the side
+/// effects of all of `effects` (more than covered where callees outside
+/// propagate theirs).
+pub fn resolve_function(
+    effects: &[Rc<Symbol>],
+    covered: impl Fn(&Symbol) -> bool,
+) -> Vec<AnalyzerError> {
     let mut errors = Vec::new();
-    for symbol in list {
+    for symbol in effects.iter().filter(|x| covered(x)) {
         resolve_constantable(symbol, &mut Vec::new());
         // `symbol` keeps `reference_paths` though `resolve_constantable` clears them in the symbol table
         check_inline_function(symbol, &mut errors);
     }
-    resolve_side_effects(list);
+    resolve_side_effects(effects);
     errors
 }
 
@@ -589,7 +596,7 @@ pub fn find_external_write(
     })
 }
 
-fn resolve_side_effects(list: &[Symbol]) {
+fn resolve_side_effects(list: &[Rc<Symbol>]) {
     let mut direct = HashMap::default();
     for original in list {
         let symbol = symbol_table::get(original.id).unwrap();
