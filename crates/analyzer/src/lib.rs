@@ -36,7 +36,7 @@ mod utils;
 pub mod value;
 pub mod wavedrom;
 pub use analyzer::Analyzer;
-pub use analyzer_error::{AnalyzerError, CachedDiagnostic, InstanceNote};
+pub use analyzer_error::{AnalyzerError, CachedDiagnostic, InstanceNote, SuggestedFix};
 pub use conv::Context;
 #[cfg(test)]
 mod tests;

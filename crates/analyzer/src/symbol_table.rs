@@ -2846,26 +2846,20 @@ impl SymbolTable {
         self.clone_from(&Self::new());
     }
 
-    fn check_unused_variable(&self) -> Vec<AnalyzerError> {
-        let mut ret = vec![];
-        for symbol in self.symbol_table.values() {
-            if let SymbolKind::Variable(_) = symbol.kind
-                && self
-                    .reference_table
-                    .get(&symbol.id)
-                    .is_none_or(|v| v.is_empty())
-                && !symbol.allow_unused
-            {
-                let name = symbol.token.to_string();
-                if !name.starts_with('_') {
-                    ret.push(AnalyzerError::unused_variable(
-                        &symbol.token.to_string(),
-                        &symbol.token.into(),
-                    ));
-                }
-            }
-        }
-        ret
+    fn unused_variables(&self) -> Vec<Rc<Symbol>> {
+        self.symbol_table
+            .values()
+            .filter(|symbol| {
+                matches!(symbol.kind, SymbolKind::Variable(_))
+                    && self
+                        .reference_table
+                        .get(&symbol.id)
+                        .is_none_or(|v| v.is_empty())
+                    && !symbol.allow_unused
+                    && !symbol.token.to_string().starts_with('_')
+            })
+            .cloned()
+            .collect()
     }
 
     fn get_tests(&self, project_name: &str) -> Vec<(StrId, TestProperty)> {
@@ -3870,7 +3864,28 @@ pub fn clear() {
 }
 
 pub fn check_unused_variable() -> Vec<AnalyzerError> {
-    SYMBOL_TABLE.with(|f| f.borrow().check_unused_variable())
+    // Collected before resolving, since `resolve` borrows the table again.
+    let unused = SYMBOL_TABLE.with(|f| f.borrow().unused_variables());
+    unused
+        .iter()
+        .map(|symbol| {
+            let name = symbol.token.to_string();
+            AnalyzerError::unused_variable(
+                &name,
+                unused_variable_rename(&name, &symbol.namespace),
+                &symbol.token.into(),
+            )
+        })
+        .collect()
+}
+
+/// The `_`-prefixed name for an unused variable, or `None` when that name is
+/// already visible from the declaring scope and renaming would capture
+/// references to the existing symbol.
+fn unused_variable_rename(name: &str, namespace: &Namespace) -> Option<String> {
+    let renamed = format!("_{}", name.strip_prefix("r#").unwrap_or(name));
+    let path = SymbolPath::new(&[resource_table::insert_str(&renamed)]);
+    resolve((&path, namespace)).is_err().then_some(renamed)
 }
 
 pub fn get_tests(project_name: &str) -> Vec<(StrId, TestProperty)> {
