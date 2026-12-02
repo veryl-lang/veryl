@@ -8,7 +8,7 @@ BIN_NAMES = veryl veryl-ls
 
 export VERSION
 
-.PHONY: all test clean lint build_lnx build_lnx_aarch64 release_lnx release_lnx_aarch64 release_win release_mac
+.PHONY: all test clean lint build_lnx build_lnx_aarch64 release_lnx release_lnx_aarch64 release_win release_mac_x86_64 release_mac_aarch64
 
 all:
 	cargo build
@@ -58,13 +58,15 @@ release_win_aarch64:
 	mv -v ./support/sourcemap-resolver/target/aarch64-pc-windows-msvc/release/sourcemap-resolver.exe ./
 	7z a ${ZIP_NAME}-aarch64-windows.zip $(addsuffix .exe, ${BIN_NAMES}) sourcemap-resolver.exe
 
-release_mac:
-	cargo build --locked --release --target=x86_64-apple-darwin  $(addprefix --bin , ${BIN_NAMES})
-	cargo build --locked --release --target=aarch64-apple-darwin $(addprefix --bin , ${BIN_NAMES})
-	cargo build --locked --release --target=x86_64-apple-darwin  --manifest-path ./support/sourcemap-resolver/Cargo.toml
-	cargo build --locked --release --target=aarch64-apple-darwin --manifest-path ./support/sourcemap-resolver/Cargo.toml
+release_mac_x86_64:
+	cargo build --locked --release --target=x86_64-apple-darwin $(addprefix --bin , ${BIN_NAMES})
+	cargo build --locked --release --target=x86_64-apple-darwin --manifest-path ./support/sourcemap-resolver/Cargo.toml
 	zip -j ${ZIP_NAME}-x86_64-mac.zip $(addprefix target/x86_64-apple-darwin/release/, ${BIN_NAMES}) \
 		                              ./support/sourcemap-resolver/target/x86_64-apple-darwin/release/sourcemap-resolver
+
+release_mac_aarch64:
+	cargo build --locked --release --target=aarch64-apple-darwin $(addprefix --bin , ${BIN_NAMES})
+	cargo build --locked --release --target=aarch64-apple-darwin --manifest-path ./support/sourcemap-resolver/Cargo.toml
 	zip -j ${ZIP_NAME}-aarch64-mac.zip $(addprefix target/aarch64-apple-darwin/release/, ${BIN_NAMES}) \
 		                               ./support/sourcemap-resolver/target/aarch64-apple-darwin/release/sourcemap-resolver
 
