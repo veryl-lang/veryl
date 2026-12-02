@@ -14,7 +14,7 @@ exclude               = ["veryl.types.json"]
 
 [package.metadata.release]
 # Block the release if the public API broke without a version bump.
-pre-release-hook = ["cargo", "semver-checks", "check-release", "--package", "veryl-component"]
+pre-release-hook = ["../../support/scripts/semver_check.sh", "veryl-component", "{{prev_version}}", "{{version}}"]
 
 [dependencies]
 anyhow                 = {workspace = true}
