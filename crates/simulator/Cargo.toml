@@ -29,7 +29,7 @@ toml                = {workspace = true}
 twox-hash           = {workspace = true}
 vcd                 = {workspace = true}
 veryl-analyzer      = {version = "0.22.1", path = "../analyzer"}
-veryl-component-sys = {version = "0.1.2", path = "../component/sys"}
+veryl-component-sys = {version = "0.2.0", path = "../component/sys"}
 veryl-metadata      = {version = "0.22.1", path = "../metadata"}
 veryl-parser        = {version = "0.22.1", path = "../parser"}
 veryl-path          = {version = "0.22.1", path = "../path"}
@@ -47,7 +47,7 @@ wasmtime         = {version = "51.0.0", default-features = false, features = ["r
 [dev-dependencies]
 criterion       = {workspace = true}
 mimalloc        = {workspace = true}
-veryl-component = {version = "0.1.2", path = "../component"}
+veryl-component = {version = "0.2.0", path = "../component"}
 wellen          = "0.25.5"
 
 # Only the Linux/x86_64 RWX code arena uses libc (raw mmap + MADV_HUGEPAGE).

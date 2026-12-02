@@ -6317,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "veryl-component"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -6328,7 +6328,7 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-macros"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6339,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-sys"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "veryl-cosim"
