@@ -551,21 +551,10 @@ pub fn run_native_testbench(
     dump: Option<WaveDumper>,
     module_name: String,
 ) -> Result<TestResult, SimulatorError> {
-    run_native_testbench_capped(ir, dump, module_name, None)
+    run_native_testbench_timed(ir, dump, module_name).map(|(r, _)| r)
 }
 
-/// Like [`run_native_testbench`], but stops after `max_cycles` clock cycles
-/// (`None` = run to completion). A capped run returns [`TestResult::Pass`].
-pub fn run_native_testbench_capped(
-    ir: Ir,
-    dump: Option<WaveDumper>,
-    module_name: String,
-    max_cycles: Option<u64>,
-) -> Result<TestResult, SimulatorError> {
-    run_native_testbench_timed(ir, dump, module_name, max_cycles).map(|(r, _)| r)
-}
-
-/// Like [`run_native_testbench_capped`], and additionally reports how long the
+/// Like [`run_native_testbench`], and additionally reports how long the
 /// per-run build took (constructing and initialising the [`Simulator`] and
 /// [`derive_testbench`]), for a caller that measures simulation and has to take
 /// that build work out of its span.
@@ -573,7 +562,6 @@ pub fn run_native_testbench_timed(
     ir: Ir,
     dump: Option<WaveDumper>,
     module_name: String,
-    max_cycles: Option<u64>,
 ) -> Result<(TestResult, std::time::Duration), SimulatorError> {
     // `Instant::now` panics on wasm, where the playground runs the testbench.
     // The span opens before `Simulator::new` because construction builds the
@@ -584,7 +572,6 @@ pub fn run_native_testbench_timed(
     // The dump attaches after `init_components` so component trace
     // variables (registered during `create`) land in the waveform header.
     let mut sim = Simulator::new(ir, None);
-    sim.cycle_limit = max_cycles;
     // Component load/create errors are per-test failures, not simulator
     // errors.
     let seed = sim.ir.seed;
@@ -1429,15 +1416,8 @@ fn take_edges_alone(
 /// Decide before releasing a reset held across the edge, so the final
 /// combinational settle observes the same state that stopped the run.
 #[inline]
-fn stop_at_cycle_end(sim: &mut Simulator) -> bool {
-    if sim.status.stop_requested() {
-        return true;
-    }
-    if let Some(limit) = sim.cycle_limit {
-        sim.cycle_count += 1;
-        return sim.cycle_count >= limit;
-    }
-    false
+fn stop_at_cycle_end(sim: &Simulator) -> bool {
+    sim.status.stop_requested()
 }
 
 /// Run one process until it waits on a clock, ends, or stops the run.
