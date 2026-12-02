@@ -31,8 +31,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macOS-latest, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
         rust: [stable]
+        # The two macOS targets build in separate jobs; one job building both
+        # serially was the slowest leg of the release.
+        include:
+          - {os: macOS-latest, rust: stable, mac_arch: x86_64}
+          - {os: macOS-latest, rust: stable, mac_arch: aarch64}
 
     runs-on: ${{ matrix.os }}
 
@@ -47,11 +52,9 @@ jobs:
       with:
         submodules: 'true'
         persist-credentials: false
-    - name: Setup aarch64 mac
+    - name: Setup mac target
       if: matrix.os == 'macOS-latest'
-      run: |
-        rustup target add aarch64-apple-darwin
-        rustup target add x86_64-apple-darwin
+      run: rustup target add ${{ matrix.mac_arch }}-apple-darwin
     # The manylinux container pins the published binaries to a glibc 2.17
     # baseline; the runner's own glibc is far newer.
     - name: Build for linux
@@ -82,7 +85,7 @@ jobs:
         make release_lnx_aarch64
     - name: Build for macOS
       if: matrix.os == 'macOS-latest'
-      run: make release_mac
+      run: make release_mac_${{ matrix.mac_arch }}
     - name: Build for Windows
       if: matrix.os == 'windows-latest'
       run: make release_win
@@ -92,7 +95,7 @@ jobs:
     - name: Upload artifacts
       uses: actions/upload-artifact@v7.0.2
       with:
-        name: release-${{ matrix.os }}
+        name: release-${{ matrix.os }}${{ matrix.mac_arch && format('-{0}', matrix.mac_arch) || '' }}
         path: |
           *.zip
         if-no-files-found: error
