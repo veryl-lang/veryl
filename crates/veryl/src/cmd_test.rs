@@ -672,7 +672,6 @@ impl CmdTest {
                                                 job.sim_ir,
                                                 job.dump,
                                                 job.module_name,
-                                                None,
                                             );
                                             run_secs = Some(t_run_sched.elapsed().as_secs_f64());
                                             let result = timed.map(|(r, derive)| {

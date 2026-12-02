@@ -103,9 +103,6 @@ pub struct Simulator {
     /// Env-gated `VERYL_EVENT_DIAG=1` per-statement time attribution for
     /// event evaluation: (event, stmt index) → (cumulative ns, fires).
     pub event_diag: Option<HashMap<(Event, usize), (u64, u64)>>,
-    /// Stop the testbench after this many clock cycles; `None` runs to completion.
-    pub cycle_limit: Option<u64>,
-    pub cycle_count: u64,
     /// Env-gated `VERYL_STEP_WATCH=path1,path2` debug watch: resolved
     /// variable pointers printed at each phase of `step_with_derived_clocks`.
     watch_vars: Vec<WatchVar>,
@@ -536,8 +533,6 @@ impl Simulator {
                 ..Default::default()
             },
             event_diag: (env::var("VERYL_EVENT_DIAG").as_deref() == Ok("1")).then(HashMap::default),
-            cycle_limit: None,
-            cycle_count: 0,
             watch_vars: Vec::new(),
             components: Vec::new(),
             components_pending,
