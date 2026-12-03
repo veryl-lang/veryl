@@ -1,5 +1,5 @@
 use super::TemplateCell;
-use crate::ir::variable::{VarOffset, native_bytes};
+use crate::ir::variable::VarOffset;
 use crate::ir::{ProtoStatement, RangedRead};
 
 /// Disjoint half-open bit ranges read by a two-state hierarchy cell.
@@ -9,10 +9,6 @@ fn gather(stmt: &ProtoStatement, reads: &mut Vec<RangedRead>) -> Option<()> {
     match stmt {
         ProtoStatement::Assign(a) => {
             a.expr.gather_reads_expanded_ranged(reads);
-            if a.select.is_some() || a.dynamic_select.is_some() {
-                // A partial store preserves the other bits of its destination.
-                reads.push((a.dst, None, native_bytes(a.dst_width)));
-            }
             if let Some(select) = &a.dynamic_select {
                 select.index_expr.gather_reads_expanded_ranged(reads);
             }
@@ -47,7 +43,8 @@ fn gather(stmt: &ProtoStatement, reads: &mut Vec<RangedRead>) -> Option<()> {
 }
 
 impl BitReads {
-    /// Unknown statement effects or a non-native byte order keep the byte-level marks.
+    /// Refines byte-level marks for cells with a constant comb bit select.
+    /// Unknown statement effects or a big-endian target keep the byte-level marks.
     pub(super) fn of(cell: &TemplateCell) -> Option<Self> {
         if !cfg!(target_endian = "little") {
             return None;
