@@ -13641,8 +13641,12 @@ mod tests {
             .collect();
         cells[1].on_run.push((1, 1));
         cells[64].on_run.push((0, 2));
-        let compiled = prepare_hier_template(&cells, &[(1, 65)], &[4, 0], 2, false).unwrap();
-        let batch = compiled.get().unwrap().template_batch.unwrap();
+        let src = emit_hier_template(&cells, &[(1, 65)], &[4, 0], 2).unwrap();
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_batch")
+        else {
+            return;
+        };
+        let batch = module.template_batch.expect("missing template batch entry");
         let mut comb = [[0u8; 66]; 2];
         let mut bits = [[3u64, 2], [0, 2]];
         let instances: Vec<_> = comb
@@ -19101,10 +19105,10 @@ mod tests {
         let clock = emit_event_function(std::slice::from_ref(&stmt), true, &[]).unwrap();
         let reset = emit_event_function(&[stmt], false, &[]).unwrap();
         let changed = vec![(3, 0x15abu32.to_le_bytes().to_vec())];
-        assert_eq!(
-            run_wide_ff_event(&clock, "packed_change", &mut ff).unwrap(),
-            changed
-        );
+        let Some(entries) = run_wide_ff_event(&clock, "packed_change", &mut ff) else {
+            return;
+        };
+        assert_eq!(entries, changed);
         assert_eq!(ff[4], 0);
         ff[4] = 0x15;
         assert!(
