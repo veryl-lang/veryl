@@ -7,6 +7,7 @@ pub mod cmd_check;
 pub mod cmd_clean;
 pub mod cmd_doc;
 pub mod cmd_dump;
+pub mod cmd_explain;
 pub mod cmd_fmt;
 pub mod cmd_init;
 pub mod cmd_metadata;
@@ -95,6 +96,7 @@ pub enum Commands {
     Test(OptTest),
     Synth(OptSynth),
     Translate(OptTranslate),
+    Explain(OptExplain),
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -117,6 +119,21 @@ pub struct OptTranslate {
     /// Skip the Veryl formatter pass and emit the raw translator output
     #[arg(long = "no-format")]
     pub no_format: bool,
+}
+
+/// Explain an analyzer diagnostic code
+#[derive(Args, Clone, Debug, Default)]
+pub struct OptExplain {
+    /// Diagnostic code to explain (e.g. `unused_variable`)
+    pub code: Option<String>,
+
+    /// List all supported diagnostic codes
+    #[arg(long)]
+    pub list: bool,
+
+    /// Output format: `pretty` (default) or `json`
+    #[arg(long, value_enum, default_value_t)]
+    pub format: Format,
 }
 
 /// Create a new project
