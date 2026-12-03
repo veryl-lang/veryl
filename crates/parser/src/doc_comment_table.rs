@@ -72,11 +72,16 @@ fn doc_comment_lines(text: &str) -> Vec<(u32, String)> {
         return vec![(0, format!("{}\n", lines[0].trim()))];
     }
 
+    let has_leading_star = lines[1..]
+        .iter()
+        .filter(|x| !x.trim().is_empty())
+        .all(|&line| line.trim_start().starts_with('*'));
+
     let last = lines.len() - 1;
     let indent = lines[1..]
         .iter()
-        .filter(|x| !x.trim().is_empty())
-        .map(|x| x.len() - x.trim_start().len())
+        .filter(|x| !trim_leaders(has_leading_star, x).is_empty())
+        .map(|x| x.len() - trim_leaders(has_leading_star, x).len())
         .min()
         .unwrap_or(0);
 
@@ -99,12 +104,21 @@ fn doc_comment_lines(text: &str) -> Vec<(u32, String)> {
         } else {
             content
                 .get(indent..)
-                .unwrap_or_else(|| content.trim_start())
+                .unwrap_or_else(|| trim_leaders(has_leading_star, content))
                 .trim_end()
         };
         ret.push((i as u32, format!("{content}\n")));
     }
     ret
+}
+
+fn trim_leaders(has_star: bool, line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if has_star {
+        trimmed.strip_prefix('*').unwrap_or(trimmed).trim_start()
+    } else {
+        trimmed
+    }
 }
 
 pub fn get(path: PathId, line: u32) -> Option<StrId> {
@@ -162,6 +176,38 @@ mod tests {
     fn indented_block_is_dedented() {
         assert_eq!(
             lines("/**\n    a\n      b\n    */"),
+            expected(&[(1, "a\n"), (2, "  b\n"), (3, "")])
+        );
+    }
+
+    #[test]
+    fn indented_star_block_is_dedented() {
+        assert_eq!(
+            lines("/**\n * a\n *\n * b\n * * c\n    */"),
+            expected(&[(1, "a\n"), (2, "\n"), (3, "b\n"), (4, "* c\n"), (5, "")])
+        );
+    }
+
+    #[test]
+    fn star_block_closing_line_with_space() {
+        assert_eq!(
+            lines("/**\n * a\n */"),
+            expected(&[(1, "a\n"), (2, "")])
+        );
+    }
+
+    #[test]
+    fn star_block_bare_star_line_with_trailing_spaces() {
+        assert_eq!(
+            lines("/**\n * a\n *  \n * b\n */"),
+            expected(&[(1, "a\n"), (2, "\n"), (3, "b\n"), (4, "")])
+        );
+    }
+
+    #[test]
+    fn star_block_keeps_extra_indentation() {
+        assert_eq!(
+            lines("/**\n * a\n *   b\n */"),
             expected(&[(1, "a\n"), (2, "  b\n"), (3, "")])
         );
     }
