@@ -2445,11 +2445,8 @@ fn take_outlined() -> String {
     out
 }
 
-/// Whether a write to an FF wider than 8 bytes may leave the log unadvanced
-/// when the value it deposits is what its write slot already holds.  Not
-/// narrower FFs: their single entry costs too little to be worth a compare at
-/// every write site.  Sound because the write slot carries the
-/// pending value: a dual-slot FF's next slot accumulates the step's writes,
+/// Whether an FF write may omit a log entry when the write slot already
+/// holds the new value. A dual-slot FF's next slot accumulates the step's writes,
 /// and a packed FF's current slot is written once per event and changed only
 /// by the commit.  Off for reset events: they fire after the clock events of
 /// the same step (`Simulator::eval_assertion_edges`, the derived reset
@@ -2470,9 +2467,8 @@ fn changed_flag(name: &str, cond: &str) -> String {
 const LOG_ADVANCE: &str = "= _lc + 1u;";
 
 /// `push` with its count advance conditional on `changed` (a C expression).
-/// The entry is still written, into a slot the next push then reuses: an
-/// event body runs straight through once per fire, so a branch around the
-/// push costs more in code than the stores it would save.
+/// The next push can reuse the entry, so wide write sites can keep their
+/// straight-line stores and advance only the count conditionally.
 fn guard_push(changed: &str, push: &str) -> String {
     if skip_unchanged() {
         debug_assert!(push.contains(LOG_ADVANCE));
@@ -2482,15 +2478,8 @@ fn guard_push(changed: &str, push: &str) -> String {
     }
 }
 
-/// Inline narrow WriteLogEntry push.  `offset_expr` / `payload_expr`
-/// are C expressions; `wc` is native bytes ∈ {1,2,4,8}.  Unchecked: the
-/// event prologue's bulk reserve guarantees room.
-fn emit_log_push(offset: &LogOffset, payload_expr: &str, wc: usize) -> String {
-    emit_log_push_in(offset, payload_expr, wc, None)
-}
-
-/// `emit_log_push` for a runtime offset known to lie in FF bytes `span`: the
-/// change test reads the runtime slot, the marks cover every reader of `span`.
+/// Push a narrow FF value. For a runtime offset, `span` covers all possible
+/// destinations so the change can mark every reader.
 fn emit_log_push_in(
     offset: &LogOffset,
     payload_expr: &str,
@@ -3898,6 +3887,20 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let packed = dst_raw == cur_off;
     let log_off = LogOffset::constant(cur_off);
     let dst_off = format!("{:#x}", dst_raw);
+    let push_value = |value: &str| {
+        if packed && skip_unchanged() {
+            // A single comparison guards both the reader marks and the log stores.
+            let mark = df_ff_push_target(&log_off, nb, None)
+                .map(|(_, words, kind)| df_mark_set(&words, kind))
+                .unwrap_or_default();
+            let entry = emit_log_entry(&log_off, value, nb);
+            format!(
+                "if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {mark}{entry} }}"
+            )
+        } else {
+            emit_log_push_in(&log_off, value, nb, None)
+        }
+    };
     let dwmask = width_mask(a.dst_width);
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
@@ -3938,7 +3941,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
                 dst = dst_off
             )
         };
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         let (g0, g1) = oob_guard("_di_raw", dyn_sel.index_expr.width(), ne);
         return Some(format!(
             "{{ uint64_t _di_raw = (uint64_t)({idx}); {g0}{body} {store} {push}{g1} }}"
@@ -3969,7 +3972,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             lo = lo,
             dw = dwmask,
         );
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         if packed {
             Some(format!("{{ uint64_t _m = {merged}; {push} }}"))
         } else {
@@ -3985,7 +3988,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             rhs = rhs,
             dw = dwmask
         );
-        let push = emit_log_push(&log_off, "_v", nb);
+        let push = push_value("_v");
         if packed {
             Some(format!("{{ uint64_t _v = {payload}; {push} }}"))
         } else {
@@ -4283,6 +4286,16 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     ))
 }
 
+/// Instance storage passed to the generated C entry as a `veryl_instance_t`.
+#[repr(C)]
+pub(crate) struct TemplateInstance {
+    pub ff: *const u8,
+    pub comb: *const u8,
+    pub dirty: *mut u64,
+}
+
+type TemplateBatchFn = unsafe extern "C" fn(*const TemplateInstance, usize, u32, u32, u32);
+
 /// Compiled AOT-C eval handle.  Owns the loaded shared library so the
 /// `func` pointer remains valid.  Drop order: `func` is invalidated when
 /// `_lib` drops, so this struct must outlive every dispatch.
@@ -4293,6 +4306,7 @@ pub struct EmittedModule {
     pub coarse_func: Option<FuncPtr>,
     /// `func` counting `[statements, calls]` through its log argument.
     pub counted: Option<FuncPtr>,
+    pub(crate) template_batch: Option<TemplateBatchFn>,
     /// Keep-alive: dropping unloads the library and invalidates `func`.  The
     /// events of one batch share it.
     _lib: Arc<libloading::Library>,
@@ -4972,6 +4986,7 @@ fn batch_slot(m: &EmittedModule, k: usize) -> Option<EmittedModule> {
         func: unsafe { *table().add(k) },
         coarse_func: None,
         counted: None,
+        template_batch: None,
         _lib: Arc::clone(&m._lib),
     })
 }
@@ -6871,6 +6886,9 @@ fn load_module(so_path: &Path) -> Result<EmittedModule, String> {
         func,
         coarse_func,
         counted,
+        template_batch: unsafe { lib.get::<TemplateBatchFn>(b"veryl_aot_template_batch\0") }
+            .ok()
+            .map(|f| *f),
         _lib: Arc::new(lib),
     })
 }
@@ -6888,6 +6906,7 @@ fn batch_modules(m: &EmittedModule, n: usize) -> Option<Vec<EmittedModule>> {
                 func: unsafe { *table.add(k) },
                 coarse_func: None,
                 counted: None,
+                template_batch: None,
                 _lib: Arc::clone(&m._lib),
             })
             .collect(),
@@ -12587,6 +12606,28 @@ pub fn emit_hier_template(
          \x20   }\n\
          }\n",
     );
+    if n != 0 {
+        let masks = (0..n.div_ceil(64))
+            .map(|w| format!("{:#x}ULL", always_bits.get(w).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            "typedef struct {{ uint8_t *ff, *comb; uint64_t *dirty; }} veryl_instance_t;\n\
+             {ENTRY_ATTR}\n\
+             void veryl_aot_template_batch(const veryl_instance_t *inst, uintptr_t n, unsigned lo, unsigned hi, unsigned force) {{\n\
+                 static const uint64_t always[] = {{{masks}}};\n\
+                 for (unsigned w = lo / 64u; w < (hi + 63ull) / 64u; ++w) {{\n\
+                     uint64_t mask = ~0ULL;\n\
+                     if (w == lo / 64u) mask <<= lo % 64u;\n\
+                     if (w == hi / 64u) mask &= (1ULL << (hi % 64u)) - 1;\n\
+                     uint64_t fixed = force ? mask : always[w] & mask;\n\
+                     for (uintptr_t i = 0; i < n; ++i) {{\n\
+                         veryl_run_word(inst[i].ff, inst[i].comb, inst[i].dirty, w, mask, fixed);\n\
+                     }}\n\
+                 }}\n\
+             }}\n"
+        ));
+    }
     let mut cases = String::new();
     for (c, &(lo, hi)) in class_range.iter().enumerate() {
         if lo == hi {
@@ -13587,6 +13628,55 @@ mod tests {
         assert!(!first.1.is_empty(), "the test needs a localized byte");
         assert_eq!(second, (0, first.1.clone()));
         assert_eq!(other.0, 1);
+    }
+
+    #[test]
+    fn a_template_batch_preserves_each_instances_dirty_bits_and_class_range() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..66).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        cells[1].on_run.push((1, 1));
+        cells[64].on_run.push((0, 2));
+        let src = emit_hier_template(&cells, &[(1, 65)], &[4, 0], 2).unwrap();
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_batch")
+        else {
+            return;
+        };
+        let batch = module.template_batch.expect("missing template batch entry");
+        let mut comb = [[0u8; 66]; 2];
+        let mut bits = [[3u64, 2], [0, 2]];
+        let instances: Vec<_> = comb
+            .iter_mut()
+            .zip(&mut bits)
+            .map(|(c, d)| TemplateInstance {
+                ff: std::ptr::null(),
+                comb: c.as_mut_ptr(),
+                dirty: d.as_mut_ptr(),
+            })
+            .collect();
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 0) };
+        assert_eq!(&comb[0][..3], &[0, 1, 1]);
+        assert_eq!(&comb[1][..3], &[0, 0, 1]);
+        assert_eq!(comb[0][64], 1);
+        assert_eq!(comb[1][64], 0);
+        assert_eq!(bits, [[3, 2], [0, 2]]);
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 1) };
+        for c in comb {
+            assert_eq!(c[0], 0);
+            assert!(c[1..65].iter().all(|&b| b == 1));
+            assert_eq!(c[65], 0);
+        }
+        assert_eq!(bits, [[3, 2], [2, 2]]);
     }
 
     #[test]
@@ -18939,9 +19029,8 @@ mod tests {
 
     #[test]
     fn emit_event_clock_wide_write_skips_the_log_push_of_an_unchanged_value() {
-        // A clock-event wide write compares against its write slot and
-        // advances the log only when the value differs; a reset event, and a
-        // narrow write on any event, keep the unconditional push.
+        // Wide writes guard the count advance. A narrow packed write guards
+        // the entire entry and its reader marks with the same unaligned load.
         let wide = || ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -18954,13 +19043,13 @@ mod tests {
             token: dummy_token(),
         };
         let narrow = || ProtoAssignStatement {
-            dst: VarOffset::Ff(0x40),
+            dst: VarOffset::Ff(0x43),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
             expr: const_expr(0x1234, 32),
-            dst_ff_current_offset: 0x40,
+            dst_ff_current_offset: 0x43,
             comb_direct: false,
             token: dummy_token(),
         };
@@ -18969,8 +19058,13 @@ mod tests {
         };
         assert!(emit(wide(), true).contains("? 1u : 0u"));
         assert!(!emit(wide(), false).contains("? 1u : 0u"));
-        assert!(!emit(narrow(), true).contains("? 1u : 0u"));
-        assert!(emit(narrow(), true).contains("_lc + 1u"));
+        set_dataflow_ff_marks(Some(Arc::new(vec![(0x43, 0x47, vec![(0, 1)])])));
+        let src = emit(narrow(), true);
+        set_dataflow_ff_marks(None);
+        assert!(src.contains("const veryl_u32_ua*)(ff_values + 0x43)"));
+        assert_eq!(src.matches("ff_values + 0x43").count(), 1);
+        assert!(src.contains("_dfm_0 |= 0x1ULL"));
+        assert!(src.contains("_lc + 1u"));
     }
 
     #[test]
@@ -18998,6 +19092,44 @@ mod tests {
             assert!(!uncovered, "width {width}: the push was left unplaced");
             assert!(src.contains("_dfm_0 |= 0x1ULL"), "width {width}: {src}");
         }
+    }
+
+    #[test]
+    fn only_a_clock_event_can_skip_a_repeated_packed_ff_write() {
+        if !cc_available() {
+            return;
+        }
+        let stmt = ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Ff(3),
+            dst_width: 17,
+            select: Some((12, 8)),
+            dynamic_select: None,
+            rhs_select: None,
+            expr: const_expr(0x15, 5),
+            dst_ff_current_offset: 3,
+            comb_direct: false,
+            token: dummy_token(),
+        });
+        let mut ff = vec![0; 8];
+        ff[3] = 0xab;
+        let clock = emit_event_function(std::slice::from_ref(&stmt), true, &[]).unwrap();
+        let reset = emit_event_function(&[stmt], false, &[]).unwrap();
+        let changed = vec![(3, 0x15abu32.to_le_bytes().to_vec())];
+        let Some(entries) = run_wide_ff_event(&clock, "packed_change", &mut ff) else {
+            return;
+        };
+        assert_eq!(entries, changed);
+        assert_eq!(ff[4], 0);
+        ff[4] = 0x15;
+        assert!(
+            run_wide_ff_event(&clock, "packed_repeat", &mut ff)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            run_wide_ff_event(&reset, "packed_reset", &mut ff).unwrap(),
+            changed
+        );
     }
 
     #[test]

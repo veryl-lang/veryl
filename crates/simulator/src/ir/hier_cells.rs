@@ -1070,6 +1070,53 @@ unsafe fn work(b: &Batch) {
     FORCE_ALL.with(|f| f.set(prev));
 }
 
+/// Independent instances of one class traverse a dirty word together so its
+/// cell functions stay hot across instances.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn run_template_batch(runs: &[*const HierClassRun], force: bool) -> bool {
+    use crate::backend::aot_c::emit::TemplateInstance;
+    let Some(&first) = runs.first().filter(|_| runs.len() > 1) else {
+        return false;
+    };
+    let first = unsafe { &*first };
+    let Some(batch) = first
+        .cells
+        .aot
+        .as_ref()
+        .and_then(|m| m.get())
+        .and_then(|m| m.template_batch)
+    else {
+        return false;
+    };
+    let mut instances = smallvec::SmallVec::<[TemplateInstance; 16]>::new();
+    for &run in runs {
+        let run = unsafe { &*run };
+        if run.compare_inputs
+            || !run.primed.get()
+            || run.class != first.class
+            || !Arc::ptr_eq(&run.cells, &first.cells)
+        {
+            return false;
+        }
+        instances.push(TemplateInstance {
+            ff: run.ff,
+            comb: run.comb,
+            dirty: run.bits,
+        });
+    }
+    let (lo, hi) = first.cells.class_range[first.class as usize];
+    unsafe {
+        batch(
+            instances.as_ptr(),
+            instances.len(),
+            lo,
+            hi,
+            u32::from(force),
+        )
+    };
+    true
+}
+
 /// Callback a compiled dataflow cell makes to run `n` independent class runs
 /// at once; each run's own cell then skips it.
 ///
@@ -1100,7 +1147,13 @@ pub unsafe extern "C" fn veryl_aot_hier_run_batch(n: u32, run_ids: *const u32) {
         force: FORCE_ALL.with(|f| f.get()),
     };
     if hier_threads() < 2 {
-        unsafe { work(&batch) };
+        #[cfg(not(target_family = "wasm"))]
+        let ran = unsafe { run_template_batch(&batch.runs, batch.force) };
+        #[cfg(target_family = "wasm")]
+        let ran = false;
+        if !ran {
+            unsafe { work(&batch) };
+        }
     } else {
         let pool = pool();
         match pool.busy.try_lock() {
