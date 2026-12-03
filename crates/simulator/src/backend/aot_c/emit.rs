@@ -12015,11 +12015,10 @@ fn local_sets_of(units: &[&[&ProtoStatement]]) -> Vec<HashSet<(isize, usize)>> {
 }
 
 /// Compares the watched range `[a, a + len)` with its shadow copy and sets
-/// `marks` when they differ.  A range of at most two words does it without a
-/// branch: its change pattern is often unpredictable, a cell can watch many
-/// ranges, and refreshing an equal shadow costs a store or two.  A longer
-/// range keeps the branch, which is small next to its compare, so an
-/// unchanged range is not copied too.
+/// `marks` when they differ. For a short range whose readers are all in the
+/// current dirty word, merge the mask into the register returned by the cell.
+/// When a reader is in another word, skip the dirty-array read/modify/write
+/// and the shadow refresh if the output is unchanged.
 fn emit_watched_range(
     c: &mut String,
     shadow_at: u32,
@@ -12030,7 +12029,7 @@ fn emit_watched_range(
 ) {
     let compare = format!("__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0");
     let copy = format!("__builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});");
-    let branchless = len <= 16 && !marks.is_empty();
+    let branchless = len <= 16 && matches!(marks, [(w, _)] if *w == own);
     if branchless {
         c.push_str(&format!(
             "    {{ uint64_t _ch = -(uint64_t)({compare});\n      {copy}\n"
