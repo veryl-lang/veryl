@@ -1079,6 +1079,20 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
     }
 }
 
+/// The `newline` code of [`veryl_aot_sysfn_print`] that stands for `$finish`.
+pub(crate) const AOT_SYSFN_FINISH: u32 = 2;
+
+thread_local! {
+    /// A `$finish` an AOT-C event ran, for the simulator to record once the
+    /// event returns: the compiled code has no `SimStatus` to set.
+    static AOT_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an AOT-C event ran `$finish` since the last call.
+pub(crate) fn take_aot_finish() -> bool {
+    AOT_FINISH.with(|f| f.replace(false))
+}
+
 /// Callback invoked by AOT-C event `.so` code for `$display` / `$write`.
 /// Mirrors `SystemFunctionCall::{Display,Write}::eval_step` so emitted output is
 /// byte-identical and flows through the same thread-local `output_buffer` (which
@@ -1086,7 +1100,8 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
 /// format-string bytes; `widths` carries `n` packed argument widths and `vals`
 /// their payloads, `ceil(width / 64)` words per argument, least significant
 /// first; `newline` is 1 for `$display`,
-/// 0 for `$write`.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
+/// 0 for `$write`, and [`AOT_SYSFN_FINISH`] for an event's `$finish`, which
+/// takes no format.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
 /// in `compile_source`.
 ///
 /// # Safety
@@ -1101,6 +1116,12 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
     n: usize,
     newline: u32,
 ) {
+    if newline == AOT_SYSFN_FINISH {
+        if !output_buffer::muted() {
+            AOT_FINISH.with(|f| f.set(true));
+        }
+        return;
+    }
     let fmt = if fmt.is_null() || fmt_len == 0 {
         ""
     } else {

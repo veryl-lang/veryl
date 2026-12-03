@@ -10,6 +10,7 @@ use super::{Backend, ChunkArtifact, CompileCtx, CompiledWhole};
 use crate::ir::{Config, Event, ProtoStatement};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// Cross-test compiled-chunk cache. Keyed by a 128-bit structural fingerprint
@@ -410,11 +411,42 @@ pub(crate) fn compile_plans_parallel(
     ctx: &CompileCtx,
     plans: Vec<ChunkPlan>,
 ) -> Vec<Vec<ChunkOutput>> {
+    compile_plans_on(registry, ctx, plans, jit_parallelism())
+}
+
+/// Helper threads not lent out by [`compile_plans_budgeted`], shared by every
+/// worker of the process so that together they never exceed the cores.
+static HELPER_BUDGET: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(jit_parallelism()));
+
+/// `compile_plans_parallel` for a caller holding no comb-pipeline claim,
+/// whose plans are big enough to repay helpers: it takes what the
+/// process-wide budget has left, and runs on its own thread when that is none.
+pub(crate) fn compile_plans_budgeted(
+    registry: &mut BackendRegistry,
+    ctx: &CompileCtx,
+    plans: Vec<ChunkPlan>,
+) -> Vec<Vec<ChunkOutput>> {
+    struct Lent(usize);
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            HELPER_BUDGET.fetch_add(self.0, Ordering::AcqRel);
+        }
+    }
+    let lent = Lent(HELPER_BUDGET.swap(0, Ordering::AcqRel));
+    compile_plans_on(registry, ctx, plans, lent.0)
+}
+
+fn compile_plans_on(
+    registry: &mut BackendRegistry,
+    ctx: &CompileCtx,
+    plans: Vec<ChunkPlan>,
+    max_threads: usize,
+) -> Vec<Vec<ChunkOutput>> {
     let to_compile = plans
         .iter()
         .filter(|p| matches!(p, ChunkPlan::Compile(_)))
         .count();
-    let threads = jit_parallelism().min(to_compile);
+    let threads = max_threads.min(to_compile);
     if threads < 2 {
         return registry.compile_plans(ctx, plans);
     }

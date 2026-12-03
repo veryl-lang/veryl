@@ -109,6 +109,10 @@ pub struct Context {
     /// `peeled_declarations` of each instantiated component, keyed as
     /// `chunk_cache` is, so identical instances peel once.
     pub peel_cache: HashMap<*const air::Component, Option<Vec<air::Declaration>>>,
+    /// Each instantiated component's functions after `lower_function_loops`,
+    /// keyed as `chunk_cache` is, so identical instances lower once; `None`
+    /// when lowering changed nothing and the component's own map serves.
+    pub lowered_functions: HashMap<*const air::Component, Option<HashMap<VarId, air::Function>>>,
     /// `nested_tb::has_testbench` of each instantiated component.
     pub testbench_cache: HashMap<*const air::Component, bool>,
     pub expanding_functions: HashSet<VarId>,

@@ -336,6 +336,30 @@ pub fn mark_instance_readers(plan: &mut DataflowPlan, layout: &CellLayout) {
     }
 }
 
+/// `(word, mask)` pairs ORed per word, in first-seen order.  The lists can
+/// reach thousands of words (a store into a big array a whole subtree
+/// reads), so past a few words the lookup goes through an index.
+pub(crate) fn merge_word_masks(pairs: impl IntoIterator<Item = (u32, u64)>) -> Vec<(u32, u64)> {
+    const LINEAR_WORDS: usize = 16;
+    let mut words: Vec<(u32, u64)> = Vec::new();
+    let mut at: Option<HashMap<u32, usize>> = None;
+    for (w, m) in pairs {
+        let i = match &mut at {
+            Some(at) => *at.entry(w).or_insert(words.len()),
+            None => words.iter().position(|x| x.0 == w).unwrap_or(words.len()),
+        };
+        if i == words.len() {
+            words.push((w, m));
+        } else {
+            words[i].1 |= m;
+        }
+        if at.is_none() && words.len() > LINEAR_WORDS {
+            at = Some(words.iter().enumerate().map(|(i, x)| (x.0, i)).collect());
+        }
+    }
+    words
+}
+
 fn add_word_mask(list: &mut Vec<(u32, u64)>, w: u32, m: u64) {
     match list.iter_mut().find(|x| x.0 == w) {
         Some(x) => x.1 |= m,
@@ -398,14 +422,7 @@ fn fold_marks(table: &Readers) -> MarkTable {
     table
         .iter()
         .map(|(a, b, readers)| {
-            let mut words: Vec<(u32, u64)> = Vec::new();
-            for &c in readers {
-                let (w, m) = (c / 64, 1u64 << (c % 64));
-                match words.iter_mut().find(|x| x.0 == w) {
-                    Some(x) => x.1 |= m,
-                    None => words.push((w, m)),
-                }
-            }
+            let words = merge_word_masks(readers.iter().map(|&c| (c / 64, 1u64 << (c % 64))));
             (*a, *b, words)
         })
         .collect()
@@ -1922,15 +1939,7 @@ fn table_hits(table: &MarkTable, lo: u32, hi: u32) -> Option<MarkSpan> {
     let first = table.partition_point(|t| t.1 <= lo);
     let hit: Vec<&MarkSpan> = table[first..].iter().take_while(|t| t.0 < hi).collect();
     let (a, b) = (hit.first()?.0, hit.last()?.1);
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in &hit {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
+    let words = merge_word_masks(hit.iter().flat_map(|(_, _, c)| c.iter().copied()));
     Some((a, b, words))
 }
 
@@ -2040,6 +2049,21 @@ mod tests {
     use crate::ir::{ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement};
     use veryl_analyzer::value::{Value, ValueU64};
     use veryl_parser::token_range::TokenRange;
+
+    #[test]
+    fn merged_word_masks_match_a_scan_past_the_index_threshold() {
+        let pairs: Vec<(u32, u64)> = (0..200u32)
+            .map(|i| ((i * 7) % 40, 1u64 << (i % 64)))
+            .collect();
+        let mut scanned: Vec<(u32, u64)> = Vec::new();
+        for &(w, m) in &pairs {
+            match scanned.iter_mut().find(|x| x.0 == w) {
+                Some(x) => x.1 |= m,
+                None => scanned.push((w, m)),
+            }
+        }
+        assert_eq!(merge_word_masks(pairs), scanned);
+    }
 
     fn dynamic_store(base: isize, stride: isize, n: usize, width: usize) -> ProtoStatement {
         let index = ProtoExpression::Value {

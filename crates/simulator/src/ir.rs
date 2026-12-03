@@ -43,6 +43,7 @@ pub use opt::dead_var_dce::force_disable as force_disable_dead_var_dce;
 pub use opt::field_unfuse::force_disable as force_disable_field_unfuse;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use statement::flat_stmts;
+pub(crate) use statement::{AOT_SYSFN_FINISH, extend_to_i64, for_bound_reached, take_aot_finish};
 pub use statement::{
     CompiledBatchStmt, CompiledBlockStatement, CompiledStmt, ComponentArg,
     ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseArm, ProtoCaseStatement,
@@ -52,7 +53,6 @@ pub use statement::{
     RuntimeForRange, Statement, SystemFunctionCall, TbMethodKind, format_assert_message,
     format_output, parse_hex_content, patch_stmt_log_buf, veryl_aot_sysfn_print,
 };
-pub(crate) use statement::{extend_to_i64, for_bound_reached};
 pub use string_type_utils::{ProtoText, Text};
 pub use variable::{
     ModuleVariableMeta, ModuleVariables, VarOffset, Variable, VariableElement, VariableMeta,
@@ -220,6 +220,9 @@ pub struct Ir {
     pub event_gate_flags: Vec<u32>,
     /// See `Module::settle_info`.
     pub(crate) settle_info: crate::tb_dirty::SettleInfoCache,
+    /// `declared_reset_polarity` by storage address, gathered in one walk of
+    /// the hierarchy the first time a testbench drives a reset.
+    declared_reset_polarities: std::sync::OnceLock<HashMap<usize, Option<bool>>>,
     /// See `Module::fused_comb_offsets` (diagnostic; consumed by the
     /// dual-run checker to skip storage the fusion pass retired).
     pub fused_comb_offsets: Vec<isize>,
@@ -363,6 +366,7 @@ impl Ir {
             gate_state_base: module.gate_state_base,
             event_gate_flags: module.event_gate_flags,
             settle_info: module.settle_info,
+            declared_reset_polarities: Default::default(),
             dataflow_fallback_recorded: Default::default(),
             whole_event_fallback_recorded: Default::default(),
             dataflow_dispatch: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -441,27 +445,27 @@ impl Ir {
     /// one or the declarations disagree — neither leaves a level to pick.
     fn declared_reset_polarity(&self, var: &Variable) -> Option<bool> {
         let &ptr = var.current_values.first()?;
-        let mut found: Option<bool> = None;
-        let mut disagree = false;
-        self.module_variables
-            .for_each_first_storage(|r#type, first| {
-                if first != ptr {
-                    return;
-                }
-                let active_low = match r#type.kind {
-                    air::TypeKind::ResetAsyncHigh | air::TypeKind::ResetSyncHigh => false,
-                    air::TypeKind::ResetAsyncLow | air::TypeKind::ResetSyncLow => true,
-                    _ => return,
-                };
-                match found {
-                    None => found = Some(active_low),
-                    Some(prev) => disagree |= prev != active_low,
-                }
-            });
-        if disagree {
-            return None;
-        }
-        found
+        let polarities = self.declared_reset_polarities.get_or_init(|| {
+            let mut polarities: HashMap<usize, Option<bool>> = HashMap::default();
+            self.module_variables
+                .for_each_first_storage(|r#type, first| {
+                    let active_low = match r#type.kind {
+                        air::TypeKind::ResetAsyncHigh | air::TypeKind::ResetSyncHigh => false,
+                        air::TypeKind::ResetAsyncLow | air::TypeKind::ResetSyncLow => true,
+                        _ => return,
+                    };
+                    polarities
+                        .entry(first as usize)
+                        .and_modify(|p| {
+                            if *p != Some(active_low) {
+                                *p = None;
+                            }
+                        })
+                        .or_insert(Some(active_low));
+                });
+            polarities
+        });
+        polarities.get(&(ptr as usize)).copied().flatten()
     }
 
     /// Reset-typed ports of the top module — the nets an external driver
@@ -1852,6 +1856,16 @@ pub(crate) fn mark_readers(
     a: usize,
     b: usize,
 ) {
+    for_each_reader(table, a, b, |c| dirty[(c / 64) as usize] |= 1 << (c % 64));
+}
+
+/// Every cell `table` lists as reading bytes `[a, b)`, repeats included.
+pub(crate) fn for_each_reader(
+    table: &crate::ir::opt::dataflow::Readers,
+    a: usize,
+    b: usize,
+    mut f: impl FnMut(u32),
+) {
     let (a, b) = (a as u32, b as u32);
     let first = table.partition_point(|t| t.1 <= a);
     for (s, _, readers) in &table[first..] {
@@ -1859,7 +1873,7 @@ pub(crate) fn mark_readers(
             break;
         }
         for &c in readers {
-            dirty[(c / 64) as usize] |= 1 << (c % 64);
+            f(c);
         }
     }
 }
