@@ -134,6 +134,13 @@ pub trait FixedWidth: Packed {
     const WIDTH: u32;
 }
 
+/// An enum of an exported package, whose variants are listed with their
+/// values: converting between them is a lookup, without `pack` / `unpack`.
+pub trait Enum: FixedWidth + Copy + 'static {
+    /// The variants with their values, in declaration order.
+    const VARIANTS: &'static [(Self, u128)];
+}
+
 fn type_name<T>() -> &'static str {
     std::any::type_name::<T>()
 }

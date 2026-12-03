@@ -488,6 +488,10 @@ impl Ctx {
                 const WIDTH: u32 = #width;
             }
 
+            impl #krate::Enum for #ident {
+                const VARIANTS: &'static [(Self, u128)] = &[#((Self::#variants, #values),)*];
+            }
+
             impl #krate::Packed for #ident {
                 #[inline]
                 fn fits(width: u32) -> bool {

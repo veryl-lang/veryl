@@ -3,7 +3,7 @@
 
 use veryl_component::testing::{MockSim, RefDir};
 use veryl_component::{
-    FixedWidth, InputOnly, InputPort, InputVariable, Modport, ModportRef, OutputPort,
+    Enum, FixedWidth, InputOnly, InputPort, InputVariable, Modport, ModportRef, OutputPort,
     OutputVariable, Packed, Result, SimCtx, Value, component_impl, import, modport,
 };
 
@@ -59,6 +59,12 @@ fn enum_conversion() {
     let err = Mode::from_value(&Value::from_u64(3, 2)).unwrap_err();
     assert!(err.to_string().contains("3 is no value of enum `Mode`"));
     assert_eq!(Value::from(Mode::Idle), Value::from_u64(1, 2));
+    // The variants are listed with their values, in declaration order.
+    assert_eq!(Mode::VARIANTS, &[(Mode::Idle, 1), (Mode::Busy, 2)]);
+    fn values<T: Enum>() -> Vec<u128> {
+        T::VARIANTS.iter().map(|(_, v)| *v).collect()
+    }
+    assert_eq!(values::<Mode>(), [1, 2]);
 }
 
 #[test]
