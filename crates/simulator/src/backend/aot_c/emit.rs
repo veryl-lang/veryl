@@ -2467,9 +2467,8 @@ fn changed_flag(name: &str, cond: &str) -> String {
 const LOG_ADVANCE: &str = "= _lc + 1u;";
 
 /// `push` with its count advance conditional on `changed` (a C expression).
-/// The entry is still written, into a slot the next push then reuses: an
-/// event body runs straight through once per fire, so a branch around the
-/// push costs more in code than the stores it would save.
+/// The next push can reuse the entry, so wide write sites can keep their
+/// straight-line stores and advance only the count conditionally.
 fn guard_push(changed: &str, push: &str) -> String {
     if skip_unchanged() {
         debug_assert!(push.contains(LOG_ADVANCE));
@@ -3889,11 +3888,17 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let log_off = LogOffset::constant(cur_off);
     let dst_off = format!("{:#x}", dst_raw);
     let push_value = |value: &str| {
-        let push = emit_log_push_in(&log_off, value, nb, None);
         if packed && skip_unchanged() {
-            format!("if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {push} }}")
+            // A single comparison guards both the reader marks and the log stores.
+            let mark = df_ff_push_target(&log_off, nb, None)
+                .map(|(_, words, kind)| df_mark_set(&words, kind))
+                .unwrap_or_default();
+            let entry = emit_log_entry(&log_off, value, nb);
+            format!(
+                "if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {mark}{entry} }}"
+            )
         } else {
-            push
+            emit_log_push_in(&log_off, value, nb, None)
         }
     };
     let dwmask = width_mask(a.dst_width);
@@ -4281,6 +4286,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     ))
 }
 
+/// Instance storage passed to the generated C entry as a `veryl_instance_t`.
 #[repr(C)]
 pub(crate) struct TemplateInstance {
     pub ff: *const u8,
@@ -19023,9 +19029,8 @@ mod tests {
 
     #[test]
     fn emit_event_clock_wide_write_skips_the_log_push_of_an_unchanged_value() {
-        // A clock-event wide write compares against its write slot and
-        // advances the log only when the value differs; a reset event, and a
-        // narrow write on any event, keep the unconditional push.
+        // Wide writes guard the count advance. A narrow packed write guards
+        // the entire entry and its reader marks with the same unaligned load.
         let wide = || ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -19038,13 +19043,13 @@ mod tests {
             token: dummy_token(),
         };
         let narrow = || ProtoAssignStatement {
-            dst: VarOffset::Ff(0x40),
+            dst: VarOffset::Ff(0x43),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
             expr: const_expr(0x1234, 32),
-            dst_ff_current_offset: 0x40,
+            dst_ff_current_offset: 0x43,
             comb_direct: false,
             token: dummy_token(),
         };
@@ -19053,8 +19058,13 @@ mod tests {
         };
         assert!(emit(wide(), true).contains("? 1u : 0u"));
         assert!(!emit(wide(), false).contains("? 1u : 0u"));
-        assert!(!emit(narrow(), true).contains("? 1u : 0u"));
-        assert!(emit(narrow(), true).contains("_lc + 1u"));
+        set_dataflow_ff_marks(Some(Arc::new(vec![(0x43, 0x47, vec![(0, 1)])])));
+        let src = emit(narrow(), true);
+        set_dataflow_ff_marks(None);
+        assert!(src.contains("const veryl_u32_ua*)(ff_values + 0x43)"));
+        assert_eq!(src.matches("ff_values + 0x43").count(), 1);
+        assert!(src.contains("_dfm_0 |= 0x1ULL"));
+        assert!(src.contains("_lc + 1u"));
     }
 
     #[test]
