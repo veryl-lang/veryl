@@ -726,7 +726,8 @@ pub fn modport(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// - A package gives its constants, type aliases, enums and structs, which
 ///   implement `Packed` (and `FixedWidth`, enums and structs) to convert to
-///   and from Veryl's packed bits.
+///   and from Veryl's packed bits. Enums also implement `Enum`, which lists
+///   their variants with their values.
 /// - An interface gives a `Modport` struct per modport, as `#[modport]`
 ///   declares it; clock and reset members are left out.
 ///

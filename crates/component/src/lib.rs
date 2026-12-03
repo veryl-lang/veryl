@@ -31,7 +31,7 @@ pub use reference::{
 pub use runtime_arg::{ArgError, ArgValue, RuntimeArg};
 pub use value::Value;
 pub use variable::{
-    FixedWidth, InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed,
+    Enum, FixedWidth, InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed,
 };
 // The generated code names these through `::veryl_component`, so that a
 // crate using the macros needs no dependency of its own on them.
