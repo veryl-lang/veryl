@@ -7,6 +7,8 @@
 //! Uncovered constructs return `None` from the emitters and fall back
 //! to Cranelift (per-module for comb, per-event for events).
 
+#[path = "bit_readers.rs"]
+mod bit_readers;
 #[path = "selection.rs"]
 mod selection;
 
@@ -12520,6 +12522,7 @@ pub fn emit_hier_template(
     let mut part_fns = String::new();
     let mut cell_fns = String::new();
     let mut next_part = n;
+    let reads: Vec<_> = cells.iter().map(bit_readers::BitReads::of).collect();
     let mut shadow_at = 0u32;
     for (k, cell) in cells.iter().enumerate() {
         let own = (k / 64) as u32;
@@ -12551,7 +12554,15 @@ pub fn emit_hier_template(
             ));
             for (r, &(a, b)) in cell.boundary.iter().enumerate() {
                 let len = b - a;
-                emit_watched_range(&mut c, shadow_at, a, len, &cell.on_change[r], own);
+                bit_readers::emit_watched_range(
+                    &mut c,
+                    &reads,
+                    shadow_at,
+                    a,
+                    len,
+                    &cell.on_change[r],
+                    own,
+                );
                 shadow_at += len;
             }
         }
@@ -13641,6 +13652,65 @@ mod tests {
         assert!(!first.1.is_empty(), "the test needs a localized byte");
         assert_eq!(second, (0, first.1.clone()));
         assert_eq!(other.0, 1);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn hierarchy_marks_only_readers_of_changed_output_bits() {
+        if !cc_available() {
+            return;
+        }
+        let field = |hi, lo| ProtoExpression::Variable {
+            var_offset: VarOffset::Comb(3),
+            select: Some((hi, lo)),
+            dynamic_select: None,
+            width: hi - lo + 1,
+            var_full_width: 16,
+            expr_context: ctx(hi - lo + 1, false),
+        };
+        let mut stmts: Vec<_> = (0..65).map(|_| cassign(8, 8, const_expr(0, 8))).collect();
+        stmts[0] = cassign(3, 16, var_expr(VarOffset::Comb(0), 16));
+        stmts[1] = cassign(9, 8, field(8, 7));
+        stmts[2] = cassign(10, 16, var_expr(VarOffset::Comb(3), 16));
+        stmts[64] = cassign(12, 8, field(12, 12));
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: vec![],
+                on_change: vec![],
+                on_run: vec![],
+            })
+            .collect();
+        cells[0].boundary = vec![(3, 5)];
+        cells[0].on_change = vec![vec![(0, 6), (1, 1)]];
+        let src = emit_hier_template(&cells, &[(0, 1), (1, 65)], &[], 2).unwrap();
+        assert!(src.contains("diff & 0x180ULL"));
+        let Some(module) =
+            compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_bit_readers")
+        else {
+            return;
+        };
+        let mut comb = [0u8; 16];
+        let mut dirty = [0u64; 3];
+        let inst = TemplateInstance {
+            ff: std::ptr::null(),
+            comb: comb.as_mut_ptr(),
+            dirty: dirty.as_mut_ptr(),
+        };
+        let batch = module.template_batch.unwrap();
+        for (v, first, second) in [
+            (1u16, 4, 0),
+            (0x81, 6, 0),
+            (0x181, 6, 0),
+            (0x1181, 4, 1),
+            (0x1181, 0, 0),
+        ] {
+            comb[..2].copy_from_slice(&v.to_le_bytes());
+            dirty[..2].copy_from_slice(&[1, 0]);
+            unsafe { batch(&inst, 1, 0, 1, 0) };
+            assert_eq!(dirty, [first, second, u64::from(v)]);
+        }
     }
 
     #[test]

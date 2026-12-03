@@ -29,6 +29,7 @@ pub use context::{Context, Conv};
 pub use declaration::ProtoDeclaration;
 pub use derived_clock::{DerivedClock, DerivedClockSchedule, DerivedReset, EdgeCandidate};
 pub use event::Event;
+pub(crate) use expression::RangedRead;
 pub use expression::{
     Expression, ExpressionContext, ProtoDynamicBitSelect, ProtoExpression, index_may_exceed,
     out_of_range_read,
