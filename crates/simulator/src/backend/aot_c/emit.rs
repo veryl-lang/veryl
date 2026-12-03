@@ -12591,20 +12591,34 @@ pub fn emit_hier_template(
         body.push_str("    0,\n");
     }
     body.push_str("};\n");
-    // A cell marking an earlier one leaves it for the next run, as the
-    // in-order scan of the interpreter does.
-    body.push_str(
-        "static void veryl_run_word(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty, unsigned w, uint64_t ahead, uint64_t always) {\n\
-         \x20   for (;;) {\n\
-         \x20       uint64_t p = (dirty[w] | always) & ahead;\n\
-         \x20       if (!p) return;\n\
+    // Cells return their own word's marks and store marks for other words.
+    // When all local edges point forward, an executed bit stays clear even
+    // if the class is forced. Otherwise keep earlier marks for the next run.
+    let forward = cells.iter().enumerate().all(|(k, cell)| {
+        cell.on_run
+            .iter()
+            .chain(cell.on_change.iter().flatten())
+            .all(|&(w, mask)| w as usize != k / 64 || mask.trailing_zeros() as usize > k % 64)
+    });
+    let advance = if forward {
+        ""
+    } else {
+        "        ahead &= ~(b | (b - 1));\n"
+    };
+    body.push_str(&format!(
+        "static void veryl_run_word(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty, unsigned w, uint64_t ahead, uint64_t always) {{\n\
+         \x20   uint64_t word = dirty[w] | always;\n\
+         \x20   uint64_t p = word & ahead;\n\
+         \x20   if (!p) return;\n\
+         \x20   do {{\n\
          \x20       uint64_t b = p & (0 - p);\n\
-         \x20       ahead &= ~(b | (b - 1));\n\
-         \x20       dirty[w] &= ~b;\n\
-         \x20       dirty[w] |= veryl_cells[w * 64u + (unsigned)__builtin_ctzll(b)](ff_values, comb_values, dirty);\n\
-         \x20   }\n\
-         }\n",
-    );
+         {advance}\
+         \x20       word = (word & ~b) | veryl_cells[w * 64u + (unsigned)__builtin_ctzll(p)](ff_values, comb_values, dirty);\n\
+         \x20       p = word & ahead;\n\
+         \x20   }} while (p);\n\
+         \x20   dirty[w] = word;\n\
+         }}\n"
+    ));
     if n != 0 {
         let masks = (0..n.div_ceil(64))
             .map(|w| format!("{:#x}ULL", always_bits.get(w).copied().unwrap_or(0)))
@@ -13676,6 +13690,47 @@ mod tests {
             assert_eq!(c[65], 0);
         }
         assert_eq!(bits, [[3, 2], [2, 2]]);
+    }
+
+    #[test]
+    fn a_template_word_runs_forward_marks_and_keeps_deferred_marks() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..6).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        // The class spans cells 1..5. Cell 1 marks cell 3 inside the class
+        // and cell 5 outside it. Optionally cell 3 marks the earlier cell 2.
+        cells[1].on_run.push((0, (1 << 3) | (1 << 5)));
+        for backward in [false, true] {
+            if backward {
+                cells[3].on_run.push((0, 1 << 2));
+            }
+            let src = emit_hier_template(&cells, &[(1, 5)], &[1 << 1], 1).unwrap();
+            let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_word")
+            else {
+                return;
+            };
+            let mut comb = [0u8; 6];
+            let mut dirty = 1u64;
+            let instance = TemplateInstance {
+                ff: std::ptr::null(),
+                comb: comb.as_mut_ptr(),
+                dirty: &mut dirty,
+            };
+            let batch = module.template_batch.unwrap();
+            unsafe { batch(&instance, 1, 1, 5, 0) };
+            assert_eq!(comb, [0, 1, 0, 1, 0, 0]);
+            assert_eq!(dirty, 1 | (1 << 5) | (u64::from(backward) << 2));
+        }
     }
 
     #[test]
