@@ -72,11 +72,13 @@ impl DocComment {
         let mut ret = String::new();
         for entry in &self.0 {
             let t = format!("{}", entry.text);
-            let t = t.trim_start_matches("///");
-            ret.push_str(t);
             if single_line {
-                break;
+                if t.trim().is_empty() {
+                    continue;
+                }
+                return t;
             }
+            ret.push_str(&t);
         }
         ret
     }
@@ -104,7 +106,7 @@ impl DocComment {
 
         for entry in &self.0 {
             let text = format!("{}", entry.text);
-            let trimmed = text.trim_start_matches("///").trim();
+            let trimmed = text.trim();
             if !in_wavedrom {
                 let is_match = if test_only {
                     if let Some(rest) = trimmed.strip_prefix("```wavedrom")

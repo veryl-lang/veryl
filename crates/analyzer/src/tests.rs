@@ -22932,6 +22932,97 @@ module ModuleB {
     );
 }
 
+fn doc_of(name: &str) -> crate::symbol::DocComment {
+    symbol_table::get_all()
+        .into_iter()
+        .find(|x| x.token.line != 0 && x.token.to_string() == name)
+        .unwrap_or_else(|| panic!("symbol `{name}` not found"))
+        .doc_comment
+}
+
+#[test]
+fn block_doc_comment() {
+    let code = r#"/**
+a
+
+b
+*/
+module ModuleA (
+    /** Reset */
+    i_rst: input reset,
+    i_clk: input clock, /** Clock */
+) {
+    /**
+        indented
+          more
+    */
+    var x: logic;
+
+    /** single line */
+    #[allow(multiple_assign)]
+    var y: logic;
+
+    /* plain */
+    var z: logic;
+
+    /**/
+    var w: logic;
+
+    /*** banner ***/
+    var v: logic;
+}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "a\n\nb\n");
+    assert_eq!(doc_of("ModuleA").format(true), "a\n");
+    assert_eq!(doc_of("i_clk").format(false), "Clock\n");
+    assert_eq!(doc_of("i_rst").format(false), "Reset\n");
+    assert_eq!(doc_of("x").format(false), "indented\n  more\n");
+    assert_eq!(doc_of("y").format(false), "single line\n");
+    assert!(doc_of("z").is_empty());
+    assert!(doc_of("w").is_empty());
+    assert!(doc_of("v").is_empty());
+}
+
+#[test]
+fn line_doc_comment_format() {
+    let code = r#"///
+/// Summary
+/// Detail
+module ModuleA {}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "\n Summary\n Detail\n");
+    assert_eq!(doc_of("ModuleA").format(true), " Summary\n");
+}
+
+#[test]
+fn block_doc_comment_wavedrom() {
+    let code = r#"/**
+```wavedrom
+{signal: [{name: 'sig', wave: '01Q10'}]}
+```
+*/
+module ModuleA (
+    clk: input clock,
+    rst: input reset,
+) {}
+"#;
+    let errors = analyze(code);
+    let wavedrom_errors: Vec<_> = errors
+        .iter()
+        .filter(|e| matches!(e, AnalyzerError::InvalidWavedrom { .. }))
+        .collect();
+    assert_eq!(wavedrom_errors.len(), 1);
+
+    let block = doc_of("ModuleA").extract_wavedrom_block(false).unwrap();
+    assert_eq!(block.fence_line, 2);
+    assert_eq!(block.end_line, 4);
+    assert_eq!(block.find_line_containing("01Q10"), Some(3));
+}
+
 #[test]
 fn unevaluable_value_for_range() {
     // non-const variable used as generate for range bound
