@@ -190,10 +190,7 @@ mod tests {
 
     #[test]
     fn star_block_closing_line_with_space() {
-        assert_eq!(
-            lines("/**\n * a\n */"),
-            expected(&[(1, "a\n"), (2, "")])
-        );
+        assert_eq!(lines("/**\n * a\n */"), expected(&[(1, "a\n"), (2, "")]));
     }
 
     #[test]
