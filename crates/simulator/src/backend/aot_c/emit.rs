@@ -4494,6 +4494,58 @@ fn compile_or_spawn_fanout(src: String, async_mode: bool, fanout: Vec<AotCell>) 
     cell
 }
 
+thread_local! {
+    static COMPILE_BATCH: RefCell<Option<Vec<CompileJob>>> = const { RefCell::new(None) };
+}
+
+/// Holds this thread's background compiles until [`CompileBatch::submit`]
+/// or drop, so the sources of one model reach the pool together and it
+/// starts the largest of them instead of the first one emitted.  Only the
+/// outermost batch of a thread holds; a nested one submits nothing.
+pub struct CompileBatch {
+    owner: bool,
+}
+
+impl CompileBatch {
+    pub fn begin() -> Self {
+        let owner = COMPILE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.is_some() {
+                return false;
+            }
+            *b = Some(Vec::new());
+            true
+        });
+        Self { owner }
+    }
+
+    pub fn submit(&self) {
+        if !self.owner {
+            return;
+        }
+        if let Some(jobs) = COMPILE_BATCH.with(|b| b.borrow_mut().take()) {
+            push_jobs(compile_pool(), jobs);
+        }
+    }
+}
+
+impl Drop for CompileBatch {
+    fn drop(&mut self) {
+        self.submit();
+    }
+}
+
+fn push_jobs(pool: &CompileQueue, jobs: Vec<CompileJob>) {
+    if jobs.is_empty() {
+        return;
+    }
+    // A poisoned queue just leaves the cells empty → Cranelift handles them.
+    if let Ok(mut state) = pool.state.lock() {
+        state.jobs.extend(jobs);
+        pool.ready.notify_all();
+    }
+}
+
 fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCell>) {
     if async_mode {
         let pool = compile_pool();
@@ -4503,10 +4555,15 @@ fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCel
             cell: Arc::clone(&cell),
             fanout,
         };
-        // A poisoned queue just leaves the cell empty → Cranelift handles it.
-        if let Ok(mut state) = pool.state.lock() {
-            state.jobs.push(job);
-            pool.ready.notify_all();
+        let job = COMPILE_BATCH.with(|b| match b.borrow_mut().as_mut() {
+            Some(held) => {
+                held.push(job);
+                None
+            }
+            None => Some(job),
+        });
+        if let Some(job) = job {
+            push_jobs(pool, vec![job]);
         }
     } else if let Ok(m) = compile_source(&src)
         && tev_ready(&src)
@@ -17503,6 +17560,36 @@ mod tests {
             fs::remove_file(&so_path).unwrap();
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compile_batch_holds_jobs_until_the_outermost_submits() {
+        let outer = CompileBatch::begin();
+        let inner = CompileBatch::begin();
+        assert!(outer.owner && !inner.owner);
+        for n in [3, 40, 7] {
+            compile_into("x".repeat(n), true, Arc::new(OnceLock::new()), Vec::new());
+        }
+        inner.submit();
+        drop(inner);
+        let held = COMPILE_BATCH
+            .with(|b| b.borrow_mut().take())
+            .expect("still held");
+        assert_eq!(held.len(), 3);
+        drop(outer);
+        let pool = CompileQueue {
+            state: Mutex::new(QueueState {
+                jobs: BinaryHeap::new(),
+                free: 1,
+            }),
+            ready: Condvar::new(),
+            slots: 1,
+        };
+        push_jobs(&pool, held);
+        let mut state = pool.state.lock().unwrap();
+        let order: Vec<usize> =
+            std::iter::from_fn(|| state.jobs.pop().map(|j| j.src.len())).collect();
+        assert_eq!(order, [40, 7, 3]);
     }
 
     #[test]

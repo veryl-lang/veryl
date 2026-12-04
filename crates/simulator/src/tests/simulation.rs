@@ -38117,7 +38117,9 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         return;
     }
     // A fresh constant keeps the `.so` out of the cache, so the compile is
-    // really asynchronous and the Cranelift cells really run first.
+    // really asynchronous; holding it until the first settle has run makes
+    // the Cranelift cells run first.
+    let hold = crate::backend::aot_c::emit::CompileBatch::begin();
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -38163,7 +38165,11 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
     }
     sim.set("a", v(0x35));
     assert_eq!(sim.get("o").unwrap(), v(0x05));
-    let on_jit = !sim.ir.dataflow_on_aot.get();
+    assert!(
+        !sim.ir.dataflow_on_aot.get(),
+        "the first settle ran on the .so"
+    );
+    drop(hold);
 
     let t = std::time::Instant::now();
     while df.root_set().unwrap().cell.get().is_none() {
@@ -38177,10 +38183,6 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         "o kept x's value from the JIT cells"
     );
     assert!(sim.ir.dataflow_on_aot.get());
-    assert!(
-        on_jit,
-        "the .so landed before the first settle; nothing was handed over"
-    );
 }
 
 #[test]

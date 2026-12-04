@@ -7586,6 +7586,12 @@ impl Conv<&air::Module> for ProtoModule {
                     .map(|l| Arc::new(l.ff_store_marks())),
             );
         }
+        // The dataflow source is the largest and is emitted last, so the
+        // model's compiles wait for it to be queued; a model emitting none
+        // queues them at once.
+        #[cfg(not(target_family = "wasm"))]
+        let compile_batch = (dataflow_plan.is_some() && context.config.aot_c)
+            .then(crate::backend::aot_c::emit::CompileBatch::begin);
         let whole_events: HashMap<Event, Arc<dyn CompiledWhole>> = if !size_ok {
             HashMap::default()
         } else {
@@ -7853,6 +7859,10 @@ impl Conv<&air::Module> for ProtoModule {
                         &plan,
                         context.config.aot_c_async,
                     );
+                    // Before the Cranelift cells below, which take a while.
+                    if let Some(batch) = &compile_batch {
+                        batch.submit();
+                    }
                     crate::backend::aot_c::emit::clear_localize_blocklist();
                     if cell.is_none() && crate::ir::opt::dataflow::diag() {
                         eprintln!("[dataflow] declined: the emitter could not cover the cells");
@@ -7893,6 +7903,8 @@ impl Conv<&air::Module> for ProtoModule {
                     Some(rt)
                 })
             });
+        #[cfg(not(target_family = "wasm"))]
+        drop(compile_batch);
         #[cfg(not(target_family = "wasm"))]
         // Template instances read their marks with or without a root set.
         let dataflow = dataflow_layout
