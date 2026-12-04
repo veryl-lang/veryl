@@ -2900,11 +2900,11 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
             AnalyzerError::InvalidWavedrom { input, .. } => input,
-            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvisibleIndentifier { input, .. } => input,
             AnalyzerError::LastItemWithDefine { input, .. } => input,
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
@@ -3038,11 +3038,11 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
             AnalyzerError::InvalidWavedrom { input, .. } => input,
-            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvisibleIndentifier { input, .. } => input,
             AnalyzerError::LastItemWithDefine { input, .. } => input,
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
@@ -3212,6 +3212,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance,
             AnalyzerError::InvalidForStep { instance, .. } => instance,
             AnalyzerError::InvalidTbUsage { instance, .. } => instance,
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance,
             AnalyzerError::MissingTbPort { instance, .. } => instance,
             AnalyzerError::UnknownTbPort { instance, .. } => instance,
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance,
@@ -3287,7 +3288,6 @@ impl AnalyzerError {
             AnalyzerError::UnusedVariable { instance, .. } => instance,
             AnalyzerError::WrongSeparator { instance, .. } => instance,
             AnalyzerError::InvalidWavedrom { instance, .. } => instance,
-            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance,
         }
     }
 
@@ -3350,6 +3350,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidForStep { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidTbUsage { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::UnknownTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance.as_ref(),
@@ -3425,7 +3426,6 @@ impl AnalyzerError {
             AnalyzerError::UnusedVariable { instance, .. } => instance.as_ref(),
             AnalyzerError::WrongSeparator { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidWavedrom { instance, .. } => instance.as_ref(),
-            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance.as_ref(),
         }
     }
 
@@ -3488,6 +3488,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { token_source, .. } => *token_source,
             AnalyzerError::InvalidForStep { token_source, .. } => *token_source,
             AnalyzerError::InvalidTbUsage { token_source, .. } => *token_source,
+            AnalyzerError::InvalidTestbenchModuleUsage { token_source, .. } => *token_source,
             AnalyzerError::MissingTbPort { token_source, .. } => *token_source,
             AnalyzerError::UnknownTbPort { token_source, .. } => *token_source,
             AnalyzerError::ComponentInterfaceMismatch { token_source, .. } => *token_source,
@@ -3563,7 +3564,6 @@ impl AnalyzerError {
             AnalyzerError::UnusedVariable { token_source, .. } => *token_source,
             AnalyzerError::WrongSeparator { token_source, .. } => *token_source,
             AnalyzerError::InvalidWavedrom { token_source, .. } => *token_source,
-            AnalyzerError::InvalidTestbenchModuleUsage { token_source, .. } => *token_source,
         }
     }
 
@@ -4211,6 +4211,7 @@ impl AnalyzerError {
             instance: None,
         }
     }
+
     pub fn missing_tb_port(name: &str, port: &str, token: &TokenRange) -> Self {
         AnalyzerError::MissingTbPort {
             name: name.into(),

@@ -29312,7 +29312,10 @@ fn testbench_features_need_the_attribute() {
     "#;
 
     let errors = analyze(code);
-    assert!(!errors.is_empty());
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvisibleIndentifier { .. }
+    ));
 }
 
 #[test]
