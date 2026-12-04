@@ -29274,7 +29274,6 @@ fn op_assign_on_multidimensional_struct_array_element() {
 
 #[test]
 fn testbench_attribute() {
-    // https://github.com/veryl-lang/veryl/issues/3272
     let code = r#"
     module ModuleA {
         var inner: logic;
@@ -29297,7 +29296,6 @@ fn testbench_attribute() {
 
 #[test]
 fn testbench_features_need_the_attribute() {
-    // https://github.com/veryl-lang/veryl/issues/3272
     let code = r#"
     module ModuleA {
         var inner: logic;
@@ -29319,10 +29317,6 @@ fn testbench_features_need_the_attribute() {
 
 #[test]
 fn testbench_module_instantiated_outside_test_is_rejected() {
-    // https://github.com/veryl-lang/veryl/issues/3272
-    // A #[testbench] module can never be emitted as SystemVerilog (it may use
-    // $tb/$comp internally), so instantiating it from ordinary RTL has to be
-    // rejected here rather than left to produce a dangling module reference.
     let code = r#"
     #[testbench]
     module ModuleA {
@@ -29344,7 +29338,6 @@ fn testbench_module_instantiated_outside_test_is_rejected() {
 
 #[test]
 fn testbench_module_instantiated_from_test_is_allowed() {
-    // https://github.com/veryl-lang/veryl/issues/3272
     let code = r#"
     #[testbench]
     module ModuleA {
@@ -29367,9 +29360,6 @@ fn testbench_module_instantiated_from_test_is_allowed() {
 
 #[test]
 fn testbench_module_instantiated_from_testbench_is_allowed() {
-    // https://github.com/veryl-lang/veryl/issues/3272
-    // A #[testbench] module may itself contain another: it is still only
-    // ever reachable from test code, never a build target.
     let code = r#"
     #[testbench]
     module ModuleA {
@@ -29386,9 +29376,9 @@ fn testbench_module_instantiated_from_testbench_is_allowed() {
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
 #[test]
 fn testbench_attribute_takes_no_argument() {
-    // https://github.com/veryl-lang/veryl/issues/3272
     let code = r#"
     #[testbench(foo)]
     module ModuleA {}
@@ -29398,5 +29388,27 @@ fn testbench_attribute_takes_no_argument() {
     assert!(matches!(
         errors[0],
         AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn testbench_attribute_with_test_attribute() {
+    let code = r#"
+    #[test(t)]
+    #[testbench]
+    module ModuleA {
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTest {
+            cause: crate::analyzer_error::InvalidTestKind::TestWithTestbench,
+            ..
+        }
     ));
 }

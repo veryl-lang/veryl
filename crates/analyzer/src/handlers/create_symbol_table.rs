@@ -2189,6 +2189,12 @@ impl VerylGrammarTrait for CreateSymbolTable {
                 let testbench = attribute_table::get(&arg.module.module_token.token)
                     .iter()
                     .any(|x| matches!(x, Attr::Testbench));
+                if testbench && test.is_some() {
+                    self.errors.push(AnalyzerError::invalid_test(
+                        InvalidTestKind::TestWithTestbench,
+                        &arg.identifier.as_ref().into(),
+                    ));
+                }
 
                 let property = ModuleProperty {
                     range: arg.into(),

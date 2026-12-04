@@ -40170,9 +40170,6 @@ fn a_block_on_a_false_cycle_keeps_other_blocks_atomic() {
 
 #[test]
 fn testbench_attribute_child_owns_tb_clock() {
-    // https://github.com/veryl-lang/veryl/issues/3272
-    // A #[testbench] child module may own a $tb::clock_gen; the test
-    // instantiates it and observes the counter it drives.
     let code = r#"
     #[testbench]
     module m1 (

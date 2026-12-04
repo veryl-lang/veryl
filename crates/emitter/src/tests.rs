@@ -7826,16 +7826,12 @@ endmodule
 
 #[test]
 fn testbench_module_is_not_emitted() {
-    // https://github.com/veryl-lang/veryl/issues/3272
-    // A #[testbench] module may use $tb/$comp, which have no SV translation.
-    // The emitter has to skip the module entirely rather than reach one and
-    // panic in the `unreachable!()` arm meant for RTL-only constructs.
     let metadata = Metadata::create_default("prj").unwrap();
 
     let code = r#"module ModuleTop (
     o_cnt: output logic<8>,
 ) {
-    inst dut: ModuleTb (o_cnt);
+    assign o_cnt = 0;
 }
 
 #[testbench]
@@ -7854,7 +7850,6 @@ module ModuleTb (
 }
 "#;
 
-    // Reaching here at all (rather than panicking) is the point of the test.
     let ret = emit(&metadata, code);
 
     assert!(ret.contains("module prj_ModuleTop"));

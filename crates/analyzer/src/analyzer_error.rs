@@ -1126,7 +1126,7 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("$tb/$comp components can only be used inside a test module")]
+    #[error("$tb/$comp components can only be used inside a test or testbench module")]
     InvalidTbUsage {
         #[source_code]
         input: MultiSources,
@@ -1140,7 +1140,7 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(invalid_testbench_module_usage),
-        help("a #[testbench] module cannot be emitted as SystemVerilog; instantiate it only from a #[test] or #[testbench] module"),
+        help("a #[testbench] module is not emitted as SystemVerilog"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
     #[error("a #[testbench] module can only be instantiated from a test or testbench module")]
@@ -5565,12 +5565,14 @@ impl fmt::Display for InvalidForStepKind {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidTestKind {
     NoTopModuleCocotb,
+    TestWithTestbench,
 }
 
 impl fmt::Display for InvalidTestKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvalidTestKind::NoTopModuleCocotb => "`cocotb` test requires top module name at the second argument of `#[test]` attribute".fmt(f),
+            InvalidTestKind::TestWithTestbench => "`#[test]` and `#[testbench]` can't be applied to the same module".fmt(f),
         }
     }
 }

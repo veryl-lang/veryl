@@ -1515,11 +1515,8 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             .as_ref()
             .into();
 
-        // A #[testbench] module uses $tb/$comp internally and can never be
-        // emitted as SystemVerilog (see InstDeclaration emission skip in the
-        // emitter). Reached from ordinary RTL it would leave a dangling
-        // reference to a module body the emitter silently omits, so the
-        // instantiation itself is rejected here rather than only inside it.
+        // A #[testbench] module is not emitted, so an instance of it in
+        // emitted code would reference a missing module.
         if let Ok(symbol) = symbol_table::resolve(&path)
             && let SymbolKind::Module(target) = &symbol.found.kind
             && target.testbench
