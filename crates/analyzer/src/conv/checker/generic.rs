@@ -17,7 +17,7 @@ pub fn check_generic_bound_item(
     match bound {
         GenericBoundKind::Inst(path) => {
             if let Err(Some(id)) = bound.resolve_inst_bound(namespace) {
-                let symbol = symbol_table::get(id).unwrap();
+                let symbol = symbol_table::get_rc(id).unwrap();
                 context.insert_error(AnalyzerError::mismatch_type(
                     MismatchTypeKind::SymbolKind {
                         name: symbol.token.to_string(),
@@ -31,7 +31,7 @@ pub fn check_generic_bound_item(
         }
         GenericBoundKind::Proto(r#type) => {
             if let Err(Some(id)) = bound.resolve_proto_bound(namespace) {
-                let symbol = symbol_table::get(id).unwrap();
+                let symbol = symbol_table::get_rc(id).unwrap();
                 context.insert_error(AnalyzerError::mismatch_type(
                     MismatchTypeKind::SymbolKind {
                         name: symbol.token.to_string(),
@@ -111,7 +111,7 @@ fn check_referable_path(
             true
         } else {
             symbol.full_path.iter().any(|x| {
-                let symbol = symbol_table::get(*x).unwrap();
+                let symbol = symbol_table::get_rc(*x).unwrap();
                 is_referable_symbol(&symbol, base)
             })
         }
@@ -140,7 +140,7 @@ fn is_referable_symbol(symbol: &Symbol, base: Option<&Symbol>) -> bool {
             return true;
         }
         SymbolKind::GenericInstance(x) => {
-            return symbol_table::get(x.base)
+            return symbol_table::get_rc(x.base)
                 .map(|x| is_referable_symbol(&x, base))
                 .unwrap_or(false);
         }
@@ -202,7 +202,7 @@ fn check_generic_inst_arg(
     }
 
     let proto_symbol = if let Some(sig) = arg.r#type.kind.signature() {
-        let component = symbol_table::get(sig.symbol).unwrap();
+        let component = symbol_table::get_rc(sig.symbol).unwrap();
         let Some(proto) = component.proto() else {
             return Some(AnalyzerError::mismatch_type(
                 MismatchTypeKind::GenericArgument {
@@ -247,7 +247,7 @@ fn check_generic_proto_arg(
                 ir::TypeKind::Module(sig)
                 | ir::TypeKind::Interface(sig)
                 | ir::TypeKind::Package(sig) => {
-                    let component = symbol_table::get(sig.symbol).unwrap();
+                    let component = symbol_table::get_rc(sig.symbol).unwrap();
                     component.proto()
                 }
                 _ => None,
@@ -406,6 +406,39 @@ pub fn check_generic_refereence(context: &mut Context, path: &GenericSymbolPath)
                                 MismatchTypeKind::GenericArgument {
                                     name: expr.token.end.to_string(),
                                     expected: "u8/u16/u32/u64/i8/i16/i32/i64/bbool".to_string(),
+                                    actual,
+                                },
+                                &expr.token,
+                            ));
+                        }
+                    }
+
+                    // `$tb::queue::<T, N>` takes any fixed-width packed type as T.
+                    // TODO: allow `string` once the native simulator holds `string`
+                    // variables (https://github.com/veryl-lang/veryl/issues/3555).
+                    if let SymbolKind::TbComponent(tb) = &symbol.found.kind
+                        && matches!(tb.kind, TbComponentKind::Queue)
+                        && i == 0
+                    {
+                        let packed = |t: &ir::Type| {
+                            t.array.as_slice().is_empty()
+                                && (t.kind.is_bit_sized() || t.kind.is_float())
+                        };
+                        let kind_ok = matches!(&expr.value, ir::ValueVariant::Type(t) if packed(t));
+                        let width_ok = eval_type(context, &arg, TypePosition::Variable)
+                            .ok()
+                            .filter(packed)
+                            .and_then(|t| t.total_width())
+                            .is_some_and(|w| w > 0);
+                        if !(kind_ok && width_ok) {
+                            let actual = match &expr.value {
+                                ir::ValueVariant::Type(t) => t.to_string(),
+                                _ => expr.r#type.to_string(),
+                            };
+                            context.insert_error(AnalyzerError::mismatch_type(
+                                MismatchTypeKind::GenericArgument {
+                                    name: expr.token.end.to_string(),
+                                    expected: "fixed-width packed type".to_string(),
                                     actual,
                                 },
                                 &expr.token,

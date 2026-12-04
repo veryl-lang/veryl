@@ -20,11 +20,14 @@ pub enum Attribute {
     EnumEncoding(EnumEncodingItem),
     EnumMemberPrefix(StrId),
     Test(Token, Option<StrId>),
+    Testbench,
     CondType(CondTypeItem),
     Align(Vec<AlignItem>),
     Format(Vec<FormatItem>),
     Expand(Vec<ExpandItem>),
     Ignore,
+    Inline,
+    Export,
 }
 
 impl Attribute {
@@ -42,6 +45,10 @@ impl Attribute {
         } else {
             false
         }
+    }
+
+    pub fn is_export(&self) -> bool {
+        matches!(self, Attribute::Export)
     }
 
     pub fn is_ifdef(&self) -> bool {
@@ -75,6 +82,7 @@ impl fmt::Display for Attribute {
             Attribute::EnumEncoding(x) => format!("enum_encoding({x})"),
             Attribute::EnumMemberPrefix(x) => format!("enum_member_prefix({x})"),
             Attribute::Test(x, _) => format!("test({})", x.text),
+            Attribute::Testbench => String::from("testbench"),
             Attribute::CondType(x) => format!("cond_type({x})"),
             Attribute::Align(x) => {
                 let mut arg = String::new();
@@ -98,6 +106,8 @@ impl fmt::Display for Attribute {
                 format!("expand({arg})")
             }
             Attribute::Ignore => String::from("ignore"),
+            Attribute::Inline => String::from("inline"),
+            Attribute::Export => String::from("export"),
         };
         text.fmt(f)
     }
@@ -247,6 +257,7 @@ struct Pattern {
     pub gray: StrId,
     pub enum_member_prefix: StrId,
     pub test: StrId,
+    pub testbench: StrId,
     pub cond_type: StrId,
     pub unique: StrId,
     pub unique0: StrId,
@@ -261,6 +272,8 @@ struct Pattern {
     pub expand: StrId,
     pub modport: StrId,
     pub ignore: StrId,
+    pub inline: StrId,
+    pub export: StrId,
 }
 
 impl Pattern {
@@ -284,6 +297,7 @@ impl Pattern {
             gray: resource_table::insert_str("gray"),
             enum_member_prefix: resource_table::insert_str("enum_member_prefix"),
             test: resource_table::insert_str("test"),
+            testbench: resource_table::insert_str("testbench"),
             cond_type: resource_table::insert_str("cond_type"),
             unique: resource_table::insert_str("unique"),
             unique0: resource_table::insert_str("unique0"),
@@ -298,6 +312,8 @@ impl Pattern {
             expand: resource_table::insert_str("expand"),
             modport: resource_table::insert_str("modport"),
             ignore: resource_table::insert_str("ignore"),
+            inline: resource_table::insert_str("inline"),
+            export: resource_table::insert_str("export"),
         }
     }
 }
@@ -422,7 +438,7 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                             Ok(Attribute::EnumEncoding(EnumEncodingItem::Sequential))
                         }
                         x if x == pat.onehot => {
-                            Ok(Attribute::EnumEncoding(EnumEncodingItem::OneHot))
+                            Ok(Attribute::EnumEncoding(EnumEncodingItem::Onehot))
                         }
                         x if x == pat.gray => Ok(Attribute::EnumEncoding(EnumEncodingItem::Gray)),
                         _ => Err(err),
@@ -462,6 +478,13 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                     Err(AttributeError::MismatchArgs(
                         "single identifier".to_string(),
                     ))
+                }
+            }
+            x if x == pat.testbench => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::Testbench)
                 }
             }
             x if x == pat.cond_type => {
@@ -578,6 +601,20 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                     Ok(Attribute::Ignore)
                 }
             }
+            x if x == pat.inline => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::Inline)
+                }
+            }
+            x if x == pat.export => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::Export)
+                }
+            }
             _ => Err(AttributeError::UnknownAttribute),
         })
     }
@@ -636,7 +673,7 @@ impl fmt::Display for AllowItem {
 pub enum EnumEncodingItem {
     #[default]
     Sequential,
-    OneHot,
+    Onehot,
     Gray,
 }
 
@@ -657,7 +694,7 @@ impl fmt::Display for EnumEncodingItem {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             EnumEncodingItem::Sequential => "sequential",
-            EnumEncodingItem::OneHot => "one_hot",
+            EnumEncodingItem::Onehot => "onehot",
             EnumEncodingItem::Gray => "gray",
         };
         text.fmt(f)

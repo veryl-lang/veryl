@@ -797,7 +797,12 @@ fn node_count(expr: &ProtoExpression) -> usize {
 
 fn children(expr: &ProtoExpression) -> Box<dyn Iterator<Item = &ProtoExpression> + '_> {
     match expr {
-        ProtoExpression::Unary { x, .. } => Box::new(std::iter::once(x.as_ref())),
+        ProtoExpression::Unary { x, .. }
+        | ProtoExpression::Resize { x, .. }
+        | ProtoExpression::StringBytes { x, .. } => Box::new(std::iter::once(x.as_ref())),
+        ProtoExpression::StringConcat { elements, .. } => {
+            Box::new(elements.iter().map(|(e, _)| e.as_ref()))
+        }
         ProtoExpression::Binary { x, y, .. } => Box::new([x.as_ref(), y.as_ref()].into_iter()),
         ProtoExpression::Ternary {
             cond,
@@ -814,7 +819,12 @@ fn children(expr: &ProtoExpression) -> Box<dyn Iterator<Item = &ProtoExpression>
 
 fn children_mut(expr: &mut ProtoExpression) -> Vec<&mut ProtoExpression> {
     match expr {
-        ProtoExpression::Unary { x, .. } => vec![x.as_mut()],
+        ProtoExpression::Unary { x, .. }
+        | ProtoExpression::Resize { x, .. }
+        | ProtoExpression::StringBytes { x, .. } => vec![x.as_mut()],
+        ProtoExpression::StringConcat { elements, .. } => {
+            elements.iter_mut().map(|(e, _)| e.as_mut()).collect()
+        }
         ProtoExpression::Binary { x, y, .. } => vec![x.as_mut(), y.as_mut()],
         ProtoExpression::Ternary {
             cond,
@@ -1373,6 +1383,8 @@ mod tests {
             var_offset: VarOffset::Comb(0x90),
             select: None,
             dynamic_select: Some(crate::ir::expression::ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(ProtoExpression::Variable {
                     var_offset: VarOffset::Comb(0x40),
                     select: Some((1, 0)),

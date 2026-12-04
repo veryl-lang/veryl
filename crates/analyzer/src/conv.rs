@@ -1,4 +1,5 @@
 pub mod checker;
+mod component_ref;
 mod context;
 pub mod conv_profiler;
 pub mod declaration;
@@ -6,10 +7,14 @@ pub mod expression;
 mod function_return;
 pub mod instance;
 pub mod ir;
+mod package_const;
 pub mod statement;
+pub mod unit_cache;
 pub mod utils;
 pub mod var;
 pub use context::Context;
+#[cfg(test)]
+pub(crate) use context::PACKAGE_CONST_EVALUATIONS;
 
 use crate::ir::IrResult;
 use crate::symbol::Affiliation;

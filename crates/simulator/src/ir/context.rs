@@ -89,6 +89,11 @@ pub struct Context {
     /// Keyed by `Arc<Component>` pointer so that distinct parameter
     /// specializations (distinct `Arc`s from the analyzer) do not collide.
     pub chunk_cache: HashMap<*const air::Component, ChunkCacheEntry>,
+    /// `peeled_declarations` of each instantiated component, keyed as
+    /// `chunk_cache` is, so identical instances peel once.
+    pub peel_cache: HashMap<*const air::Component, Option<Vec<air::Declaration>>>,
+    /// `nested_tb::has_testbench` of each instantiated component.
+    pub testbench_cache: HashMap<*const air::Component, bool>,
     pub expanding_functions: HashSet<VarId>,
     pub in_initial: bool,
     /// True while converting an `always_comb` / `assign` body.
@@ -106,6 +111,15 @@ pub struct Context {
     /// boundary is de-aliased — the DUT's internals stay aliased (they relocate
     /// uniformly with it, no per-cycle boundary copies on hot paths).
     pub in_reuse_dut: bool,
+    /// The groups of the templates whose conversions enclose the current one.
+    pub hier_open: Vec<usize>,
+    /// The parameters read from storage instead of folded while converting
+    /// a template of several specializations (`TemplateSet::lifted`).
+    pub hier_lifted: Option<Arc<HashSet<veryl_parser::resource_table::StrId>>>,
+    /// Why the hierarchy templates fell back to flat statements: the
+    /// conversion then differs from one without templates, so the caller
+    /// converts again with them off.
+    pub hier_fell_back: Option<String>,
     /// Shared only by builds in the same `BuildSession`.
     pub(crate) dut_reuse: Arc<crate::backend::inst::DutReuseCache>,
     pub(crate) comb_cache: Arc<super::comb_pipeline_cache::CombPipelineCache>,
@@ -115,9 +129,12 @@ pub struct Context {
     pub internal_event_ids_allocated: u32,
     /// Per-call-site copies of a function's comb scratch, as
     /// `(old_offset, new_offset, bytes)`.  A copy carries no `VariableMeta`,
-    /// so without this record nothing owns it and `cone_gate` pins every
+    /// so without this record nothing owns it and `cone_order` pins every
     /// statement touching it to the root.
     pub comb_reloc: Vec<(isize, isize, usize)>,
+    /// While events compile: the dataflow marks their comb stores and FF log
+    /// pushes set, with a fingerprint for the chunk cache.
+    pub df_event_marks: Option<(crate::ir::opt::dataflow::StoreMarks, u128)>,
 }
 
 impl Context {
@@ -140,6 +157,11 @@ impl Context {
             "internal event id allocator exhausted its half of the u32 range"
         );
         VarId::from_raw(u32::MAX - self.internal_event_ids_allocated)
+    }
+
+    /// Whether `id` came from `alloc_internal_event_id`.
+    pub fn is_internal_event_id(id: VarId) -> bool {
+        id > VarId::from_raw(u32::MAX / 2)
     }
 }
 

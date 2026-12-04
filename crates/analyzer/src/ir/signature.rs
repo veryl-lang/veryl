@@ -17,8 +17,8 @@ pub struct Signature {
     pub parameters: Vec<(StrId, ValueVariant)>,
     pub generic_parameters: Vec<(StrId, GenericSymbolPath)>,
     /// Signatures of the interface instances connected to this instance's
-    /// modport ports (port name -> interface signature). A module body is
-    /// monomorphized by the parameters of the interfaces behind its modport
+    /// generic interface or modport ports (port name -> interface signature).
+    /// A module body is monomorphized by the parameters of its interface
     /// ports, so they must participate in the instance cache key; otherwise
     /// a module connected to `some_if #(W: 128)` reuses the body built for
     /// `some_if` at its default parameters (or vice versa).
@@ -48,7 +48,7 @@ impl Signature {
 
     /// A value with no plain rendering is left out rather than shown as bits.
     pub fn to_overridden_string(&self) -> String {
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         let mut ret = symbol.token.text.to_string();
 
         if !self.generic_parameters.is_empty() {
@@ -177,9 +177,9 @@ impl Signature {
 
             for (i, id) in symbol.full_path.iter().enumerate() {
                 let path_symbol = if (i + 1) == symbol.full_path.len() {
-                    symbol_table::get(sig.symbol).unwrap()
+                    symbol_table::get_rc(sig.symbol).unwrap()
                 } else {
-                    symbol_table::get(*id).unwrap()
+                    symbol_table::get_rc(*id).unwrap()
                 };
 
                 // Apply default value
@@ -191,8 +191,13 @@ impl Signature {
                     }
                 }
 
-                if !path_symbol.is_global_function() {
-                    for arg in path.paths[i].arguments.iter_mut() {
+                for arg in path.paths[i].arguments.iter_mut() {
+                    // A forwarded generic parameter is qualified by its value,
+                    // and an alias by its target, as the generic instance was
+                    // registered.
+                    context.apply_generic_maps(arg);
+                    arg.unalias(None);
+                    if !path_symbol.is_global_function() {
                         arg.append_namespace_path(&namespace, &path_symbol.namespace);
                     }
                 }
@@ -212,16 +217,27 @@ impl Signature {
                 {
                     let current_namespace = context.current_namespace();
                     for id in &full_path {
-                        let symbol = symbol_table::get(*id).unwrap();
+                        let symbol = symbol_table::get_rc(*id).unwrap();
                         let SymbolKind::GenericInstance(inst) = &symbol.kind else {
                             continue;
                         };
 
-                        let base = symbol_table::get(inst.base).unwrap();
+                        let base = symbol_table::get_rc(inst.base).unwrap();
                         let params = base.generic_parameters();
-                        if inst.arguments.len() == params.len() {
+                        // A global function instance is shared by every caller
+                        // passing the same argument text, so its arguments name
+                        // the first caller's symbols.
+                        let arguments = match path.paths.last() {
+                            Some(x) if base.is_global_function() => x
+                                .arguments
+                                .iter()
+                                .map(|x| context.canonical_generic_argument(x))
+                                .collect(),
+                            _ => inst.arguments.clone(),
+                        };
+                        if arguments.len() == params.len() {
                             for (i, (name, _)) in params.iter().enumerate() {
-                                let mut arg = inst.arguments[i].clone();
+                                let mut arg = arguments[i].clone();
                                 if let Some(current_namespace) = &current_namespace {
                                     arg.append_namespace_path(current_namespace, &base.namespace);
                                 }
@@ -239,14 +255,53 @@ impl Signature {
         Some(sig)
     }
 
+    /// Identifies the signature across runs, where symbol IDs and tokens differ.
+    pub fn stable_key(&self) -> String {
+        let mut ret = String::new();
+        self.write_stable_key(&mut ret);
+        ret
+    }
+
+    fn write_stable_key(&self, ret: &mut String) {
+        use std::fmt::Write;
+
+        write_stable_symbol(self.symbol, ret);
+        for x in &self.full_path {
+            let _ = write!(ret, "/{x}");
+        }
+        for (name, value) in &self.parameters {
+            let _ = match value {
+                ValueVariant::Numeric(x) => write!(ret, "#{name}={x:?}"),
+                ValueVariant::NumericArray(x) => write!(ret, "#{name}={x:?}"),
+                ValueVariant::Type(x) => {
+                    let _ = write!(ret, "#{name}:");
+                    write_stable_type(x, ret);
+                    Ok(())
+                }
+                ValueVariant::Unknown => write!(ret, "#{name}?"),
+            };
+        }
+        for (name, path) in &self.generic_parameters {
+            let _ = write!(ret, "<{name}={path}>");
+        }
+        for (name, sig) in &self.modport_signatures {
+            let _ = write!(ret, "({name}=");
+            sig.write_stable_key(ret);
+            ret.push(')');
+        }
+    }
+
     pub fn to_generic_map(&self) -> Vec<GenericMap> {
-        let mut ret = GenericMap::default();
+        let mut ret = GenericMap {
+            parameter_owner: Some(self.symbol),
+            ..Default::default()
+        };
 
         for (key, val) in &self.generic_parameters {
             ret.map.insert(*key, val.clone());
         }
 
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         symbol.eval_generic_consts(&mut ret);
 
         vec![ret]
@@ -254,7 +309,7 @@ impl Signature {
 
     pub fn namespace(&self) -> Namespace {
         if self.full_path.is_empty() {
-            let symbol = symbol_table::get(self.symbol).unwrap();
+            let symbol = symbol_table::get_rc(self.symbol).unwrap();
             symbol.inner_namespace()
         } else {
             let mut ret = Namespace::new();
@@ -270,7 +325,7 @@ impl Signature {
 
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         let mut ret = symbol.token.text.to_string();
 
         for x in &self.generic_parameters {
@@ -278,6 +333,53 @@ impl fmt::Display for Signature {
         }
 
         ret.fmt(f)
+    }
+}
+
+fn write_stable_symbol(id: SymbolId, ret: &mut String) {
+    use std::fmt::Write;
+
+    let symbol = symbol_table::get_rc(id).unwrap();
+    let _ = write!(ret, "{}::{}", symbol.namespace, symbol.token.text);
+}
+
+/// `x` as text that tells apart the types it is not equal to, across runs.
+pub fn stable_type(x: &crate::ir::Type) -> String {
+    let mut ret = String::new();
+    write_stable_type(x, &mut ret);
+    ret
+}
+
+/// The `Display` of a type leaves out what tells same-shaped types apart:
+/// the name of an enum, struct or union, the parameters of a component, and
+/// the expressions its width and array were written with.
+fn write_stable_type(x: &crate::ir::Type, ret: &mut String) {
+    use crate::ir::TypeKind;
+    use std::fmt::Write;
+
+    let _ = write!(ret, "{x}");
+    if x.is_positive {
+        ret.push('+');
+    }
+    for (mark, exprs) in [('w', x.width_expr()), ('a', x.array_expr())] {
+        for expr in exprs {
+            let _ = write!(ret, "{mark}({expr})");
+        }
+    }
+    match &x.kind {
+        TypeKind::Struct(x) => write_stable_symbol(x.id, ret),
+        TypeKind::Union(x) => write_stable_symbol(x.id, ret),
+        TypeKind::Enum(x) => write_stable_symbol(x.id, ret),
+        TypeKind::Module(x)
+        | TypeKind::Interface(x)
+        | TypeKind::Modport(x, _)
+        | TypeKind::Package(x)
+        | TypeKind::Instance(x, _) => {
+            ret.push('[');
+            x.write_stable_key(ret);
+            ret.push(']');
+        }
+        _ => (),
     }
 }
 

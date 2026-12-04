@@ -1,10 +1,13 @@
 use crate::conv::checker::alias::{AliasType, check_alias_target};
-use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::generic::check_generic_bound;
 use crate::conv::checker::proto::check_proto;
-use crate::conv::utils::{check_module_with_unevaluable_generic_parameters, get_component};
+use crate::conv::utils::{
+    check_module_with_unevaluable_generic_parameters, get_component, get_component_body,
+    identifiers_in,
+};
 use crate::conv::{Affiliation, Context, Conv};
 use crate::ir::{self, IrResult, VarKind, VarPath, Variable};
+use crate::namespace::DefineContext;
 use crate::symbol::SymbolKind;
 use crate::symbol_table;
 use crate::{HashMap, ir_error};
@@ -39,6 +42,14 @@ impl Conv<&Veryl> for ir::Ir {
                 x.description_group.as_ref().into()
             };
             for item in &items {
+                // An item behind an inactive `#[ifdef]` keeps its symbols, but
+                // its body has been compiled out and must not be analyzed.
+                let range: TokenRange = (*item).into();
+                let define_context: DefineContext = range.beg.into();
+                if !define_context.is_active(&context.config.defines) {
+                    continue;
+                }
+
                 // ignore IrError of generic top-level components
                 let in_generic = context.in_generic;
                 if item.is_generic() {
@@ -54,7 +65,7 @@ impl Conv<&Veryl> for ir::Ir {
                                     top_level_memo_sig(context, decl.identifier.as_ref())
                                 {
                                     let token: TokenRange = decl.identifier.as_ref().into();
-                                    if let Ok(component) = get_component(context, &sig, token)
+                                    if let Ok(component) = get_component_body(context, &sig, token)
                                         && let ir::Component::Module(m) = component.as_ref()
                                     {
                                         let mut component = m.clone();
@@ -227,7 +238,10 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             && !x.is_proto
         {
             context.push_namespace(symbol.found.inner_namespace());
-            context.in_test_module = x.test.is_some();
+            context.in_test_module = x.test.is_some() || x.testbench;
+            if context.in_test_module {
+                context.body_names = Some(std::sync::Arc::new(identifiers_in(module_declaration)));
+            }
             if let Some(x) = x.default_clock {
                 let path = VarPath::new(symbol_table::get(x).unwrap().token.text);
                 context.set_default_clock(path, x);
@@ -287,11 +301,12 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
                 items.extend(group);
             }
 
-            // Module items are order-free: initial/final bodies consume
-            // state that other declarations register during conversion
-            // (component parameters, elaborated instance components), so
-            // they convert after everything else. The declaration order in
-            // the resulting IR still follows the source.
+            // initial/final bodies consume state that other declarations
+            // register during conversion (component parameters, elaborated
+            // instance components), so they convert after everything else,
+            // which `scope::is_deferred_block` mirrors for declaration order.
+            // The declaration order in the resulting IR still follows the
+            // source.
             let is_tb_block = |item: &&ModuleItem| {
                 matches!(
                     item.generate_item.as_ref(),
@@ -318,19 +333,8 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             }
         }
 
-        // This check must be after default clock/reset are registered in context
-        if let (Some(clock), Some(reset)) =
-            (context.get_default_clock(), context.get_default_reset())
-        {
-            check_clock_domain(
-                &mut context,
-                &clock.0.comptime,
-                &reset.0.comptime,
-                &module_declaration.module.module_token.token,
-            );
-        }
-
         declarations.retain(|x| !x.is_null());
+        let write_summary = ir::WriteSummary::new(&mut context, &declarations);
         let interface_members = collect_interface_members(&context);
         let port_types = context.drain_port_types();
         let variables = context.drain_variables();
@@ -345,7 +349,11 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
         }
 
         context.pop_namespace();
+        let tb_handles = std::mem::take(&mut context.tb_handles);
+        // A test module's names are its own, not those of the modules after it.
+        let body_names = upper_context.body_names.take();
         upper_context.inherit(&mut context);
+        upper_context.body_names = body_names;
 
         Ok(ir::Module {
             name: module_declaration.identifier.text(),
@@ -356,11 +364,13 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             variables,
             functions,
             interface_members,
+            write_summary,
             declarations,
             suppress_unassigned: false,
             per_decl_refs: HashMap::default(),
             assign_tokens: HashMap::default(),
             ff_table: ir::FfTable::default(),
+            tb_handles,
         })
     }
 }
@@ -449,7 +459,6 @@ impl Conv<&InterfaceDeclaration> for ir::Interface {
             .extract_if(|_, v| v.affiliation != Affiliation::Function)
             .collect();
 
-        context.pop_namespace();
         upper_context.inherit(&mut context);
 
         ret?;
@@ -584,11 +593,13 @@ impl Conv<&ProtoModuleDeclaration> for ir::Module {
             variables,
             functions: HashMap::default(),
             interface_members,
+            write_summary: ir::WriteSummary::default(),
             declarations: vec![],
             suppress_unassigned: false,
             per_decl_refs: HashMap::default(),
             assign_tokens: HashMap::default(),
             ff_table: ir::FfTable::default(),
+            tb_handles: ir::TbHandles::default(),
         })
     }
 }

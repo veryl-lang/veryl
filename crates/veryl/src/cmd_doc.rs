@@ -29,6 +29,11 @@ impl CmdDoc {
             output_intent: OutputIntent::Never,
             incremental: false,
             fail_fast: true,
+            export: pipeline::ExportStep::Write {
+                check: false,
+                quiet: false,
+                build: Some(&crate::cmd_test::build_component_manifests),
+            },
         };
         let _ = pipeline::analyze(metadata, &paths, options, None, None)?;
 

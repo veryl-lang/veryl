@@ -30,7 +30,12 @@ pub(crate) fn synthesize_expr(
     }
 
     let raw = synth_raw(ctx, expr, current, target_width)?;
-    Ok(resize(raw, target_width, expr_signed(expr)))
+    // Mixed signed/unsigned expressions zero-extend their operands (11.8.2).
+    Ok(resize(
+        raw,
+        target_width,
+        expr.comptime().expr_context.signed,
+    ))
 }
 
 fn expr_signed(expr: &Expression) -> bool {
@@ -138,6 +143,17 @@ fn synth_raw(
     match expr {
         Expression::Term(factor) => synth_factor(ctx, factor, current),
         Expression::Unary(op, inner, _comptime) => synth_unary(ctx, *op, inner, current, ctx_width),
+        Expression::Binary(x, Op::As, _, comptime) => {
+            // IEEE 1800-2023 6.24.1: assignment context stops at the cast.
+            let cast_width = comptime
+                .r#type
+                .total_width()
+                .ok_or_else(|| SynthesizerError::unknown_width("cast target", &comptime.token))?;
+            let operand_width = x.comptime().r#type.total_width().unwrap_or(cast_width);
+            let nets = synthesize_expr(ctx, x, current, cast_width.max(operand_width))?;
+            let nets = resize(nets, cast_width, expr_signed(x));
+            Ok(resize(nets, ctx_width, comptime.expr_context.signed))
+        }
         Expression::Binary(x, op, y, comptime) => {
             let signed = comptime.expr_context.signed;
             synth_binary(ctx, x, *op, y, current, ctx_width, signed)
@@ -328,12 +344,98 @@ fn synth_factor(
             let width = ct.r#type.total_width().unwrap_or(value.width());
             Ok(value_to_nets(value, width))
         }
+        Factor::ResetValue(kind, polarity, _) => {
+            let active_high = match polarity {
+                air::ResetPolarity::High => true,
+                air::ResetPolarity::Low => false,
+                // `reset` without explicit polarity is treated as active-low
+                // as the reset of always_ff is.
+                air::ResetPolarity::Default => false,
+            };
+            let is_active = matches!(kind, air::ResetValueKind::Active);
+            Ok(vec![if active_high == is_active {
+                NET_CONST1
+            } else {
+                NET_CONST0
+            }])
+        }
         // Testbench-only construct; never appears in synthesizable code.
         Factor::HierVariable(x) => Err(SynthesizerError::unsupported(
             UnsupportedKind::NonNumericValueFactor,
             &x.comptime.token,
         )),
         Factor::Variable(id, index, select, ct) => {
+            if index.is_range() {
+                let mut reference = factor.clone();
+                // Capture selector calls once. Each projected element then reads
+                // the same coordinate, even when a call updates another variable.
+                let mut temporaries = Vec::new();
+                for index in &mut reference.array_index_mut().unwrap().indices {
+                    if index.comptime().is_const {
+                        continue;
+                    }
+                    let width = index.comptime().r#type.total_width().unwrap_or(1);
+                    let nets = synthesize_expr(ctx, index, current, width)?;
+                    while ctx.variables.contains_key(&ctx.eval_ctx.var_id) {
+                        ctx.eval_ctx.var_id.inc();
+                    }
+                    let id = ctx.eval_ctx.var_id;
+                    ctx.eval_ctx.var_id.inc();
+                    let mut comptime = index.comptime().clone();
+                    comptime.value = air::ValueVariant::Unknown;
+                    comptime.is_const = false;
+                    ctx.variables.insert(
+                        id,
+                        super::VarSlot {
+                            nets,
+                            width,
+                            scalar_width: width,
+                            shape: air::Shape::default(),
+                            r#type: comptime.r#type.clone(),
+                            name: veryl_parser::resource_table::insert_str("__slice_index"),
+                            kind: air::VarKind::Variable,
+                            driver: super::VarDriverKind::CombMulti,
+                        },
+                    );
+                    temporaries.push(id);
+                    *index = Expression::Term(Box::new(Factor::Variable(
+                        id,
+                        air::VarIndex::default(),
+                        air::VarSelect::default(),
+                        comptime,
+                    )));
+                }
+                let width = reference
+                    .comptime()
+                    .r#type
+                    .total_width()
+                    .ok_or_else(|| SynthesizerError::internal("slice width is unresolved"))?;
+                let count = reference
+                    .comptime()
+                    .r#type
+                    .total_array()
+                    .ok_or_else(|| SynthesizerError::internal("slice shape is unresolved"))?;
+                let shape = ctx
+                    .variables
+                    .get(id)
+                    .ok_or_else(|| SynthesizerError::internal("array reference has no storage"))?
+                    .shape
+                    .clone();
+                let mut nets = Vec::with_capacity(width * count);
+                for i in 0..count {
+                    let element = reference
+                        .array_element(&mut ctx.eval_ctx, &shape, i)
+                        .ok_or_else(|| {
+                            SynthesizerError::internal("array reference cannot be projected")
+                        })?;
+                    nets.extend(synthesize_expr(ctx, &element, current, width)?);
+                }
+                for id in temporaries {
+                    ctx.variables.remove(&id);
+                }
+                return Ok(nets);
+            }
+
             // RAM-inferred arrays resolve `mem[addr]` to a macro read port
             // (allocated once per distinct address) instead of an element mux
             // tree. The port yields the whole word; any bit/part `select` below
@@ -341,10 +443,15 @@ fn synth_factor(
             let element_nets: Vec<NetId> = if ctx.ram_vars.contains_key(id) {
                 read_ram(ctx, id, index, current)?
             } else {
-                // The `current` map shadows the persistent nets within a block
-                // so that `a = a + 1`-style reads pick up the previous value.
-                let src_nets = current
-                    .get(id)
+                // Block-local variables use blocking assignments even in always_ff.
+                let pending = if ctx.ff_snapshot_reads
+                    && ctx.ff_allocation.get(id).is_some_and(|ff| ff.nonblocking)
+                {
+                    None
+                } else {
+                    current.get(id)
+                };
+                let src_nets = pending
                     .cloned()
                     .or_else(|| ctx.variables.get(id).map(|s| s.nets.clone()))
                     .ok_or_else(|| {
@@ -358,7 +465,7 @@ fn synth_factor(
                     (slot.scalar_width, slot.shape.clone())
                 };
 
-                if index.0.is_empty() {
+                if index.indices.is_empty() {
                     src_nets
                 } else if index.is_const() {
                     let indices = index.eval_value(&mut ctx.eval_ctx).ok_or_else(|| {
@@ -377,27 +484,55 @@ fn synth_factor(
                     let start = flat * scalar_width;
                     src_nets[start..start + scalar_width].to_vec()
                 } else {
-                    if shape.dims() != 1 {
-                        return Err(SynthesizerError::unsupported(
-                            UnsupportedKind::DynamicMultiDimIndex {
-                                what: format!("variable {}", id),
-                            },
-                            &ct.token,
-                        ));
+                    // Resolve one dimension at a time. A flat mux address
+                    // alone would let an invalid inner index reach the next row.
+                    let remaining = shape
+                        .iter()
+                        .skip(index.indices.len())
+                        .map(|n| n.unwrap_or(1))
+                        .product::<usize>();
+                    let width = scalar_width * remaining;
+                    let mut elements: Vec<Vec<NetId>> =
+                        src_nets.chunks(width).map(|x| x.to_vec()).collect();
+                    let mut selectors = Vec::new();
+                    for (position, size) in index.indices.iter().zip(shape.iter()) {
+                        let size = size
+                            .ok_or_else(|| SynthesizerError::internal("unresolved array shape"))?;
+                        let bits = arith::index_bits_for(size)
+                            .max(position.comptime().r#type.total_width().unwrap_or(1));
+                        let selector = synthesize_expr(ctx, position, current, bits)?;
+                        selectors.push((selector, size));
                     }
-                    let num_elements = shape.total().unwrap_or(0);
-                    if num_elements == 0 {
-                        return Err(SynthesizerError::internal(format!(
-                            "{} has zero elements",
-                            id
-                        )));
+                    for (selector, size) in selectors.into_iter().rev() {
+                        // `dynamic_mux_tree` pads the branches past the last
+                        // element with zero, but stops once one branch is left
+                        // and ignores the selector bits above that. Only a
+                        // selector wider than it resolves needs its own check.
+                        let resolved = size.next_power_of_two().trailing_zeros() as usize;
+                        let valid = if selector.len() > resolved {
+                            let limit = build_constant(size as u64, selector.len() + 1);
+                            let extended = resize(selector.clone(), selector.len() + 1, false);
+                            Some(arith::compare(ctx, &extended, &limit, Op::Less, false)?)
+                        } else {
+                            None
+                        };
+                        elements = elements
+                            .chunks(size)
+                            .map(|group| {
+                                let selected = arith::dynamic_mux_tree(ctx, group, &selector);
+                                let Some(valid) = valid else {
+                                    return selected;
+                                };
+                                selected
+                                    .into_iter()
+                                    .map(|n| ctx.add_cell(CellKind::And2, vec![n, valid]))
+                                    .collect()
+                            })
+                            .collect();
                     }
-                    let idx_bits = arith::index_bits_for(num_elements);
-                    let idx_nets = synthesize_expr(ctx, &index.0[0], current, idx_bits)?;
-                    let elements: Vec<Vec<NetId>> = (0..num_elements)
-                        .map(|k| src_nets[k * scalar_width..(k + 1) * scalar_width].to_vec())
-                        .collect();
-                    arith::dynamic_mux_tree(ctx, &elements, &idx_nets)
+                    elements
+                        .pop()
+                        .ok_or_else(|| SynthesizerError::internal("empty array selection"))?
                 }
             };
 
@@ -506,7 +641,7 @@ fn read_ram(
 ) -> Result<Vec<NetId>, SynthesizerError> {
     let cand = ctx.ram_vars[id];
     let idx_expr = index
-        .0
+        .indices
         .first()
         .ok_or_else(|| SynthesizerError::internal(format!("RAM read {} has no index", id)))?;
     // Same signature `read_pattern_ok` uses to count distinct read ports, so
@@ -691,6 +826,9 @@ fn synth_binary(
             Ok(resize(vec![ne], result_width, false))
         }
         Op::Less | Op::LessEq | Op::Greater | Op::GreaterEq => {
+            // The comparison result is unsigned; the operands determine
+            // whether the comparison itself is signed.
+            let signed = x.comptime().expr_context.signed && y.comptime().expr_context.signed;
             let w = x
                 .comptime()
                 .r#type
@@ -704,15 +842,24 @@ fn synth_binary(
             Ok(resize(vec![result], result_width, false))
         }
         Op::LogicShiftL | Op::LogicShiftR | Op::ArithShiftL | Op::ArithShiftR => {
-            let xs = synthesize_expr(ctx, x, current, result_width)?;
+            // Right shifts can move bits above the assignment width into
+            // the result. IEEE 1800-2023 11.6.1 uses the left operand's width.
+            let left_width = if matches!(op, Op::LogicShiftR | Op::ArithShiftR) {
+                result_width.max(x.comptime().r#type.total_width().unwrap_or(result_width))
+            } else {
+                result_width
+            };
+            let xs = synthesize_expr(ctx, x, current, left_width)?;
             let signed_ext = matches!(op, Op::ArithShiftR);
-            if let Some(amount) = try_constant(y).map(|n| n as usize) {
-                Ok(arith::constant_shift(ctx, &xs, op, amount, signed_ext))
+            let mut result = if let Some(amount) = try_constant(y).map(|n| n as usize) {
+                arith::constant_shift(ctx, &xs, op, amount, signed_ext)
             } else {
                 let shift_width = y.comptime().r#type.total_width().unwrap_or(0).max(1);
                 let amount_nets = synthesize_expr(ctx, y, current, shift_width)?;
-                Ok(arith::barrel_shift(ctx, &xs, &amount_nets, op, signed_ext))
-            }
+                arith::barrel_shift(ctx, &xs, &amount_nets, op, signed_ext)
+            };
+            result.truncate(result_width);
+            Ok(result)
         }
         Op::Mul => {
             let xs = synthesize_expr(ctx, x, current, result_width)?;
@@ -720,14 +867,22 @@ fn synth_binary(
             arith::multiply(ctx, &xs, &ys, result_width, signed)
         }
         Op::Div | Op::Rem => {
-            let xs = synthesize_expr(ctx, x, current, result_width)?;
-            let ys = synthesize_expr(ctx, y, current, result_width)?;
+            // IEEE 1800-2023 11.6.1: a narrow destination truncates the
+            // result, while division still uses both full operand widths.
+            let operand_width = [x, y]
+                .into_iter()
+                .filter_map(|operand| operand.comptime().r#type.total_width())
+                .fold(result_width, usize::max);
+            let xs = synthesize_expr(ctx, x, current, operand_width)?;
+            let ys = synthesize_expr(ctx, y, current, operand_width)?;
             let (quo, rem) = if signed {
-                arith::divide_signed(ctx, &xs, &ys, result_width)?
+                arith::divide_signed(ctx, &xs, &ys, operand_width)?
             } else {
-                arith::divide_unsigned(ctx, &xs, &ys, result_width)?
+                arith::divide_unsigned(ctx, &xs, &ys, operand_width)?
             };
-            Ok(if matches!(op, Op::Div) { quo } else { rem })
+            let mut result = if matches!(op, Op::Div) { quo } else { rem };
+            result.truncate(result_width);
+            Ok(result)
         }
         Op::As => synthesize_expr(ctx, x, current, result_width),
         Op::EqWildcard | Op::NeWildcard => {
@@ -806,7 +961,7 @@ fn synth_system_function_call(
             synthesize_expr(ctx, inner, current, ret_width)
         }
         SystemFunctionKind::Bits(_)
-        | SystemFunctionKind::Size(_)
+        | SystemFunctionKind::Size(..)
         | SystemFunctionKind::Clog2(_) => {
             let value = call.comptime.get_value().map_err(|_| {
                 SynthesizerError::unsupported(
@@ -826,6 +981,8 @@ fn synth_system_function_call(
             let result = onehot_reduce(ctx, &bits);
             Ok(resize(vec![result], ret_width.max(1), false))
         }
+        // Synthesized logic has no x/z bits.
+        SystemFunctionKind::IsUnknown(_) => Ok(resize(vec![NET_CONST0], ret_width.max(1), false)),
         _ => Err(SynthesizerError::unsupported(
             UnsupportedKind::SystemFunctionCall,
             &call.comptime.token,

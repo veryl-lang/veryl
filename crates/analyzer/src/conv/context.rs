@@ -1,15 +1,21 @@
 use crate::analyzer_error::{AnalyzerError, ExceedLimitKind, InstanceNote};
+use crate::conv::checker::modport::is_function_defined_in_interface;
 use crate::conv::conv_profiler::{ConvProfile, ConvProfileGuard};
-use crate::conv::instance::{InstanceHistory, InstanceHistoryError};
+use crate::conv::instance::{InstanceHistory, InstanceHistoryError, Reach};
+use crate::conv::package_const::{PackageConstCache, PackageConstKey, PackageConstUse};
+use crate::conv::unit_cache::{self, ChildReach, UnitEvent};
 use crate::ir::{
-    Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function, Interface,
-    IrResult, ShapeRef, Signature, Statement, Type, VarId, VarIndex, VarKind, VarPath, VarSelect,
-    Variable, VariableInfo,
+    Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function,
+    InstanceIndex, Interface, IrResult, ShapeRef, Signature, Statement, Type, VarId, VarIndex,
+    VarKind, VarPath, VarSelect, Variable, VariableInfo,
 };
 use crate::namespace::Namespace;
 use crate::scope;
-use crate::symbol::{Affiliation, ClockDomain, Direction, GenericMap, SymbolId};
-use crate::symbol_path::GenericSymbolPath;
+use crate::symbol::{
+    Affiliation, ClockDomain, Direction, GenericMap, Symbol, SymbolId, SymbolKind,
+};
+use crate::symbol_path::{GenericSymbolPath, GenericSymbolPathKind};
+use crate::symbol_table;
 use crate::value::MaskCache;
 use crate::{HashMap, HashSet};
 use miette::Result;
@@ -56,6 +62,60 @@ pub(crate) struct FunctionOutputBinding {
     pub scheduler_external: bool,
 }
 
+/// Identifies what a generic argument refers to, independent of its tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GenericArgumentKey {
+    kind: GenericSymbolPathKind,
+    symbol: Option<SymbolId>,
+    paths: Vec<(StrId, Vec<GenericArgumentKey>)>,
+}
+
+impl GenericArgumentKey {
+    /// `None` when the meaning cannot be pinned down: a type with width
+    /// expressions, or an unresolved generic parameter whose value depends on
+    /// the enclosing generic map.
+    fn new(arg: &GenericSymbolPath) -> Option<Self> {
+        let symbol = match arg.kind {
+            GenericSymbolPathKind::VariableType(_) => return None,
+            GenericSymbolPathKind::Identifier => {
+                let symbol = symbol_table::resolve(arg).ok()?.found.clone();
+                if matches!(
+                    symbol.kind,
+                    SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_)
+                ) {
+                    return None;
+                }
+                Some(symbol.id)
+            }
+            GenericSymbolPathKind::TypeLiteral | GenericSymbolPathKind::ValueLiteral => None,
+        };
+        let paths = arg
+            .paths
+            .iter()
+            .map(|x| {
+                let arguments = x.arguments.iter().map(Self::new).collect::<Option<_>>()?;
+                Some((x.base.text, arguments))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            kind: arg.kind.clone(),
+            symbol,
+            paths,
+        })
+    }
+}
+
+/// Function conversions cached within one generate block. A body converted
+/// there binds that block's declarations, so the entry must not outlive it,
+/// and an outer entry hidden by a re-declared name comes back on exit.
+#[derive(Default)]
+struct ScopedFunctions {
+    /// A function body, which declares no function or instance of its own.
+    is_function_body: bool,
+    inserted: Vec<FuncPath>,
+    shadowed: Vec<(FuncPath, VarId)>,
+}
+
 #[derive(Clone, Debug)]
 struct FunctionEffectFrame {
     path: FuncPath,
@@ -81,9 +141,16 @@ impl Default for Config {
 #[derive(Default)]
 pub struct Context {
     pub config: Config,
+    /// Constant procedural ranges in scope while converting a retained body.
+    /// Used to prove a condition uniform without duplicating that body.
+    pub(crate) for_ranges: Vec<(VarId, crate::ir::ForRange)>,
     pub var_id: VarId,
     pub var_paths: HashMap<VarPath, (VarId, Comptime)>,
     pub func_paths: HashMap<FuncPath, VarId>,
+    /// The first path seen for each generic argument meaning. A global
+    /// function signature takes its arguments from the call site, whose
+    /// tokens differ per call, so equal arguments are replaced by this one.
+    generic_arguments: HashMap<GenericArgumentKey, GenericSymbolPath>,
     /// Symbols whose function bodies are mid-conversion. Carried (via `inherit`)
     /// across the fresh per-call contexts that mutual recursion creates, so
     /// re-entry is detected and the IR conversion doesn't overflow.
@@ -99,8 +166,10 @@ pub struct Context {
     pub inst_signatures: HashMap<StrId, Signature>,
     pub modport_signatures: Vec<HashMap<StrId, Signature>>,
     pub instance_history: InstanceHistory,
+    package_const_cache: PackageConstCache,
     /// Recursion depth of `eval_factor_path`, bounded by `symbol_eval_depth_limit`.
     pub function_eval_depth: usize,
+    pub function_eval_peak: usize,
     /// Recorded when `function_eval_depth`'s limit is hit, since the eval path
     /// may swallow an inserted error.
     pub function_eval_overflow: Option<(TokenRange, usize)>,
@@ -120,6 +189,11 @@ pub struct Context {
     /// evaluator walks straight past it and the LAST `return` wins.
     pub function_ret_var: Option<VarId>,
     pub function_returned: bool,
+    /// Set when the function being constant-evaluated reached a branch or
+    /// loop whose condition or bound is unknown, or a write it could not
+    /// perform. Skipping that code leaves stale values behind, so the call
+    /// result is unknown too.
+    pub function_indeterminate: bool,
     pub select_paths: Vec<(VarPath, GenericSymbolPath)>,
     pub select_dims: Vec<usize>,
     pub ignore_var_func: bool,
@@ -127,10 +201,12 @@ pub struct Context {
     pub namespaces: Vec<Namespace>,
     pub in_generic: bool,
     pub allow_component_as_factor: bool,
-    /// Depth of `size_in_component_scope`.
-    component_sizing: usize,
-    global_func_callers: Vec<Namespace>,
     pub in_test_module: bool,
+    /// In a test module and the components its hierarchical references may
+    /// reach: the identifiers of the test module, which name every instance
+    /// such a reference passes. A component instantiated under one of them is
+    /// read whole, so a replayed one is converted whole.
+    pub body_names: Option<Arc<HashSet<StrId>>>,
     pub in_dependency: bool,
     pub in_global_func: Option<Token>,
     pub in_if_reset: bool,
@@ -147,18 +223,19 @@ pub struct Context {
     pub tb_hoist: Option<Vec<crate::ir::Statement>>,
     /// Names hoist temporaries uniquely within a module.
     pub tb_hoist_count: usize,
-    /// Resolved numeric parameters of the external component instances
-    /// declared so far, for evaluating declared method width expressions.
-    pub tb_component_params:
-        crate::HashMap<veryl_parser::resource_table::StrId, Vec<(String, u64)>>,
+    /// Testbench handles declared so far; component parameters also serve
+    /// declared method width expressions.
+    pub tb_handles: crate::ir::TbHandles,
     /// Elaborated components of module instances declared so far in the
     /// current module, for hierarchical references from testbench code.
     /// Child module bodies convert in fresh contexts (`inherit` does not
     /// carry this map), so it only holds the current module's instances.
     pub inst_components: HashMap<StrId, Arc<Component>>,
-    /// Inside an inst input-port-connection conversion; consumed by
-    /// `check_compatibility` to pick the clock/reset diagnostic.
-    pub in_inst_port: bool,
+    /// Direction of the port while converting an inst port connection;
+    /// consumed by `check_compatibility` to pick the clock/reset diagnostic
+    /// for an input port, and to take the connected variable as the
+    /// destination for an output port.
+    pub inst_port_kind: Option<VarKind>,
     pub current_clock: Option<Comptime>,
     /// Comptimes of the enclosing if/case/switch statement conditions: a
     /// condition gates the writes below it like a mux select, so its clock
@@ -173,7 +250,7 @@ pub struct Context {
     analysis_transactions: Vec<AnalysisTransaction>,
     hierarchy: Vec<StrId>,
     hierarchical_variables: Vec<Vec<VarPath>>,
-    hierarchical_functions: Vec<Vec<FuncPath>>,
+    hierarchical_functions: Vec<ScopedFunctions>,
     shadowed_variables: HashMap<VarPath, Vec<(VarId, Comptime)>>,
     affiliation: Vec<Affiliation>,
     overrides: Vec<ParameterOverride>,
@@ -182,13 +259,27 @@ pub struct Context {
     /// `type A = B; type B = A` chains that `eval_type` would otherwise follow
     /// forever (type_dag reports the cycle, but `dump` evaluates anyway).
     typedef_visiting: Vec<SymbolId>,
-    errors: Vec<AnalyzerError>,
+    errors: ErrorSink,
     profiler: Option<Arc<Mutex<ConvProfile>>>,
     project_name: Option<String>,
 }
 
+/// The diagnostics of a conversion. Moves with them through `inherit`, so the
+/// recording and the suppression cover everything converted in a unit.
+#[derive(Default)]
+struct ErrorSink {
+    errors: Vec<AnalyzerError>,
+    /// What a recorded unit did to its own diagnostics.
+    events: Option<Vec<UnitEvent>>,
+    eval_overflow_recorded: bool,
+    for_overflow_recorded: bool,
+    /// Set while converting a component whose diagnostics were replayed.
+    suppressed: bool,
+}
+
 /// Namespace-tagged so a same-named parameter of another component is not
 /// answered from this frame.
+#[derive(Clone)]
 struct ParameterOverride {
     namespace: Namespace,
     values: HashMap<VarPath, (Comptime, Expression)>,
@@ -201,7 +292,7 @@ struct AnalysisTransaction {
     function_eval_depth: usize,
     function_eval_overflow: Option<(TokenRange, usize)>,
     function_call_stack: Vec<Signature>,
-    errors: Vec<AnalyzerError>,
+    errors: ErrorSink,
 }
 
 impl Context {
@@ -272,7 +363,9 @@ impl Context {
         std::mem::swap(&mut self.generic_maps, &mut tgt.generic_maps);
         std::mem::swap(&mut self.modport_signatures, &mut tgt.modport_signatures);
         std::mem::swap(&mut self.instance_history, &mut tgt.instance_history);
+        std::mem::swap(&mut self.package_const_cache, &mut tgt.package_const_cache);
         std::mem::swap(&mut self.function_eval_depth, &mut tgt.function_eval_depth);
+        std::mem::swap(&mut self.function_eval_peak, &mut tgt.function_eval_peak);
         std::mem::swap(
             &mut self.function_eval_overflow,
             &mut tgt.function_eval_overflow,
@@ -290,14 +383,192 @@ impl Context {
         std::mem::swap(&mut self.converting_funcs, &mut tgt.converting_funcs);
         std::mem::swap(&mut self.errors, &mut tgt.errors);
         std::mem::swap(&mut self.namespaces, &mut tgt.namespaces);
-        std::mem::swap(&mut self.global_func_callers, &mut tgt.global_func_callers);
         self.disalbe_const_opt = tgt.disalbe_const_opt;
         self.in_generic = tgt.in_generic;
         self.allow_component_as_factor = tgt.allow_component_as_factor;
-        self.component_sizing = tgt.component_sizing;
+        self.body_names = tgt.body_names.clone();
         self.config = tgt.config.clone();
         self.profiler = tgt.profiler.clone();
         self.project_name = tgt.project_name.clone();
+    }
+
+    /// Runs `f` on a context carrying only the inputs a component conversion
+    /// may depend on: the frames pushed for `namespace` and the shared caches.
+    /// Its diagnostics are merged back as raised, keeping their instance notes.
+    ///
+    /// With `record`, what the unit does to its diagnostics is returned for
+    /// the unit cache. With `suppressed`, its diagnostics are dropped: they
+    /// were replayed from that cache.
+    pub fn in_unit<T>(
+        &mut self,
+        namespace: &Namespace,
+        instantiated: bool,
+        record: bool,
+        suppressed: bool,
+        body_names: Option<Arc<HashSet<StrId>>>,
+        f: impl FnOnce(&mut Context) -> T,
+    ) -> (T, Option<Vec<UnitEvent>>) {
+        let mut unit = Context {
+            config: self.config.clone(),
+            profiler: self.profiler.clone(),
+            project_name: self.project_name.clone(),
+            in_generic: self.in_generic,
+            body_names,
+            ..Default::default()
+        };
+        if let Some(x) = self
+            .overrides
+            .iter()
+            .rev()
+            .find(|x| x.namespace == *namespace)
+        {
+            unit.overrides.push(x.clone());
+        }
+        if let Some(x) = self.generic_maps.last() {
+            unit.generic_maps.push(x.clone());
+        }
+        if instantiated && let Some(x) = self.modport_signatures.last() {
+            unit.modport_signatures.push(x.clone());
+        }
+        let suppressed = suppressed || self.errors.suppressed;
+        unit.errors.suppressed = suppressed;
+        if record && !suppressed {
+            unit.errors.events = Some(Vec::new());
+        }
+        self.swap_unit_caches(&mut unit);
+
+        let ret = f(&mut unit);
+
+        self.swap_unit_caches(&mut unit);
+        unit.record_overflow();
+        if !suppressed {
+            if self.function_eval_overflow.is_none() {
+                self.function_eval_overflow = unit.function_eval_overflow;
+            }
+            if self.comptime_for_overflow.is_none() {
+                self.comptime_for_overflow = unit.comptime_for_overflow;
+            }
+            for mut error in unit.errors.errors {
+                let note = error.instance_mut().take();
+                self.insert_error_with_note(error, note);
+            }
+        }
+        (ret, unit.errors.events)
+    }
+
+    /// Records the first overflow of a unit when it is first seen, which
+    /// places it before the children reached later.
+    fn record_overflow(&mut self) {
+        let sink = &mut self.errors;
+        let Some(events) = &mut sink.events else {
+            return;
+        };
+        if let Some((token, depth)) = self.function_eval_overflow
+            && !sink.eval_overflow_recorded
+        {
+            events.push(UnitEvent::EvalOverflow(token, depth));
+            sink.eval_overflow_recorded = true;
+        }
+        if let Some(token) = self.comptime_for_overflow
+            && !sink.for_overflow_recorded
+        {
+            events.push(UnitEvent::ForOverflow(token));
+            sink.for_overflow_recorded = true;
+        }
+    }
+
+    pub fn record_child_reach(&mut self, reach: ChildReach) {
+        self.record_overflow();
+        if let Some(events) = &mut self.errors.events {
+            events.push(UnitEvent::Child(reach));
+        }
+    }
+
+    /// The `body_names` of the component instantiated at `site`, when a
+    /// hierarchical reference may read its body.
+    pub fn body_names_at(&self, site: Option<TokenRange>) -> Option<Arc<HashSet<StrId>>> {
+        let names = self.body_names.as_ref()?;
+        names.contains(&site?.beg.text).then(|| Arc::clone(names))
+    }
+
+    /// Applies a replayed event of a unit whose conversion was skipped. The
+    /// caller replays children itself.
+    pub fn replay_event(&mut self, event: &UnitEvent) {
+        // A reference is not a diagnostic: it stands whether or not they are
+        // suppressed.
+        if let UnitEvent::Reference(target, token) = event {
+            let path = crate::symbol_path::SymbolPath::new(&[target.text]);
+            if let Some((scope, define_context)) = scope::token_scope(target.id)
+                && let Ok(symbol) = crate::symbol_table::resolve(
+                    crate::symbol_path::SymbolPathNamespace::from_scope(
+                        path,
+                        scope,
+                        define_context,
+                    ),
+                )
+            {
+                crate::symbol_table::add_reference(symbol.found.id, token);
+            }
+        }
+        if self.errors.suppressed {
+            return;
+        }
+        match event {
+            UnitEvent::Error(x) => {
+                let note = self.instance_note();
+                self.insert_error_with_note(unit_cache::restore_file_text(x.clone()), note);
+            }
+            UnitEvent::EvalOverflow(token, depth) => {
+                if self.function_eval_overflow.is_none() {
+                    self.function_eval_overflow = Some((*token, *depth));
+                }
+            }
+            UnitEvent::ForOverflow(token) => {
+                if self.comptime_for_overflow.is_none() {
+                    self.comptime_for_overflow = Some(*token);
+                }
+            }
+            UnitEvent::ResolvedType(token, inferred) => {
+                // A conversion would check against the type entered already,
+                // and report a conflict: convert the units instead.
+                let chain = self.instance_history.keys();
+                match crate::resolved_type_table::get(token) {
+                    Some(existing) => {
+                        if crate::ir::stable_type(&existing) != *inferred {
+                            unit_cache::request_conversion(&chain);
+                        }
+                    }
+                    None => unit_cache::note_replayed_type(*token, inferred.clone(), chain),
+                }
+            }
+            UnitEvent::Reference(..) => (),
+            UnitEvent::Child(_) => (),
+        }
+    }
+
+    pub fn add_reference(&mut self, id: SymbolId, token: Token) {
+        crate::symbol_table::add_reference(id, &token);
+        if let Some(events) = &mut self.errors.events
+            && let Some(symbol) = crate::symbol_table::get(id)
+        {
+            events.push(UnitEvent::Reference(symbol.token, token));
+        }
+    }
+
+    pub fn record_resolved_type(
+        &mut self,
+        token: veryl_parser::resource_table::TokenId,
+        inferred: String,
+    ) {
+        if let Some(events) = &mut self.errors.events {
+            events.push(UnitEvent::ResolvedType(token, inferred));
+        }
+    }
+
+    fn swap_unit_caches(&mut self, unit: &mut Context) {
+        std::mem::swap(&mut self.instance_history, &mut unit.instance_history);
+        std::mem::swap(&mut self.package_const_cache, &mut unit.package_const_cache);
+        std::mem::swap(&mut self.function_effects, &mut unit.function_effects);
     }
 
     pub fn set_project_name(&mut self, project_name: &str) {
@@ -481,15 +752,32 @@ impl Context {
         }
     }
 
-    pub fn resolve_path(&self, mut path: GenericSymbolPath) -> GenericSymbolPath {
+    pub fn resolve_path(&self, path: GenericSymbolPath) -> GenericSymbolPath {
+        self.resolve_path_mapped(path).0
+    }
+
+    /// Like `resolve_path`, also telling whether a generic map replaced the
+    /// head. A replaced name must not be looked up as a variable: in an inlined
+    /// function body it would find a same-named variable of the caller.
+    pub fn resolve_path_mapped(&self, mut path: GenericSymbolPath) -> (GenericSymbolPath, bool) {
         let Some((scope, define_context)) = scope::token_scope(path.paths[0].base.id) else {
-            return path;
+            return (path, false);
         };
         path.resolve_imported(scope, &define_context, None);
+        let mapped = self.apply_generic_maps(&mut path);
+        (path, mapped)
+    }
+
+    /// Returns whether a generic map replaced the head of `path`.
+    pub fn apply_generic_maps(&self, path: &mut GenericSymbolPath) -> bool {
+        let mut mapped = false;
         for map in self.generic_maps.iter().rev() {
+            mapped |= map
+                .iter()
+                .any(|x| x.argument(&path.paths[0].base).is_some());
             path.apply_map(map);
         }
-        path
+        mapped
     }
 
     pub fn insert_var_path(&mut self, path: VarPath, value: Comptime) -> VarId {
@@ -508,6 +796,7 @@ impl Context {
 
         // store variable shadowed by inner-scope variable
         if let Some(x) = shadowed {
+            self.shadow_member_functions(&path);
             self.shadowed_variables
                 .entry(path)
                 .and_modify(|v| v.push(x.clone()))
@@ -515,11 +804,64 @@ impl Context {
         }
     }
 
-    pub fn insert_func_path(&mut self, path: FuncPath) -> VarId {
+    /// `in_generate_block` tells whether the function is declared inside a
+    /// generate block rather than directly in its component.
+    pub fn insert_func_path(&mut self, path: FuncPath, in_generate_block: bool) -> VarId {
         let id = self.var_id;
-        self.func_paths.insert(path, id);
+        if path.path.0.is_empty() && !in_generate_block {
+            self.func_paths.insert(path, id);
+        } else {
+            self.insert_scoped_func_path(path, id);
+        }
         self.var_id.inc();
         id
+    }
+
+    fn insert_scoped_func_path(&mut self, path: FuncPath, id: VarId) {
+        if self.func_paths.insert(path.clone(), id).is_some() {
+            return;
+        }
+        // A member function lives as long as its instance, which may be
+        // declared outside the current block; keeping it there lets every
+        // iteration of a generate loop share one conversion.
+        let declared = if path.path.0.is_empty() {
+            None
+        } else {
+            self.hierarchical_variables
+                .iter()
+                .rposition(|x| x.iter().any(|x| x.starts_with(&path.path.0)))
+        };
+        let scope = declared.or_else(|| {
+            self.hierarchical_functions
+                .iter()
+                .rposition(|x| !x.is_function_body)
+        });
+        if let Some(scope) = scope {
+            self.hierarchical_functions[scope].inserted.push(path);
+        }
+    }
+
+    /// Hide the cached member functions of an outer instance whose name `path`
+    /// now re-declares, so that a call in this scope converts against the inner one.
+    fn shadow_member_functions(&mut self, path: &VarPath) {
+        // An instance member path has the instance name and the member.
+        if path.0.len() < 2 {
+            return;
+        }
+        let Some(scope) = self.hierarchical_functions.last_mut() else {
+            return;
+        };
+        let hidden: Vec<_> = self
+            .func_paths
+            .keys()
+            .filter(|x| !x.path.0.is_empty() && path.starts_with(&x.path.0))
+            .cloned()
+            .collect();
+        for x in hidden {
+            if let Some(id) = self.func_paths.remove(&x) {
+                scope.shadowed.push((x, id));
+            }
+        }
     }
 
     pub fn insert_variable(&mut self, id: VarId, mut variable: Variable) {
@@ -557,48 +899,90 @@ impl Context {
     }
 
     pub fn insert_error(&mut self, mut error: AnalyzerError) {
-        let mut replaced = false;
+        if self.errors.suppressed {
+            return;
+        }
+        if let Some(events) = &mut self.errors.events {
+            events.push(UnitEvent::Error(unit_cache::record_copy(&mut error)));
+        }
+        let note = self.instance_note();
+        self.insert_error_with_note(error, note);
+    }
 
-        // merge MultipleAssignment which have same identifier
-        if let AnalyzerError::MultipleAssignment {
-            identifier: ref new_ident,
-            error_locations: ref mut new_locations,
-            ..
-        } = error
+    pub fn insert_error_unrecorded(&mut self, error: AnalyzerError) {
+        if self.errors.suppressed {
+            return;
+        }
+        let note = self.instance_note();
+        self.insert_error_with_note(error, note);
+    }
+
+    fn insert_error_with_note(&mut self, mut error: AnalyzerError, note: Option<InstanceNote>) {
+        let existing = self
+            .errors
+            .errors
+            .iter_mut()
+            .position(|x| x.same_report(&mut error));
+        if let Some(existing) = existing {
+            // Raised without an override too, so no instance explains it.
+            if note.is_none() {
+                *self.errors.errors[existing].instance_mut() = None;
+            }
+        } else {
+            *error.instance_mut() = note;
+            self.errors.errors.push(error);
+        }
+    }
+
+    /// An evaluation that reports anything is not kept, and a kept one is not
+    /// reused where redoing it would exceed the depth limit: either way the
+    /// reuse would change what is reported.
+    pub(crate) fn eval_package_const(
+        &mut self,
+        symbol: &Symbol,
+        usage: PackageConstUse,
+        eval: impl FnOnce(&mut Self) -> IrResult<Comptime>,
+    ) -> IrResult<Comptime> {
+        let key = PackageConstKey::new(symbol, usage, self.in_generic, &self.generic_maps);
+        let start = self.function_eval_depth;
+        if let Some((value, depth)) = key.as_ref().and_then(|x| self.package_const_cache.get(x))
+            && start + depth <= self.config.symbol_eval_depth_limit
         {
-            for e in &mut self.errors {
-                if let AnalyzerError::MultipleAssignment {
-                    identifier: org_ident,
-                    error_locations: org_locations,
-                    ..
-                } = e
-                    && new_ident == org_ident
-                {
-                    org_locations.append(new_locations);
-                    org_locations.sort();
-                    org_locations.dedup();
-                    replaced = true;
-                    break;
-                }
-            }
+            self.function_eval_peak = self.function_eval_peak.max(start + depth);
+            return Ok(value.clone());
         }
 
-        if !replaced {
-            let note = self.instance_note();
-            let existing = self
-                .errors
-                .iter_mut()
-                .position(|x| x.same_report(&mut error));
-            if let Some(existing) = existing {
-                // Raised without an override too, so no instance explains it.
-                if note.is_none() {
-                    *self.errors[existing].instance_mut() = None;
-                }
-            } else {
-                *error.instance_mut() = note;
-                self.errors.push(error);
-            }
+        #[cfg(test)]
+        PACKAGE_CONST_EVALUATIONS.set(PACKAGE_CONST_EVALUATIONS.get() + 1);
+        let outer_peak = std::mem::replace(&mut self.function_eval_peak, start);
+        let outer_eval_overflow = self.function_eval_overflow.take();
+        let outer_for_overflow = self.comptime_for_overflow.take();
+        let outer_errors = std::mem::take(&mut self.errors);
+        let ret = eval(self);
+        let errors = std::mem::replace(&mut self.errors, outer_errors);
+
+        let depth = self.function_eval_peak - start;
+        self.function_eval_peak = self.function_eval_peak.max(outer_peak);
+        let overflowed =
+            self.function_eval_overflow.is_some() || self.comptime_for_overflow.is_some();
+        // Only the first overflow is recorded.
+        if outer_eval_overflow.is_some() {
+            self.function_eval_overflow = outer_eval_overflow;
         }
+        if outer_for_overflow.is_some() {
+            self.comptime_for_overflow = outer_for_overflow;
+        }
+
+        if let (Some(key), Ok(value)) = (key, &ret)
+            && errors.errors.is_empty()
+            && !overflowed
+        {
+            self.package_const_cache.insert(key, value.clone(), depth);
+        }
+        for error in errors.errors {
+            self.insert_error(error);
+        }
+        ret
     }
 
     fn instance_note(&self) -> Option<InstanceNote> {
@@ -610,7 +994,7 @@ impl Context {
         let (_, outermost_site) = frames.first()?;
         let mut path: Vec<_> = frames
             .iter()
-            .map(|(sig, site)| format!("{}: {}", site.beg.text, sig.to_overridden_string()))
+            .map(|(sig, site)| format!("{}: {}", site.beg.text, sig))
             .collect();
         if path.len() > KEPT_AT_EACH_END * 2 + 1 {
             let elided = path.len() - KEPT_AT_EACH_END * 2;
@@ -627,10 +1011,15 @@ impl Context {
     }
 
     pub fn extract_function(&mut self, context: &mut Context, base: &VarPath, array: &ShapeRef) {
+        let mut shared = HashSet::default();
         for (id, mut variable) in context.variables.drain() {
             let path_offset = variable.path.0.len();
             variable.path.add_prelude(&base.0);
-            variable.prepend_array_at_path(array, path_offset);
+            if variable.affiliation == Affiliation::Function {
+                shared.insert(id);
+            } else {
+                variable.prepend_array_at_path(array, path_offset);
+            }
             self.variables.insert(id, variable);
         }
 
@@ -638,21 +1027,44 @@ impl Context {
             if !path.path.starts_with(&base.0) {
                 path.path.add_prelude(&base.0);
             }
-            self.func_paths.insert(path, id);
+            // Package functions bind nothing of the calling scope.
+            if base.0.is_empty() {
+                self.func_paths.insert(path, id);
+            } else {
+                self.insert_scoped_func_path(path, id);
+            }
         }
 
+        // A package function converted along does not touch the members, so
+        // one body serves every instance.
+        let replicated: HashSet<VarId> = if array.is_empty() {
+            HashSet::default()
+        } else {
+            context
+                .functions
+                .iter()
+                .filter(|(_, x)| is_function_defined_in_interface(x.path.sig.symbol))
+                .map(|(id, _)| *id)
+                .collect()
+        };
         for (id, mut function) in context.functions.drain() {
-            if !array.is_empty() {
-                let total_array = array.total();
-                let func_body = function.functions.remove(0);
-                if let Some(total_array) = total_array {
+            if replicated.contains(&id) {
+                // An inner interface array has replicated the bodies already;
+                // each of them is replicated again for the outer instances.
+                let bodies = std::mem::take(&mut function.functions);
+                if let Some(total_array) = array.total() {
                     for i in 0..total_array {
-                        let var_index = VarIndex::from_index(i, array);
-                        let mut func_body = func_body.clone();
-                        func_body.set_index(&var_index);
-                        function.functions.push(func_body);
+                        let instance = InstanceIndex::new(array.position(i), &shared, &replicated);
+                        for body in &bodies {
+                            let mut body = body.clone();
+                            body.set_instance(&instance);
+                            function.functions.push(body);
+                        }
                     }
                 }
+                let mut shape = array.to_owned();
+                shape.append(&mut function.array);
+                function.array = shape;
             }
 
             if !function.path.path.starts_with(&base.0) {
@@ -694,6 +1106,7 @@ impl Context {
         } else {
             HashMap::default()
         };
+        let imports_function = modport_members.values().any(|x| *x == Direction::Import);
 
         let mut id_map = HashMap::default();
         for mut variable in component.variables.into_values() {
@@ -705,8 +1118,12 @@ impl Context {
                         Direction::Inout => VarKind::Inout,
                         _ => variable.kind,
                     };
-                } else {
-                    // Skip non-modport member
+                } else if !(imports_function
+                    && variable.affiliation == Affiliation::Interface
+                    && matches!(variable.kind, VarKind::Const | VarKind::Param))
+                {
+                    // Skip non-modport member; an imported function may read
+                    // the constants.
                     continue;
                 }
             }
@@ -878,12 +1295,16 @@ impl Context {
         &mut self,
         x: Signature,
         site: Option<TokenRange>,
-    ) -> Result<bool, InstanceHistoryError> {
+    ) -> Result<Reach, InstanceHistoryError> {
         self.instance_history.push(x, site, &self.config)
     }
 
     pub fn pop_instance_history(&mut self) {
         self.instance_history.pop();
+    }
+
+    pub fn get_current_site(&self) -> Option<TokenRange> {
+        self.instance_history.get_current_site()
     }
 
     pub fn get_current_signature(&self) -> Option<&Signature> {
@@ -905,7 +1326,14 @@ impl Context {
     pub fn push_hierarchy(&mut self, x: StrId) {
         self.hierarchy.push(x);
         self.hierarchical_variables.push(vec![]);
-        self.hierarchical_functions.push(vec![]);
+        self.hierarchical_functions.push(ScopedFunctions::default());
+    }
+
+    pub fn push_function_hierarchy(&mut self, x: StrId) {
+        self.push_hierarchy(x);
+        if let Some(scope) = self.hierarchical_functions.last_mut() {
+            scope.is_function_body = true;
+        }
     }
 
     /// The current generate-block prefix (e.g. `["g_leaf[0]"]`), the same prefix
@@ -928,10 +1356,12 @@ impl Context {
                 }
             }
         }
-        let drops = self.hierarchical_functions.pop();
-        if let Some(drops) = drops {
-            for x in drops {
+        if let Some(scope) = self.hierarchical_functions.pop() {
+            for x in scope.inserted {
                 self.func_paths.remove(&x);
+            }
+            for (x, id) in scope.shadowed {
+                self.func_paths.insert(x, id);
             }
         }
     }
@@ -1009,37 +1439,19 @@ impl Context {
         self.namespaces.pop();
     }
 
-    pub fn push_global_func_caller(&mut self, namespace: Namespace) {
-        self.global_func_callers.push(namespace);
-    }
-
-    pub fn pop_global_func_caller(&mut self) {
-        self.global_func_callers.pop();
-    }
-
-    /// Whether the namespace is a caller's one.
-    pub fn is_global_func_caller(&self, namespace: &Namespace) -> bool {
-        self.global_func_callers
-            .iter()
-            .any(|x| namespace.included(x))
-    }
-
-    pub fn enter_component_sizing(&mut self) {
-        self.component_sizing += 1;
-    }
-
-    pub fn leave_component_sizing(&mut self) {
-        self.component_sizing -= 1;
-    }
-
-    /// Whether the component's own variables are out of reach on purpose, so
-    /// that resolving through the symbol route says nothing about order.
-    pub fn sizing_component_width(&self) -> bool {
-        self.component_sizing > 0
-    }
-
     pub fn current_namespace(&self) -> Option<Namespace> {
         self.namespaces.last().cloned()
+    }
+
+    pub fn canonical_generic_argument(&mut self, arg: &GenericSymbolPath) -> GenericSymbolPath {
+        match GenericArgumentKey::new(arg) {
+            Some(key) => self
+                .generic_arguments
+                .entry(key)
+                .or_insert_with(|| arg.clone())
+                .clone(),
+            None => arg.clone(),
+        }
     }
 
     pub fn find_path(&self, path: &VarPath) -> Option<(VarId, Comptime)> {
@@ -1083,7 +1495,7 @@ impl Context {
     }
 
     pub fn drain_errors(&mut self) -> Vec<AnalyzerError> {
-        std::mem::take(&mut self.errors)
+        std::mem::take(&mut self.errors.errors)
     }
 }
 
@@ -1140,4 +1552,9 @@ mod analysis_transaction_tests {
         }
         assert_eq!(value(&context, id), &Value::new(0, 1, false));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PACKAGE_CONST_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

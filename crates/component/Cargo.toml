@@ -1,6 +1,6 @@
 [package]
 name                  = "veryl-component"
-version               = "0.1.1"
+version               = "0.2.0"
 authors.workspace     = true
 repository.workspace  = true
 keywords.workspace    = true
@@ -9,13 +9,16 @@ license.workspace     = true
 readme.workspace      = true
 description.workspace = true
 edition.workspace     = true
+# The description `tests/import.rs` imports; a crate using `import!` has its own.
+exclude               = ["veryl.types.json"]
 
 [package.metadata.release]
 # Block the release if the public API broke without a version bump.
-pre-release-hook = ["cargo", "semver-checks", "check-release", "--package", "veryl-component"]
+pre-release-hook = ["../../support/scripts/semver_check.sh", "veryl-component", "{{prev_version}}", "{{version}}"]
 
 [dependencies]
 anyhow                 = {workspace = true}
+num-bigint             = {workspace = true}
 smallvec               = {workspace = true}
-veryl-component-macros = {version = "0.1.1", path = "macros"}
-veryl-component-sys    = {version = "0.1.1", path = "sys"}
+veryl-component-macros = {version = "0.2.0", path = "macros"}
+veryl-component-sys    = {version = "0.2.0", path = "sys"}

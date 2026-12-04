@@ -9,7 +9,7 @@ use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_token::TokenSource;
 
-#[derive(Error, Diagnostic, Debug, PartialEq, Eq)]
+#[derive(Error, Diagnostic, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
@@ -127,6 +127,29 @@ pub enum AnalyzerError {
         #[source_code]
         input: MultiSources,
         #[label("\"{destination}\" is declared outside this always_ff")]
+        error_location: SourceSpan,
+        #[label(collection, "\"{output}\" is declared as an output here")]
+        output_declaration: Vec<SourceSpan>,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(function_output_in_port_connection),
+        help("assign the result of \"{function}\" to a variable first, then connect that variable to the port"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error(
+        "function \"{function}\" can't be called in a port connection because it has output argument \"{output}\""
+    )]
+    FunctionOutputInPortConnection {
+        function: String,
+        output: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("called from port connection")]
         error_location: SourceSpan,
         #[label(collection, "\"{output}\" is declared as an output here")]
         output_declaration: Vec<SourceSpan>,
@@ -546,6 +569,24 @@ pub enum AnalyzerError {
 
     #[diagnostic(
         severity(Error),
+        code(invalid_export),
+        help(""),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("#[export] {reason}")]
+    InvalidExport {
+        reason: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
         code(invalid_factor),
         help("remove {kind} from expression"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
@@ -718,6 +759,25 @@ pub enum AnalyzerError {
     InvalidModifier {
         kind: String,
         reason: InvalidModifierKind,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(invalid_inline_function),
+        help(""),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("\"{identifier}\" can't be inlined because {kind}")]
+    InvalidInlineFunction {
+        kind: InvalidInlineFunctionKind,
+        identifier: String,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -918,6 +978,23 @@ pub enum AnalyzerError {
 
     #[diagnostic(
         severity(Error),
+        code(non_constant_interface_instance_select),
+        help("use an elaboration-time constant to select an interface instance"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("interface instance select must be an elaboration-time constant")]
+    NonConstantInterfaceInstanceSelect {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
         code(invalid_statement),
         help("remove {kind} statement"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
@@ -1049,8 +1126,25 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("$tb/$comp components can only be used inside a test module")]
+    #[error("$tb/$comp components can only be used inside a test or testbench module")]
     InvalidTbUsage {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(invalid_testbench_module_usage),
+        help("a #[testbench] module is not emitted as SystemVerilog"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a #[testbench] module can only be instantiated from a test or testbench module")]
+    InvalidTestbenchModuleUsage {
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -1322,6 +1416,25 @@ pub enum AnalyzerError {
 
     #[diagnostic(
         severity(Error),
+        code(mismatch_case_label),
+        help("{hint}"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("case label is compared with the target differently in SystemVerilog: {reason}")]
+    MismatchCaseLabel {
+        reason: String,
+        hint: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
         code(mismatch_clock_domain),
         help("synchronize the crossing and mark it 'unsafe (cdc) {{ ... }}', or correct the domain annotations if the crossing is not real"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
@@ -1403,7 +1516,7 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(mismatch_type),
-        help(""),
+        help("{}", kind.help()),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
     #[error("{kind}")]
@@ -1541,6 +1654,27 @@ pub enum AnalyzerError {
     },
 
     #[diagnostic(
+        severity(Error),
+        code(missing_modport_dependency),
+        help("export \"{identifier}\" by modport \"{modport}\" with the required direction"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("\"{identifier}\" referred by function \"{function}\" {kind} modport \"{modport}\"")]
+    MissingModportDependency {
+        kind: MissingModportDependencyKind,
+        function: String,
+        identifier: String,
+        modport: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
         severity(Warning),
         code(missing_port),
         help("add \"{port}\" port"),
@@ -1638,6 +1772,41 @@ pub enum AnalyzerError {
     )]
     #[error("2-state member and 4-state member are mixed in the same struct/union")]
     MixedStructUnionMember {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(clock_reset_union_member),
+        help("move \"{identifier}\" out of the union"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("\"{identifier}\" is or has a clock/reset, which a union member can't have")]
+    ClockResetUnionMember {
+        identifier: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(mixed_clock_reset_struct_member),
+        help("make all members of the struct the same kind of clock/reset"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a struct having a clock/reset member can't have a member of another type")]
+    MixedClockResetStructMember {
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -1963,6 +2132,23 @@ pub enum AnalyzerError {
     },
 
     #[diagnostic(
+        severity(Error),
+        code(non_constant_output_select),
+        help("use a constant index for the output connection"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a select of an output port connection must be a constant")]
+    NonConstantOutputSelect {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
         severity(Warning),
         code(uncovered_branch),
         help(""),
@@ -2265,6 +2451,7 @@ pub enum AnalyzerError {
     #[error("\"{identifier}\" is unused")]
     UnusedVariable {
         identifier: String,
+        renamed: Option<String>,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -2431,6 +2618,13 @@ mod ordered_context_tests {
         assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
         assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedFix {
+    pub location: SourceSpan,
+    pub token_source: TokenSource,
+    pub replacement: String,
 }
 
 /// Where the instance a diagnostic arose in was instantiated: the diagnostic
@@ -2656,6 +2850,7 @@ impl AnalyzerError {
             AnalyzerError::CallNonFunction { input, .. } => input,
             AnalyzerError::SideEffectFunctionCallInAlwaysFf { input, .. } => input,
             AnalyzerError::FunctionOutputInAlwaysFf { input, .. } => input,
+            AnalyzerError::FunctionOutputInPortConnection { input, .. } => input,
             AnalyzerError::CombinationalLoop { input, .. } => input,
             AnalyzerError::CombinationalLoopPositionOverflow { input, .. } => input,
             AnalyzerError::CyclicTypeDependency { input, .. } => input,
@@ -2681,6 +2876,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { input, .. } => input,
             AnalyzerError::InvalidEmbedIdentifier { input, .. } => input,
             AnalyzerError::InvalidEnumVariant { input, .. } => input,
+            AnalyzerError::InvalidExport { input, .. } => input,
             AnalyzerError::InvalidFactor { input, .. } => input,
             AnalyzerError::InvalidForRange { input, .. } => input,
             AnalyzerError::InvalidForStep { input, .. } => input,
@@ -2690,6 +2886,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidLogicalOperand { input, .. } => input,
             AnalyzerError::InvalidLsb { input, .. } => input,
             AnalyzerError::InvalidModifier { input, .. } => input,
+            AnalyzerError::InvalidInlineFunction { input, .. } => input,
             AnalyzerError::InvalidModportItem { input, .. } => input,
             AnalyzerError::InvalidMsb { input, .. } => input,
             AnalyzerError::InvalidNumberCharacter { input, .. } => input,
@@ -2703,6 +2900,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
@@ -2713,6 +2911,7 @@ impl AnalyzerError {
             AnalyzerError::MemberAccessOnArray { input, .. } => input,
             AnalyzerError::MismatchAssignment { input, .. } => input,
             AnalyzerError::MismatchAttributeArgs { input, .. } => input,
+            AnalyzerError::MismatchCaseLabel { input, .. } => input,
             AnalyzerError::MismatchClockDomain { input, .. } => input,
             AnalyzerError::MismatchFunctionArg { input, .. } => input,
             AnalyzerError::MismatchFunctionArity { input, .. } => input,
@@ -2722,6 +2921,7 @@ impl AnalyzerError {
             AnalyzerError::MissingClockSignal { input, .. } => input,
             AnalyzerError::MissingDefaultArgument { input, .. } => input,
             AnalyzerError::MissingIfReset { input, .. } => input,
+            AnalyzerError::MissingModportDependency { input, .. } => input,
             AnalyzerError::MissingPort { input, .. } => input,
             AnalyzerError::MissingResetSignal { input, .. } => input,
             AnalyzerError::MissingResetStatement { input, .. } => input,
@@ -2732,6 +2932,7 @@ impl AnalyzerError {
             AnalyzerError::MultipleAssignment { input, .. } => input,
             AnalyzerError::MultipleDefault { input, .. } => input,
             AnalyzerError::NonConstantSelectWidth { input, .. } => input,
+            AnalyzerError::NonConstantInterfaceInstanceSelect { input, .. } => input,
             AnalyzerError::NonPositiveValue { input, .. } => input,
             AnalyzerError::ZeroSize { input, .. } => input,
             AnalyzerError::NonPortableDependency { input, .. } => input,
@@ -2749,6 +2950,7 @@ impl AnalyzerError {
             AnalyzerError::TypeInferenceConflict { input, .. } => input,
             AnalyzerError::TypeInferenceNotSupported { input, .. } => input,
             AnalyzerError::UnassignableOutput { input, .. } => input,
+            AnalyzerError::NonConstantOutputSelect { input, .. } => input,
             AnalyzerError::UnassignVariable { input, .. } => input,
             AnalyzerError::UncoveredBranch { input, .. } => input,
             AnalyzerError::UndefinedIdentifier { input, .. } => input,
@@ -2769,11 +2971,176 @@ impl AnalyzerError {
             AnalyzerError::UnresolvableGenericExpression { input, .. } => input,
             AnalyzerError::UnsignedArithShift { input, .. } => input,
             AnalyzerError::UnusedReturn { input, .. } => input,
+            AnalyzerError::ClockResetUnionMember { input, .. } => input,
+            AnalyzerError::MixedClockResetStructMember { input, .. } => input,
             AnalyzerError::UnpackedStructUnionMember { input, .. } => input,
             AnalyzerError::UnusedVariable { input, .. } => input,
             AnalyzerError::WrongSeparator { input, .. } => input,
             AnalyzerError::ZeroWidthNumber { input, .. } => input,
         }
+    }
+
+    pub fn input_sources_mut(&mut self) -> &mut MultiSources {
+        match self {
+            AnalyzerError::AmbiguousElsif { input, .. } => input,
+            AnalyzerError::AmbiguousIdentifier { input, .. } => input,
+            AnalyzerError::AnonymousIdentifierUsage { input, .. } => input,
+            AnalyzerError::CallNonFunction { input, .. } => input,
+            AnalyzerError::SideEffectFunctionCallInAlwaysFf { input, .. } => input,
+            AnalyzerError::FunctionOutputInAlwaysFf { input, .. } => input,
+            AnalyzerError::FunctionOutputInPortConnection { input, .. } => input,
+            AnalyzerError::CombinationalLoop { input, .. } => input,
+            AnalyzerError::CombinationalLoopPositionOverflow { input, .. } => input,
+            AnalyzerError::CyclicTypeDependency { input, .. } => input,
+            AnalyzerError::CyclicFileDependency { input, .. } => input,
+            AnalyzerError::DuplicateArgument { input, .. } => input,
+            AnalyzerError::DuplicatedIdentifier { input, .. } => input,
+            AnalyzerError::DuplicateEnumVariant { input, .. } => input,
+            AnalyzerError::ExceedLimit { input, .. } => input,
+            AnalyzerError::FixedTypeWithSignedModifier { input, .. } => input,
+            AnalyzerError::ForLoopOverflow { input, .. } => input,
+            AnalyzerError::GenericInferenceFailed { input, .. } => input,
+            AnalyzerError::ImplicitClockConversion { input, .. } => input,
+            AnalyzerError::IncludeFailure { input, .. } => input,
+            AnalyzerError::IncompatProto { input, .. } => input,
+            AnalyzerError::InfiniteRecursion { input, .. } => input,
+            AnalyzerError::InvalidAssignment { input, .. } => input,
+            AnalyzerError::InvalidCast { input, .. } => input,
+            AnalyzerError::InvalidClock { input, .. } => input,
+            AnalyzerError::InvalidClockAssignment { input, .. } => input,
+            AnalyzerError::InvalidClockDomain { input, .. } => input,
+            AnalyzerError::InvalidConnectOperand { input, .. } => input,
+            AnalyzerError::InvalidDirection { input, .. } => input,
+            AnalyzerError::InvalidEmbed { input, .. } => input,
+            AnalyzerError::InvalidEmbedIdentifier { input, .. } => input,
+            AnalyzerError::InvalidEnumVariant { input, .. } => input,
+            AnalyzerError::InvalidExport { input, .. } => input,
+            AnalyzerError::InvalidFactor { input, .. } => input,
+            AnalyzerError::InvalidForRange { input, .. } => input,
+            AnalyzerError::InvalidForStep { input, .. } => input,
+            AnalyzerError::InvalidIdentifier { input, .. } => input,
+            AnalyzerError::InvalidImport { input, .. } => input,
+            AnalyzerError::InvalidMixin { input, .. } => input,
+            AnalyzerError::InvalidLogicalOperand { input, .. } => input,
+            AnalyzerError::InvalidLsb { input, .. } => input,
+            AnalyzerError::InvalidModifier { input, .. } => input,
+            AnalyzerError::InvalidInlineFunction { input, .. } => input,
+            AnalyzerError::InvalidModportItem { input, .. } => input,
+            AnalyzerError::InvalidMsb { input, .. } => input,
+            AnalyzerError::InvalidNumberCharacter { input, .. } => input,
+            AnalyzerError::InvalidOperand { input, .. } => input,
+            AnalyzerError::InvalidPortDefaultValue { input, .. } => input,
+            AnalyzerError::InvalidRange { input, .. } => input,
+            AnalyzerError::InvalidRangeAssign { input, .. } => input,
+            AnalyzerError::InvalidReset { input, .. } => input,
+            AnalyzerError::InvalidSelect { input, .. } => input,
+            AnalyzerError::InvalidSizeType { input, .. } => input,
+            AnalyzerError::InvalidStatement { input, .. } => input,
+            AnalyzerError::InvalidInitialAssign { input, .. } => input,
+            AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
+            AnalyzerError::InvalidTest { input, .. } => input,
+            AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
+            AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
+            AnalyzerError::InvalidWavedrom { input, .. } => input,
+            AnalyzerError::InvisibleIndentifier { input, .. } => input,
+            AnalyzerError::LastItemWithDefine { input, .. } => input,
+            AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
+            AnalyzerError::MemberAccessOnArray { input, .. } => input,
+            AnalyzerError::MismatchAssignment { input, .. } => input,
+            AnalyzerError::MismatchAttributeArgs { input, .. } => input,
+            AnalyzerError::MismatchCaseLabel { input, .. } => input,
+            AnalyzerError::MismatchClockDomain { input, .. } => input,
+            AnalyzerError::MismatchFunctionArg { input, .. } => input,
+            AnalyzerError::MismatchFunctionArity { input, .. } => input,
+            AnalyzerError::MismatchGenericsArity { input, .. } => input,
+            AnalyzerError::MismatchType { input, .. } => input,
+            AnalyzerError::MissingClockDomain { input, .. } => input,
+            AnalyzerError::MissingClockSignal { input, .. } => input,
+            AnalyzerError::MissingDefaultArgument { input, .. } => input,
+            AnalyzerError::MissingIfReset { input, .. } => input,
+            AnalyzerError::MissingModportDependency { input, .. } => input,
+            AnalyzerError::MissingPort { input, .. } => input,
+            AnalyzerError::MissingResetSignal { input, .. } => input,
+            AnalyzerError::MissingResetStatement { input, .. } => input,
+            AnalyzerError::MissingTbPort { input, .. } => input,
+            AnalyzerError::MissingTri { input, .. } => input,
+            AnalyzerError::MixedFunctionArgument { input, .. } => input,
+            AnalyzerError::MixedStructUnionMember { input, .. } => input,
+            AnalyzerError::MultipleAssignment { input, .. } => input,
+            AnalyzerError::MultipleDefault { input, .. } => input,
+            AnalyzerError::NonConstantSelectWidth { input, .. } => input,
+            AnalyzerError::NonConstantInterfaceInstanceSelect { input, .. } => input,
+            AnalyzerError::NonPositiveValue { input, .. } => input,
+            AnalyzerError::ZeroSize { input, .. } => input,
+            AnalyzerError::NonPortableDependency { input, .. } => input,
+            AnalyzerError::PrivateMember { input, .. } => input,
+            AnalyzerError::PrivateNamespace { input, .. } => input,
+            AnalyzerError::ReferringBeforeDefinition { input, .. } => input,
+            AnalyzerError::ReferringInactiveDefinition { input, .. } => input,
+            AnalyzerError::ReservedIdentifier { input, .. } => input,
+            AnalyzerError::StatementAfterIfReset { input, .. } => input,
+            AnalyzerError::SvKeywordUsage { input, .. } => input,
+            AnalyzerError::SvWithImplicitReset { input, .. } => input,
+            AnalyzerError::TooLargeEnumVariant { input, .. } => input,
+            AnalyzerError::TooLargeNumber { input, .. } => input,
+            AnalyzerError::TooMuchEnumVariant { input, .. } => input,
+            AnalyzerError::TypeInferenceConflict { input, .. } => input,
+            AnalyzerError::TypeInferenceNotSupported { input, .. } => input,
+            AnalyzerError::UnassignableOutput { input, .. } => input,
+            AnalyzerError::NonConstantOutputSelect { input, .. } => input,
+            AnalyzerError::UnassignVariable { input, .. } => input,
+            AnalyzerError::UncoveredBranch { input, .. } => input,
+            AnalyzerError::UndefinedIdentifier { input, .. } => input,
+            AnalyzerError::UnenclosedInnerIfExpression { input, .. } => input,
+            AnalyzerError::UnevaluableValue { input, .. } => input,
+            AnalyzerError::UnexpandableModport { input, .. } => input,
+            AnalyzerError::UnknownAttribute { input, .. } => input,
+            AnalyzerError::UnknownEmbedLang { input, .. } => input,
+            AnalyzerError::UnknownEmbedWay { input, .. } => input,
+            AnalyzerError::UnknownIncludeWay { input, .. } => input,
+            AnalyzerError::UnknownMember { input, .. } => input,
+            AnalyzerError::UnknownMsb { input, .. } => input,
+            AnalyzerError::UnknownParam { input, .. } => input,
+            AnalyzerError::UnknownPort { input, .. } => input,
+            AnalyzerError::UnknownTbPort { input, .. } => input,
+            AnalyzerError::ComponentInterfaceMismatch { input, .. } => input,
+            AnalyzerError::UnknownUnsafe { input, .. } => input,
+            AnalyzerError::UnresolvableGenericExpression { input, .. } => input,
+            AnalyzerError::UnsignedArithShift { input, .. } => input,
+            AnalyzerError::UnusedReturn { input, .. } => input,
+            AnalyzerError::ClockResetUnionMember { input, .. } => input,
+            AnalyzerError::MixedClockResetStructMember { input, .. } => input,
+            AnalyzerError::UnpackedStructUnionMember { input, .. } => input,
+            AnalyzerError::UnusedVariable { input, .. } => input,
+            AnalyzerError::WrongSeparator { input, .. } => input,
+            AnalyzerError::ZeroWidthNumber { input, .. } => input,
+        }
+    }
+
+    /// A rewrite of the error location that resolves this diagnostic without
+    /// changing the design's behavior, so it is safe to apply unattended.
+    pub fn suggested_fix(&self) -> Option<SuggestedFix> {
+        let (location, token_source, replacement) = match self {
+            AnalyzerError::UnusedVariable {
+                renamed: Some(renamed),
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, renamed),
+            AnalyzerError::WrongSeparator {
+                valid_separator,
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, valid_separator),
+            _ => return None,
+        };
+        Some(SuggestedFix {
+            location: *location,
+            token_source: *token_source,
+            replacement: replacement.clone(),
+        })
     }
 
     /// A diagnostic reached through another instance is not a new one.
@@ -2794,6 +3161,7 @@ impl AnalyzerError {
             AnalyzerError::CallNonFunction { instance, .. } => instance,
             AnalyzerError::SideEffectFunctionCallInAlwaysFf { instance, .. } => instance,
             AnalyzerError::FunctionOutputInAlwaysFf { instance, .. } => instance,
+            AnalyzerError::FunctionOutputInPortConnection { instance, .. } => instance,
             AnalyzerError::CombinationalLoop { instance, .. } => instance,
             AnalyzerError::CombinationalLoopPositionOverflow { instance, .. } => instance,
             AnalyzerError::CyclicTypeDependency { instance, .. } => instance,
@@ -2816,6 +3184,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { instance, .. } => instance,
             AnalyzerError::InvalidEmbedIdentifier { instance, .. } => instance,
             AnalyzerError::InvalidEnumVariant { instance, .. } => instance,
+            AnalyzerError::InvalidExport { instance, .. } => instance,
             AnalyzerError::InvalidFactor { instance, .. } => instance,
             AnalyzerError::InvalidIdentifier { instance, .. } => instance,
             AnalyzerError::InvalidImport { instance, .. } => instance,
@@ -2825,6 +3194,7 @@ impl AnalyzerError {
             AnalyzerError::UnsignedArithShift { instance, .. } => instance,
             AnalyzerError::InvalidLsb { instance, .. } => instance,
             AnalyzerError::InvalidModifier { instance, .. } => instance,
+            AnalyzerError::InvalidInlineFunction { instance, .. } => instance,
             AnalyzerError::InvalidModportItem { instance, .. } => instance,
             AnalyzerError::InvalidMsb { instance, .. } => instance,
             AnalyzerError::InvalidNumberCharacter { instance, .. } => instance,
@@ -2836,11 +3206,13 @@ impl AnalyzerError {
             AnalyzerError::InvalidSizeType { instance, .. } => instance,
             AnalyzerError::InvalidRangeAssign { instance, .. } => instance,
             AnalyzerError::NonConstantSelectWidth { instance, .. } => instance,
+            AnalyzerError::NonConstantInterfaceInstanceSelect { instance, .. } => instance,
             AnalyzerError::InvalidStatement { instance, .. } => instance,
             AnalyzerError::InvalidInitialAssign { instance, .. } => instance,
             AnalyzerError::InvalidForRange { instance, .. } => instance,
             AnalyzerError::InvalidForStep { instance, .. } => instance,
             AnalyzerError::InvalidTbUsage { instance, .. } => instance,
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance,
             AnalyzerError::MissingTbPort { instance, .. } => instance,
             AnalyzerError::UnknownTbPort { instance, .. } => instance,
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance,
@@ -2857,6 +3229,7 @@ impl AnalyzerError {
             AnalyzerError::ZeroSize { instance, .. } => instance,
             AnalyzerError::NonPortableDependency { instance, .. } => instance,
             AnalyzerError::MismatchAttributeArgs { instance, .. } => instance,
+            AnalyzerError::MismatchCaseLabel { instance, .. } => instance,
             AnalyzerError::MismatchClockDomain { instance, .. } => instance,
             AnalyzerError::MismatchFunctionArg { instance, .. } => instance,
             AnalyzerError::MismatchFunctionArity { instance, .. } => instance,
@@ -2866,6 +3239,7 @@ impl AnalyzerError {
             AnalyzerError::MissingClockSignal { instance, .. } => instance,
             AnalyzerError::MissingDefaultArgument { instance, .. } => instance,
             AnalyzerError::MissingIfReset { instance, .. } => instance,
+            AnalyzerError::MissingModportDependency { instance, .. } => instance,
             AnalyzerError::GenericInferenceFailed { instance, .. } => instance,
             AnalyzerError::TypeInferenceConflict { instance, .. } => instance,
             AnalyzerError::TypeInferenceNotSupported { instance, .. } => instance,
@@ -2891,6 +3265,7 @@ impl AnalyzerError {
             AnalyzerError::TooMuchEnumVariant { instance, .. } => instance,
             AnalyzerError::UnassignVariable { instance, .. } => instance,
             AnalyzerError::UnassignableOutput { instance, .. } => instance,
+            AnalyzerError::NonConstantOutputSelect { instance, .. } => instance,
             AnalyzerError::UncoveredBranch { instance, .. } => instance,
             AnalyzerError::UndefinedIdentifier { instance, .. } => instance,
             AnalyzerError::UnenclosedInnerIfExpression { instance, .. } => instance,
@@ -2907,6 +3282,8 @@ impl AnalyzerError {
             AnalyzerError::UnknownUnsafe { instance, .. } => instance,
             AnalyzerError::UnresolvableGenericExpression { instance, .. } => instance,
             AnalyzerError::UnusedReturn { instance, .. } => instance,
+            AnalyzerError::ClockResetUnionMember { instance, .. } => instance,
+            AnalyzerError::MixedClockResetStructMember { instance, .. } => instance,
             AnalyzerError::UnpackedStructUnionMember { instance, .. } => instance,
             AnalyzerError::UnusedVariable { instance, .. } => instance,
             AnalyzerError::WrongSeparator { instance, .. } => instance,
@@ -2922,6 +3299,7 @@ impl AnalyzerError {
             AnalyzerError::CallNonFunction { instance, .. } => instance.as_ref(),
             AnalyzerError::SideEffectFunctionCallInAlwaysFf { instance, .. } => instance.as_ref(),
             AnalyzerError::FunctionOutputInAlwaysFf { instance, .. } => instance.as_ref(),
+            AnalyzerError::FunctionOutputInPortConnection { instance, .. } => instance.as_ref(),
             AnalyzerError::CombinationalLoop { instance, .. } => instance.as_ref(),
             AnalyzerError::CombinationalLoopPositionOverflow { instance, .. } => instance.as_ref(),
             AnalyzerError::CyclicTypeDependency { instance, .. } => instance.as_ref(),
@@ -2944,6 +3322,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidEmbedIdentifier { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidEnumVariant { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidExport { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidFactor { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidIdentifier { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidImport { instance, .. } => instance.as_ref(),
@@ -2953,6 +3332,7 @@ impl AnalyzerError {
             AnalyzerError::UnsignedArithShift { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidLsb { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidModifier { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidInlineFunction { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidModportItem { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidMsb { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidNumberCharacter { instance, .. } => instance.as_ref(),
@@ -2964,11 +3344,13 @@ impl AnalyzerError {
             AnalyzerError::InvalidSizeType { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidRangeAssign { instance, .. } => instance.as_ref(),
             AnalyzerError::NonConstantSelectWidth { instance, .. } => instance.as_ref(),
+            AnalyzerError::NonConstantInterfaceInstanceSelect { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidStatement { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidInitialAssign { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidForRange { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidForStep { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidTbUsage { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::UnknownTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance.as_ref(),
@@ -2985,6 +3367,7 @@ impl AnalyzerError {
             AnalyzerError::ZeroSize { instance, .. } => instance.as_ref(),
             AnalyzerError::NonPortableDependency { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchAttributeArgs { instance, .. } => instance.as_ref(),
+            AnalyzerError::MismatchCaseLabel { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchClockDomain { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchFunctionArg { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchFunctionArity { instance, .. } => instance.as_ref(),
@@ -2994,6 +3377,7 @@ impl AnalyzerError {
             AnalyzerError::MissingClockSignal { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingDefaultArgument { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingIfReset { instance, .. } => instance.as_ref(),
+            AnalyzerError::MissingModportDependency { instance, .. } => instance.as_ref(),
             AnalyzerError::GenericInferenceFailed { instance, .. } => instance.as_ref(),
             AnalyzerError::TypeInferenceConflict { instance, .. } => instance.as_ref(),
             AnalyzerError::TypeInferenceNotSupported { instance, .. } => instance.as_ref(),
@@ -3019,6 +3403,7 @@ impl AnalyzerError {
             AnalyzerError::TooMuchEnumVariant { instance, .. } => instance.as_ref(),
             AnalyzerError::UnassignVariable { instance, .. } => instance.as_ref(),
             AnalyzerError::UnassignableOutput { instance, .. } => instance.as_ref(),
+            AnalyzerError::NonConstantOutputSelect { instance, .. } => instance.as_ref(),
             AnalyzerError::UncoveredBranch { instance, .. } => instance.as_ref(),
             AnalyzerError::UndefinedIdentifier { instance, .. } => instance.as_ref(),
             AnalyzerError::UnenclosedInnerIfExpression { instance, .. } => instance.as_ref(),
@@ -3035,6 +3420,8 @@ impl AnalyzerError {
             AnalyzerError::UnknownUnsafe { instance, .. } => instance.as_ref(),
             AnalyzerError::UnresolvableGenericExpression { instance, .. } => instance.as_ref(),
             AnalyzerError::UnusedReturn { instance, .. } => instance.as_ref(),
+            AnalyzerError::ClockResetUnionMember { instance, .. } => instance.as_ref(),
+            AnalyzerError::MixedClockResetStructMember { instance, .. } => instance.as_ref(),
             AnalyzerError::UnpackedStructUnionMember { instance, .. } => instance.as_ref(),
             AnalyzerError::UnusedVariable { instance, .. } => instance.as_ref(),
             AnalyzerError::WrongSeparator { instance, .. } => instance.as_ref(),
@@ -3050,6 +3437,7 @@ impl AnalyzerError {
             AnalyzerError::CallNonFunction { token_source, .. } => *token_source,
             AnalyzerError::SideEffectFunctionCallInAlwaysFf { token_source, .. } => *token_source,
             AnalyzerError::FunctionOutputInAlwaysFf { token_source, .. } => *token_source,
+            AnalyzerError::FunctionOutputInPortConnection { token_source, .. } => *token_source,
             AnalyzerError::CombinationalLoop { token_source, .. } => *token_source,
             AnalyzerError::CombinationalLoopPositionOverflow { token_source, .. } => *token_source,
             AnalyzerError::CyclicTypeDependency { token_source, .. } => *token_source,
@@ -3072,6 +3460,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { token_source, .. } => *token_source,
             AnalyzerError::InvalidEmbedIdentifier { token_source, .. } => *token_source,
             AnalyzerError::InvalidEnumVariant { token_source, .. } => *token_source,
+            AnalyzerError::InvalidExport { token_source, .. } => *token_source,
             AnalyzerError::InvalidFactor { token_source, .. } => *token_source,
             AnalyzerError::InvalidIdentifier { token_source, .. } => *token_source,
             AnalyzerError::InvalidImport { token_source, .. } => *token_source,
@@ -3081,6 +3470,7 @@ impl AnalyzerError {
             AnalyzerError::UnsignedArithShift { token_source, .. } => *token_source,
             AnalyzerError::InvalidLsb { token_source, .. } => *token_source,
             AnalyzerError::InvalidModifier { token_source, .. } => *token_source,
+            AnalyzerError::InvalidInlineFunction { token_source, .. } => *token_source,
             AnalyzerError::InvalidModportItem { token_source, .. } => *token_source,
             AnalyzerError::InvalidMsb { token_source, .. } => *token_source,
             AnalyzerError::InvalidNumberCharacter { token_source, .. } => *token_source,
@@ -3092,11 +3482,13 @@ impl AnalyzerError {
             AnalyzerError::InvalidSizeType { token_source, .. } => *token_source,
             AnalyzerError::InvalidRangeAssign { token_source, .. } => *token_source,
             AnalyzerError::NonConstantSelectWidth { token_source, .. } => *token_source,
+            AnalyzerError::NonConstantInterfaceInstanceSelect { token_source, .. } => *token_source,
             AnalyzerError::InvalidStatement { token_source, .. } => *token_source,
             AnalyzerError::InvalidInitialAssign { token_source, .. } => *token_source,
             AnalyzerError::InvalidForRange { token_source, .. } => *token_source,
             AnalyzerError::InvalidForStep { token_source, .. } => *token_source,
             AnalyzerError::InvalidTbUsage { token_source, .. } => *token_source,
+            AnalyzerError::InvalidTestbenchModuleUsage { token_source, .. } => *token_source,
             AnalyzerError::MissingTbPort { token_source, .. } => *token_source,
             AnalyzerError::UnknownTbPort { token_source, .. } => *token_source,
             AnalyzerError::ComponentInterfaceMismatch { token_source, .. } => *token_source,
@@ -3113,6 +3505,7 @@ impl AnalyzerError {
             AnalyzerError::ZeroSize { token_source, .. } => *token_source,
             AnalyzerError::NonPortableDependency { token_source, .. } => *token_source,
             AnalyzerError::MismatchAttributeArgs { token_source, .. } => *token_source,
+            AnalyzerError::MismatchCaseLabel { token_source, .. } => *token_source,
             AnalyzerError::MismatchClockDomain { token_source, .. } => *token_source,
             AnalyzerError::MismatchFunctionArg { token_source, .. } => *token_source,
             AnalyzerError::MismatchFunctionArity { token_source, .. } => *token_source,
@@ -3122,6 +3515,7 @@ impl AnalyzerError {
             AnalyzerError::MissingClockSignal { token_source, .. } => *token_source,
             AnalyzerError::MissingDefaultArgument { token_source, .. } => *token_source,
             AnalyzerError::MissingIfReset { token_source, .. } => *token_source,
+            AnalyzerError::MissingModportDependency { token_source, .. } => *token_source,
             AnalyzerError::GenericInferenceFailed { token_source, .. } => *token_source,
             AnalyzerError::TypeInferenceConflict { token_source, .. } => *token_source,
             AnalyzerError::TypeInferenceNotSupported { token_source, .. } => *token_source,
@@ -3147,6 +3541,7 @@ impl AnalyzerError {
             AnalyzerError::TooMuchEnumVariant { token_source, .. } => *token_source,
             AnalyzerError::UnassignVariable { token_source, .. } => *token_source,
             AnalyzerError::UnassignableOutput { token_source, .. } => *token_source,
+            AnalyzerError::NonConstantOutputSelect { token_source, .. } => *token_source,
             AnalyzerError::UncoveredBranch { token_source, .. } => *token_source,
             AnalyzerError::UndefinedIdentifier { token_source, .. } => *token_source,
             AnalyzerError::UnenclosedInnerIfExpression { token_source, .. } => *token_source,
@@ -3163,6 +3558,8 @@ impl AnalyzerError {
             AnalyzerError::UnknownUnsafe { token_source, .. } => *token_source,
             AnalyzerError::UnresolvableGenericExpression { token_source, .. } => *token_source,
             AnalyzerError::UnusedReturn { token_source, .. } => *token_source,
+            AnalyzerError::ClockResetUnionMember { token_source, .. } => *token_source,
+            AnalyzerError::MixedClockResetStructMember { token_source, .. } => *token_source,
             AnalyzerError::UnpackedStructUnionMember { token_source, .. } => *token_source,
             AnalyzerError::UnusedVariable { token_source, .. } => *token_source,
             AnalyzerError::WrongSeparator { token_source, .. } => *token_source,
@@ -3251,6 +3648,24 @@ impl AnalyzerError {
             function: function.to_string(),
             output: output.to_string(),
             destination: destination.to_string(),
+            input,
+            error_location: token.into(),
+            output_declaration,
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn function_output_in_port_connection(
+        function: &str,
+        output: &str,
+        token: &TokenRange,
+        declaration: Option<&TokenRange>,
+    ) -> Self {
+        let declarations = declaration.into_iter().copied().collect::<Vec<_>>();
+        let (input, output_declaration) = source_with_context(token, &declarations);
+        AnalyzerError::FunctionOutputInPortConnection {
+            function: function.to_string(),
+            output: output.to_string(),
             input,
             error_location: token.into(),
             output_declaration,
@@ -3480,6 +3895,15 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn invalid_export(reason: &str, token: &TokenRange) -> Self {
+        AnalyzerError::InvalidExport {
+            reason: reason.to_string(),
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn invalid_factor(
         identifier: Option<&str>,
         kind: &str,
@@ -3567,6 +3991,20 @@ impl AnalyzerError {
         AnalyzerError::InvalidModifier {
             kind: kind.to_string(),
             reason,
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn invalid_inline_function(
+        kind: InvalidInlineFunctionKind,
+        identifier: &str,
+        token: &TokenRange,
+    ) -> Self {
+        AnalyzerError::InvalidInlineFunction {
+            kind,
+            identifier: identifier.into(),
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -3684,6 +4122,14 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn non_constant_interface_instance_select(token: &TokenRange) -> Self {
+        AnalyzerError::NonConstantInterfaceInstanceSelect {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn invalid_statement(kind: &str, token: &TokenRange) -> Self {
         AnalyzerError::InvalidStatement {
             kind: kind.to_string(),
@@ -3756,6 +4202,16 @@ impl AnalyzerError {
             instance: None,
         }
     }
+
+    pub fn invalid_testbench_module_usage(token: &TokenRange) -> Self {
+        AnalyzerError::InvalidTestbenchModuleUsage {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+
     pub fn missing_tb_port(name: &str, port: &str, token: &TokenRange) -> Self {
         AnalyzerError::MissingTbPort {
             name: name.into(),
@@ -3930,6 +4386,26 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn mismatch_case_label(kind: CaseLabelMismatch, token: &TokenRange) -> Self {
+        let (reason, hint) = match kind {
+            CaseLabelMismatch::Joint => (
+                "it sizes and signs the target and all labels together",
+                "give the target and labels a common width and signedness, or compare with `if`",
+            ),
+            CaseLabelMismatch::ExclusiveBound => (
+                "an exclusive upper bound is written as `hi - 1`, which can wrap",
+                "use an inclusive range, or compare with `if`",
+            ),
+        };
+        AnalyzerError::MismatchCaseLabel {
+            reason: reason.to_string(),
+            hint: hint.to_string(),
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn mismatch_clock_domain(
         clock_domain: &str,
         other_domain: &str,
@@ -4056,6 +4532,24 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn missing_modport_dependency(
+        kind: MissingModportDependencyKind,
+        function: &str,
+        identifier: &str,
+        modport: &str,
+        token: &TokenRange,
+    ) -> Self {
+        AnalyzerError::MissingModportDependency {
+            kind,
+            function: function.into(),
+            identifier: identifier.into(),
+            modport: modport.into(),
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn missing_port(name: &str, port: &str, token: &TokenRange) -> Self {
         AnalyzerError::MissingPort {
             name: name.to_string(),
@@ -4101,6 +4595,23 @@ impl AnalyzerError {
     }
     pub fn mixed_struct_union_member(token: &TokenRange) -> Self {
         AnalyzerError::MixedStructUnionMember {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn mixed_clock_reset_struct_member(token: &TokenRange) -> Self {
+        AnalyzerError::MixedClockResetStructMember {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn clock_reset_union_member(identifier: &str, token: &TokenRange) -> Self {
+        AnalyzerError::ClockResetUnionMember {
+            identifier: identifier.to_string(),
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -4279,6 +4790,14 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn non_constant_output_select(token: &TokenRange) -> Self {
+        AnalyzerError::NonConstantOutputSelect {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn uncovered_branch(identifier: &str, token: &TokenRange, covered: &[TokenRange]) -> Self {
         AnalyzerError::UncoveredBranch {
             identifier: identifier.to_string(),
@@ -4432,9 +4951,10 @@ impl AnalyzerError {
             instance: None,
         }
     }
-    pub fn unused_variable(identifier: &str, token: &TokenRange) -> Self {
+    pub fn unused_variable(identifier: &str, renamed: Option<String>, token: &TokenRange) -> Self {
         AnalyzerError::UnusedVariable {
             identifier: identifier.to_string(),
+            renamed,
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -4467,7 +4987,7 @@ impl AnalyzerError {
 /// the component's interface manifest. Carried by
 /// [`AnalyzerError::ComponentInterfaceMismatch`] so each mismatch has a
 /// distinct, testable value instead of an ad-hoc message string.
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComponentInterfaceMismatchKind {
     #[error(
         "the method returns {returned} bit(s) but the destination is {destination} bit(s) wide"
@@ -4549,6 +5069,12 @@ pub enum ComponentInterfaceMismatchKind {
         declared: u32,
         max: u32,
     },
+    #[error("argument {position} of method `{method}` takes a reference: {reason}")]
+    InvalidReference {
+        method: String,
+        position: usize,
+        reason: String,
+    },
     #[error(
         "interface port `{group}` is bound to interface `{expected}`, but a different interface is connected"
     )]
@@ -4564,6 +5090,12 @@ pub enum ComponentInterfaceMismatchKind {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaseLabelMismatch {
+    Joint,
+    ExclusiveBound,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExceedLimitKind {
     EvaluateSize,
     HierarchyDepth,
@@ -4580,7 +5112,7 @@ impl fmt::Display for ExceedLimitKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncompatProtoKind {
     IncompatibleAlias(StrId),
     IncompatibleFunction(StrId),
@@ -4669,7 +5201,7 @@ impl fmt::Display for IncompatProtoKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidConnectOperandKind {
     IncludeInout,
     InstanceArray,
@@ -4690,7 +5222,7 @@ impl fmt::Display for InvalidConnectOperandKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidWavedromKind {
     InvalidJson(String),
     MissingSignalArray,
@@ -4732,7 +5264,7 @@ impl fmt::Display for InvalidWavedromKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidModifierKind {
     NotTopModule,
     NotClockReset,
@@ -4751,7 +5283,36 @@ impl fmt::Display for InvalidModifierKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvalidInlineFunctionKind {
+    NotInInterface,
+    HasArgument,
+    NoReturnType,
+    NotSingleReturn,
+    InterfaceLocalReference,
+    RecursiveCall,
+}
+
+impl fmt::Display for InvalidInlineFunctionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidInlineFunctionKind::NotInInterface => {
+                "it is not declared directly in an interface".fmt(f)
+            }
+            InvalidInlineFunctionKind::HasArgument => "it has arguments".fmt(f),
+            InvalidInlineFunctionKind::NoReturnType => "it has no return type".fmt(f),
+            InvalidInlineFunctionKind::NotSingleReturn => {
+                "its body is not a single return statement".fmt(f)
+            }
+            InvalidInlineFunctionKind::InterfaceLocalReference => {
+                "it refers to a type, const or param declared in the interface".fmt(f)
+            }
+            InvalidInlineFunctionKind::RecursiveCall => "it calls itself".fmt(f),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidModportItemKind {
     Function,
     Variable,
@@ -4766,7 +5327,24 @@ impl fmt::Display for InvalidModportItemKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MissingModportDependencyKind {
+    NotExported,
+    NotWritable,
+}
+
+impl fmt::Display for MissingModportDependencyKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MissingModportDependencyKind::NotExported => "is not exported by".fmt(f),
+            MissingModportDependencyKind::NotWritable => {
+                "is assigned but not exported as output or inout by".fmt(f)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidPortDefaultValueKind {
     NotGlobal,
     InFunction,
@@ -4793,7 +5371,7 @@ impl fmt::Display for InvalidPortDefaultValueKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MismatchTypeKind {
     SymbolKind {
         name: String,
@@ -4814,6 +5392,24 @@ pub enum MismatchTypeKind {
         actual: String,
     },
     UnionConstructor,
+    /// A value of another type assigned (or connected, or passed) to a
+    /// `string` or `enum`, which takes only a value of the same type.
+    Assignment {
+        src: String,
+        dst: String,
+        to_enum: bool,
+    },
+}
+
+impl MismatchTypeKind {
+    fn help(&self) -> &'static str {
+        match self {
+            MismatchTypeKind::Assignment { to_enum: true, .. } => {
+                "use a variant of the enum, or convert the value explicitly with `as`"
+            }
+            _ => "",
+        }
+    }
 }
 
 impl fmt::Display for MismatchTypeKind {
@@ -4857,11 +5453,14 @@ impl fmt::Display for MismatchTypeKind {
             MismatchTypeKind::UnionConstructor => {
                 "a union holds one member at a time, so it has no constructor; assign to a member instead".fmt(f)
             }
+            MismatchTypeKind::Assignment { src, dst, .. } => {
+                write!(f, "\"{src}\" can't be assigned to \"{dst}\"")
+            }
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidSelectKind {
     WrongOrder {
         beg: usize,
@@ -4904,7 +5503,7 @@ impl fmt::Display for InvalidSelectKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidForRangeKind {
     /// A bare expression where a `..`/`..=` range is required.
     BareExpression,
@@ -4935,7 +5534,7 @@ impl fmt::Display for InvalidForRangeKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidForStepKind {
     /// `step += 0`: an additive step of 0 never advances.
     ZeroStep,
@@ -4964,20 +5563,22 @@ impl fmt::Display for InvalidForStepKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidTestKind {
     NoTopModuleCocotb,
+    TestWithTestbench,
 }
 
 impl fmt::Display for InvalidTestKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvalidTestKind::NoTopModuleCocotb => "`cocotb` test requires top module name at the second argument of `#[test]` attribute".fmt(f),
+            InvalidTestKind::TestWithTestbench => "`#[test]` and `#[testbench]` can't be applied to the same module".fmt(f),
         }
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MultipleDefaultKind {
     Clock,
     Reset,
@@ -4996,7 +5597,7 @@ impl fmt::Display for MultipleDefaultKind {
 
 /// Refines the `mismatch_assignment` help. The severity stays a warning: the
 /// check is conservative and a false positive must not stop a build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MismatchAssignmentKind {
     Normal,
     /// The unpacked dimensions disagree, which no SystemVerilog tool accepts
@@ -5015,7 +5616,7 @@ impl fmt::Display for MismatchAssignmentKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DuplicatedIdentifierKind {
     Normal,
     RawIdentifier { raw: String },
@@ -5042,7 +5643,7 @@ impl fmt::Display for DuplicatedIdentifierKind {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum UnevaluableValueKind {
     CaseCondition,
     ConstValue,
@@ -5051,6 +5652,45 @@ pub enum UnevaluableValueKind {
     ParameterValue,
     ResetValue,
     SystemFunctionArg(&'static str),
+}
+
+#[derive(Deserialize)]
+enum UnevaluableValueKindRepr {
+    CaseCondition,
+    ConstValue,
+    EnumVariant,
+    ForRange,
+    ParameterValue,
+    ResetValue,
+    SystemFunctionArg(String),
+}
+
+impl<'de> Deserialize<'de> for UnevaluableValueKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match UnevaluableValueKindRepr::deserialize(deserializer)? {
+            UnevaluableValueKindRepr::CaseCondition => Self::CaseCondition,
+            UnevaluableValueKindRepr::ConstValue => Self::ConstValue,
+            UnevaluableValueKindRepr::EnumVariant => Self::EnumVariant,
+            UnevaluableValueKindRepr::ForRange => Self::ForRange,
+            UnevaluableValueKindRepr::ParameterValue => Self::ParameterValue,
+            UnevaluableValueKindRepr::ResetValue => Self::ResetValue,
+            UnevaluableValueKindRepr::SystemFunctionArg(name) => {
+                Self::SystemFunctionArg(intern_static_str(name))
+            }
+        })
+    }
+}
+
+/// The names are system function names, so interning them leaks a bounded set.
+fn intern_static_str(name: String) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap();
+    if let Some(x) = names.iter().find(|x| **x == name) {
+        return x;
+    }
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    names.push(name);
+    name
 }
 
 impl fmt::Display for UnevaluableValueKind {

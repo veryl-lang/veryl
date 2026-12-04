@@ -8,7 +8,7 @@ use crate::HashMap;
 use crate::ir::ProtoStatement;
 use crate::ir::context::Context;
 use crate::ir::event::Event;
-use crate::ir::expression::ProtoExpression;
+use crate::ir::expression::{ProtoExpression, storage_bounded_read};
 use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoSystemFunctionCall};
 use crate::ir::variable::{ModuleVariableMeta, VarOffset, VariableMeta};
 use crate::simulator_error::SimulatorError;
@@ -149,11 +149,12 @@ fn resolve_stmt(
                 }
             }
             ProtoSystemFunctionCall::Readmemh {
+                filename,
                 elements,
                 width,
                 hier,
-                ..
             } => {
+                resolve_expr(&mut filename.0, context, children)?;
                 if let Some(target) = hier.take() {
                     let Some(meta) = find_target(children, &target.inst_path, &target.var_path)
                     else {
@@ -166,7 +167,11 @@ fn resolve_stmt(
             ProtoSystemFunctionCall::Finish => {}
         },
         ProtoStatement::TbMethodCall { method, .. } => match method {
-            crate::ir::statement::ProtoTbMethodKind::ClockNext { count, period } => {
+            crate::ir::statement::ProtoTbMethodKind::ClockNext { count, period }
+            | crate::ir::statement::ProtoTbMethodKind::ClockStart {
+                max_cycles: count,
+                period,
+            } => {
                 for expr in [count, period].into_iter().flatten() {
                     resolve_expr(expr, context, children)?;
                 }
@@ -183,7 +188,7 @@ fn resolve_stmt(
             }
             crate::ir::statement::ProtoTbMethodKind::Component { args, .. } => {
                 for arg in args {
-                    if let crate::ir::statement::ProtoComponentArg::Expr(e) = arg {
+                    for e in arg.exprs_mut() {
                         resolve_expr(e, context, children)?;
                     }
                 }
@@ -191,12 +196,25 @@ fn resolve_stmt(
             crate::ir::statement::ProtoTbMethodKind::RandomSeed { value } => {
                 resolve_expr(value, context, children)?;
             }
+            crate::ir::statement::ProtoTbMethodKind::Queue { value, .. } => {
+                if let Some(v) = value {
+                    resolve_expr(v, context, children)?;
+                }
+            }
             crate::ir::statement::ProtoTbMethodKind::RandomGetRange { min, max, .. } => {
                 resolve_expr(min, context, children)?;
                 resolve_expr(max, context, children)?;
             }
-            crate::ir::statement::ProtoTbMethodKind::FileOpen { .. }
-            | crate::ir::statement::ProtoTbMethodKind::FileClose
+            crate::ir::statement::ProtoTbMethodKind::FileOpen { path, .. } => {
+                resolve_expr(&mut path.0, context, children)?;
+            }
+            crate::ir::statement::ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
+                resolve_expr(&mut name.0, context, children)?;
+                if let Some(e) = op.default_expr_mut() {
+                    resolve_expr(e, context, children)?;
+                }
+            }
+            crate::ir::statement::ProtoTbMethodKind::FileClose
             | crate::ir::statement::ProtoTbMethodKind::FileFlush
             | crate::ir::statement::ProtoTbMethodKind::RandomGet { .. }
             | crate::ir::statement::ProtoTbMethodKind::RandomGetSeed { .. } => {}
@@ -209,6 +227,8 @@ fn resolve_stmt(
         ProtoStatement::CompiledBlock(_) | ProtoStatement::Break => {}
         // Expanded by `resolve_stmts`, which owns the enclosing list.
         ProtoStatement::HierAssign(_) => unreachable!("handled by resolve_stmts"),
+        // A template has no hierarchical references of its own.
+        ProtoStatement::HierEvents(_) => {}
     }
     Ok(())
 }
@@ -251,7 +271,7 @@ fn resolve_hier_assign(
     let dynamic_select = if need_dynamic_select {
         let width_shape = meta.r#type.width().clone();
         let kind_width = meta.r#type.kind.width().unwrap_or(1);
-        let mut sel = crate::ir::expression::build_dynamic_bit_select(
+        let mut sel = crate::ir::expression::build_dynamic_write_select(
             context,
             &width_shape,
             &hier.select,
@@ -382,13 +402,18 @@ pub(crate) fn resolve_expr(
             };
 
             let kind_width = meta.r#type.kind.width().unwrap_or(1);
-            let var_full_width = kind_width
-                * meta
-                    .r#type
-                    .width()
-                    .iter()
-                    .map(|d| d.unwrap_or(1))
-                    .product::<usize>();
+            // A `string` stores a handle, whose width its type does not tell.
+            let var_full_width = if meta.r#type.is_string() {
+                meta.width
+            } else {
+                kind_width
+                    * meta
+                        .r#type
+                        .width()
+                        .iter()
+                        .map(|d| d.unwrap_or(1))
+                        .product::<usize>()
+            };
 
             // Evaluating a runtime select eagerly resolves the unknown index
             // to 0, silently reading the wrong element.
@@ -408,7 +433,7 @@ pub(crate) fn resolve_expr(
             let dynamic_select = if need_dynamic_select {
                 let width_shape = meta.r#type.width().clone();
                 let kind_width = meta.r#type.kind.width().unwrap_or(1);
-                let mut sel = crate::ir::expression::build_dynamic_bit_select(
+                let mut sel = crate::ir::expression::build_dynamic_read_select(
                     context,
                     &width_shape,
                     &hier.select,
@@ -438,14 +463,21 @@ pub(crate) fn resolve_expr(
                     .get(elem_index)
                     .ok_or_else(|| SimulatorError::unsupported_description(token))?;
 
-                *expr = ProtoExpression::Variable {
-                    var_offset: element.current,
-                    select: select_val,
-                    dynamic_select,
-                    width: hier.width,
+                *expr = storage_bounded_read(
+                    select_val,
                     var_full_width,
-                    expr_context: hier.expr_context,
-                };
+                    hier.width,
+                    hier.expr_context,
+                    context.config.use_4state,
+                    |select, width, expr_context| ProtoExpression::Variable {
+                        var_offset: element.current,
+                        select,
+                        dynamic_select,
+                        width,
+                        var_full_width,
+                        expr_context,
+                    },
+                );
             } else {
                 // Runtime index: mirror the non-hierarchical dynamic path.
                 let (base_current, stride, is_ff) = meta
@@ -455,6 +487,7 @@ pub(crate) fn resolve_expr(
                 let num_elements = meta.elements.len();
                 let element_native_bytes = meta.native_bytes;
                 let array_shape = meta.r#type.array.clone();
+                let element_width = meta.width;
                 let mut index_proto = crate::ir::expression::build_linear_index_expr(
                     context,
                     &array_shape,
@@ -464,18 +497,26 @@ pub(crate) fn resolve_expr(
                 // reference nested in the index (`mem[dut.other.sig]`) is
                 // resolved explicitly here.
                 resolve_expr(&mut index_proto, context, children)?;
+                let use_4state = context.config.use_4state;
 
-                *expr = ProtoExpression::DynamicVariable {
-                    base_offset: VarOffset::new(is_ff, base_current),
-                    stride,
-                    element_native_bytes,
-                    index_expr: Box::new(index_proto),
-                    num_elements,
-                    select: select_val,
-                    dynamic_select,
-                    width: hier.width,
-                    expr_context: hier.expr_context,
-                };
+                *expr = storage_bounded_read(
+                    select_val,
+                    element_width,
+                    hier.width,
+                    hier.expr_context,
+                    use_4state,
+                    |select, width, expr_context| ProtoExpression::DynamicVariable {
+                        base_offset: VarOffset::new(is_ff, base_current),
+                        stride,
+                        element_native_bytes,
+                        index_expr: Box::new(index_proto),
+                        num_elements,
+                        select,
+                        dynamic_select,
+                        width,
+                        expr_context,
+                    },
+                );
             }
         }
         ProtoExpression::Variable { dynamic_select, .. } => {
@@ -493,8 +534,21 @@ pub(crate) fn resolve_expr(
                 resolve_expr(&mut dyn_sel.index_expr, context, children)?;
             }
         }
-        ProtoExpression::Unary { x, .. } => {
+        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             resolve_expr(x, context, children)?;
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            resolve_expr(x, context, children)?;
+            if let Some(d) = dynamic_select {
+                resolve_expr(&mut d.index_expr, context, children)?;
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                resolve_expr(x, context, children)?;
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             resolve_expr(x, context, children)?;
@@ -516,6 +570,59 @@ pub(crate) fn resolve_expr(
             }
         }
         ProtoExpression::Value { .. } => {}
+    }
+    Ok(())
+}
+
+/// Resolves the hierarchical references in component connections against the
+/// instance tree of the scope that declared them, which must be current.
+pub(crate) fn resolve_component_connects(
+    context: &mut Context,
+    components: &mut [crate::ir::external::ProtoExternalComponent],
+    children: &[ModuleVariableMeta],
+    derived_clock_candidates: &[crate::ir::derived_clock::EdgeCandidate],
+    tb_signals: &[(air::VarId, VarOffset)],
+) -> Result<(), SimulatorError> {
+    for external in components {
+        for connect in &mut external.connects {
+            resolve_expr(&mut connect.expr, context, children)?;
+            // A hierarchical clock/reset connection carries no VarId at
+            // conv time; recover the event key from the resolved offset.
+            // A nested derived clock or testbench clock/reset matches its
+            // re-keyed id; a child port aliased onto a testbench variable
+            // matches the scope's variable that fires the event.
+            if (connect.is_clock || connect.is_reset)
+                && connect.event_var.is_none()
+                && let ProtoExpression::Variable {
+                    var_offset,
+                    select: None,
+                    ..
+                } = &connect.expr
+            {
+                connect.event_var = derived_clock_candidates
+                    .iter()
+                    .find(|(_, offset, _, _, _)| offset == var_offset)
+                    .map(|(vid, _, _, _, _)| *vid)
+                    .or_else(|| {
+                        tb_signals
+                            .iter()
+                            .find(|(_, offset)| offset == var_offset)
+                            .map(|(vid, _)| *vid)
+                    })
+                    .or_else(|| {
+                        context
+                            .scope()
+                            .variable_meta
+                            .iter()
+                            .find_map(|(vid, meta)| {
+                                (meta.elements.len() == 1
+                                    && meta.elements[0].current == *var_offset)
+                                    .then_some(*vid)
+                            })
+                    })
+                    .map(|vid| (vid, 0));
+            }
+        }
     }
     Ok(())
 }

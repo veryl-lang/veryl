@@ -13,12 +13,19 @@ use tempfile::TempDir;
 use veryl_analyzer::namespace::Namespace;
 use veryl_analyzer::{symbol_table, type_dag};
 use veryl_emitter::Emitter;
-use veryl_metadata::{FilelistType, Metadata, SourceMapTarget, Target};
+use veryl_metadata::{FilelistType, Metadata, SourceMapTarget, Target, sv};
 use veryl_parser::resource_table;
 use veryl_path::PathSet;
 
+/// Builds the components during the analysis (see [`CmdBuild::with_component_build`]).
+type ComponentBuild = Box<dyn Fn(&Metadata)>;
+
 pub struct CmdBuild {
     opt: OptBuild,
+    /// Builds the components, between the analysis of the exported
+    /// packages and interfaces, whose description they may import, and
+    /// that of the rest, which refers to them.
+    component_build: Option<ComponentBuild>,
 }
 
 /// Whether [`CmdBuild::exec`] may skip SystemVerilog emission and the filelist.
@@ -32,7 +39,17 @@ pub enum EmitPolicy {
 
 impl CmdBuild {
     pub fn new(opt: OptBuild) -> Self {
-        Self { opt }
+        Self {
+            opt,
+            component_build: None,
+        }
+    }
+
+    /// Builds the components with `build` during the analysis (see
+    /// [`pipeline::ExportStep::Write`]).
+    pub fn with_component_build(mut self, build: impl Fn(&Metadata) + 'static) -> Self {
+        self.component_build = Some(Box::new(build));
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -64,17 +81,25 @@ impl CmdBuild {
         let options = AnalyzeOptions {
             defines,
             output_intent: match emit_policy {
+                EmitPolicy::Always if self.opt.check => OutputIntent::Compare,
                 EmitPolicy::Always => OutputIntent::Emit,
                 EmitPolicy::SkipIfNativeOnly => OutputIntent::SkipIfNativeOnly,
             },
             incremental: true,
             fail_fast: true,
+            export: pipeline::ExportStep::Write {
+                check: self.opt.check,
+                quiet,
+                build: self.component_build.as_deref(),
+            },
         };
         let AnalyzeOutput {
             mut contexts,
             incremental,
             check_error,
             filelist_excluded,
+            export_up_to_date,
+            ..
         } = pipeline::analyze(metadata, &paths, options, ir, test_filter)?;
 
         let mut stopwatch = StopWatch::new();
@@ -90,13 +115,19 @@ impl CmdBuild {
             None
         };
 
-        let mut all_pass = true;
+        let mut all_pass = export_up_to_date;
         if skip_emit {
             contexts.clear();
         }
         for context in contexts.drain(..) {
             if !context.skip && !context.path.example {
                 let path = &context.path;
+                let bundle = temp_dir.is_some();
+                // `$std` ships with the compiler: a check neither compares its
+                // output nor rewrites it with this version's copy.
+                if self.opt.check && !bundle && path.prj == "$std" {
+                    continue;
+                }
                 let (dst, map) = if let Some(ref temp_dir) = temp_dir {
                     let output_dir = metadata.output_dir();
                     let dst_temp = temp_dir
@@ -114,24 +145,26 @@ impl CmdBuild {
                 emitter.emit(&context.parser.veryl, &context.input);
 
                 let dst_dir = dst.parent().unwrap();
-                if !dst_dir.exists() {
-                    std::fs::create_dir_all(dst.parent().unwrap()).into_diagnostic()?;
+                if (bundle || !self.opt.check) && !dst_dir.exists() {
+                    std::fs::create_dir_all(dst_dir).into_diagnostic()?;
                 }
-
-                let exclude_check = context.path.prj == "$std";
-                let bundle = temp_dir.is_some();
 
                 if self.opt.check && bundle {
                     // Stage in the temp dir; the bundle is compared as a whole
                     // after the loop.
                     utils::write_file_if_changed(&dst, emitter.as_str().as_bytes())?;
-                } else if self.opt.check && !exclude_check {
+                } else if self.opt.check {
                     let output = fs::read_to_string(&dst).unwrap_or(String::new());
                     if output != emitter.as_str() {
                         if !quiet {
                             print_diff(&path.src, &output, emitter.as_str());
                         }
                         all_pass = false;
+                        metadata.remove_generated_file(&dst);
+                    } else {
+                        // Up to date, as if just built: lets the next run
+                        // restore the file instead of treating it as stale.
+                        metadata.add_generated_file(dst);
                     }
                 } else {
                     let written = utils::write_file_if_changed(&dst, emitter.as_str().as_bytes())?;
@@ -217,6 +250,40 @@ impl CmdBuild {
         })
     }
 
+    fn gen_sv_filelist(&self, metadata: &Metadata, sources: &sv::Sources) -> String {
+        let base_path = metadata.output_dir();
+        // Relative paths in `sources` are relative to the output directory
+        let path_str = |path: &PathBuf| match metadata.build.filelist_type {
+            FilelistType::Absolute if path.is_relative() => {
+                let path = base_path.join(path);
+                let path = path.canonicalize().unwrap_or(path);
+                path.to_string_lossy().to_string()
+            }
+            _ => path.to_string_lossy().to_string(),
+        };
+
+        let mut text = String::new();
+        for dir in &sources.include_dirs {
+            let line = match metadata.build.filelist_type {
+                FilelistType::Absolute | FilelistType::Relative => {
+                    format!("+incdir+{}\n", path_str(dir))
+                }
+                FilelistType::Flgen => format!("include_directory '{}'\n", path_str(dir)),
+            };
+            text.push_str(&line);
+        }
+        for file in &sources.files {
+            let line = match metadata.build.filelist_type {
+                FilelistType::Absolute | FilelistType::Relative => {
+                    format!("{}\n", path_str(file))
+                }
+                FilelistType::Flgen => format!("source_file '{}'\n", path_str(file)),
+            };
+            text.push_str(&line);
+        }
+        text
+    }
+
     fn gen_filelist(
         &self,
         metadata: &mut Metadata,
@@ -227,6 +294,10 @@ impl CmdBuild {
     ) -> Result<()> {
         let filelist_path = metadata.filelist_path();
         let base_path = metadata.output_dir();
+
+        // SystemVerilog files of [[sv.filesets]] precede the generated ones
+        let sv_sources = metadata.sv_sources(true)?;
+        let sv_text = self.gen_sv_filelist(metadata, &sv_sources);
 
         let mut paths = Self::sort_filelist(metadata, paths, include_tests);
         // Drop entries that were intentionally not emitted (examples/, or
@@ -274,6 +345,7 @@ impl CmdBuild {
         {
             std::fs::create_dir_all(parent).into_diagnostic()?;
         }
+        let text = format!("{sv_text}{text}");
         utils::write_file_if_changed(&filelist_path, text.as_bytes())?;
 
         info!("Output filelist ({})", filelist_path.to_string_lossy());
@@ -378,6 +450,7 @@ impl CmdBuild {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
     use veryl_analyzer::Analyzer;
 
     static BUILD_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -627,11 +700,13 @@ incremental = true
             backend: crate::Backend::Interpret,
             backend_validate: None,
             disable_ff_opt: false,
+            allow_multi_pass: false,
             ignored: false,
             include_ignored: false,
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -653,11 +728,13 @@ incremental = true
             backend: crate::Backend::Interpret,
             backend_validate: None,
             disable_ff_opt: false,
+            allow_multi_pass: false,
             ignored: false,
             include_ignored: false,
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -670,7 +747,10 @@ incremental = true
     fn run_check(metadata: &mut Metadata) -> Result<bool> {
         Analyzer::new(metadata).clear();
 
-        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck { files: Vec::new() });
+        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck {
+            files: Vec::new(),
+            ..Default::default()
+        });
         let ret = check.exec(metadata);
 
         Analyzer::new(metadata).clear();
@@ -735,6 +815,46 @@ exclude_std = true
 
         Analyzer::new(metadata).clear();
         pass
+    }
+
+    #[test]
+    fn build_check_leaves_std_output_alone() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (_, project_path) = create_project(tempdir.path(), "check_std", FilelistType::Absolute);
+        let toml = project_path.join("Veryl.toml");
+        let text = fs::read_to_string(&toml).unwrap();
+        fs::write(&toml, text.replace("exclude_std = true\n", "")).unwrap();
+
+        fs::write(
+            project_path.join("src/foo.veryl"),
+            "module Foo (\n    i: input logic<4>,\n    o: output logic<4>,\n) {\n    inst u: $std::gray_encoder #(WIDTH: 4) (i_bin: i, o_gray: o);\n}\n",
+        )
+        .unwrap();
+        let mut metadata = Metadata::load(&toml).unwrap();
+        run_build(&mut metadata, None);
+        // As if built by another version: the check neither flags nor
+        // rewrites it.
+        let mut dirs = vec![project_path.join("dependencies")];
+        let mut std_output = None;
+        while let (None, Some(dir)) = (&std_output, dirs.pop()) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "sv") {
+                    std_output = Some(path);
+                }
+            }
+        }
+        let std_output = std_output.unwrap();
+        fs::write(&std_output, "// other version\n").unwrap();
+
+        assert!(run_build_check(&mut metadata));
+        assert_eq!(
+            fs::read_to_string(&std_output).unwrap(),
+            "// other version\n"
+        );
     }
 
     // Regression: check mode compared each file against an empty temp path, so
@@ -853,6 +973,380 @@ exclude_std = true
         assert_eq!(crate::incremental::last_restored_count(), 0);
         let b = fs::read_to_string(project_path.join("target/b.sv")).unwrap();
         assert!(b.contains("WIDTH"));
+    }
+
+    /// All emitted `.sv` files under `root` (outside `.build`), keyed by the
+    /// path relative to `root`.
+    fn collect_sv_outputs(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+        fn walk(root: &Path, dir: &Path, ret: &mut std::collections::BTreeMap<PathBuf, String>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|x| x == ".build") {
+                        continue;
+                    }
+                    walk(root, &path, ret);
+                } else if path.extension().is_some_and(|x| x == "sv") {
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    ret.insert(relative, fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+
+        let mut ret = std::collections::BTreeMap::new();
+        walk(root, root, &mut ret);
+        ret
+    }
+
+    /// Builds `initial`, applies `edits` (`None` removes the file), builds
+    /// again incrementally, and asserts every output of the warm build matches
+    /// a from-scratch build of the edited sources. Returns the warm outputs.
+    fn assert_incremental_edit_matches_cold(
+        name: &str,
+        initial: &[(&str, &str)],
+        edits: &[(&str, Option<&str>)],
+    ) -> std::collections::BTreeMap<PathBuf, String> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) = write_incremental_project(tempdir.path(), name, initial);
+        run_build(&mut metadata, None);
+
+        let mut files: Vec<(String, String)> = initial
+            .iter()
+            .map(|(x, y)| (x.to_string(), y.to_string()))
+            .collect();
+        for (file_name, content) in edits {
+            let path = project_path.join("src").join(file_name);
+            files.retain(|(x, _)| x != file_name);
+            if let Some(content) = content {
+                fs::write(path, content).unwrap();
+                files.push((file_name.to_string(), content.to_string()));
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        run_build(&mut metadata, None);
+        let warm = collect_sv_outputs(&project_path);
+
+        let cold_tempdir = tempfile::tempdir().unwrap();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(x, y)| (x.as_str(), y.as_str()))
+            .collect();
+        let (mut cold_metadata, cold_path) =
+            write_incremental_project(cold_tempdir.path(), name, &files);
+        run_build(&mut cold_metadata, None);
+        let cold = collect_sv_outputs(&cold_path);
+
+        // Outputs of removed sources may linger in the warm tree; only the
+        // files a cold build produces are compared.
+        for (path, cold_text) in &cold {
+            assert_eq!(
+                warm.get(path),
+                Some(cold_text),
+                "{} differs from the cold build",
+                path.display()
+            );
+        }
+        warm
+    }
+
+    const GEN_PKG: &str = r#"
+    package GenPkg::<W: u32> {
+        const X: u32 = W;
+    }
+    "#;
+
+    const GEN_PKG_USER_8: &str = r#"
+    module GenPkgUser (
+        o_d: output logic<32>,
+    ) {
+        assign o_d = GenPkg::<8>::X;
+    }
+    "#;
+
+    const GEN_PKG_USER_16: &str = r#"
+    module GenPkgUser (
+        o_d: output logic<32>,
+    ) {
+        assign o_d = GenPkg::<16>::X;
+    }
+    "#;
+
+    const GEN_PKG_USER_8_16: &str = r#"
+    module GenPkgUser (
+        o_d: output logic<32>,
+        o_e: output logic<32>,
+    ) {
+        assign o_d = GenPkg::<8>::X;
+        assign o_e = GenPkg::<16>::X;
+    }
+    "#;
+
+    const GEN_PKG_USER_NONE: &str = r#"
+    module GenPkgUser (
+        o_d: output logic<32>,
+    ) {
+        assign o_d = 0;
+    }
+    "#;
+
+    const GEN_PKG_OTHER_USER_32: &str = r#"
+    module GenPkgOtherUser (
+        o_d: output logic<32>,
+    ) {
+        assign o_d = GenPkg::<32>::X;
+    }
+    "#;
+
+    // Regression for #3567: changing a generic argument at the reference
+    // site must emit the new instance in the (unchanged) defining file.
+    #[test]
+    fn incremental_generic_package_arg_change() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_pkg",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+            &[("b.veryl", Some(GEN_PKG_USER_16))],
+        );
+        assert!(warm[Path::new("target/a.sv")].contains("__GenPkg__16"));
+    }
+
+    #[test]
+    fn incremental_generic_package_arg_added() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_pkg_add",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+            &[("b.veryl", Some(GEN_PKG_USER_8_16))],
+        );
+        let a = &warm[Path::new("target/a.sv")];
+        assert!(a.contains("__GenPkg__8"));
+        assert!(a.contains("__GenPkg__16"));
+    }
+
+    #[test]
+    fn incremental_generic_package_arg_from_new_file() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_pkg_new",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+            &[("c.veryl", Some(GEN_PKG_OTHER_USER_32))],
+        );
+        let a = &warm[Path::new("target/a.sv")];
+        assert!(a.contains("__GenPkg__8"));
+        assert!(a.contains("__GenPkg__32"));
+    }
+
+    #[test]
+    fn incremental_generic_package_arg_removed() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_pkg_rm",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8_16)],
+            &[("b.veryl", Some(GEN_PKG_USER_NONE))],
+        );
+        assert!(!warm[Path::new("target/a.sv")].contains("__GenPkg__8"));
+    }
+
+    #[test]
+    fn incremental_generic_package_arg_of_removed_file() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_pkg_rm_file",
+            &[
+                ("a.veryl", GEN_PKG),
+                ("b.veryl", GEN_PKG_USER_8),
+                ("c.veryl", GEN_PKG_OTHER_USER_32),
+            ],
+            &[("c.veryl", None)],
+        );
+        assert!(!warm[Path::new("target/a.sv")].contains("__GenPkg__32"));
+    }
+
+    #[test]
+    fn incremental_generic_package_unchanged_restores_all() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _project_path) = write_incremental_project(
+            tempdir.path(),
+            "inc_gen_pkg_keep",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+        );
+
+        run_build(&mut metadata, None);
+        run_build(&mut metadata, None);
+        assert_eq!(crate::incremental::last_restored_count(), 2);
+    }
+
+    // A check in between restores a.veryl without emitting it, so the
+    // following build must still notice its instances changed.
+    #[test]
+    fn incremental_generic_package_arg_change_across_check() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) = write_incremental_project(
+            tempdir.path(),
+            "inc_gen_pkg_check",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+        );
+
+        run_build(&mut metadata, None);
+        fs::write(project_path.join("src/b.veryl"), GEN_PKG_USER_16).unwrap();
+        run_check(&mut metadata).expect("clean check passes");
+        run_build(&mut metadata, None);
+
+        let a = fs::read_to_string(project_path.join("target/a.sv")).unwrap();
+        assert!(a.contains("__GenPkg__16"));
+        assert!(!a.contains("__GenPkg__8"));
+    }
+
+    // A check re-analyzes a file whose generic instances changed, but only
+    // once: the next check finds them unchanged.
+    #[test]
+    fn incremental_check_reanalyzes_generic_instance_change_once() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) = write_incremental_project(
+            tempdir.path(),
+            "inc_gen_pkg_check_twice",
+            &[("a.veryl", GEN_PKG), ("b.veryl", GEN_PKG_USER_8)],
+        );
+
+        run_build(&mut metadata, None);
+        fs::write(project_path.join("src/b.veryl"), GEN_PKG_USER_16).unwrap();
+
+        // b.veryl is edited and a.veryl gains an instance: both are analyzed.
+        run_check(&mut metadata).expect("clean check passes");
+        assert_eq!(crate::incremental::last_restored_count(), 0);
+
+        // Nothing changed since the last check: both are restored.
+        run_check(&mut metadata).expect("clean check passes");
+        assert_eq!(crate::incremental::last_restored_count(), 2);
+    }
+
+    const GEN_MOD_USING_PKG: &str = r#"
+    module GenModUsingPkg::<W: u32> (
+        o_d: output logic<32>,
+    ) {
+        assign o_d = GenPkg::<W>::X;
+    }
+    "#;
+
+    const GEN_MOD_USING_PKG_USER_8: &str = r#"
+    module Top {
+        inst u: GenModUsingPkg::<8>;
+    }
+    "#;
+
+    const GEN_MOD_USING_PKG_USER_16: &str = r#"
+    module Top {
+        inst u: GenModUsingPkg::<16>;
+    }
+    "#;
+
+    // The new argument reaches a.veryl only through the instance emitted in
+    // b.veryl, neither of which is edited.
+    #[test]
+    fn incremental_generic_arg_change_propagates_transitively() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let warm = assert_incremental_edit_matches_cold(
+            "inc_gen_trans",
+            &[
+                ("a.veryl", GEN_PKG),
+                ("b.veryl", GEN_MOD_USING_PKG),
+                ("c.veryl", GEN_MOD_USING_PKG_USER_8),
+            ],
+            &[("c.veryl", Some(GEN_MOD_USING_PKG_USER_16))],
+        );
+        assert!(warm[Path::new("target/a.sv")].contains("__GenPkg__16"));
+        assert!(warm[Path::new("target/b.sv")].contains("__GenModUsingPkg__16"));
+    }
+
+    const DEP_GEN_PKG: &str = r#"
+    pub package GenPkg::<W: u32> {
+        const X: u32 = W;
+    }
+    "#;
+
+    // Same as #3567: the generic package lives in a dependency, whose output
+    // goes under `dependencies/`.
+    #[test]
+    fn incremental_generic_arg_change_in_dependency() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+
+        let create = |root: &Path, top: &str| -> (Metadata, PathBuf) {
+            let dep_path = root.join("dep");
+            fs::create_dir_all(dep_path.join("src")).unwrap();
+            fs::write(
+                dep_path.join("Veryl.toml"),
+                r#"[project]
+name = "dep"
+version = "0.1.0"
+
+[build]
+sources = ["src"]
+target = {type = "directory", path = "target"}
+exclude_std = true
+"#,
+            )
+            .unwrap();
+            fs::write(dep_path.join("src/gen_pkg.veryl"), DEP_GEN_PKG).unwrap();
+
+            let main_path = root.join("main");
+            fs::create_dir_all(main_path.join("src")).unwrap();
+            fs::write(
+                main_path.join("Veryl.toml"),
+                r#"[project]
+name = "main"
+version = "0.1.0"
+
+[build]
+sources = ["src"]
+target = {type = "directory", path = "target"}
+sourcemap_target = {type = "none"}
+exclude_std = true
+incremental = true
+
+[dependencies]
+dep = {path = "../dep"}
+"#,
+            )
+            .unwrap();
+            fs::write(main_path.join("src/top.veryl"), top).unwrap();
+
+            let metadata = Metadata::load(main_path.join("Veryl.toml")).unwrap();
+            (metadata, main_path)
+        };
+
+        let top = |width: u32| {
+            format!(
+                r#"
+    module Top (
+        o_d: output logic<32>,
+    ) {{
+        assign o_d = dep::GenPkg::<{width}>::X;
+    }}
+    "#
+            )
+        };
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, main_path) = create(tempdir.path(), &top(8));
+        run_build(&mut metadata, None);
+        fs::write(main_path.join("src/top.veryl"), top(16)).unwrap();
+        run_build(&mut metadata, None);
+        let warm = collect_sv_outputs(&main_path);
+
+        let cold_tempdir = tempfile::tempdir().unwrap();
+        let (mut cold_metadata, cold_path) = create(cold_tempdir.path(), &top(16));
+        run_build(&mut cold_metadata, None);
+        let cold = collect_sv_outputs(&cold_path);
+
+        assert!(
+            cold.values().any(|x| x.contains("__GenPkg__16")),
+            "the cold build must emit the new instance for this to test anything"
+        );
+        assert_eq!(warm, cold);
     }
 
     const SV_USER_A: &str = r#"
@@ -1017,6 +1511,114 @@ exclude_std = true
         assert!(crate::incremental::last_restored_count() > 0);
     }
 
+    /// Drops the cache and the generated-file records but keeps the outputs,
+    /// as `rm -rf .build` does.
+    fn forget_build(metadata: &mut Metadata, project_path: &Path) {
+        fs::remove_dir_all(project_path.join(".build")).unwrap();
+        metadata.build_info.generated_files.clear();
+    }
+
+    #[test]
+    fn incremental_build_check_restores_on_warm_run() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) =
+            create_incremental_project(tempdir.path(), "inc_build_check_warm");
+
+        run_build(&mut metadata, None);
+        forget_build(&mut metadata, &project_path);
+
+        assert!(run_build_check(&mut metadata));
+        assert_eq!(crate::incremental::last_restored_count(), 0);
+
+        // The outputs matched, so they count as up to date.
+        assert!(run_build_check(&mut metadata));
+        assert_eq!(crate::incremental::last_restored_count(), 2);
+    }
+
+    #[test]
+    fn incremental_build_check_compares_rewritten_output() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) =
+            create_incremental_project(tempdir.path(), "inc_build_check_rewritten");
+
+        run_build(&mut metadata, None);
+        assert!(run_build_check(&mut metadata));
+        assert_eq!(crate::incremental::last_restored_count(), 2);
+
+        let output = project_path.join("target/b.sv");
+        let mut content = fs::read_to_string(&output).unwrap();
+        content.push_str("// edited\n");
+        fs::write(&output, content).unwrap();
+        // As restored from a backup with its old mtime kept.
+        set_modified(&output, SystemTime::now() - Duration::from_secs(3600));
+
+        assert!(!run_build_check(&mut metadata));
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    // The output's mtime comes from the filesystem clock, which may run ahead
+    // of ours; it must not make a later source change look already checked.
+    #[test]
+    fn incremental_build_check_with_output_mtime_ahead() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) =
+            create_incremental_project(tempdir.path(), "inc_build_check_ahead");
+
+        run_build(&mut metadata, None);
+        let now = SystemTime::now();
+        set_modified(
+            &project_path.join("target/b.sv"),
+            now + Duration::from_secs(60),
+        );
+        assert!(run_build_check(&mut metadata));
+
+        let source = project_path.join("src/b.veryl");
+        fs::write(&source, INC_FILE_B2).unwrap();
+        set_modified(&source, now + Duration::from_secs(2));
+
+        assert!(!run_build_check(&mut metadata));
+        assert!(!run_build_check(&mut metadata));
+    }
+
+    // build --check writes no sourcemap, so a following build must not take
+    // the outputs it recorded as complete.
+    #[test]
+    fn incremental_build_after_build_check_writes_sourcemaps() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (_, project_path) = create_incremental_project(tempdir.path(), "inc_build_check_map");
+        let toml_path = project_path.join("Veryl.toml");
+        let toml = fs::read_to_string(&toml_path).unwrap().replace(
+            r#"sourcemap_target = {type = "none"}"#,
+            r#"sourcemap_target = {type = "directory", path = "map"}"#,
+        );
+        fs::write(&toml_path, toml).unwrap();
+        let mut metadata = Metadata::load(&toml_path).unwrap();
+
+        run_build(&mut metadata, None);
+        forget_build(&mut metadata, &project_path);
+        fs::remove_dir_all(project_path.join("map")).unwrap();
+
+        assert!(run_build_check(&mut metadata));
+        run_build(&mut metadata, None);
+
+        let paths = metadata.paths::<PathBuf>(&[], false, false).unwrap();
+        for path in &paths {
+            assert!(path.map.exists(), "{}", path.map.display());
+        }
+    }
+
     #[test]
     fn incremental_check_restores_warning_file_and_re_reports() {
         let _lock = BUILD_TEST_LOCK.lock().unwrap();
@@ -1051,6 +1653,7 @@ exclude_std = true
             output_intent: OutputIntent::Never,
             incremental: true,
             fail_fast: true,
+            export: pipeline::ExportStep::None,
         };
         let AnalyzeOutput {
             incremental,
@@ -1354,11 +1957,13 @@ exclude_std = true
             backend: crate::Backend::Interpret,
             backend_validate: None,
             disable_ff_opt: false,
+            allow_multi_pass: false,
             ignored: false,
             include_ignored: false,
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -1398,7 +2003,7 @@ exclude_std = true
         assert!(!filelist.contains("tb.sv"), "{filelist}");
     }
 
-    /// Emitting nothing records no generated files, and `dst_is_stale` reads a
+    /// Emitting nothing records no generated files, and `output_is_stale` reads a
     /// missing record as stale — so without care every file misses on every
     /// run, in exactly the workflow the emit skip is meant to speed up.
     #[test]
@@ -1519,5 +2124,271 @@ dep = {path = "../dep"}
         // The same project checked as root does analyze its examples.
         let mut dep_metadata = Metadata::load(dep_path.join("Veryl.toml")).unwrap();
         assert!(run_check(&mut dep_metadata).is_err());
+    }
+
+    fn write_sv_files(root: &Path, files: &[&str]) {
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("// {file}\n")).unwrap();
+        }
+    }
+
+    fn create_sv_project(
+        root: &Path,
+        name: &str,
+        build: &str,
+        extra: &str,
+        sv_files: &[&str],
+        sv_dirs: &[&str],
+    ) -> (Metadata, PathBuf) {
+        let project_path = root.join(name);
+        let src_path = project_path.join("src");
+        fs::create_dir_all(&src_path).unwrap();
+
+        fs::write(
+            project_path.join("Veryl.toml"),
+            format!(
+                r#"[project]
+name = "{name}"
+version = "0.1.0"
+
+[build]
+sources = ["src"]
+sourcemap_target = {{type = "none"}}
+exclude_std = true
+{build}
+
+{extra}
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(src_path.join("foo.veryl"), "module Foo {}\n").unwrap();
+        write_sv_files(&project_path, sv_files);
+        for dir in sv_dirs {
+            fs::create_dir_all(project_path.join(dir)).unwrap();
+        }
+
+        let metadata = Metadata::load(project_path.join("Veryl.toml")).unwrap();
+        let project_path = project_path.canonicalize().unwrap();
+        (metadata, project_path)
+    }
+
+    fn read_filelist(metadata: &Metadata) -> Vec<String> {
+        fs::read_to_string(metadata.filelist_path())
+            .unwrap()
+            .lines()
+            .map(|x| x.to_string())
+            .collect()
+    }
+
+    fn path_str(path: &Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    fn toml_path_str(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    const SV_TARGET_DIRECTORY: &str = r#"target = {type = "directory", path = "target"}"#;
+
+    const SV_FILESETS: &str = r#"
+[[sv.filesets]]
+root         = "ip"
+files        = ["rtl/a.sv", "rtl/b.sv"]
+include_dirs = ["include"]
+"#;
+
+    const SV_FILES: &[&str] = &["ip/rtl/a.sv", "ip/rtl/b.sv"];
+    const SV_DIRS: &[&str] = &["ip/include"];
+
+    #[test]
+    fn sv_filesets_absolute_filelist() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, prj) = create_sv_project(
+            tempdir.path(),
+            "sv_absolute",
+            &format!("{SV_TARGET_DIRECTORY}\nfilelist_type = \"absolute\""),
+            SV_FILESETS,
+            SV_FILES,
+            SV_DIRS,
+        );
+
+        run_build(&mut metadata, None);
+
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!("+incdir+{}", path_str(&prj.join("ip/include"))),
+                path_str(&prj.join("ip/rtl/a.sv")),
+                path_str(&prj.join("ip/rtl/b.sv")),
+                path_str(&prj.join("target/foo.sv")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sv_filesets_relative_filelist() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _) = create_sv_project(
+            tempdir.path(),
+            "sv_relative",
+            &format!("{SV_TARGET_DIRECTORY}\nfilelist_type = \"relative\""),
+            SV_FILESETS,
+            SV_FILES,
+            SV_DIRS,
+        );
+
+        run_build(&mut metadata, None);
+
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!("+incdir+{}", path_str(&Path::new("ip").join("include"))),
+                path_str(&Path::new("ip").join("rtl").join("a.sv")),
+                path_str(&Path::new("ip").join("rtl").join("b.sv")),
+                path_str(&Path::new("target").join("foo.sv")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sv_filesets_relative_filelist_keeps_absolute_path() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let vendor = tempdir.path().join("vendor");
+        write_sv_files(&vendor, &["rtl/vendor.sv"]);
+        fs::create_dir_all(vendor.join("include")).unwrap();
+        let vendor = vendor.canonicalize().unwrap();
+
+        let filesets = format!(
+            r#"
+[[sv.filesets]]
+files        = ["{}", "ip/rtl/a.sv"]
+include_dirs = ["{}"]
+"#,
+            toml_path_str(&vendor.join("rtl/vendor.sv")),
+            toml_path_str(&vendor.join("include"))
+        );
+        let (mut metadata, _) = create_sv_project(
+            tempdir.path(),
+            "sv_relative_abs",
+            &format!("{SV_TARGET_DIRECTORY}\nfilelist_type = \"relative\""),
+            &filesets,
+            SV_FILES,
+            &[],
+        );
+
+        run_build(&mut metadata, None);
+
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!("+incdir+{}", path_str(&vendor.join("include"))),
+                path_str(&vendor.join("rtl").join("vendor.sv")),
+                path_str(&Path::new("ip").join("rtl").join("a.sv")),
+                path_str(&Path::new("target").join("foo.sv")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sv_filesets_relative_filelist_with_out_dir() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _) = create_sv_project(
+            tempdir.path(),
+            "sv_relative_out",
+            &format!("{SV_TARGET_DIRECTORY}\nfilelist_type = \"relative\""),
+            SV_FILESETS,
+            SV_FILES,
+            SV_DIRS,
+        );
+        let out_dir = tempdir.path().join("out");
+
+        run_build(&mut metadata, Some(out_dir));
+
+        let base = Path::new("..").join("sv_relative_out").join("ip");
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!("+incdir+{}", path_str(&base.join("include"))),
+                path_str(&base.join("rtl").join("a.sv")),
+                path_str(&base.join("rtl").join("b.sv")),
+                path_str(&Path::new("target").join("foo.sv")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sv_filesets_flgen_filelist() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _) = create_sv_project(
+            tempdir.path(),
+            "sv_flgen",
+            &format!("{SV_TARGET_DIRECTORY}\nfilelist_type = \"flgen\""),
+            SV_FILESETS,
+            SV_FILES,
+            SV_DIRS,
+        );
+
+        run_build(&mut metadata, None);
+
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!(
+                    "include_directory '{}'",
+                    path_str(&Path::new("ip").join("include"))
+                ),
+                format!(
+                    "source_file '{}'",
+                    path_str(&Path::new("ip").join("rtl").join("a.sv"))
+                ),
+                format!(
+                    "source_file '{}'",
+                    path_str(&Path::new("ip").join("rtl").join("b.sv"))
+                ),
+                format!(
+                    "source_file '{}'",
+                    path_str(&Path::new("target").join("foo.sv"))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn sv_filesets_bundle_target() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, prj) = create_sv_project(
+            tempdir.path(),
+            "sv_bundle",
+            "target = {type = \"bundle\", path = \"bundled.sv\"}\nfilelist_type = \"absolute\"",
+            SV_FILESETS,
+            SV_FILES,
+            SV_DIRS,
+        );
+
+        run_build(&mut metadata, None);
+
+        assert_eq!(
+            read_filelist(&metadata),
+            vec![
+                format!("+incdir+{}", path_str(&prj.join("ip/include"))),
+                path_str(&prj.join("ip/rtl/a.sv")),
+                path_str(&prj.join("ip/rtl/b.sv")),
+                path_str(&prj.join("bundled.sv")),
+            ]
+        );
+
+        // SV files are not concatenated into the bundle
+        let bundle = fs::read_to_string(prj.join("bundled.sv")).unwrap();
+        assert!(!bundle.contains("ip/rtl/a.sv"));
+        assert!(!bundle.contains("ip/rtl/b.sv"));
     }
 }

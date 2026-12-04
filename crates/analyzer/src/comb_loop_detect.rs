@@ -1,24 +1,36 @@
 //! Combinational loop detection on the analyzer IR (issue #931).
 //!
-//! The analysis pipeline is split by responsibility:
+//! The analysis runs in two tiers. The coarse tier ([`coarse`]) builds a
+//! graph on the regions each module accesses, ignoring versions and path
+//! conditions; a module whose coarse graph is acyclic has no loop the
+//! precise tier could find, and is decided without it, complete unless it
+//! holds constructs the precise tier cannot see through either. Most
+//! modules end there. The precise tier runs on the rest, and builds the
+//! summaries of their children on demand:
 //!
 //! 1. discover sparse bit and array regions used by each module;
 //! 2. evaluate procedures in statement order and build dependency edges;
 //! 3. detect compatible cycles in the graph;
 //! 4. summarize module feedthrough bottom-up for parent instances.
 //!
+//! A child the precise tier could not finish leaves its parent incomplete
+//! only when the parent needs the precise tier itself: the coarse summary
+//! of the child stays exact enough to clear the parent.
+//!
 //! Under-detect by design: opaque constructs (SystemVerilog black
 //! boxes, `inout` ports, recursive functions) add no edges; the
 //! simulator's `analyze_dependency` is the backup safety net.
 
+mod coarse;
 mod diagnostics;
 mod graph;
-mod hierarchy;
 mod model;
 mod procedure;
 mod region;
 mod ssa;
+mod steps;
 mod summary;
+mod unit;
 
 #[cfg(test)]
 pub(crate) use procedure::{
@@ -30,6 +42,7 @@ pub(crate) use procedure::{
     traced_procedure_evaluation_count, visible_source_probes, write_footprint_statement_visits,
 };
 
+use crate::ir::span::{ArraySpan, PackedSpan, dst_writes, var_reads};
 use diagnostics::{DiagnosticReplayCache, TraceKind, check_graph};
 #[cfg(test)]
 pub(crate) use diagnostics::{
@@ -39,30 +52,28 @@ pub(crate) use diagnostics::{
 };
 use graph::{
     DependencyGraph, GraphDependency, GraphNode, add_dependency_edge, add_region_dependency,
-    ensure_node, node_regions_overlap_with_dependency,
+    ensure_node, regions_overlap_with_dependency,
 };
 #[cfg(test)]
-pub(crate) use graph::{cycle_search_work, reset_cycle_search_work, with_cycle_search_limit};
-use hierarchy::{module_postorder, walk_insts};
-use model::{BitDependency, ModuleCombSummary, SummaryNodeKind, SummaryRegion};
-use region::{
-    ArraySpan, BitPartition, IdxKey, NodeKey, PackedSpan, dst_writes, signed_difference,
-    translate_position, var_reads,
+pub(crate) use graph::{
+    cycle_decision_work, cycle_search_work, reset_cycle_decision_work, reset_cycle_search_work,
 };
-use ssa::{BranchId, DependencyDagNode, PathCondition};
+use model::{BitDependency, ModuleCombSummary, SummaryNodeKind, SummaryRegion};
+use region::{BitPartition, IdxKey, NodeKey, signed_difference, translate_position};
+use ssa::{BranchId, DependencyDagNode, PathCondition, PositionDomain};
 #[cfg(test)]
 pub(crate) use ssa::{
     import_binding_visits, reset_import_binding_visits, reset_source_walk_visits,
     source_walk_visits,
 };
+use steps::Steps;
+#[cfg(test)]
+pub(crate) use steps::{FIRST_ALLOWANCE, reset_steps_taken, steps_taken, with_step_limit};
 use summary::{ExpansionBudget, compute_module_summary};
 #[cfg(test)]
-pub(crate) use summary::{
-    module_summary_work, reset_module_summary_work, with_module_summary_limit,
-};
-
-#[cfg(test)]
-pub(crate) use procedure::{with_procedure_guard_limit, with_procedure_import_limit};
+pub(crate) use summary::{module_summary_work, reset_module_summary_work};
+use unit::Node;
+pub(crate) use unit::UnitAnalysis;
 
 use crate::AnalyzerError;
 use crate::HashMap;
@@ -70,14 +81,34 @@ use crate::HashSet;
 use crate::conv::Context;
 use crate::ir::VarId;
 use crate::ir::{
-    AssignDestination, Component, Declaration, Expression, Factor, InstDeclaration, Ir, Module, Op,
-    Signature, Statement, SystemFunctionKind, VarSelect, Variable,
+    AssignDestination, Component, Declaration, Expression, Factor, InstDeclaration, Ir,
+    MemberSelectDomain, Module, Op, Signature, SystemFunctionKind, VarSelect, Variable,
 };
 use crate::symbol::{Affiliation, Direction};
 use daggy::petgraph::graph::NodeIndex;
 
+#[cfg(test)]
+thread_local! {
+    static ANALYSIS_SIZE: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_analysis_size() {
+    ANALYSIS_SIZE.set((0, 0, 0));
+}
+
+#[cfg(test)]
+pub(crate) fn analysis_size() -> (usize, usize, usize) {
+    ANALYSIS_SIZE.get()
+}
+
 pub fn check(ir: &Ir) -> Vec<AnalyzerError> {
-    check_inner(ir).0
+    check_with_completeness(ir).0
+}
+
+/// Return diagnostics together with the detector's analysis-completeness flag.
+pub fn check_with_completeness(ir: &Ir) -> (Vec<AnalyzerError>, bool) {
+    check_inner(ir)
 }
 
 #[cfg(test)]
@@ -85,34 +116,228 @@ pub(crate) fn is_complete(ir: &Ir) -> bool {
     check_inner(ir).1
 }
 
+#[cfg(test)]
+thread_local! {
+    static PRECISE_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the precise tier deciding every module, as if the coarse
+/// tier proved nothing. Tests of the precise tier's own limits and costs
+/// use it, and every module it decides checks that the coarse tier sees
+/// each loop the precise tier reports.
+#[cfg(test)]
+pub(crate) fn with_precise_tier_only<T>(f: impl FnOnce() -> T) -> T {
+    with_tiers(Some(true), f)
+}
+
+/// Run `f` with both tiers, whatever `VERYL_COMB_LOOP_PRECISE_ONLY` says.
+/// Tests of the tiering itself use it.
+#[cfg(test)]
+pub(crate) fn with_both_tiers<T>(f: impl FnOnce() -> T) -> T {
+    with_tiers(Some(false), f)
+}
+
+#[cfg(test)]
+fn with_tiers<T>(precise_only: Option<bool>, f: impl FnOnce() -> T) -> T {
+    steps::with_override(&PRECISE_ONLY, precise_only, f)
+}
+
+/// `VERYL_COMB_LOOP_PRECISE_ONLY=1` runs the whole test suite this way, so
+/// that every loop it reports checks the coarse tier.
+fn precise_tier_only() -> bool {
+    #[cfg(test)]
+    {
+        static FROM_ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        PRECISE_ONLY.get().unwrap_or_else(|| {
+            *FROM_ENVIRONMENT.get_or_init(|| {
+                std::env::var_os("VERYL_COMB_LOOP_PRECISE_ONLY").is_some_and(|value| value == "1")
+            })
+        })
+    }
+    #[cfg(not(test))]
+    false
+}
+
+/// Checks that the coarse tier sees every cycle the precise tier finds: a
+/// module whose coarse graph and those of every module below it are acyclic
+/// must have none. The precise tier may find a child's own cycle again
+/// through its summary, which the child reports itself.
+#[cfg(test)]
+#[derive(Default)]
+struct CoarseMissCheck {
+    acyclic_below: HashSet<Signature>,
+}
+
+#[cfg(test)]
+struct ModuleMissCheck {
+    acyclic: bool,
+    found_before: usize,
+}
+
+#[cfg(test)]
+impl CoarseMissCheck {
+    fn enter(&mut self, module: &Module, verdict: &coarse::CoarseVerdict) -> ModuleMissCheck {
+        let acyclic = verdict.proves_acyclic()
+            && module
+                .child_modules()
+                .all(|child| self.acyclic_below.contains(&child.signature));
+        if acyclic {
+            self.acyclic_below.insert(module.signature.clone());
+        }
+        ModuleMissCheck {
+            acyclic,
+            found_before: diagnostics::found_cycles(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ModuleMissCheck {
+    fn check(&self, module: &Module) {
+        assert!(
+            diagnostics::found_cycles() == self.found_before || !self.acyclic,
+            "the coarse tier missed a loop in {}",
+            module.name
+        );
+    }
+}
+
 fn check_inner(ir: &Ir) -> (Vec<AnalyzerError>, bool) {
     let mut errors = Vec::new();
     let mut complete = true;
     let mut summaries: HashMap<Signature, ModuleCombSummary> = HashMap::default();
+    let mut coarse_summaries: HashMap<Signature, coarse::CoarseSummary> = HashMap::default();
+    // Modules the coarse tier cleared, whose precise summaries are built
+    // only if a parent needs them.
+    let mut cleared = HashSet::default();
+    #[cfg(test)]
+    let mut misses = CoarseMissCheck::default();
+    let recording = crate::conv::unit_cache::is_active();
+    unit::clear_keys();
 
     let mut diagnostic_replays = DiagnosticReplayCache::default();
     let mut reported = HashSet::default();
-    for module in module_postorder(ir) {
-        let (graph, bit_part, module_complete) = match build_module_graph(module, &summaries) {
+    for node in unit::postorder(ir) {
+        let module = match &node {
+            Node::Live(module) => *module,
+            Node::Cached(cached) => {
+                let Some(analysis) = cached.analysis() else {
+                    complete = false;
+                    continue;
+                };
+                if let (Some(signature), Some(coarse)) = (&cached.signature, &analysis.coarse) {
+                    coarse_summaries.insert(signature.clone(), coarse.clone());
+                }
+                if analysis.cleared {
+                    complete &= analysis.complete;
+                    cleared.insert(node.ident());
+                    continue;
+                }
+                for child in node.children() {
+                    complete &=
+                        summarize_precisely(child, &mut cleared, &mut summaries, &mut errors);
+                }
+                if let Some((summary, build_errors)) = &analysis.precise {
+                    errors.extend(build_errors.iter().cloned());
+                    if let Some(signature) = &cached.signature {
+                        summaries.insert(signature.clone(), summary.clone());
+                    }
+                }
+                for (paths, error) in &analysis.cycles {
+                    if reported.insert((analysis.symbol.clone(), paths.clone())) {
+                        errors.push(error.clone());
+                    }
+                }
+                complete &= analysis.complete;
+                continue;
+            }
+        };
+        let key = recording.then(|| unit::key_of(&module.signature));
+        if let Some(key) = &key {
+            let children = module
+                .child_modules()
+                .map(|x| unit::key_of(&x.signature))
+                .collect();
+            let symbol = unit::symbol_name(module);
+            unit::update(key, |x| {
+                *x = unit::UnitAnalysis {
+                    symbol,
+                    children,
+                    ..Default::default()
+                }
+            });
+        }
+        let (verdict, coarse_summary) = coarse::analyze(module, &coarse_summaries);
+        #[cfg(test)]
+        let miss_check = misses.enter(module, &verdict);
+        if let Some(key) = &key {
+            let coarse = coarse_summary.clone();
+            unit::update(key, |x| x.coarse = Some(coarse));
+        }
+        coarse_summaries.insert(module.signature.clone(), coarse_summary);
+        if verdict.proves_acyclic() && !precise_tier_only() {
+            complete &= verdict.is_complete();
+            if let Some(key) = &key {
+                let module_complete = verdict.is_complete();
+                unit::update(key, |x| {
+                    x.cleared = true;
+                    x.complete = module_complete;
+                });
+            }
+            cleared.insert(node.ident());
+            continue;
+        }
+        for child in node.children() {
+            complete &= summarize_precisely(child, &mut cleared, &mut summaries, &mut errors);
+        }
+
+        let mut steps = Steps::new();
+        let (graph, module_complete) = match build_module_graph(module, &summaries, &mut steps) {
             Ok(result) => result,
             Err(error) => {
+                if let Some(key) = &key {
+                    let error = (*error).clone();
+                    unit::update(key, |x| {
+                        x.precise = Some((ModuleCombSummary::default(), vec![error]));
+                    });
+                }
                 errors.push(*error);
                 complete = false;
                 summaries.insert(module.signature.clone(), ModuleCombSummary::default());
                 continue;
             }
         };
+        let mut found = Vec::new();
         let cycles_complete = check_graph(
             module,
             &graph,
-            &bit_part,
+            &mut steps,
             &summaries,
             &mut diagnostic_replays,
-            &mut errors,
-            &mut reported,
+            &mut found,
+            &reported,
+            recording,
         );
-        let mut summary = compute_module_summary(module, &graph);
-        summary.complete = module_complete && cycles_complete;
+        if !found.is_empty() {
+            let symbol = unit::symbol_name(module);
+            for (paths, error) in &found {
+                if reported.insert((symbol.clone(), paths.clone())) {
+                    errors.push(error.clone());
+                }
+            }
+        }
+        #[cfg(test)]
+        miss_check.check(module);
+        let summary = module_summary(module, &graph, module_complete && cycles_complete);
+        if let Some(key) = &key {
+            let summary = summary.clone();
+            let module_complete = module_complete && cycles_complete;
+            unit::update(key, |x| {
+                x.precise = Some((summary, vec![]));
+                x.cycles = found;
+                x.complete = module_complete;
+            });
+        }
         summaries.insert(module.signature.clone(), summary);
         complete &= module_complete && cycles_complete;
     }
@@ -120,543 +345,265 @@ fn check_inner(ir: &Ir) -> (Vec<AnalyzerError>, bool) {
     (errors, complete)
 }
 
-/// Split only at observed access endpoints. Runtime and storage depend on the
-/// number of accesses, never on the highest referenced bit position.
-fn atomic_ranges(spans: &[PackedSpan], endpoints: Option<&HashSet<usize>>) -> Vec<PackedSpan> {
-    let mut events = Vec::with_capacity(spans.len() * 2 + endpoints.map_or(0, HashSet::len));
-    for span in spans {
-        events.push((span.start, 1isize));
-        events.push((span.end(), -1isize));
-    }
-    if let Some(endpoints) = endpoints {
-        events.extend(endpoints.iter().map(|endpoint| (*endpoint, 0)));
-    }
-    events.sort_unstable_by_key(|event| event.0);
-
-    let mut atoms = Vec::new();
-    let mut active = 0isize;
-    let mut index = 0;
-    while index < events.len() {
-        let position = events[index].0;
-        while index < events.len() && events[index].0 == position {
-            active += events[index].1;
-            index += 1;
+/// Build the precise summaries of a module the coarse tier cleared and of
+/// the cleared modules below it, children first, for a parent the precise
+/// tier decides. Their own cycles need no search: there are none. Modules
+/// the analysis did not visit keep no summary, as before. Returns false when
+/// a module failed to build, which leaves the analysis incomplete.
+fn summarize_precisely(
+    root: Node<'_>,
+    cleared: &mut HashSet<unit::Ident>,
+    summaries: &mut HashMap<Signature, ModuleCombSummary>,
+    errors: &mut Vec<AnalyzerError>,
+) -> bool {
+    let mut complete = true;
+    // A worklist instead of recursion, so a deep hierarchy needs no stack.
+    let mut work = vec![(root, false)];
+    while let Some((node, children_done)) = work.pop() {
+        if !children_done {
+            if cleared.remove(&node.ident()) {
+                let children = node.children();
+                work.push((node, true));
+                work.extend(children.into_iter().map(|child| (child, false)));
+            }
+            continue;
         }
-        if active > 0
-            && let Some(next) = events.get(index).map(|event| event.0)
-            && let Some(atom) = PackedSpan::new(position, next - position)
+        let module = match &node {
+            Node::Live(module) => *module,
+            Node::Cached(cached) => {
+                let precise = cached.analysis().and_then(|x| x.precise.as_ref());
+                let Some((summary, build_errors)) = precise else {
+                    if cached.analysis.is_some() {
+                        crate::conv::unit_cache::request_conversion(&cached.chain);
+                    }
+                    complete = false;
+                    continue;
+                };
+                errors.extend(build_errors.iter().cloned());
+                complete &= build_errors.is_empty();
+                if let Some(signature) = &cached.signature {
+                    summaries.insert(signature.clone(), summary.clone());
+                }
+                continue;
+            }
+        };
+        // The coarse tier clears only modules within the precise tier's
+        // positions, so this builds; an error is still the user's to see.
+        let (summary, build_errors) = match build_module_graph(module, summaries, &mut Steps::new())
         {
-            atoms.push(atom);
+            Ok((graph, module_complete)) => {
+                (module_summary(module, &graph, module_complete), vec![])
+            }
+            Err(error) => {
+                complete = false;
+                (ModuleCombSummary::default(), vec![*error])
+            }
+        };
+        if crate::conv::unit_cache::is_active() {
+            let key = unit::key_of(&module.signature);
+            let precise = (summary.clone(), build_errors.clone());
+            unit::update(&key, |x| x.precise = Some(precise));
         }
+        errors.extend(build_errors);
+        summaries.insert(module.signature.clone(), summary);
     }
-    atoms
+    complete
 }
 
-fn build_bit_partition(
-    module: &Module,
-    summaries: &HashMap<Signature, ModuleCombSummary>,
-    ctx: &mut Context,
-) -> BitPartition {
-    let mut accesses: HashMap<IdxKey, Vec<PackedSpan>> = HashMap::default();
+/// The summary parents import, complete when the graph and its cycle
+/// decisions are.
+fn module_summary(module: &Module, graph: &DependencyGraph, complete: bool) -> ModuleCombSummary {
+    let mut summary = compute_module_summary(module, graph);
+    summary.complete = complete;
+    summary
+}
 
-    for declaration in &module.declarations {
-        if let Declaration::Comb(comb) = declaration {
-            collect_statement_spans(&comb.statements, &mut accesses, ctx);
-        }
+/// Where a position of the module would leave the precise tier's range: a
+/// variable, or a function argument or result without one, whose elements
+/// or bits exceed `isize::MAX`. Both tiers leave such a module to this
+/// diagnostic.
+fn position_overflow(module: &Module) -> Option<veryl_parser::token_range::TokenRange> {
+    let limit = isize::MAX as usize;
+    let oversized = |r#type: &crate::ir::Type| {
+        r#type.total_array().is_some_and(|size| size > limit)
+            || r#type.total_width().is_some_and(|width| width > limit)
+    };
+    if let Some(variable) = module
+        .variables
+        .values()
+        .chain(module.interface_members.values())
+        .find(|variable| oversized(&variable.r#type))
+    {
+        return Some(variable.token);
     }
-
-    // Inst input expressions are not represented by procedure statements.
-    for inst in walk_insts(module) {
-        for inp in &inst.inputs {
-            for expr in &inp.exprs {
-                collect_expr_spans(expr, &mut accesses, ctx);
-            }
-        }
-        for out in &inst.outputs {
-            for dst in &out.dst {
-                if let Some((idx, packed)) = eval_dst_span(dst, &module.variables, ctx) {
-                    accesses
-                        .entry((
-                            dst.id,
-                            ArraySpan {
-                                start: idx,
-                                length: 1,
-                            },
-                        ))
-                        .or_default()
-                        .push(packed);
-                }
-            }
-        }
-    }
-
-    collect_instance_summary_spans(module, summaries, &mut accesses, ctx);
-
-    // Function-local regions are not represented by the caller's aggregate
-    // reference table. They still need atoms because calls are lowered into
-    // the same SSA version graph as their caller.
+    let known =
+        |id: &VarId| module.variables.contains_key(id) || module.interface_members.contains_key(id);
     for function in module.functions.values() {
         for body in &function.functions {
             for (path, id) in &body.arg_map {
-                let r#type = module
-                    .variables
-                    .get(id)
-                    .map(|variable| &variable.r#type)
-                    .or_else(|| {
-                        function
-                            .args
-                            .iter()
-                            .flat_map(|argument| &argument.members)
-                            .find_map(|(member, comptime, _)| {
-                                (member == path).then_some(&comptime.r#type)
-                            })
-                    });
+                if known(id) {
+                    continue;
+                }
+                let r#type = function
+                    .args
+                    .iter()
+                    .flat_map(|argument| &argument.members)
+                    .find_map(|(member, comptime, _)| (member == path).then_some(&comptime.r#type));
+                if r#type.is_some_and(oversized) {
+                    return Some(module.token);
+                }
+            }
+            if let Some(id) = body.ret
+                && !known(&id)
+                && oversized(&function.r#type.r#type)
+            {
+                return Some(module.token);
+            }
+        }
+    }
+    None
+}
+
+/// The context that evaluates a module's constant indices, selects and
+/// calls. Both tiers must evaluate them alike.
+fn module_context(module: &Module) -> Context {
+    let mut ctx = Context::default();
+    ctx.variables = module.variables.clone();
+    ctx.variables.extend(module.interface_members.clone());
+    ctx.functions = module.functions.clone();
+    ctx
+}
+
+/// One storage region per variable: its whole declared extent. Procedure SSA
+/// records the region of every definition and relations carry positions, so
+/// accesses need not cut storage; a node is created only when it is used.
+fn build_bit_partition(module: &Module, ctx: &Context) -> BitPartition {
+    let mut ranges: HashMap<IdxKey, Vec<PackedSpan>> = HashMap::default();
+    let mut add = |id: VarId, r#type: &crate::ir::Type| {
+        let Some(array_length) = r#type.array.total() else {
+            return;
+        };
+        let Some(packed) = r#type.total_width().and_then(PackedSpan::whole) else {
+            return;
+        };
+        let array = ArraySpan {
+            start: 0,
+            length: array_length,
+        };
+        ranges.entry((id, array)).or_insert_with(|| vec![packed]);
+    };
+    // Parameters and constants are never driven, so they need no storage.
+    for (id, variable) in &ctx.variables {
+        if !matches!(
+            variable.kind,
+            crate::ir::VarKind::Param | crate::ir::VarKind::Const
+        ) {
+            add(*id, &variable.r#type);
+        }
+    }
+    // Function arguments and results without a module variable are lowered
+    // into the caller's SSA and need storage of their declared type.
+    for function in module.functions.values() {
+        for body in &function.functions {
+            for (path, id) in &body.arg_map {
+                if ctx.variables.contains_key(id) {
+                    continue;
+                }
+                let r#type = function
+                    .args
+                    .iter()
+                    .flat_map(|argument| &argument.members)
+                    .find_map(|(member, comptime, _)| (member == path).then_some(&comptime.r#type));
                 if let Some(r#type) = r#type {
-                    add_whole_type_access(&mut accesses, *id, r#type);
+                    add(*id, r#type);
                 }
             }
-            if let Some(id) = body.ret {
-                let r#type = module
-                    .variables
-                    .get(&id)
-                    .map(|variable| &variable.r#type)
-                    .unwrap_or(&function.r#type.r#type);
-                add_whole_type_access(&mut accesses, id, r#type);
+            if let Some(id) = body.ret
+                && !ctx.variables.contains_key(&id)
+            {
+                add(id, &function.r#type.r#type);
             }
-            collect_statement_spans(&body.statements, &mut accesses, ctx);
         }
     }
 
-    // SSA evaluation carries positional transfers on dependency edges. The
-    // storage partition therefore needs only syntactically observed access
-    // boundaries. Closing boundaries over the transfer graph can generate all
-    // subset sums of independent shifts and silently devolve into bit-level
-    // expansion.
-    let endpoints = HashMap::default();
-    let ranges = split_array_spans(accesses, &endpoints);
-
+    #[cfg(test)]
+    {
+        let (atoms, nodes, edges) = ANALYSIS_SIZE.get();
+        ANALYSIS_SIZE.set((
+            atoms + ranges.values().map(Vec::len).sum::<usize>(),
+            nodes,
+            edges,
+        ));
+    }
     BitPartition::new(ranges)
-}
-
-fn add_whole_type_access(
-    accesses: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-    id: VarId,
-    r#type: &crate::ir::Type,
-) {
-    let Some(array_length) = r#type.array.total() else {
-        return;
-    };
-    let Some(packed) = r#type.total_width().and_then(PackedSpan::whole) else {
-        return;
-    };
-    accesses
-        .entry((
-            id,
-            ArraySpan {
-                start: 0,
-                length: array_length,
-            },
-        ))
-        .or_default()
-        .push(packed);
-}
-
-fn collect_instance_summary_spans(
-    module: &Module,
-    summaries: &HashMap<Signature, ModuleCombSummary>,
-    accesses: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-    ctx: &mut Context,
-) {
-    // Use the same instance order and budget as graph construction. Skipped
-    // summaries must not expand the parent's partition before that check.
-    let mut budget = ExpansionBudget::new();
-    for inst in walk_insts(module) {
-        let Component::Module(child) = inst.component.as_ref() else {
-            continue;
-        };
-        let Some(summary) = summaries.get(&child.signature) else {
-            continue;
-        };
-        if !budget.reserve(summary) {
-            continue;
-        }
-        for node in &summary.nodes {
-            let direction = match node.kind {
-                SummaryNodeKind::Input | SummaryNodeKind::Interface => Direction::Input,
-                SummaryNodeKind::Output => Direction::Output,
-                SummaryNodeKind::Internal => continue,
-            };
-            if let Some((parent, array, packed)) =
-                summary_parent_access(inst, child, node.region, direction, ctx)
-            {
-                accesses.entry((parent, array)).or_default().push(packed);
-            }
-        }
-    }
-}
-
-fn summary_parent_access(
-    inst: &InstDeclaration,
-    child: &Module,
-    region: SummaryRegion,
-    direction: Direction,
-    ctx: &mut Context,
-) -> Option<(VarId, ArraySpan, PackedSpan)> {
-    let variable = child
-        .variables
-        .get(&region.id)
-        .or_else(|| child.interface_members.get(&region.id))?;
-    if let Some((parent, index, select)) = instance_port_region_actual(inst, region.id, direction) {
-        return translated_summary_access(region, variable, parent, index, select, ctx)
-            .map(|(array, packed, _)| (parent, array, packed));
-    }
-    let binding = inst
-        .interface_bindings
-        .iter()
-        .find(|binding| binding.child == region.id)?;
-    translated_summary_access(
-        region,
-        variable,
-        binding.parent,
-        &binding.index,
-        &binding.select,
-        ctx,
-    )
-    .map(|(array, packed, _)| (binding.parent, array, packed))
-}
-
-fn split_array_spans(
-    accesses_by_index: HashMap<IdxKey, Vec<PackedSpan>>,
-    endpoints: &HashMap<VarId, HashSet<usize>>,
-) -> HashMap<IdxKey, Vec<PackedSpan>> {
-    let mut accesses: HashMap<VarId, Vec<(ArraySpan, PackedSpan)>> = HashMap::default();
-    for ((id, span), packed_spans) in accesses_by_index {
-        for packed in packed_spans {
-            accesses.entry(id).or_default().push((span, packed));
-        }
-    }
-
-    let mut ranges = HashMap::default();
-    for (id, accesses) in accesses {
-        let mut events = Vec::with_capacity(accesses.len() * 2);
-        for (span, packed) in accesses {
-            if span.length == 0 {
-                continue;
-            }
-            let Some(end) = span.end() else {
-                continue;
-            };
-            events.push((span.start, true, packed));
-            events.push((end, false, packed));
-        }
-        events.sort_unstable_by_key(|(position, starts, packed)| {
-            (*position, *starts, packed.start, packed.length)
-        });
-
-        let mut active: HashMap<PackedSpan, usize> = HashMap::default();
-        let mut previous = events.first().map(|event| event.0);
-        let mut cursor = 0;
-        while cursor < events.len() {
-            let position = events[cursor].0;
-            if let Some(previous) = previous
-                && previous < position
-                && !active.is_empty()
-            {
-                let split = ArraySpan {
-                    start: previous,
-                    length: position - previous,
-                };
-                let split_spans = active.keys().copied().collect::<Vec<_>>();
-                let parts = atomic_ranges(&split_spans, endpoints.get(&id));
-                if !parts.is_empty() {
-                    ranges.insert((id, split), parts);
-                }
-            }
-            while cursor < events.len() && events[cursor].0 == position {
-                let (_, starts, packed) = events[cursor];
-                if starts {
-                    *active.entry(packed).or_default() += 1;
-                } else if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    active.entry(packed)
-                {
-                    *entry.get_mut() -= 1;
-                    if *entry.get() == 0 {
-                        entry.remove();
-                    }
-                }
-                cursor += 1;
-            }
-            previous = Some(position);
-        }
-    }
-    ranges
-}
-
-/// Field boundaries of a struct-literal write, as spans on the destination.
-///
-/// The destination of `x = T'{a: p, b: q}` is one whole variable, so without
-/// these the bit partition gives it a single node and `p` and `q` become
-/// interchangeable. The read side (`eval_expr_requested`) already answers per
-/// field, and `write_assignment_destination` already slices per destination
-/// key, so supplying the boundaries is all that is needed for both to line up.
-fn collect_struct_field_bounds(
-    expr: &Expression,
-    dst: PackedSpan,
-    id: VarId,
-    index: ArraySpan,
-    out: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-) {
-    let Expression::StructConstructor(r#type, fields, _) = expr else {
-        return;
-    };
-    let mut low = dst.start;
-    // `fields` is in declaration order whatever order the literal named them
-    // in, and the first declared member is the most significant.
-    for (name, _) in fields.iter().rev() {
-        let Some(width) = r#type.get_member_type(*name).and_then(|m| m.total_width()) else {
-            return;
-        };
-        let Some(span) = PackedSpan::new(low, width) else {
-            return;
-        };
-        out.entry((id, index)).or_default().push(span);
-        let Some(next) = low.checked_add(width) else {
-            return;
-        };
-        low = next;
-    }
-}
-
-fn collect_expr_spans(
-    expr: &Expression,
-    out: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-    ctx: &mut Context,
-) {
-    match expr {
-        Expression::Term(t) => collect_factor_spans(t, out, ctx),
-        Expression::Unary(_, e, _) => collect_expr_spans(e, out, ctx),
-        Expression::Binary(a, _, b, _) => {
-            collect_expr_spans(a, out, ctx);
-            collect_expr_spans(b, out, ctx);
-        }
-        Expression::Ternary(a, b, c, _) => {
-            collect_expr_spans(a, out, ctx);
-            collect_expr_spans(b, out, ctx);
-            collect_expr_spans(c, out, ctx);
-        }
-        Expression::Concatenation(parts, _) => {
-            for (a, b) in parts {
-                collect_expr_spans(a, out, ctx);
-                if let Some(b) = b {
-                    collect_expr_spans(b, out, ctx);
-                }
-            }
-        }
-        Expression::StructConstructor(_, fields, _) => {
-            for (_, e) in fields {
-                collect_expr_spans(e, out, ctx);
-            }
-        }
-        Expression::ArrayLiteral(items, _) => {
-            for item in items {
-                match item {
-                    crate::ir::ArrayLiteralItem::Value(value, repeat) => {
-                        collect_expr_spans(value, out, ctx);
-                        if let Some(repeat) = repeat {
-                            collect_expr_spans(repeat, out, ctx);
-                        }
-                    }
-                    crate::ir::ArrayLiteralItem::Defaul(value) => {
-                        collect_expr_spans(value, out, ctx);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn collect_factor_spans(
-    factor: &Factor,
-    out: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-    ctx: &mut Context,
-) {
-    match factor {
-        Factor::Variable(id, index, select, _) => {
-            for (idx, packed) in var_reads(*id, index, select, ctx) {
-                out.entry((*id, idx)).or_default().push(packed);
-            }
-        }
-        Factor::FunctionCall(call) => {
-            for input in call.inputs.values() {
-                collect_expr_spans(input, out, ctx);
-            }
-        }
-        Factor::SystemFunctionCall(call) => match &call.kind {
-            SystemFunctionKind::Onehot(input)
-            | SystemFunctionKind::Signed(input)
-            | SystemFunctionKind::Unsigned(input)
-            | SystemFunctionKind::Readmemh(input, _) => {
-                collect_expr_spans(&input.0, out, ctx);
-            }
-            SystemFunctionKind::Bits(_)
-            | SystemFunctionKind::Size(_)
-            | SystemFunctionKind::Clog2(_)
-            | SystemFunctionKind::Display(_)
-            | SystemFunctionKind::Write(_)
-            | SystemFunctionKind::Assert { .. }
-            | SystemFunctionKind::Finish => {}
-        },
-        _ => {}
-    }
-}
-
-fn collect_statement_spans(
-    statements: &[Statement],
-    out: &mut HashMap<IdxKey, Vec<PackedSpan>>,
-    ctx: &mut Context,
-) {
-    for statement in statements {
-        match statement {
-            Statement::Assign(assign) => {
-                collect_expr_spans(&assign.expr, out, ctx);
-                for destination in &assign.dst {
-                    for (index, packed) in dst_writes(destination, ctx) {
-                        out.entry((destination.id, index)).or_default().push(packed);
-                        collect_struct_field_bounds(
-                            &assign.expr,
-                            packed,
-                            destination.id,
-                            index,
-                            out,
-                        );
-                    }
-                }
-            }
-            Statement::If(statement) => {
-                collect_expr_spans(&statement.cond, out, ctx);
-                collect_statement_spans(&statement.true_side, out, ctx);
-                collect_statement_spans(&statement.false_side, out, ctx);
-            }
-            Statement::Case(statement) => {
-                collect_expr_spans(&statement.case_target, out, ctx);
-                for arm in &statement.arms {
-                    for pattern in &arm.patterns {
-                        match pattern {
-                            crate::ir::CasePattern::Eq(expression) => {
-                                collect_expr_spans(expression, out, ctx);
-                            }
-                            crate::ir::CasePattern::Range { lo, hi, .. } => {
-                                collect_expr_spans(lo, out, ctx);
-                                collect_expr_spans(hi, out, ctx);
-                            }
-                        }
-                    }
-                    collect_statement_spans(&arm.body, out, ctx);
-                }
-                collect_statement_spans(&statement.default, out, ctx);
-            }
-            Statement::For(statement) => {
-                collect_statement_spans(&statement.body, out, ctx);
-            }
-            Statement::FunctionCall(call) => {
-                for input in call.inputs.values() {
-                    collect_expr_spans(input, out, ctx);
-                }
-                for outputs in call.outputs.values() {
-                    for destination in outputs {
-                        for (index, packed) in dst_writes(destination, ctx) {
-                            out.entry((destination.id, index)).or_default().push(packed);
-                        }
-                    }
-                }
-            }
-            Statement::SystemFunctionCall(_)
-            | Statement::IfReset(_)
-            | Statement::TbMethodCall(_)
-            | Statement::Break
-            | Statement::Unsupported(_)
-            | Statement::Null => {}
-        }
-    }
-}
-
-/// None if the index is dynamic.
-fn eval_dst_span(
-    dst: &AssignDestination,
-    parent_vars: &HashMap<VarId, Variable>,
-    ctx: &mut Context,
-) -> Option<(usize, PackedSpan)> {
-    let v = parent_vars.get(&dst.id)?;
-    let idx_path = dst.index.eval_value(ctx)?;
-    let flat = v.r#type.array.calc_index(&idx_path)?;
-    let span = if let Some((high, low)) = dst.select.eval_value(ctx, &v.r#type, false) {
-        PackedSpan::from_select(high, low)?
-    } else {
-        let width = v.total_width()?;
-        PackedSpan::whole(width)?
-    };
-    Some((flat, span))
 }
 
 fn build_module_graph(
     module: &Module,
     summaries: &HashMap<Signature, ModuleCombSummary>,
-) -> Result<(DependencyGraph, BitPartition, bool), Box<AnalyzerError>> {
-    build_module_graph_with_trace(module, summaries, TraceKind::None)
+    steps: &mut Steps,
+) -> Result<(DependencyGraph, bool), Box<AnalyzerError>> {
+    build_module_graph_with_trace(module, summaries, TraceKind::None, steps)
 }
 
 fn build_module_graph_with_trace(
     module: &Module,
     summaries: &HashMap<Signature, ModuleCombSummary>,
     tracing: TraceKind,
-) -> Result<(DependencyGraph, BitPartition, bool), Box<AnalyzerError>> {
-    let mut ctx = Context::default();
-    ctx.variables = module.variables.clone();
-    ctx.variables.extend(module.interface_members.clone());
-    ctx.functions = module.functions.clone();
-    let bit_part = build_bit_partition(module, summaries, &mut ctx);
-    let limit = isize::MAX as usize;
-    let oversized = module
-        .variables
-        .values()
-        .chain(module.interface_members.values())
-        .find(|variable| {
-            variable
-                .r#type
-                .total_array()
-                .is_some_and(|size| size > limit)
-                || variable.total_width().is_some_and(|width| width > limit)
-        })
-        .map(|variable| variable.token);
-    if let Some(token) = oversized.or_else(|| {
-        bit_part.position_overflow().map(|id| {
-            module
-                .variables
-                .get(&id)
-                .or_else(|| module.interface_members.get(&id))
-                .map_or(module.token, |variable| variable.token)
-        })
+    steps: &mut Steps,
+) -> Result<(DependencyGraph, bool), Box<AnalyzerError>> {
+    if let Some(token) = position_overflow(module) {
+        return Err(Box::new(
+            AnalyzerError::combinational_loop_position_overflow(&token),
+        ));
+    }
+    let ctx = module_context(module);
+    let bit_part = build_bit_partition(module, &ctx);
+    // `position_overflow` covers every storage the partition takes; this
+    // stays in case they part.
+    if let Some(token) = bit_part.position_overflow().map(|id| {
+        module
+            .variables
+            .get(&id)
+            .or_else(|| module.interface_members.get(&id))
+            .map_or(module.token, |variable| variable.token)
     }) {
         return Err(Box::new(
             AnalyzerError::combinational_loop_position_overflow(&token),
         ));
     }
 
-    let mut builder = ModuleGraphBuilder::new(module, &bit_part, ctx);
+    let mut builder = ModuleGraphBuilder::new(module, &bit_part, ctx, steps);
     builder.function_summaries.tracing = tracing == TraceKind::Sources;
     builder.trace_instances = tracing != TraceKind::None;
 
-    for (declaration_index, declaration) in module.declarations.iter().enumerate() {
-        let Declaration::Comb(comb) = declaration else {
-            continue;
-        };
-        let analysis = procedure::analyze(
-            &bit_part,
-            &comb.statements,
-            declaration_index + 1,
-            &mut builder.procedure_context,
-            &mut builder.function_summaries,
-        );
+    let combs = module
+        .declarations
+        .iter()
+        .enumerate()
+        .filter_map(|(declaration_index, declaration)| match declaration {
+            Declaration::Comb(comb) => Some((declaration_index, comb)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // Procedures leave half of the steps for deciding the cycles they form.
+    let analyses = builder.steps.share(
+        combs.len(),
+        true,
+        |steps, stage| {
+            let (declaration_index, comb) = combs[stage];
+            procedure::analyze(
+                &bit_part,
+                &comb.statements,
+                declaration_index + 1,
+                &mut builder.procedure_context,
+                &mut builder.function_summaries,
+                steps,
+            )
+        },
+        |analysis| analysis.ran_out,
+    );
+    for analysis in analyses {
         if !analysis.status.is_complete() {
             builder.complete = false;
         }
@@ -687,11 +634,21 @@ fn build_module_graph_with_trace(
     }
 
     let (graph, complete) = builder.finish();
-    Ok((graph, bit_part, complete))
+    #[cfg(test)]
+    {
+        let (atoms, nodes, edges) = ANALYSIS_SIZE.get();
+        ANALYSIS_SIZE.set((
+            atoms,
+            nodes + graph.node_count(),
+            edges + graph.edge_count(),
+        ));
+    }
+    Ok((graph, complete))
 }
 
-struct ModuleGraphBuilder<'a> {
+struct ModuleGraphBuilder<'a, 's> {
     bit_part: &'a BitPartition,
+    steps: &'s mut Steps,
     graph: DependencyGraph,
     node_map: HashMap<NodeKey, NodeIndex>,
     ctx: Context,
@@ -702,21 +659,24 @@ struct ModuleGraphBuilder<'a> {
     complete: bool,
 }
 
-impl<'a> ModuleGraphBuilder<'a> {
-    fn new(module: &'a Module, bit_part: &'a BitPartition, ctx: Context) -> Self {
+impl<'a, 's> ModuleGraphBuilder<'a, 's> {
+    fn new(
+        module: &'a Module,
+        bit_part: &'a BitPartition,
+        ctx: Context,
+        steps: &'s mut Steps,
+    ) -> Self {
         Self {
             bit_part,
+            steps,
             graph: DependencyGraph::new(),
             node_map: HashMap::default(),
             ctx,
             procedure_context: procedure::ProcedureContext::new(module),
             function_summaries: procedure::FunctionSummaries::new(module, bit_part),
-            summary_budget: ExpansionBudget::new(),
+            summary_budget: ExpansionBudget::default(),
             trace_instances: false,
-            complete: !module
-                .variables
-                .values()
-                .any(|variable| matches!(variable.kind, crate::ir::VarKind::Inout)),
+            complete: !module.variables.keys().any(|id| is_inout(*id, module)),
         }
     }
 
@@ -742,38 +702,36 @@ impl<'a> ModuleGraphBuilder<'a> {
         child: &Module,
         summary: &ModuleCombSummary,
     ) {
-        if !self.summary_budget.reserve(summary) {
+        if !self.summary_budget.reserve(self.steps, summary) {
             self.complete = false;
             return;
         }
         let bit_part = self.bit_part;
+        let steps = &mut *self.steps;
         let graph = &mut self.graph;
         let node_map = &mut self.node_map;
-        let parent_vars = &module.variables;
         let ctx = &mut self.ctx;
         let procedure_context = &mut self.procedure_context;
         let function_summaries = &mut self.function_summaries;
         let mut actuals = InstanceActuals::default();
+        let outputs = OutputConnections::new(inst, child, ctx);
         let mut complete = true;
         let mut input_reads: HashMap<VarId, Vec<procedure::RegionSource>> = HashMap::default();
         for inp in &inst.inputs {
             if !is_pure_input_or_output(inp.id, &child.variables, Direction::Input) {
                 continue;
             }
-            let mut reads = Vec::new();
-            for expression in &inp.exprs {
-                let (sources, dependencies, actual_complete) = analyze_instance_actual(
-                    bit_part,
-                    expression,
-                    ctx,
-                    procedure_context,
-                    function_summaries,
-                );
-                complete &= actual_complete;
-                reads.extend(sources);
-                if let Some(dependencies) = dependencies {
-                    add_procedure_graph(graph, node_map, bit_part, module, dependencies);
-                }
+            let (mut reads, dependencies, actual_complete) = analyze_instance_actual(
+                bit_part,
+                &inp.expr,
+                ctx,
+                procedure_context,
+                function_summaries,
+                steps,
+            );
+            complete &= actual_complete;
+            if let Some(dependencies) = dependencies {
+                add_procedure_graph(graph, node_map, bit_part, module, dependencies);
             }
             reads.sort_unstable_by_key(|source| {
                 (source.key, source.offset, source.condition.clone())
@@ -796,7 +754,7 @@ impl<'a> ModuleGraphBuilder<'a> {
             let mut keys = Vec::new();
             for dst in &out.dst {
                 let mut destination_keys = Vec::new();
-                collect_dst_node_keys(dst, bit_part, &mut destination_keys, parent_vars, ctx);
+                collect_dst_node_keys(dst, bit_part, &mut destination_keys, ctx);
                 let (selector_reads, dependencies, selector_complete) =
                     analyze_instance_destination(
                         bit_part,
@@ -804,6 +762,7 @@ impl<'a> ModuleGraphBuilder<'a> {
                         ctx,
                         procedure_context,
                         function_summaries,
+                        steps,
                     );
                 complete &= selector_complete;
                 if let Some(dependencies) = dependencies {
@@ -843,15 +802,9 @@ impl<'a> ModuleGraphBuilder<'a> {
         }
 
         let summary_branches = remap_module_summary_branches(summary, inst);
-        let positioned_sources = summary
-            .edges
-            .iter()
-            .filter(|edge| edge.kind.has_position())
-            .map(|edge| edge.source)
-            .collect::<HashSet<_>>();
         let mut mapped_nodes = Vec::with_capacity(summary.nodes.len());
         let mut endpoint_mappings = Vec::with_capacity(summary.nodes.len());
-        for (index, node) in summary.nodes.iter().enumerate() {
+        for node in &summary.nodes {
             let (mapping, endpoint_mapping) = match node.kind {
                 SummaryNodeKind::Input => {
                     let mapping = map_instance_source_region(
@@ -860,25 +813,27 @@ impl<'a> ModuleGraphBuilder<'a> {
                         inst,
                         child,
                         node.region,
-                        positioned_sources.contains(&index),
                         input_reads.get(&node.region.id).map(Vec::as_slice),
                         bit_part,
                         ctx,
                         &mut actuals,
                         &mut self.summary_budget,
+                        steps,
                     );
                     (mapping, None)
                 }
                 SummaryNodeKind::Output => {
-                    let mapping = instance_region_mapping(
-                        inst,
-                        child,
-                        node.region,
-                        Direction::Output,
-                        output_dsts.get(&node.region.id).map(Vec::as_slice),
-                        bit_part,
-                        ctx,
-                    );
+                    let mapping = outputs.mapping(node.region, bit_part).unwrap_or_else(|| {
+                        instance_region_mapping(
+                            inst,
+                            child,
+                            node.region,
+                            Direction::Output,
+                            output_dsts.get(&node.region.id).map(Vec::as_slice),
+                            bit_part,
+                            ctx,
+                        )
+                    });
                     let resolved =
                         resolve_instance_mapping(graph, node_map, bit_part, mapping.clone());
                     (resolved, Some(mapping))
@@ -907,6 +862,7 @@ impl<'a> ModuleGraphBuilder<'a> {
                             }),
                             offset: Some((0, 0)),
                             condition: PathCondition::default(),
+                            region: None,
                         }],
                     },
                     None,
@@ -947,7 +903,6 @@ impl<'a> ModuleGraphBuilder<'a> {
                                 inst,
                                 child,
                                 source_region,
-                                true,
                                 input_reads
                                     .get(&summary.nodes[edge.source].region.id)
                                     .map(Vec::as_slice),
@@ -955,6 +910,7 @@ impl<'a> ModuleGraphBuilder<'a> {
                                 ctx,
                                 &mut actuals,
                                 &mut self.summary_budget,
+                                steps,
                             );
                             let destinations = resolve_instance_mapping(
                                 graph,
@@ -1017,6 +973,7 @@ impl<'a> ModuleGraphBuilder<'a> {
             procedure_context,
             function_summaries,
             &mut self.summary_budget,
+            steps,
         );
         self.complete &= complete;
     }
@@ -1056,18 +1013,20 @@ fn add_dependency_dag(
         .collect::<Vec<_>>();
 
     for (index, node) in dag.nodes.iter().enumerate() {
-        if let DependencyDagNode::Replicated { stride } = node
+        if let DependencyDagNode::Replicated { replication } = node
             && let Some(node) = mapped[index]
         {
-            // A bounded positive translation represents every copy without
-            // expanding bits, repetitions or paths through function imports.
+            // A bounded nonzero translation, forward or backward, represents
+            // every copy without expanding bits, repetitions or paths through
+            // function imports.
+            let relation = replication.relation();
             add_dependency_edge(
                 graph,
                 node,
                 node,
                 GraphDependency::unconditional(BitDependency {
-                    array: Some(0),
-                    packed: Some(*stride),
+                    array: relation.array,
+                    packed: relation.packed,
                 }),
             );
         }
@@ -1121,7 +1080,7 @@ fn add_procedure_graph(
         .destinations
         .into_iter()
         .filter_map(|(key, root)| {
-            (is_module_scope_var(key.0, &module.variables) && !is_inout(key.0, &module.variables))
+            (is_module_scope_var(key.0, &module.variables) && !is_inout(key.0, module))
                 .then_some((key, root))
         })
         .collect::<Vec<_>>();
@@ -1137,7 +1096,7 @@ fn add_procedure_graph(
         bit_part,
         analysis.graph,
         internal_region,
-        |key| is_module_scope_var(key.0, &module.variables) && !is_inout(key.0, &module.variables),
+        |key| is_module_scope_var(key.0, &module.variables) && !is_inout(key.0, module),
     );
     for (destination, root) in destinations {
         let (Some(root), Some(destination)) = (
@@ -1165,12 +1124,12 @@ fn map_instance_source_region(
     inst: &InstDeclaration,
     child: &Module,
     region: SummaryRegion,
-    preserve_position: bool,
     allowed: Option<&[procedure::RegionSource]>,
     bit_part: &BitPartition,
     ctx: &mut Context,
     actuals: &mut InstanceActuals,
     budget: &mut ExpansionBudget,
+    steps: &mut Steps,
 ) -> ResolvedInstanceRegionMapping {
     let parent_sources = instance_region_mapping(
         inst,
@@ -1181,18 +1140,43 @@ fn map_instance_source_region(
         bit_part,
         ctx,
     );
-    if !preserve_position
-        || parent_sources
-            .nodes
-            .iter()
-            .any(|source| source.offset.is_some())
-    {
+    // Direct storage nodes are safe only when the requested child region
+    // contains the entire mapped parent node. Otherwise a whole-value child
+    // dependency would erase the actual's slice bounds before applying them.
+    if parent_sources.nodes.iter().all(|source| {
+        let Some((array_offset, packed_offset)) = source.offset else {
+            return false;
+        };
+        let Some(array_start) = translate_position(region.array.start, array_offset) else {
+            return false;
+        };
+        let Some(packed_start) = translate_position(region.packed.start, packed_offset) else {
+            return false;
+        };
+        let array = ArraySpan {
+            start: array_start,
+            length: region.array.length,
+        };
+        let Some(packed) = PackedSpan::new(packed_start, region.packed.length) else {
+            return false;
+        };
+        let parent_packed = bit_part.ranges_of((source.key.0, source.key.1))[source.key.2];
+        array.intersection(source.key.1) == Some(source.key.1)
+            && packed.intersection(parent_packed) == Some(parent_packed)
+    }) {
         return resolve_instance_mapping(graph, node_map, bit_part, parent_sources);
     }
-    let Some(input) = inst.inputs.iter().find(|input| input.id == region.id) else {
-        return resolve_instance_mapping(graph, node_map, bit_part, parent_sources);
-    };
-    let Some(_) = input.single() else {
+    if parent_sources
+        .nodes
+        .iter()
+        .all(|source| source.offset.is_some())
+    {
+        // Connection metadata already gives the exact coordinate mapping;
+        // project it directly.
+        let sources = resolve_instance_mapping(graph, node_map, bit_part, parent_sources);
+        return actuals.project_mapping(graph, region, &sources, budget, steps);
+    }
+    let Some(_) = inst.inputs.iter().find(|input| input.id == region.id) else {
         return resolve_instance_mapping(graph, node_map, bit_part, parent_sources);
     };
     let Some(variable) = child.variables.get(&region.id) else {
@@ -1201,25 +1185,64 @@ fn map_instance_source_region(
     let Some(_) = variable.total_width() else {
         return resolve_instance_mapping(graph, node_map, bit_part, parent_sources);
     };
-    actuals.defer(graph, region, budget)
+    actuals.defer(graph, region, budget, steps)
 }
 
 #[derive(Default)]
 struct InstanceActuals {
     roots: HashMap<SummaryRegion, NodeIndex>,
+    projections: HashMap<SummaryRegion, NodeIndex>,
     exhausted: bool,
 }
 
 impl InstanceActuals {
+    fn project_mapping(
+        &mut self,
+        graph: &mut DependencyGraph,
+        region: SummaryRegion,
+        sources: &ResolvedInstanceRegionMapping,
+        budget: &mut ExpansionBudget,
+        steps: &mut Steps,
+    ) -> ResolvedInstanceRegionMapping {
+        let root = if let Some(&root) = self.projections.get(&region) {
+            Some(root)
+        } else if budget.reserve_work(steps, sources.nodes.len().saturating_add(1)) {
+            let root = graph.add_node(GraphNode {
+                region,
+                domains: vec![PositionDomain {
+                    array_start: region.array.start,
+                    array_length: region.array.length,
+                    packed_start: region.packed.start,
+                    packed_length: region.packed.length,
+                }],
+                diagnostic: None,
+            });
+            self.projections.insert(region, root);
+            add_resolved_dependency_edges(
+                graph,
+                sources,
+                &ResolvedInstanceRegionMapping::from_root(Some(root)),
+                BitDependency::identity(),
+                &PathCondition::default(),
+            );
+            Some(root)
+        } else {
+            self.exhausted = true;
+            None
+        };
+        ResolvedInstanceRegionMapping::from_root(root)
+    }
+
     fn defer(
         &mut self,
         graph: &mut DependencyGraph,
         region: SummaryRegion,
         budget: &mut ExpansionBudget,
+        steps: &mut Steps,
     ) -> ResolvedInstanceRegionMapping {
         let root = if let Some(&root) = self.roots.get(&region) {
             Some(root)
-        } else if budget.reserve_work(2) {
+        } else if budget.reserve_work(steps, 2) {
             // Resolve all projections together after the child edges have
             // supplied their requested regions. The exported root supplies
             // the bounds; this placeholder only connects its consumers.
@@ -1234,16 +1257,7 @@ impl InstanceActuals {
             self.exhausted = true;
             None
         };
-        ResolvedInstanceRegionMapping {
-            nodes: root
-                .into_iter()
-                .map(|node| ResolvedMappedNode {
-                    node,
-                    offset: Some((0, 0)),
-                    condition: PathCondition::default(),
-                })
-                .collect(),
-        }
+        ResolvedInstanceRegionMapping::from_root(root)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1258,33 +1272,30 @@ impl InstanceActuals {
         procedure_context: &mut procedure::ProcedureContext,
         summaries: &mut procedure::FunctionSummaries<'a>,
         budget: &mut ExpansionBudget,
+        steps: &mut Steps,
     ) -> bool {
         let mut complete = !self.exhausted;
         let mut regions = self.roots.keys().copied().collect::<Vec<_>>();
         regions.sort_unstable();
         for regions in regions.chunk_by(|left, right| left.id == right.id) {
             let first = regions[0];
-            let expression = inst
+            let input = inst
                 .inputs
                 .iter()
                 .find(|input| input.id == first.id)
-                .and_then(|input| input.single())
-                .expect("deferred inputs have one actual");
-            let width = child.variables[&first.id]
+                .expect("deferred regions have an input actual");
+            let variable = &child.variables[&first.id];
+            let width = variable
                 .total_width()
                 .expect("deferred inputs have known widths");
+            let expression = &input.expr;
+            let context_type = &variable.r#type;
             let mut analysis =
-                procedure::ExpressionAnalysis::new(bit_part, procedure_context, summaries);
-            let dag = analysis.eval_regions(
-                expression,
-                regions,
-                width,
-                &child.variables[&first.id].r#type,
-                budget.remaining(),
-            );
+                procedure::ExpressionAnalysis::new(bit_part, procedure_context, summaries, steps);
+            let dag = analysis.eval_regions(expression, regions, width, context_type);
             complete &= analysis.is_complete();
             analysis.restore(procedure_context);
-            if !budget.reserve_dag(&dag) {
+            if !budget.reserve_dag(steps, &dag) {
                 complete = false;
                 continue;
             }
@@ -1318,21 +1329,231 @@ struct InstanceRegionMapping {
     nodes: Vec<MappedNode>,
 }
 
+/// Output destinations are ordered array slices or a packed concatenation.
+/// Build their child coordinates once per instance, using the same IR as the
+/// assignment checks and backends. Unknown or width-changing connections keep
+/// the conservative mapping used for other output expressions.
+struct OutputConnections(HashMap<VarId, Vec<OutputFragment>>);
+
+struct OutputFragment {
+    parent: VarId,
+    child_array: ArraySpan,
+    child_packed: PackedSpan,
+    parent_array: ArraySpan,
+    parent_packed: PackedSpan,
+}
+
+struct OutputAccess {
+    parent: VarId,
+    array: ArraySpan,
+    packed: PackedSpan,
+    offset: (isize, isize),
+}
+
+impl OutputConnections {
+    fn new(inst: &InstDeclaration, child: &Module, ctx: &mut Context) -> Self {
+        let connections = inst
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                let variable = child.variables.get(&output.id)?;
+                let fragments = Self::fragments(variable, &output.dst, ctx)?;
+                Some((output.id, fragments))
+            })
+            .collect();
+        Self(connections)
+    }
+
+    fn fragments(
+        child: &Variable,
+        destinations: &[AssignDestination],
+        ctx: &mut Context,
+    ) -> Option<Vec<OutputFragment>> {
+        let child_array_length = child.r#type.array.total()?;
+        let child_width = child.total_width()?;
+        let child_packed = PackedSpan::whole(child_width)?;
+        let accesses = destinations
+            .iter()
+            .map(|dst| {
+                if !dst.index.is_const() || !dst.select.is_const_with_range() {
+                    return None;
+                }
+                let spans = var_reads(
+                    dst.id,
+                    &dst.index,
+                    &dst.select,
+                    dst.comptime.member_select_domain,
+                    ctx,
+                );
+                let [(array, packed)] = spans.as_slice() else {
+                    return None;
+                };
+                Some((dst.id, *array, *packed))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let array_length = accesses.iter().try_fold(0usize, |total, (_, array, _)| {
+            total.checked_add(array.length)
+        })?;
+        if array_length == child_array_length
+            && accesses
+                .iter()
+                .all(|(_, _, packed)| packed.length == child_width)
+        {
+            // Unpacked arrays connect in ascending element order. A destination
+            // may cover an entire row of a multidimensional array.
+            let mut start = 0;
+            return Some(
+                accesses
+                    .into_iter()
+                    .map(|(parent, parent_array, parent_packed)| {
+                        let child_array = ArraySpan {
+                            start,
+                            length: parent_array.length,
+                        };
+                        start += parent_array.length;
+                        OutputFragment {
+                            parent,
+                            child_array,
+                            child_packed,
+                            parent_array,
+                            parent_packed,
+                        }
+                    })
+                    .collect(),
+            );
+        }
+
+        let packed_width = accesses.iter().try_fold(0usize, |total, (_, _, packed)| {
+            total.checked_add(packed.length)
+        })?;
+        if child_array_length != 1
+            || packed_width != child_width
+            || accesses.iter().any(|(_, array, _)| array.length != 1)
+        {
+            return None;
+        }
+
+        // A packed concatenation lists its most significant fragment first.
+        // Reverse it so both layouts can be searched in child coordinate order.
+        let mut start = 0;
+        accesses
+            .into_iter()
+            .rev()
+            .map(|(parent, parent_array, parent_packed)| {
+                let child_packed = PackedSpan::new(start, parent_packed.length)?;
+                start += parent_packed.length;
+                Some(OutputFragment {
+                    parent,
+                    child_array: ArraySpan {
+                        start: 0,
+                        length: 1,
+                    },
+                    child_packed,
+                    parent_array,
+                    parent_packed,
+                })
+            })
+            .collect()
+    }
+
+    fn accesses(&self, region: SummaryRegion) -> Option<Vec<OutputAccess>> {
+        let fragments = self.0.get(&region.id)?;
+        // Only one axis varies between fragments. Skip preceding fragments
+        // without rescanning a whole array for each child summary region.
+        let first = fragments.partition_point(|fragment| {
+            fragment.child_array.end().unwrap() <= region.array.start
+                || fragment.child_packed.end() <= region.packed.start
+        });
+        fragments[first..]
+            .iter()
+            .take_while(|fragment| {
+                fragment.child_array.start < region.array.end().unwrap()
+                    && fragment.child_packed.start < region.packed.end()
+            })
+            .map(|fragment| {
+                let array = region
+                    .array
+                    .intersection(fragment.child_array)?
+                    .translated(fragment.child_array.start, fragment.parent_array.start)?;
+                let packed = region
+                    .packed
+                    .intersection(fragment.child_packed)?
+                    .translated(fragment.child_packed.start, fragment.parent_packed.start)?;
+                Some(OutputAccess {
+                    parent: fragment.parent,
+                    array,
+                    packed,
+                    offset: (
+                        signed_difference(fragment.parent_array.start, fragment.child_array.start)?,
+                        signed_difference(
+                            fragment.parent_packed.start,
+                            fragment.child_packed.start,
+                        )?,
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    fn mapping(
+        &self,
+        region: SummaryRegion,
+        bit_part: &BitPartition,
+    ) -> Option<InstanceRegionMapping> {
+        let nodes = self
+            .accesses(region)?
+            .into_iter()
+            .flat_map(|actual| {
+                bit_part
+                    .overlapping_access(actual.parent, actual.array, actual.packed)
+                    .into_iter()
+                    .map(move |key| MappedNode {
+                        key,
+                        offset: Some(actual.offset),
+                        condition: PathCondition::default(),
+                        region: Some(PositionDomain::new(actual.array, actual.packed)),
+                    })
+            })
+            .collect();
+        Some(InstanceRegionMapping { nodes })
+    }
+}
+
 #[derive(Clone)]
 struct MappedNode {
     key: NodeKey,
     offset: Option<(isize, isize)>,
     condition: PathCondition,
+    // The parent positions the actual covers within `key`, when that is
+    // known. A summary dependency into this actual reaches only them.
+    region: Option<PositionDomain>,
 }
 
 struct ResolvedInstanceRegionMapping {
     nodes: Vec<ResolvedMappedNode>,
 }
 
+impl ResolvedInstanceRegionMapping {
+    fn from_root(root: Option<NodeIndex>) -> Self {
+        Self {
+            nodes: root
+                .into_iter()
+                .map(|node| ResolvedMappedNode {
+                    node,
+                    offset: Some((0, 0)),
+                    condition: PathCondition::default(),
+                    region: None,
+                })
+                .collect(),
+        }
+    }
+}
+
 struct ResolvedMappedNode {
     node: NodeIndex,
     offset: Option<(isize, isize)>,
     condition: PathCondition,
+    region: Option<PositionDomain>,
 }
 
 fn remap_module_summary_branches(
@@ -1459,10 +1680,9 @@ fn instance_region_mapping(
         .get(&region.id)
         .or_else(|| child.interface_members.get(&region.id));
     if let Some(variable) = variable
-        && let Some((parent, index, select)) =
-            instance_port_region_actual(inst, region.id, direction)
+        && let Some(actual) = instance_port_region_actual(inst, region.id, direction)
     {
-        return map_summary_region(region, variable, parent, index, select, bit_part, ctx);
+        return map_summary_region(region, variable, actual, bit_part, ctx);
     }
 
     if let (Some(variable), Some(binding)) = (
@@ -1474,9 +1694,12 @@ fn instance_region_mapping(
         return map_summary_region(
             region,
             variable,
-            binding.parent,
-            &binding.index,
-            &binding.select,
+            ParentAccess {
+                parent: binding.parent,
+                index: &binding.index,
+                select: &binding.select,
+                member_select_domain: None,
+            },
             bit_part,
             ctx,
         );
@@ -1490,110 +1713,171 @@ fn instance_region_mapping(
                 key: source.key,
                 offset: None,
                 condition: source.condition.clone(),
+                region: None,
             })
             .collect(),
     }
+}
+
+#[derive(Clone, Copy)]
+struct ParentAccess<'a> {
+    parent: VarId,
+    index: &'a crate::ir::VarIndex,
+    select: &'a VarSelect,
+    member_select_domain: Option<MemberSelectDomain>,
 }
 
 fn instance_port_region_actual(
     inst: &InstDeclaration,
     child: VarId,
     direction: Direction,
-) -> Option<(VarId, &crate::ir::VarIndex, &VarSelect)> {
+) -> Option<ParentAccess<'_>> {
     match direction {
         Direction::Input => {
             let input = inst.inputs.iter().find(|input| input.id == child)?;
-            let Expression::Term(factor) = input.single()? else {
+            let Expression::Term(factor) = &input.expr else {
                 return None;
             };
-            let Factor::Variable(parent, index, select, _) = factor.as_ref() else {
+            let Factor::Variable(parent, index, select, comptime) = factor.as_ref() else {
                 return None;
             };
-            Some((*parent, index, select))
+            Some(ParentAccess {
+                parent: *parent,
+                index,
+                select,
+                member_select_domain: comptime.member_select_domain,
+            })
         }
         Direction::Output => {
             let output = inst.outputs.iter().find(|output| output.id == child)?;
             let [destination] = output.dst.as_slice() else {
                 return None;
             };
-            Some((destination.id, &destination.index, &destination.select))
+            Some(ParentAccess {
+                parent: destination.id,
+                index: &destination.index,
+                select: &destination.select,
+                member_select_domain: destination.comptime.member_select_domain,
+            })
         }
         Direction::Inout | Direction::Interface | Direction::Modport | Direction::Import => None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn map_summary_region(
     region: SummaryRegion,
     child: &Variable,
-    parent: VarId,
-    index: &crate::ir::VarIndex,
-    select: &VarSelect,
+    actual: ParentAccess<'_>,
     bit_part: &BitPartition,
     ctx: &mut Context,
 ) -> InstanceRegionMapping {
-    let mut keys = Vec::new();
-    let offset = if let Some((array, packed, offset)) =
-        translated_summary_access(region, child, parent, index, select, ctx)
-    {
-        keys.extend(bit_part.overlapping_access(parent, array, packed));
-        Some(offset)
-    } else {
-        for (array, packed) in var_reads(parent, index, select, ctx) {
-            keys.extend(bit_part.overlapping_access(parent, array, packed));
-        }
-        None
-    };
-    keys.sort_unstable();
-    keys.dedup();
-    InstanceRegionMapping {
-        nodes: keys
-            .into_iter()
-            .map(|key| MappedNode {
-                key,
-                offset,
-                condition: PathCondition::default(),
-            })
-            .collect(),
+    if let Some(access) = translated_summary_access(region, child, actual, ctx) {
+        return InstanceRegionMapping {
+            nodes: access
+                .array
+                .into_iter()
+                .flat_map(|array| {
+                    bit_part
+                        .overlapping_access(actual.parent, array, access.packed)
+                        .into_iter()
+                        .map(move |key| (key, array))
+                })
+                .map(|(key, array)| MappedNode {
+                    key,
+                    offset: Some(access.offset),
+                    condition: PathCondition::default(),
+                    region: Some(PositionDomain::new(array, access.packed)),
+                })
+                .collect(),
+        };
     }
+    // Each region the actual may cover, on every key it overlaps.
+    let mut nodes = Vec::new();
+    for (array, packed) in var_reads(
+        actual.parent,
+        actual.index,
+        actual.select,
+        actual.member_select_domain,
+        ctx,
+    ) {
+        for key in bit_part.overlapping_access(actual.parent, array, packed) {
+            nodes.push(MappedNode {
+                key,
+                offset: None,
+                condition: PathCondition::default(),
+                region: Some(PositionDomain::new(array, packed)),
+            });
+        }
+    }
+    InstanceRegionMapping { nodes }
+}
+
+struct TranslatedSummaryAccess {
+    array: Option<ArraySpan>,
+    packed: PackedSpan,
+    offset: (isize, isize),
 }
 
 fn translated_summary_access(
     region: SummaryRegion,
     child: &Variable,
-    parent: VarId,
-    index: &crate::ir::VarIndex,
-    select: &VarSelect,
+    actual: ParentAccess<'_>,
     ctx: &mut Context,
-) -> Option<(ArraySpan, PackedSpan, (isize, isize))> {
-    let accesses = var_reads(parent, index, select, ctx);
+) -> Option<TranslatedSummaryAccess> {
+    if !actual.index.is_const() || !actual.select.is_const_with_range() {
+        return None;
+    }
+    let parent = ctx.variables.get(&actual.parent)?.clone();
+    let selected_shape = actual
+        .index
+        .selected_shape(
+            ctx,
+            &parent.r#type.array,
+            actual
+                .index
+                .indices
+                .last()
+                .map(|x| x.token_range())
+                .unwrap_or_default(),
+        )
+        .ok()?;
+    if child.r#type.array.total() != selected_shape.total() {
+        return None;
+    }
+    let accesses = var_reads(
+        actual.parent,
+        actual.index,
+        actual.select,
+        actual.member_select_domain,
+        ctx,
+    );
     let [(parent_array, parent_packed)] = accesses.as_slice() else {
         return None;
     };
-    if !index
-        .0
-        .iter()
-        .all(|expression| expression.comptime().is_const)
-        || !select.is_const_with_range()
-        || child.r#type.array.total() != Some(parent_array.length)
-        || child.total_width() != Some(parent_packed.length)
-    {
+    if child.total_width() != Some(parent_packed.length) {
         return None;
     }
-    let start = region.array.start.checked_add(parent_array.start)?;
-    let array = (region.array.end()? <= parent_array.length).then_some(ArraySpan {
-        start,
-        length: region.array.length,
-    })?;
+    let selection = actual.index.eval_selection(ctx, &parent.r#type.array)?;
+    let array = region
+        .array
+        .intersection(ArraySpan {
+            start: selection.result_start,
+            length: selection.length,
+        })
+        .and_then(|array| array.translated(selection.result_start, selection.source_start));
     let packed = region
         .packed
         .translated(0, parent_packed.start)?
         .intersection(*parent_packed)?;
     let offset = (
-        signed_difference(parent_array.start, 0)?,
+        signed_difference(selection.source_start, selection.result_start)?,
         signed_difference(parent_packed.start, 0)?,
     );
-    Some((array, packed, offset))
+    Some(TranslatedSummaryAccess {
+        array: array.and_then(|array| array.intersection(*parent_array)),
+        packed,
+        offset,
+    })
 }
 
 fn resolve_instance_mapping(
@@ -1611,6 +1895,7 @@ fn resolve_instance_mapping(
                 node,
                 offset: mapped.offset,
                 condition: mapped.condition,
+                region: mapped.region,
             })
         })
         .collect();
@@ -1654,20 +1939,41 @@ fn add_resolved_dependency_edges(
             } else {
                 BitDependency::WHOLE
             };
+            // A carrier admits only the bound region of its storage node,
+            // and is created only for a dependency that can reach it.
+            let destination_node = &graph[destination.node];
+            let destination_domains = destination.region.as_slice();
             if graph[source.node].diagnostic.is_some()
-                && graph[destination.node].diagnostic.is_some()
-                && !node_regions_overlap_with_dependency(
-                    &graph[source.node],
-                    &graph[destination.node],
+                && destination_node.diagnostic.is_some()
+                && !regions_overlap_with_dependency(
+                    (graph[source.node].region, &graph[source.node].domains),
+                    (
+                        destination_node.region,
+                        if destination_domains.is_empty() {
+                            &destination_node.domains
+                        } else {
+                            destination_domains
+                        },
+                    ),
                     kind,
                 )
             {
                 continue;
             }
+            let target = destination.region.map_or(destination.node, |region| {
+                region_carrier(graph, destination.node, region)
+            });
+            // A positionless axis would otherwise start at any bit of the storage.
+            let origin = match source.region {
+                Some(region) if kind.array.is_none() || kind.packed.is_none() => {
+                    region_exit(graph, source.node, region)
+                }
+                _ => source.node,
+            };
             add_dependency_edge(
                 graph,
-                source.node,
-                destination.node,
+                origin,
+                target,
                 GraphDependency {
                     kind,
                     condition: edge_condition,
@@ -1675,6 +1981,64 @@ fn add_resolved_dependency_edges(
             );
         }
     }
+}
+
+/// A node that admits only `region` of `node` and feeds it. Dependencies
+/// into part of a storage node pass through it, so an unlinked summary
+/// dependency reaches the actual's positions rather than the whole storage.
+fn region_carrier(
+    graph: &mut DependencyGraph,
+    node: NodeIndex,
+    region: PositionDomain,
+) -> NodeIndex {
+    if graph[node].domains.as_slice() == [region] {
+        return node;
+    }
+    if let Some(&carrier) = graph.carriers.get(&(node, region)) {
+        return carrier;
+    }
+    let storage = graph[node].region;
+    let carrier = graph.add_node(GraphNode {
+        region: storage,
+        domains: vec![region],
+        diagnostic: None,
+    });
+    let active_summary = graph.active_summary.take();
+    add_dependency_edge(
+        graph,
+        carrier,
+        node,
+        GraphDependency::unconditional(BitDependency::identity()),
+    );
+    graph.active_summary = active_summary;
+    graph.carriers.insert((node, region), carrier);
+    carrier
+}
+
+/// The source-side counterpart of [`region_carrier`].
+fn region_exit(graph: &mut DependencyGraph, node: NodeIndex, region: PositionDomain) -> NodeIndex {
+    if graph[node].domains.as_slice() == [region] {
+        return node;
+    }
+    if let Some(&exit) = graph.exits.get(&(node, region)) {
+        return exit;
+    }
+    let storage = graph[node].region;
+    let exit = graph.add_node(GraphNode {
+        region: storage,
+        domains: vec![region],
+        diagnostic: None,
+    });
+    let active_summary = graph.active_summary.take();
+    add_dependency_edge(
+        graph,
+        node,
+        exit,
+        GraphDependency::unconditional(BitDependency::identity()),
+    );
+    graph.active_summary = active_summary;
+    graph.exits.insert((node, region), exit);
+    exit
 }
 
 fn is_pure_input_or_output(id: VarId, vars: &HashMap<VarId, Variable>, want: Direction) -> bool {
@@ -1694,6 +2058,7 @@ fn analyze_instance_actual<'a>(
     ctx: &mut Context,
     procedure_context: &mut procedure::ProcedureContext,
     summaries: &mut procedure::FunctionSummaries<'a>,
+    steps: &mut Steps,
 ) -> (
     Vec<procedure::RegionSource>,
     Option<procedure::ProcedureResult>,
@@ -1704,6 +2069,7 @@ fn analyze_instance_actual<'a>(
         ctx,
         procedure_context,
         summaries,
+        steps,
         std::ptr::from_ref(expression).addr(),
     );
     analysis.eval(expression);
@@ -1716,6 +2082,7 @@ fn analyze_instance_destination<'a>(
     ctx: &mut Context,
     procedure_context: &mut procedure::ProcedureContext,
     summaries: &mut procedure::FunctionSummaries<'a>,
+    steps: &mut Steps,
 ) -> (
     Vec<procedure::RegionSource>,
     Option<procedure::ProcedureResult>,
@@ -1726,11 +2093,12 @@ fn analyze_instance_destination<'a>(
         ctx,
         procedure_context,
         summaries,
+        steps,
         std::ptr::from_ref(destination).addr(),
     );
     for expression in destination
         .index
-        .0
+        .indices
         .iter()
         .chain(destination.select.0.iter())
     {
@@ -1746,7 +2114,7 @@ struct InstanceActualAnalysis<'a, 's, 'c> {
     bit_part: &'a BitPartition,
     ctx: &'c mut Context,
     procedure_context: &'c mut procedure::ProcedureContext,
-    summaries: Option<&'s mut procedure::FunctionSummaries<'a>>,
+    summaries: Option<(&'s mut procedure::FunctionSummaries<'a>, &'s mut Steps)>,
     procedure: Option<procedure::ExpressionAnalysis<'a, 's>>,
     reads: Vec<procedure::RegionSource>,
     namespace: usize,
@@ -1758,13 +2126,14 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
         ctx: &'c mut Context,
         procedure_context: &'c mut procedure::ProcedureContext,
         summaries: &'s mut procedure::FunctionSummaries<'a>,
+        steps: &'s mut Steps,
         namespace: usize,
     ) -> Self {
         Self {
             bit_part,
             ctx,
             procedure_context,
-            summaries: Some(summaries),
+            summaries: Some((summaries, steps)),
             procedure: None,
             reads: Vec::new(),
             namespace,
@@ -1801,18 +2170,19 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
         match expression {
             Expression::Term(factor) => match factor.as_ref() {
                 Factor::FunctionCall(_) => {
-                    let summaries = self.summaries.take().expect("initialized once");
+                    let (summaries, steps) = self.summaries.take().expect("initialized once");
                     let mut procedure = procedure::ExpressionAnalysis::new(
                         self.bit_part,
                         self.procedure_context,
                         summaries,
+                        steps,
                     );
                     procedure.use_namespace(self.namespace);
                     self.procedure = Some(procedure);
                     self.eval(expression);
                 }
                 Factor::Variable(_, index, select, _) => {
-                    for expression in index.0.iter().chain(select.0.iter()) {
+                    for expression in index.expressions().chain(select.0.iter()) {
                         self.eval(expression);
                     }
                     if let Some((_, expression)) = &select.1 {
@@ -1829,11 +2199,12 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
                 }
                 Factor::SystemFunctionCall(call) => match &call.kind {
                     SystemFunctionKind::Onehot(input)
+                    | SystemFunctionKind::IsUnknown(input)
                     | SystemFunctionKind::Signed(input)
                     | SystemFunctionKind::Unsigned(input)
                     | SystemFunctionKind::Readmemh(input, _) => self.eval(&input.0),
                     SystemFunctionKind::Bits(_)
-                    | SystemFunctionKind::Size(_)
+                    | SystemFunctionKind::Size(..)
                     | SystemFunctionKind::Clog2(_)
                     | SystemFunctionKind::Display(_)
                     | SystemFunctionKind::Write(_)
@@ -1845,11 +2216,12 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
             Expression::Unary(_, operand, _) => self.eval(operand),
             Expression::Binary(_, Op::LogicAnd | Op::LogicOr, _, _)
             | Expression::Ternary(_, _, _, _) => {
-                let summaries = self.summaries.take().expect("initialized once");
+                let (summaries, steps) = self.summaries.take().expect("initialized once");
                 let mut procedure = procedure::ExpressionAnalysis::new(
                     self.bit_part,
                     self.procedure_context,
                     summaries,
+                    steps,
                 );
                 procedure.use_namespace(self.namespace);
                 self.procedure = Some(procedure);
@@ -1896,8 +2268,8 @@ fn collect_factor_node_keys(
     ctx: &mut Context,
 ) {
     match factor {
-        Factor::Variable(id, index, select, _) => {
-            for (idx, span) in var_reads(*id, index, select, ctx) {
+        Factor::Variable(id, index, select, comptime) => {
+            for (idx, span) in var_reads(*id, index, select, comptime.member_select_domain, ctx) {
                 out.extend(bit_part.overlapping_access(*id, idx, span));
             }
         }
@@ -1912,18 +2284,10 @@ fn collect_dst_node_keys(
     dst: &AssignDestination,
     bit_part: &BitPartition,
     out: &mut Vec<NodeKey>,
-    parent_vars: &HashMap<VarId, Variable>,
     ctx: &mut Context,
 ) {
-    let Some((idx, packed)) = eval_dst_span(dst, parent_vars, ctx) else {
-        return;
-    };
-    let span = ArraySpan {
-        start: idx,
-        length: 1,
-    };
-    for r in bit_part.overlapping((dst.id, span), packed) {
-        out.push((dst.id, span, r));
+    for (array, packed) in dst_writes(dst, ctx) {
+        out.extend(bit_part.overlapping_access(dst.id, array, packed));
     }
 }
 
@@ -1934,95 +2298,22 @@ fn is_module_scope_var(id: VarId, variables: &HashMap<VarId, Variable>) -> bool 
     }
 }
 
-fn is_inout(id: VarId, variables: &HashMap<VarId, Variable>) -> bool {
-    variables
-        .get(&id)
-        .is_some_and(|variable| matches!(variable.kind, crate::ir::VarKind::Inout))
+fn is_inout(id: VarId, module: &Module) -> bool {
+    // Generic interface members have concrete reference bindings, so their
+    // dependencies are known. Ordinary bidirectional ports remain opaque.
+    module.variables.get(&id).is_some_and(|v| {
+        v.kind == crate::ir::VarKind::Inout
+            && !module.port_types.iter().any(|(path, (ty, _))| {
+                matches!(ty.kind, crate::ir::TypeKind::AbstractInterface(None))
+                    && v.path.starts_with(&path.0)
+            })
+    })
 }
 
 #[cfg(test)]
 mod partition_tests {
     use super::*;
 
-    #[test]
-    fn packed_partition_storage_depends_on_endpoints_not_declared_width() {
-        let distant = 1_000_000_000;
-        let spans = [
-            PackedSpan {
-                start: 0,
-                length: 1,
-            },
-            PackedSpan {
-                start: distant,
-                length: 1,
-            },
-        ];
-
-        assert_eq!(atomic_ranges(&spans, None), spans);
-    }
-    #[test]
-    fn array_partition_sweep_keeps_an_access_active_until_its_own_end() {
-        let id = VarId::from_raw(0);
-        let packed = PackedSpan {
-            start: 0,
-            length: 1,
-        };
-        let mut accesses = HashMap::default();
-        accesses.insert(
-            (
-                id,
-                ArraySpan {
-                    start: 0,
-                    length: 2,
-                },
-            ),
-            vec![packed],
-        );
-        accesses.insert(
-            (
-                id,
-                ArraySpan {
-                    start: 1,
-                    length: 2,
-                },
-            ),
-            vec![packed],
-        );
-
-        let ranges = split_array_spans(accesses, &HashMap::default());
-        for start in 0..3 {
-            assert_eq!(
-                ranges
-                    .get(&(id, ArraySpan { start, length: 1 }))
-                    .map(Vec::as_slice),
-                Some([packed].as_slice())
-            );
-        }
-    }
-    #[test]
-    fn disjoint_array_point_queries_do_not_scan_every_partition() {
-        const COUNT: usize = 16_384;
-
-        let id = VarId::from_raw(0);
-        let packed = PackedSpan {
-            start: 0,
-            length: 32,
-        };
-        let mut accesses = HashMap::default();
-        for start in 0..COUNT {
-            accesses.insert((id, ArraySpan { start, length: 1 }), vec![packed]);
-        }
-
-        let ranges = split_array_spans(accesses, &HashMap::default());
-        let partition = BitPartition::new(ranges);
-        assert_eq!(partition.array_spans(id).len(), COUNT);
-        for start in 0..COUNT {
-            assert_eq!(
-                partition.overlapping_access(id, ArraySpan { start, length: 1 }, packed),
-                vec![(id, ArraySpan { start, length: 1 }, 0)]
-            );
-        }
-    }
     #[test]
     fn partition_rejects_positions_that_do_not_fit_the_relation_type() {
         let id = VarId::from_raw(0);

@@ -9,7 +9,7 @@ use veryl_parser::token_range::{TokenExt, TokenRange};
 use veryl_parser::veryl_grammar_trait::*;
 use veryl_parser::veryl_walker::{Handler, HandlerPoint};
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum IfdefState {
     #[default]
     None,
@@ -28,14 +28,26 @@ pub struct CheckAttribute {
     allow_in_dependencies: Vec<NonPortableItem>,
     is_dependency: bool,
     project_name: StrId,
+    /// Whether the attributes being checked belong to a package or an
+    /// interface declaration, the only places `#[export]` is allowed.
+    export_allowed: bool,
+    /// Whether the project declares an `[[exports]]` package, where the
+    /// description of what `#[export]` marks is written.
+    exports_declared: bool,
 }
 
 impl CheckAttribute {
-    pub fn new(lint_opt: &Lint, is_dependency: bool, project_name: StrId) -> Self {
+    pub fn new(
+        lint_opt: &Lint,
+        is_dependency: bool,
+        project_name: StrId,
+        exports_declared: bool,
+    ) -> Self {
         Self {
             allow_in_dependencies: lint_opt.portability.allow_in_dependencies.clone(),
             is_dependency,
             project_name,
+            exports_declared,
             ..Default::default()
         }
     }
@@ -72,6 +84,23 @@ impl CheckAttribute {
         ));
     }
 
+    /// `#[export]` is attached to a package or an interface, whose description
+    /// is written into an `[[exports]]` package. A dependency's own
+    /// `[[exports]]` is its author's, so it is not checked here.
+    fn check_export(&mut self, arg: &Attribute) {
+        let reason = if !self.export_allowed {
+            "can be attached to a package or an interface only"
+        } else if !self.is_dependency && !self.exports_declared {
+            "needs an [[exports]] entry in Veryl.toml, where its description is written"
+        } else {
+            return;
+        };
+        self.errors.push(AnalyzerError::invalid_export(
+            reason,
+            &arg.identifier.as_ref().into(),
+        ));
+    }
+
     fn gen_attrs(&mut self, args: &[&Attribute]) -> Vec<Option<(Attr, TokenRange)>> {
         let mut ret = Vec::new();
 
@@ -81,6 +110,9 @@ impl CheckAttribute {
             match attr {
                 Ok(attr) => {
                     self.check_portability(&attr, arg);
+                    if matches!(attr, Attr::Export) {
+                        self.check_export(arg);
+                    }
                     ret.push(Some((attr, arg.range())));
                 }
                 Err(err) => {
@@ -216,6 +248,81 @@ impl CheckAttribute {
         self.ifdef_pos.clear();
         self.ifdef_neg.clear();
     }
+
+    fn restore_ifdef(&mut self, saved: (IfdefState, Vec<StrId>, Vec<StrId>)) {
+        self.ifdef_state = saved.0;
+        self.ifdef_pos = saved.1;
+        self.ifdef_neg = saved.2;
+    }
+
+    fn walk_module_group(&mut self, x: &ModuleGroup) {
+        let attrs: Vec<_> = x
+            .module_group_list
+            .iter()
+            .map(|x| x.attribute.as_ref())
+            .collect();
+        self.attrs(&attrs, x.range(), false);
+
+        if let ModuleGroupGroup::LBraceModuleGroupGroupListRBrace(inner) =
+            x.module_group_group.as_ref()
+        {
+            let saved_ifdef = (
+                self.ifdef_state,
+                self.ifdef_pos.clone(),
+                self.ifdef_neg.clone(),
+            );
+            self.reset_ifdef();
+
+            for item in &inner.module_group_group_list {
+                self.walk_module_group(item.module_group.as_ref());
+            }
+
+            self.restore_ifdef(saved_ifdef);
+        }
+    }
+
+    fn walk_generate_group(&mut self, x: &GenerateGroup) {
+        let attrs: Vec<_> = x
+            .generate_group_list
+            .iter()
+            .map(|x| x.attribute.as_ref())
+            .collect();
+        self.attrs(&attrs, x.range(), false);
+
+        if let GenerateGroupGroup::LBraceGenerateGroupGroupListRBrace(inner) =
+            x.generate_group_group.as_ref()
+        {
+            let saved_ifdef = (
+                self.ifdef_state,
+                self.ifdef_pos.clone(),
+                self.ifdef_neg.clone(),
+            );
+            self.reset_ifdef();
+
+            for item in &inner.generate_group_group_list {
+                self.walk_generate_group(item.generate_group.as_ref());
+            }
+
+            self.restore_ifdef(saved_ifdef);
+        }
+    }
+}
+
+/// Whether a description group is a single package or interface
+/// declaration.
+fn is_package_or_interface(group: &DescriptionGroup) -> bool {
+    let DescriptionGroupGroup::DescriptionItem(x) = group.description_group_group.as_ref() else {
+        return false;
+    };
+    let DescriptionItem::DescriptionItemOptPublicDescriptionItem(x) = x.description_item.as_ref()
+    else {
+        return false;
+    };
+    matches!(
+        x.public_description_item.as_ref(),
+        PublicDescriptionItem::PackageDeclaration(_)
+            | PublicDescriptionItem::InterfaceDeclaration(_)
+    )
 }
 
 impl Handler for CheckAttribute {
@@ -402,13 +509,7 @@ impl VerylGrammarTrait for CheckAttribute {
         if let HandlerPoint::Before = self.point {
             self.reset_ifdef();
             for x in &arg.module_declaration_list {
-                let x = x.module_group.as_ref();
-                let attrs: Vec<_> = x
-                    .module_group_list
-                    .iter()
-                    .map(|x| x.attribute.as_ref())
-                    .collect();
-                self.attrs(&attrs, x.range(), false);
+                self.walk_module_group(x.module_group.as_ref());
             }
         }
         Ok(())
@@ -434,13 +535,7 @@ impl VerylGrammarTrait for CheckAttribute {
         if let HandlerPoint::Before = self.point {
             self.reset_ifdef();
             for x in &arg.generate_named_block_list {
-                let x = x.generate_group.as_ref();
-                let attrs: Vec<_> = x
-                    .generate_group_list
-                    .iter()
-                    .map(|x| x.attribute.as_ref())
-                    .collect();
-                self.attrs(&attrs, x.range(), false);
+                self.walk_generate_group(x.generate_group.as_ref());
             }
         }
         Ok(())
@@ -453,13 +548,7 @@ impl VerylGrammarTrait for CheckAttribute {
         if let HandlerPoint::Before = self.point {
             self.reset_ifdef();
             for x in &arg.generate_optional_named_block_list {
-                let x = x.generate_group.as_ref();
-                let attrs: Vec<_> = x
-                    .generate_group_list
-                    .iter()
-                    .map(|x| x.attribute.as_ref())
-                    .collect();
-                self.attrs(&attrs, x.range(), false);
+                self.walk_generate_group(x.generate_group.as_ref());
             }
         }
         Ok(())
@@ -491,7 +580,9 @@ impl VerylGrammarTrait for CheckAttribute {
                     .iter()
                     .map(|x| x.attribute.as_ref())
                     .collect();
+                self.export_allowed = is_package_or_interface(x);
                 self.attrs(&attrs, x.range(), false);
+                self.export_allowed = false;
             }
         }
         Ok(())

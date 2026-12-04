@@ -47,6 +47,85 @@ fn guard_out_of_range(
     (payload, mask_xz)
 }
 
+fn finish_packed_read(
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+    planes: (CraneliftValue, Option<CraneliftValue>),
+    position: (
+        CraneliftValue,
+        Option<CraneliftValue>,
+        Option<CraneliftValue>,
+    ),
+    source_bits: usize,
+    window: usize,
+    wide_result: bool,
+) -> (CraneliftValue, Option<CraneliftValue>) {
+    let (mut payload, mut mask_xz) = planes;
+    let (shift, in_range, padding) = position;
+    if builder.func.dfg.value_type(payload) == I128 {
+        payload = builder.ins().ireduce(I64, payload);
+        mask_xz = mask_xz.map(|m| builder.ins().ireduce(I64, m));
+    }
+    let Some(padding) = padding else {
+        let mask = gen_mask_for_width(window) as i64;
+        payload = builder.ins().band_imm_u(payload, mask);
+        mask_xz = mask_xz.map(|m| builder.ins().band_imm_u(m, mask));
+        let (payload, mask_xz) =
+            guard_out_of_range(context, builder, in_range, window, payload, mask_xz);
+        return if wide_result {
+            (
+                builder.ins().uextend(I128, payload),
+                mask_xz.map(|m| builder.ins().uextend(I128, m)),
+            )
+        } else {
+            (payload, mask_xz)
+        };
+    };
+    let full = builder.ins().iconst(I64, source_bits as i64);
+    let zero = builder.ins().iconst(I64, 0);
+    let inside = builder.ins().icmp(IntCC::UnsignedLessThan, shift, full);
+    let available = builder.ins().isub(full, shift);
+    let available = builder.ins().select(inside, available, zero);
+    let limit = builder.ins().iconst(I64, window as i64);
+    let short = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, available, limit);
+    let count = builder.ins().select(short, available, limit);
+    let ones = builder.ins().iconst(I64, -1);
+    let high = builder.ins().ishl(ones, count);
+    let low = builder.ins().bnot(high);
+    let entire = builder
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, count, 64);
+    let low = builder.ins().select(entire, ones, low);
+    let valid = builder.ins().ishl(low, padding);
+    let valid = builder
+        .ins()
+        .band_imm_u(valid, gen_mask_for_width(window) as i64);
+    payload = builder.ins().ishl(payload, padding);
+    payload = builder.ins().band(payload, valid);
+    mask_xz = if context.use_4state {
+        let mask = mask_xz.unwrap_or(zero);
+        let mask = builder.ins().ishl(mask, padding);
+        let mask = builder.ins().band(mask, valid);
+        let missing = builder
+            .ins()
+            .bxor_imm_u(valid, gen_mask_for_width(window) as i64);
+        Some(builder.ins().bor(mask, missing))
+    } else {
+        None
+    };
+    (payload, mask_xz) = guard_out_of_range(context, builder, in_range, window, payload, mask_xz);
+    if wide_result {
+        (
+            builder.ins().uextend(I128, payload),
+            mask_xz.map(|m| builder.ins().uextend(I128, m)),
+        )
+    } else {
+        (payload, mask_xz)
+    }
+}
+
 /// Marshal one wide-binary operand into an `op_nb`-sized buffer.
 /// `is_pointer` mirrors `returns_wide_pointer()`.  Pass-through is only safe
 /// when the source allocation already spans `op_nb` and no sign extension is
@@ -57,103 +136,117 @@ fn guard_out_of_range(
 /// limb: `wide[idx * e +: w]`, `w > 64`, as `ceil(w / 64)` two-limb funnels
 /// instead of an interpreter round trip through `BigUint`.
 ///
-/// The result form follows the representation contract keyed by `w`
-/// (`returns_wide_pointer`).  Source limbs at or past the storage read as
-/// zero, which is what `Value::select` yields for a window that runs off
-/// the end.
+/// Assemble a dynamic field from bounded source loads and per-word defaults.
+/// The result uses a register through 128 bits and storage above that width.
 fn emit_wide_dynsel_read_multi(
     context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
     ptr: CraneliftValue,
     nb: usize,
     dyn_sel: &crate::ir::ProtoDynamicBitSelect,
+    element_in_range: Option<CraneliftValue>,
 ) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
-    let (shift, in_range) = build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
+    let source_bits = dyn_sel.elem_width.checked_mul(dyn_sel.num_elements)?;
+    if dyn_sel.window > source_bits || nb < 8 || !nb.is_multiple_of(8) {
+        return None;
+    }
+    let (shift, in_range, padding) = build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
+    let in_range = match (in_range, element_in_range) {
+        (Some(a), Some(b)) => Some(builder.ins().band(a, b)),
+        (a, b) => a.or(b),
+    };
     let flags = MemFlagsData::trusted();
     let n_limbs = (nb / 8) as i64;
-    let word_idx = builder.ins().ushr_imm_s(shift, 6);
-    let bit_off = builder.ins().band_imm_s(shift, 63);
-    let c63 = builder.ins().iconst(I64, 63);
-    let inv = builder.ins().isub(c63, bit_off);
-    let out_bits = dyn_sel.window;
-    let out_limbs = out_bits.div_ceil(64);
-
-    // Source limb `word_idx + k`, or zero once that runs past the storage.
-    // The address is clamped as well as the value selected, so the load itself
-    // stays inside the allocation.
-    let limb = |builder: &mut FunctionBuilder, base: CraneliftValue, k: i64| {
-        let idx = builder.ins().iadd_imm_s(word_idx, k);
-        let ok = builder
+    let zero = builder.ins().iconst(I64, 0);
+    let mut words = Vec::with_capacity(dyn_sel.window.div_ceil(64));
+    for output_word in 0..dyn_sel.window.div_ceil(64) {
+        let output_start = builder.ins().iconst(I64, (output_word * 64) as i64);
+        let prefix = builder
             .ins()
-            .icmp_imm_s(IntCC::UnsignedLessThan, idx, n_limbs);
-        let last = builder.ins().iconst(I64, n_limbs - 1);
-        let idxc = builder.ins().select(ok, idx, last);
-        let off = builder.ins().ishl_imm_s(idxc, 3);
-        let addr = builder.ins().iadd(base, off);
-        let raw = builder.ins().load(I64, flags, addr, 0);
-        let zero = builder.ins().iconst(I64, 0);
-        builder.ins().select(ok, raw, zero)
-    };
-    // `(hi << 1) << (63 - bit_off)` is `hi << (64 - bit_off)` without the
-    // shift-amount wraparound a plain shift has at `bit_off == 0`.
-    let funnel = |builder: &mut FunctionBuilder, base: CraneliftValue, j: i64| {
-        let lo = limb(builder, base, j);
-        let hi = limb(builder, base, j + 1);
-        let lo_sh = builder.ins().ushr(lo, bit_off);
-        let hi1 = builder.ins().ishl_imm_s(hi, 1);
-        let hi_sh = builder.ins().ishl(hi1, inv);
-        builder.ins().bor(lo_sh, hi_sh)
-    };
-    let top_mask = {
-        let rem = out_bits % 64;
-        if rem == 0 {
-            u64::MAX
+            .icmp(IntCC::UnsignedGreaterThan, padding, output_start);
+        let skip = builder.ins().isub(padding, output_start);
+        let skip = builder.ins().select(prefix, skip, zero);
+        let advance = builder.ins().isub(output_start, padding);
+        let advance = builder.ins().select(prefix, zero, advance);
+        let source_start = builder.ins().iadd(shift, advance);
+        let word_idx = builder.ins().ushr_imm_s(source_start, 6);
+        let bit_off = builder.ins().band_imm_s(source_start, 63);
+        let c63 = builder.ins().iconst(I64, 63);
+        let inv = builder.ins().isub(c63, bit_off);
+        let limb = |builder: &mut FunctionBuilder, base, next| {
+            let idx = builder.ins().iadd_imm_s(word_idx, next);
+            let ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThan, idx, n_limbs);
+            let last = builder.ins().iconst(I64, n_limbs - 1);
+            let clamped = builder.ins().select(ok, idx, last);
+            let offset = builder.ins().ishl_imm_s(clamped, 3);
+            let addr = builder.ins().iadd(base, offset);
+            let raw = builder.ins().load(I64, flags, addr, 0);
+            builder.ins().select(ok, raw, zero)
+        };
+        let funnel = |builder: &mut FunctionBuilder, base| {
+            let lo = limb(builder, base, 0);
+            let hi = limb(builder, base, 1);
+            let lo = builder.ins().ushr(lo, bit_off);
+            // Split the shift so an aligned source contributes no upper limb.
+            let hi = builder.ins().ishl_imm_s(hi, 1);
+            let hi = builder.ins().ishl(hi, inv);
+            builder.ins().bor(lo, hi)
+        };
+        let payload = funnel(builder, ptr);
+        let mask_xz = if context.use_4state {
+            let base = builder.ins().iadd_imm_s(ptr, nb as i64);
+            Some(funnel(builder, base))
         } else {
-            (1u64 << rem) - 1
-        }
-    };
-    let plane = |builder: &mut FunctionBuilder, base: CraneliftValue| {
-        if out_bits <= 128 {
-            let lo = funnel(builder, base, 0);
-            let hi = funnel(builder, base, 1);
-            let hi = builder.ins().band_imm_u(hi, top_mask as i64);
-            builder.ins().iconcat(lo, hi)
-        } else {
-            let slot = alloc_wide_slot(builder, calc_native_bytes(out_bits));
-            for j in 0..out_limbs {
-                let mut v = funnel(builder, base, j as i64);
-                if j + 1 == out_limbs {
-                    v = builder.ins().band_imm_u(v, top_mask as i64);
-                }
-                builder.ins().store(flags, v, slot, (j * 8) as i32);
-            }
-            slot
-        }
-    };
-    let payload = plane(builder, ptr);
-    let mask_xz = if context.use_4state {
-        let mask_base = builder.ins().iadd_imm_s(ptr, nb as i64);
-        Some(plane(builder, mask_base))
-    } else {
-        None
-    };
-    // Out of range reads the element default.  Above 128 bits the result is
-    // storage, so the default is a slot rather than a register constant.
-    if out_bits > 128
-        && let Some(c) = in_range
-    {
-        let out_nb = calc_native_bytes(out_bits);
-        let d = alloc_wide_out_of_range(builder, out_nb, context.use_4state);
-        let payload = builder.ins().select(c, payload, d);
-        let mask_xz = mask_xz.map(|m| {
-            let dm = builder.ins().iadd_imm_s(d, out_nb as i64);
-            builder.ins().select(c, m, dm)
+            None
+        };
+        let window = (dyn_sel.window - output_word * 64).min(64);
+        let overlaps = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, skip, window as i64);
+        let valid = Some(match in_range {
+            Some(c) => builder.ins().band(c, overlaps),
+            None => overlaps,
         });
-        return Some((payload, mask_xz));
+        words.push(finish_packed_read(
+            context,
+            builder,
+            (payload, mask_xz),
+            (
+                source_start,
+                valid,
+                (dyn_sel.low_adjust != 0 || dyn_sel.window > dyn_sel.elem_width).then_some(skip),
+            ),
+            source_bits,
+            window,
+            false,
+        ));
     }
-    Some(guard_out_of_range(
-        context, builder, in_range, out_bits, payload, mask_xz,
-    ))
+    if dyn_sel.window <= 128 {
+        let payload = builder.ins().iconcat(words[0].0, words[1].0);
+        let mask_xz = if context.use_4state {
+            Some(
+                builder
+                    .ins()
+                    .iconcat(words[0].1.unwrap(), words[1].1.unwrap()),
+            )
+        } else {
+            None
+        };
+        Some((payload, mask_xz))
+    } else {
+        let out_nb = calc_native_bytes(dyn_sel.window);
+        let payload = alloc_wide_slot(builder, out_nb);
+        let mask_xz = context.use_4state.then(|| alloc_wide_slot(builder, out_nb));
+        for (i, (p, m)) in words.into_iter().enumerate() {
+            builder.ins().store(flags, p, payload, (i * 8) as i32);
+            if let Some(base) = mask_xz {
+                builder.ins().store(flags, m.unwrap(), base, (i * 8) as i32);
+            }
+        }
+        Some((payload, mask_xz))
+    }
 }
 
 /// Kill switch for the wide-source dynamic-select JIT path
@@ -176,7 +269,7 @@ fn const_shift_amount(y: &ProtoExpression) -> Option<u64> {
     }
 }
 
-fn marshal_wide_operand(
+pub(super) fn marshal_wide_operand(
     context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
     is_pointer: bool,
@@ -359,8 +452,21 @@ fn place_concat_element(
 
 impl ProtoExpression {
     pub fn can_build_binary(&self) -> bool {
+        if let Some(ds) = super::selection::selected(self) {
+            return ds.window > 0
+                && ds.index_expr.width() <= 64
+                && ds.index_expr.can_build_binary()
+                && match self {
+                    Self::DynamicVariable { index_expr, .. } => {
+                        index_expr.width() <= 64 && index_expr.can_build_binary()
+                    }
+                    _ => true,
+                };
+        }
         match self {
-            ProtoExpression::HierVariable(_) => false,
+            ProtoExpression::HierVariable(_)
+            | ProtoExpression::StringBytes { .. }
+            | ProtoExpression::StringConcat { .. } => false,
             ProtoExpression::Variable {
                 dynamic_select,
                 select,
@@ -368,7 +474,7 @@ impl ProtoExpression {
                 ..
             } => match dynamic_select {
                 Some(dyn_sel) => {
-                    let span = dyn_sel.elem_width * dyn_sel.num_elements;
+                    let span = dyn_sel.storage_width();
                     // Narrow sources load into a register; wide (>128-bit)
                     // sources take the funnel-load path (no combined static
                     // select, span within the storage).  The window sets the
@@ -387,6 +493,7 @@ impl ProtoExpression {
                 }
                 None => true,
             },
+            ProtoExpression::Resize { x, .. } => x.can_build_binary(),
             ProtoExpression::Value { .. } => true,
             ProtoExpression::Unary { op, x, .. } => {
                 x.can_build_binary()
@@ -476,8 +583,7 @@ impl ProtoExpression {
             } => {
                 let dyn_ok = match dynamic_select {
                     Some(dyn_sel) => {
-                        dyn_sel.elem_width * dyn_sel.num_elements <= 128
-                            && dyn_sel.index_expr.can_build_binary()
+                        dyn_sel.storage_width() <= 128 && dyn_sel.index_expr.can_build_binary()
                     }
                     None => true,
                 };
@@ -511,8 +617,13 @@ impl ProtoExpression {
         builder: &mut FunctionBuilder,
         skip_root_mask: bool,
     ) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
+        if super::selection::selected(self).is_some() {
+            return super::selection::read(self, context, builder);
+        }
         match self {
-            ProtoExpression::HierVariable(_) => None,
+            ProtoExpression::HierVariable(_)
+            | ProtoExpression::StringBytes { .. }
+            | ProtoExpression::StringConcat { .. } => None,
             ProtoExpression::Variable {
                 var_offset,
                 dynamic_select,
@@ -521,6 +632,27 @@ impl ProtoExpression {
                 select,
                 ..
             } => {
+                if let Some(ds) = dynamic_select
+                    && ds.window > 64
+                {
+                    if !wide_dynsel_enabled() || select.is_some() {
+                        return None;
+                    }
+                    let base = if var_offset.is_ff() {
+                        context.ff_values
+                    } else {
+                        context.comb_values
+                    };
+                    let ptr = builder.ins().iadd_imm_s(base, var_offset.raw() as i64);
+                    return emit_wide_dynsel_read_multi(
+                        context,
+                        builder,
+                        ptr,
+                        calc_native_bytes(*var_full_width),
+                        ds,
+                        None,
+                    );
+                }
                 // Wide path: >128-bit variable → return memory pointer
                 if is_wide_ptr(*var_full_width) {
                     let nb = calc_native_bytes(*var_full_width);
@@ -563,22 +695,14 @@ impl ProtoExpression {
                     if let Some(dyn_sel) = dynamic_select {
                         // Dynamic element read from a wide variable: funnel
                         // load of two limbs at the runtime bit offset.  The
-                        // window is ≤ 64 (gated by `can_build_binary`), so
+                        // window is ≤ 64 after multi-word dispatch, so
                         // the result is a narrow register — this keeps the
                         // packed-lane muxes (`bus[idx*w +: w]` on a >128-bit
                         // bus) out of the interpreter.
-                        if dyn_sel.elem_width * dyn_sel.num_elements > nb * 8 {
+                        if dyn_sel.storage_width() > nb * 8 {
                             return None;
                         }
-                        if dyn_sel.window > 64 {
-                            // A span ≤ 128 gets here through `ok_narrow`
-                            // without consulting the kill switch.
-                            if !wide_dynsel_enabled() {
-                                return None;
-                            }
-                            return emit_wide_dynsel_read_multi(context, builder, ptr, nb, dyn_sel);
-                        }
-                        let (shift, in_range) =
+                        let (shift, in_range, padding) =
                             build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
                         let n_limbs = (nb / 8) as i64;
                         let word_idx = builder.ins().ushr_imm_s(shift, 6);
@@ -622,13 +746,19 @@ impl ProtoExpression {
                         } else {
                             None
                         };
-                        return Some(guard_out_of_range(
+                        return Some(finish_packed_read(
                             context,
                             builder,
-                            in_range,
+                            (payload, mask_xz),
+                            (
+                                shift,
+                                in_range,
+                                (dyn_sel.low_adjust != 0 || dyn_sel.window > dyn_sel.elem_width)
+                                    .then_some(padding),
+                            ),
+                            *var_full_width,
                             dyn_sel.window,
-                            payload,
-                            mask_xz,
+                            false,
                         ));
                     }
 
@@ -644,7 +774,7 @@ impl ProtoExpression {
                 // See `var_full_width` doc: `nb` must match the variable's
                 // true storage size, not the select range.
                 let read_width = if let Some(dyn_sel) = dynamic_select {
-                    std::cmp::max(*var_full_width, dyn_sel.elem_width * dyn_sel.num_elements)
+                    std::cmp::max(*var_full_width, dyn_sel.storage_width())
                 } else {
                     match select {
                         Some((beg, _)) => {
@@ -747,33 +877,24 @@ impl ProtoExpression {
                 };
 
                 if let Some(dyn_sel) = dynamic_select {
-                    let (shift, in_range) =
+                    let (shift, in_range, padding) =
                         build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
-                    let mask = gen_mask_for_width(dyn_sel.window);
                     payload = builder.ins().ushr(payload, shift);
-                    payload = band_const(builder, payload, mask, wide);
-                    if context.use_4state {
-                        let mxz = mask_xz.unwrap();
-                        let mxz = builder.ins().ushr(mxz, shift);
-                        mask_xz = Some(band_const(builder, mxz, mask, wide));
-                    }
-                    // Match the cranelift value type to the reported
-                    // expression width so downstream ops don't uextend an
-                    // I128 again.
-                    if wide && dyn_sel.window <= 64 {
-                        payload = builder.ins().ireduce(I64, payload);
-                        if let Some(mxz) = mask_xz {
-                            mask_xz = Some(builder.ins().ireduce(I64, mxz));
-                        }
-                    }
-                    (payload, mask_xz) = guard_out_of_range(
+                    mask_xz = mask_xz.map(|m| builder.ins().ushr(m, shift));
+                    return Some(finish_packed_read(
                         context,
                         builder,
-                        in_range,
+                        (payload, mask_xz),
+                        (
+                            shift,
+                            in_range,
+                            (dyn_sel.low_adjust != 0 || dyn_sel.window > dyn_sel.elem_width)
+                                .then_some(padding),
+                        ),
+                        *var_full_width,
                         dyn_sel.window,
-                        payload,
-                        mask_xz,
-                    );
+                        false,
+                    ));
                 } else if let Some((beg, end)) = select {
                     let select_width = beg - end + 1;
 
@@ -969,6 +1090,72 @@ impl ProtoExpression {
                         Some((payload, mask_xz))
                     }
                 }
+            }
+            ProtoExpression::Resize {
+                x,
+                width,
+                sign_extend,
+                ..
+            } => {
+                let (payload, mask_xz) = x.build_binary(context, builder)?;
+                let src_width = x.materialized_width();
+                let is_pointer = returns_wide_pointer(x);
+                if is_pointer || is_wide_ptr(*width) {
+                    let src_nb = calc_native_bytes(src_width).max(8);
+                    let dst_nb = calc_native_bytes(*width).max(8);
+                    let resize =
+                        |builder: &mut FunctionBuilder, context: &mut CraneliftContext, value| {
+                            let src =
+                                wide_operand_as_ptr(builder, is_pointer, src_width, value, src_nb);
+                            let dst = alloc_wide_zero(builder, dst_nb);
+                            let info = wide_ops::pack_nb_width(src_nb, src_width) as u64
+                                | ((*sign_extend as u64) << 32);
+                            let info = builder.ins().iconst(I64, info as i64);
+                            let nb = builder.ins().iconst(I32, dst_nb as i64);
+                            call_helper_void(
+                                context,
+                                builder,
+                                HelperSig::BinaryOp,
+                                wide_fn_addrs::resize(),
+                                &[dst, src, info, nb],
+                            );
+                            emit_wide_apply_mask(context, builder, dst, dst_nb, *width);
+                            if is_wide_ptr(*width) {
+                                dst
+                            } else {
+                                let ty = if *width > 64 { I128 } else { I64 };
+                                builder.ins().load(ty, MemFlagsData::trusted(), dst, 0)
+                            }
+                        };
+                    let payload = resize(builder, context, payload);
+                    let mask_xz = mask_xz.map(|v| resize(builder, context, v));
+                    return Some((payload, mask_xz));
+                }
+                // Mask before extension: children may leave arithmetic carry
+                // bits outside their declared width. Preserve the same bits in
+                // payload and X/Z mask, including Z's set payload bit.
+                let source_wide = builder.func.dfg.value_type(payload) == I128;
+                let source_mask = gen_mask_for_width(src_width);
+                let mut payload = band_const(builder, payload, source_mask, source_wide);
+                let mut mask_xz = mask_xz.map(|v| band_const(builder, v, source_mask, source_wide));
+                if *sign_extend && src_width > 0 && src_width < *width {
+                    (payload, mask_xz) = expand_sign(*width, src_width, payload, mask_xz, builder);
+                }
+                let resize = |builder: &mut FunctionBuilder, value| {
+                    let ty = if *width > 64 { I128 } else { I64 };
+                    let actual = builder.func.dfg.value_type(value);
+                    let value = if actual.bits() > ty.bits() {
+                        builder.ins().ireduce(ty, value)
+                    } else if actual.bits() < ty.bits() {
+                        builder.ins().uextend(ty, value)
+                    } else {
+                        value
+                    };
+                    band_const(builder, value, gen_mask_for_width(*width), *width > 64)
+                };
+                let payload = resize(builder, payload);
+                let mask_xz = mask_xz.map(|v| resize(builder, v));
+                Some((payload, mask_xz))
             }
             ProtoExpression::Unary {
                 op,
@@ -1213,29 +1400,8 @@ impl ProtoExpression {
                 let (mut x_payload, mut x_mask_xz) = x.build_binary(context, builder)?;
                 let (mut y_payload, mut y_mask_xz) = y.build_binary(context, builder)?;
 
-                // Div/Rem and comparisons take signedness from their two
-                // operands alone; the outer expr_context may have dropped
-                // signed via merge() with an unsigned sibling.  Equality
-                // ops carry signed=false in their own context (1-bit
-                // result), but both-signed operands must sign-extend to
-                // the comparison width (LRM 11.4.5).
-                let signed = if matches!(
-                    op,
-                    Op::Div
-                        | Op::Rem
-                        | Op::Greater
-                        | Op::GreaterEq
-                        | Op::Less
-                        | Op::LessEq
-                        | Op::Eq
-                        | Op::Ne
-                        | Op::EqWildcard
-                        | Op::NeWildcard
-                ) {
-                    x.expr_context().signed & y.expr_context().signed
-                } else {
-                    expr_context.signed
-                };
+                let signed =
+                    expr_context.binary_operand_signed(*op, x.expr_context(), y.expr_context());
                 let wide = expr_context.width > 64;
                 let mut x_wide = x.width() > 64;
                 let mut y_wide = y.width() > 64;
@@ -1940,41 +2106,23 @@ impl ProtoExpression {
                         }
                     }
                     Op::Eq | Op::Ne => {
-                        let is_onezero_x = match (x_mask_xz, y_mask_xz) {
-                            (Some(x_mask_xz), Some(y_mask_xz)) => {
-                                let x0 = builder.ins().bnot(x_mask_xz);
-                                let x1 = builder.ins().band(x_payload, x0);
-                                let x2 = builder.ins().bnot(y_mask_xz);
-                                let x3 = builder.ins().band(y_payload, x2);
-                                let x4 = builder.ins().icmp(IntCC::NotEqual, x1, x3);
-
-                                let x5 =
-                                    icmp_const(builder, IntCC::NotEqual, x_mask_xz, 0, needs_wide);
-                                let x6 =
-                                    icmp_const(builder, IntCC::NotEqual, y_mask_xz, 0, needs_wide);
-                                let x7 = builder.ins().bor(x5, x6);
-                                Some((x4, x7))
-                            }
-                            (Some(x_mask_xz), None) => {
-                                let x0 = builder.ins().bnot(x_mask_xz);
-                                let x1 = builder.ins().band(x_payload, x0);
-                                let x2 = builder.ins().icmp(IntCC::NotEqual, x1, y_payload);
-
-                                let x3 =
-                                    icmp_const(builder, IntCC::NotEqual, x_mask_xz, 0, needs_wide);
-                                Some((x2, x3))
-                            }
-                            (None, Some(y_mask_xz)) => {
-                                let x0 = builder.ins().bnot(y_mask_xz);
-                                let x1 = builder.ins().band(y_payload, x0);
-                                let x2 = builder.ins().icmp(IntCC::NotEqual, x_payload, x1);
-
-                                let x3 =
-                                    icmp_const(builder, IntCC::NotEqual, y_mask_xz, 0, needs_wide);
-                                Some((x2, x3))
-                            }
+                        let unknown = match (x_mask_xz, y_mask_xz) {
+                            (Some(x), Some(y)) => Some(builder.ins().bor(x, y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
                             (None, None) => None,
                         };
+                        // Only positions known in BOTH operands can establish
+                        // inequality. Clearing each operand's unknown bits
+                        // separately mistakes X compared with 1 for a mismatch.
+                        let is_onezero_x = unknown.map(|mask| {
+                            let diff = builder.ins().bxor(x_payload, y_payload);
+                            let known = builder.ins().bnot(mask);
+                            let diff = builder.ins().band(diff, known);
+                            let mismatch =
+                                icmp_const(builder, IntCC::NotEqual, diff, 0, needs_wide);
+                            let unknown = icmp_const(builder, IntCC::NotEqual, mask, 0, needs_wide);
+                            (mismatch, unknown)
+                        });
                         if let Some((is_onezero, is_x)) = is_onezero_x {
                             let one = builder.ins().iconst(I64, 1);
 
@@ -2153,7 +2301,24 @@ impl ProtoExpression {
                             // payload is always I64 for LogicAnd/LogicOr (result is 1-bit)
                             let is_one = builder.ins().icmp_imm_s(IntCC::NotEqual, payload, 0);
                             let not_one = builder.ins().bnot(is_one);
-                            let has_x = builder.ins().band(not_one, is_xz);
+                            let mut has_x = builder.ins().band(not_one, is_xz);
+                            if *op == Op::LogicAnd {
+                                let x_bits = match x_mask_xz {
+                                    Some(mask) => builder.ins().bor(x_payload, mask),
+                                    None => x_payload,
+                                };
+                                let y_bits = match y_mask_xz {
+                                    Some(mask) => builder.ins().bor(y_payload, mask),
+                                    None => y_payload,
+                                };
+                                let x_zero =
+                                    icmp_const(builder, IntCC::Equal, x_bits, 0, needs_wide);
+                                let y_zero =
+                                    icmp_const(builder, IntCC::Equal, y_bits, 0, needs_wide);
+                                let is_zero = builder.ins().bor(x_zero, y_zero);
+                                let not_zero = builder.ins().bnot(is_zero);
+                                has_x = builder.ins().band(has_x, not_zero);
+                            }
                             let one = builder.ins().iconst(I64, 1);
                             let mask_xz = builder.ins().select(has_x, one, context.zero);
                             Some((payload, Some(mask_xz)))
@@ -2441,7 +2606,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let nb = *element_native_bytes;
-                let (idx_payload, _idx_mask_xz) = index_expr.build_binary(context, builder)?;
+                let (idx_payload, idx_mask_xz) = index_expr.build_binary(context, builder)?;
 
                 // An index that can leave the array reads the element type's
                 // default (IEEE 1800-2023 7.4.6), not the clamped neighbour.
@@ -2451,6 +2616,24 @@ impl ProtoExpression {
                     let n = builder.ins().iconst(I64, *num_elements as i64);
                     builder.ins().icmp(IntCC::UnsignedLessThan, idx_payload, n)
                 });
+                let in_range = if let Some(unknown) = wide_any_xz(
+                    context,
+                    builder,
+                    idx_mask_xz,
+                    None,
+                    returns_wide_pointer(index_expr),
+                    false,
+                    index_expr.width(),
+                    0,
+                ) {
+                    let known = builder.ins().icmp_imm_s(IntCC::Equal, unknown, 0);
+                    Some(match in_range {
+                        Some(bounds) => builder.ins().band(bounds, known),
+                        None => known,
+                    })
+                } else {
+                    in_range
+                };
 
                 // Clamp index to [0, num_elements - 1]
                 let max_idx = builder
@@ -2506,6 +2689,18 @@ impl ProtoExpression {
                         let read = |builder: &mut FunctionBuilder, base| {
                             emit_wide_bit_select_read(builder, base, nb * 8, beg, end, *width)
                         };
+                        let guarded_wide = in_range.filter(|_| is_wide_ptr(*width)).map(|c| {
+                            let valid = builder.create_block();
+                            let invalid = builder.create_block();
+                            let merge = builder.create_block();
+                            builder.append_block_param(merge, I64);
+                            if context.use_4state {
+                                builder.append_block_param(merge, I64);
+                            }
+                            builder.ins().brif(c, valid, &[], invalid, &[]);
+                            builder.switch_to_block(valid);
+                            (invalid, merge)
+                        });
                         let payload = read(builder, addr);
                         let mask_xz = if context.use_4state {
                             let mask_base = builder.ins().iadd_imm_s(addr, nb as i64);
@@ -2513,6 +2708,28 @@ impl ProtoExpression {
                         } else {
                             None
                         };
+                        if let Some((invalid, merge)) = guarded_wide {
+                            let mut args = vec![BlockArg::Value(payload)];
+                            args.extend(mask_xz.map(BlockArg::Value));
+                            builder.ins().jump(merge, &args);
+
+                            builder.switch_to_block(invalid);
+                            // Default storage scales with the slice, and is
+                            // initialized only when the index is invalid.
+                            let result_nb = calc_native_bytes(*width);
+                            let default =
+                                alloc_wide_out_of_range(builder, result_nb, context.use_4state);
+                            let mut args = vec![BlockArg::Value(default)];
+                            if context.use_4state {
+                                let mask = builder.ins().iadd_imm_s(default, result_nb as i64);
+                                emit_wide_apply_mask(context, builder, mask, result_nb, *width);
+                                args.push(BlockArg::Value(mask));
+                            }
+                            builder.ins().jump(merge, &args);
+                            builder.switch_to_block(merge);
+                            let params = builder.block_params(merge);
+                            return Some((params[0], context.use_4state.then(|| params[1])));
+                        }
                         return Some(guard_out_of_range(
                             context, builder, in_range, *width, payload, mask_xz,
                         ));
@@ -2533,6 +2750,14 @@ impl ProtoExpression {
                             _ => unreachable!("DynamicVariable load: nb={nb}"),
                         }
                     };
+                if let Some(ds) = dynamic_select
+                    && ds.window > 64
+                {
+                    if !wide_dynsel_enabled() {
+                        return None;
+                    }
+                    return emit_wide_dynsel_read_multi(context, builder, addr, nb, ds, in_range);
+                }
                 let mut payload = load_native_to_i64(builder, addr, 0);
                 let mut mask_xz = if context.use_4state {
                     Some(load_native_to_i64(builder, addr, nb as i32))
@@ -2549,7 +2774,7 @@ impl ProtoExpression {
                 let payload_wide = nb == 16;
                 let mut in_range = in_range;
                 if let Some(dyn_sel) = dynamic_select {
-                    let (shift, sel_in_range) =
+                    let (shift, sel_in_range, padding) =
                         build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
                     // Either index leaving its range makes the whole read the
                     // element default, so the two tests combine into one.
@@ -2557,20 +2782,22 @@ impl ProtoExpression {
                         (Some(a), Some(b)) => Some(builder.ins().band(a, b)),
                         (a, b) => a.or(b),
                     };
-                    let mask = gen_mask_for_width(dyn_sel.window);
                     payload = builder.ins().ushr(payload, shift);
-                    payload = band_const(builder, payload, mask, payload_wide);
-                    if context.use_4state {
-                        let mxz = mask_xz.unwrap();
-                        let mxz = builder.ins().ushr(mxz, shift);
-                        mask_xz = Some(band_const(builder, mxz, mask, payload_wide));
-                    }
-                    if payload_wide && *width <= 64 {
-                        payload = builder.ins().ireduce(I64, payload);
-                        if let Some(mxz) = mask_xz {
-                            mask_xz = Some(builder.ins().ireduce(I64, mxz));
-                        }
-                    }
+                    mask_xz = mask_xz.map(|m| builder.ins().ushr(m, shift));
+                    return Some(finish_packed_read(
+                        context,
+                        builder,
+                        (payload, mask_xz),
+                        (
+                            shift,
+                            in_range,
+                            (dyn_sel.low_adjust != 0 || dyn_sel.window > dyn_sel.elem_width)
+                                .then_some(padding),
+                        ),
+                        dyn_sel.storage_width(),
+                        dyn_sel.window,
+                        payload_wide && *width > 64,
+                    ));
                 } else if let Some((beg, end)) = select {
                     let select_width = beg - end + 1;
                     if payload_wide {
@@ -2630,7 +2857,7 @@ impl ProtoExpression {
         };
 
         let width = expr_context.width;
-        let x_width = x.width();
+        let x_width = x.materialized_width();
         let (x_payload, x_mask_xz) = x.build_binary(context, builder)?;
         let is_x_ptr = returns_wide_pointer(x);
 
@@ -2730,17 +2957,26 @@ impl ProtoExpression {
 
         // Non-reduction unary ops with wide result
         let nb = calc_native_bytes(width);
-        let x_nb = calc_native_bytes(x_width);
-        let x_ptr = wide_operand_as_ptr(builder, is_x_ptr, x_width, x_payload, nb);
+        // A cast materializes at its own width. Extend it to the unary
+        // expression's propagated type before applying the operator.
+        let x_ptr = marshal_wide_operand(
+            context,
+            builder,
+            is_x_ptr,
+            x_payload,
+            x_width,
+            nb,
+            expr_context.signed,
+        );
 
         let payload = match op {
             Op::Add => {
-                // Identity: just copy
-                if x_nb == nb {
-                    x_ptr
-                } else {
-                    emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), x_ptr, nb)
-                }
+                // Extension fills the native words, including padding above
+                // the expression width. Mask a fresh copy before consumers
+                // such as concatenations can observe those bits.
+                let dst = emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), x_ptr, nb);
+                emit_wide_apply_mask(context, builder, dst, nb, width);
+                dst
             }
             Op::Sub => {
                 // Negate: ~x + 1
@@ -2758,11 +2994,24 @@ impl ProtoExpression {
 
         // 4-state handling for non-reduction ops
         if let Some(x_mask_xz) = x_mask_xz {
-            let x_mask_ptr = wide_operand_as_ptr(builder, is_x_ptr, x_width, x_mask_xz, nb);
+            let x_mask_ptr = marshal_wide_operand(
+                context,
+                builder,
+                is_x_ptr,
+                x_mask_xz,
+                x_width,
+                nb,
+                expr_context.signed,
+            );
 
             let mask_xz = match op {
-                Op::Add => x_mask_ptr,
-                Op::Sub | Op::BitNot => {
+                Op::Add | Op::BitNot => {
+                    let dst =
+                        emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), x_mask_ptr, nb);
+                    emit_wide_apply_mask(context, builder, dst, nb, width);
+                    dst
+                }
+                Op::Sub => {
                     // If any X/Z, set result mask to all-ones for the width
                     let is_xz = emit_wide_is_nonzero(context, builder, x_mask_ptr, nb);
                     let full_mask = emit_wide_fill_ones(context, builder, nb, width);
@@ -2770,6 +3019,18 @@ impl ProtoExpression {
                     emit_wide_select(builder, is_xz, full_mask, zero, nb)
                 }
                 _ => return None,
+            };
+            let payload = if matches!(op, Op::Sub | Op::BitNot) {
+                emit_wide_binary_op(
+                    context,
+                    builder,
+                    wide_fn_addrs::band_not(),
+                    payload,
+                    mask_xz,
+                    nb,
+                )
+            } else {
+                payload
             };
             Some((payload, Some(mask_xz)))
         } else {
@@ -2794,6 +3055,7 @@ impl ProtoExpression {
         };
 
         let width = expr_context.width;
+        let signed = expr_context.binary_operand_signed(*op, x.expr_context(), y.expr_context());
         // `materialized_width`, not `width()`: the unsized all-bit sentinel
         // (`'1`) reports width 0 and is filled from its context, and a 0 here
         // tells the marshaller there is nothing to resize -- which left the
@@ -2826,8 +3088,22 @@ impl ProtoExpression {
             x_payload,
             x_width,
             op_nb,
-            expr_context.signed,
+            signed,
         );
+        let shift_width = width.max(x_width);
+        let zero_fills = (matches!(op, Op::LogicShiftR)
+            || matches!(op, Op::ArithShiftR) && !signed)
+            && shift_width < op_nb * 8;
+        let x_ptr = if zero_fills {
+            // Sign extension fills the native buffer, but logical right
+            // shifts must zero-fill from the expression's logical width.
+            // Copy before masking because x_ptr can alias variable storage.
+            let dst = emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), x_ptr, op_nb);
+            emit_wide_apply_mask(context, builder, dst, op_nb, shift_width);
+            dst
+        } else {
+            x_ptr
+        };
         let y_ptr = marshal_wide_operand(
             context,
             builder,
@@ -2835,7 +3111,7 @@ impl ProtoExpression {
             y_payload,
             y_width,
             op_nb,
-            expr_context.signed && !y_is_count,
+            signed && !y_is_count,
         );
 
         // Result is comparison (1-bit I64)?
@@ -2857,7 +3133,7 @@ impl ProtoExpression {
 
         if is_cmp {
             let nb_val = builder.ins().iconst(I32, op_nb as i64);
-            let payload = match op {
+            let mut payload = match op {
                 Op::Eq | Op::EqWildcard => call_helper_ret(
                     context,
                     builder,
@@ -2873,7 +3149,7 @@ impl ProtoExpression {
                     &[x_ptr, y_ptr, nb_val],
                 ),
                 Op::Greater | Op::GreaterEq | Op::Less | Op::LessEq => {
-                    let cmp_result = if expr_context.signed {
+                    let cmp_result = if signed {
                         // Sign-extend each operand from its OWN value width: the
                         // result width here is 1 (useless for sign location) and
                         // a single common width mislocates a narrower operand's
@@ -2933,20 +3209,47 @@ impl ProtoExpression {
                     }
                 }
                 Op::LogicAnd | Op::LogicOr => {
+                    let [x_known, y_known] = [
+                        (x_ptr, x_mask_xz, x, x_width),
+                        (y_ptr, y_mask_xz, y, y_width),
+                    ]
+                    .map(|(ptr, mask, operand, operand_width)| {
+                        if let Some(mask) = mask {
+                            let mask_ptr = marshal_wide_operand(
+                                context,
+                                builder,
+                                returns_wide_pointer(operand),
+                                mask,
+                                operand_width,
+                                op_nb,
+                                signed,
+                            );
+                            emit_wide_binary_op(
+                                context,
+                                builder,
+                                wide_fn_addrs::band_not(),
+                                ptr,
+                                mask_ptr,
+                                op_nb,
+                            )
+                        } else {
+                            ptr
+                        }
+                    });
                     let nb_val2 = builder.ins().iconst(I32, op_nb as i64);
                     let x_nz = call_helper_ret(
                         context,
                         builder,
                         HelperSig::Reduce,
                         wide_fn_addrs::is_nonzero(),
-                        &[x_ptr, nb_val],
+                        &[x_known, nb_val],
                     );
                     let y_nz = call_helper_ret(
                         context,
                         builder,
                         HelperSig::Reduce,
                         wide_fn_addrs::is_nonzero(),
-                        &[y_ptr, nb_val2],
+                        &[y_known, nb_val2],
                     );
                     if matches!(op, Op::LogicAnd) {
                         builder.ins().band(x_nz, y_nz)
@@ -2957,7 +3260,7 @@ impl ProtoExpression {
                 _ => unreachable!(),
             };
 
-            // 4-state for comparisons: if any mask is nonzero, result is X
+            // Logical results can be known despite X/Z in either operand.
             let mask_xz = wide_any_xz(
                 context,
                 builder,
@@ -2968,7 +3271,80 @@ impl ProtoExpression {
                 x_width,
                 y_width,
             );
-            if let Some(is_xz) = mask_xz {
+            if let Some(mut is_xz) = mask_xz {
+                if matches!(op, Op::Eq | Op::Ne) {
+                    let mut diff = emit_wide_binary_op(
+                        context,
+                        builder,
+                        wide_fn_addrs::bxor(),
+                        x_ptr,
+                        y_ptr,
+                        op_nb,
+                    );
+                    for (mask, operand, operand_width) in
+                        [(x_mask_xz, x, x_width), (y_mask_xz, y, y_width)]
+                    {
+                        if let Some(mask) = mask {
+                            let mask = marshal_wide_operand(
+                                context,
+                                builder,
+                                returns_wide_pointer(operand),
+                                mask,
+                                operand_width,
+                                op_nb,
+                                signed,
+                            );
+                            diff = emit_wide_binary_op(
+                                context,
+                                builder,
+                                wide_fn_addrs::band_not(),
+                                diff,
+                                mask,
+                                op_nb,
+                            );
+                        }
+                    }
+                    let mismatch = emit_wide_is_nonzero(context, builder, diff, op_nb);
+                    let equal = builder.ins().bnot(mismatch);
+                    is_xz = builder.ins().band(is_xz, equal);
+                    // A known unequal bit dominates unknown bits elsewhere.
+                    let known = builder.ins().iconst(I64, i64::from(*op == Op::Ne));
+                    payload = builder.ins().select(mismatch, known, payload);
+                }
+                if matches!(op, Op::LogicAnd | Op::LogicOr) {
+                    let not_one = builder.ins().icmp_imm_s(IntCC::Equal, payload, 0);
+                    is_xz = builder.ins().band(is_xz, not_one);
+                }
+                if *op == Op::LogicAnd {
+                    let mut x_nonzero = emit_wide_is_nonzero(context, builder, x_ptr, op_nb);
+                    let mut y_nonzero = emit_wide_is_nonzero(context, builder, y_ptr, op_nb);
+                    if let Some(mask) = wide_any_xz(
+                        context,
+                        builder,
+                        x_mask_xz,
+                        None,
+                        returns_wide_pointer(x),
+                        false,
+                        x_width,
+                        0,
+                    ) {
+                        x_nonzero = builder.ins().bor(x_nonzero, mask);
+                    }
+                    if let Some(mask) = wide_any_xz(
+                        context,
+                        builder,
+                        y_mask_xz,
+                        None,
+                        returns_wide_pointer(y),
+                        false,
+                        y_width,
+                        0,
+                    ) {
+                        y_nonzero = builder.ins().bor(y_nonzero, mask);
+                    }
+                    let neither_known_zero = builder.ins().band(x_nonzero, y_nonzero);
+                    is_xz = builder.ins().band(is_xz, neither_known_zero);
+                }
                 let one = builder.ins().iconst(I64, 1);
                 let payload = builder.ins().select(is_xz, context.zero, payload);
                 let mask_xz = builder.ins().select(is_xz, one, context.zero);
@@ -3107,24 +3483,114 @@ impl ProtoExpression {
             emit_wide_apply_mask(context, builder, payload, op_nb, width);
         }
 
-        // 4-state handling for arithmetic/bitwise ops
-        let mask_xz = self.build_wide_4state_binary_mask(
-            context,
-            builder,
+        let shift_op = matches!(
             op,
-            &WideOperandPair {
-                x_mask_xz,
-                y_mask_xz,
-                x_ptr,
-                y_ptr,
-                x_width,
-                y_width,
-                x_is_ptr: returns_wide_pointer(x),
-                y_is_ptr: returns_wide_pointer(y),
-                width,
-                op_nb,
-            },
+            Op::LogicShiftL | Op::LogicShiftR | Op::ArithShiftL | Op::ArithShiftR
         );
+        let (payload, mask_xz) = if shift_op && context.use_4state {
+            let x_mask = x_mask_xz.map(|m| {
+                let src = marshal_wide_operand(
+                    context,
+                    builder,
+                    returns_wide_pointer(x),
+                    m,
+                    x_width,
+                    op_nb,
+                    signed,
+                );
+                let src = if zero_fills {
+                    let dst =
+                        emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), src, op_nb);
+                    emit_wide_apply_mask(context, builder, dst, op_nb, shift_width);
+                    dst
+                } else {
+                    src
+                };
+                let amount = builder.ins().load(I64, MemFlagsData::trusted(), y_ptr, 0);
+                let dst = alloc_wide_slot(builder, op_nb);
+                let (helper, last) = match op {
+                    Op::LogicShiftL | Op::ArithShiftL => (wide_fn_addrs::shl(), nb_val),
+                    Op::ArithShiftR if expr_context.signed => {
+                        let packed = wide_ops::pack_nb_width(op_nb, op_nb * 8);
+                        (
+                            wide_fn_addrs::ashr(),
+                            builder.ins().iconst(I32, packed as i64),
+                        )
+                    }
+                    _ => (wide_fn_addrs::lshr(), nb_val),
+                };
+                call_helper_void(
+                    context,
+                    builder,
+                    HelperSig::BinaryOp,
+                    helper,
+                    &[dst, src, amount, last],
+                );
+                if result_nb == op_nb {
+                    emit_wide_apply_mask(context, builder, dst, op_nb, width);
+                }
+                dst
+            });
+            let y_is_xz = wide_any_xz(
+                context,
+                builder,
+                None,
+                y_mask_xz,
+                false,
+                returns_wide_pointer(y),
+                0,
+                y_width,
+            );
+            match y_is_xz {
+                Some(y_is_xz) => {
+                    let full_mask = emit_wide_fill_ones(context, builder, op_nb, width);
+                    let zero = alloc_wide_zero(builder, op_nb);
+                    let shifted = x_mask.unwrap_or(zero);
+                    let mask = emit_wide_select(builder, y_is_xz, full_mask, shifted, op_nb);
+                    let payload = emit_wide_select(builder, y_is_xz, zero, payload, op_nb);
+                    (payload, Some(mask))
+                }
+                None => (payload, x_mask),
+            }
+        } else {
+            // 4-state handling for arithmetic/bitwise ops
+            let mask_xz = self.build_wide_4state_binary_mask(
+                context,
+                builder,
+                op,
+                &WideOperandPair {
+                    x_mask_xz,
+                    y_mask_xz,
+                    x_ptr,
+                    y_ptr,
+                    x_width,
+                    y_width,
+                    x_is_ptr: returns_wide_pointer(x),
+                    y_is_ptr: returns_wide_pointer(y),
+                    width,
+                    op_nb,
+                    signed,
+                },
+            );
+            (payload, mask_xz)
+        };
+        let payload = if matches!(
+            op,
+            Op::Add | Op::Sub | Op::Mul | Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitXnor
+        ) && let Some(mask) = mask_xz
+        {
+            // Unknown results are X (payload=0), never input Z (payload=1).
+            emit_wide_binary_op(
+                context,
+                builder,
+                wide_fn_addrs::band_not(),
+                payload,
+                mask,
+                op_nb,
+            )
+        } else {
+            payload
+        };
 
         // A ≤128-bit node computed in the wide-ptr domain (a narrowing
         // `as` cast keeps its operand in the source domain): the caller
@@ -3173,18 +3639,21 @@ impl ProtoExpression {
             y_is_ptr,
             width,
             op_nb,
+            signed,
         } = *operands;
         if !context.use_4state {
             return None;
         }
-        // The mask follows the payload's pointer-vs-scalar (see WideOperandPair).
-        let x_mask_ptr =
-            x_mask_xz.map(|m| wide_operand_as_ptr(builder, x_is_ptr, x_width, m, op_nb));
-        let y_mask_ptr =
-            y_mask_xz.map(|m| wide_operand_as_ptr(builder, y_is_ptr, y_width, m, op_nb));
-
         match op {
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitXnor => {
+                // X/Z sign bits extend exactly like payload sign bits. Use
+                // the same widths and propagated signedness for both.
+                let x_mask_ptr = x_mask_xz.map(|m| {
+                    marshal_wide_operand(context, builder, x_is_ptr, m, x_width, op_nb, signed)
+                });
+                let y_mask_ptr = y_mask_xz.map(|m| {
+                    marshal_wide_operand(context, builder, y_is_ptr, m, y_width, op_nb, signed)
+                });
                 // For bitwise ops with 4-state, compute mask using helper calls
                 let (x_m, y_m) = match (x_mask_ptr, y_mask_ptr) {
                     (Some(x), Some(y)) => (x, y),
@@ -3322,15 +3791,10 @@ impl ProtoExpression {
                     }
                     _ => unreachable!(),
                 };
+                emit_wide_apply_mask(context, builder, result_mask, op_nb, width);
                 Some(result_mask)
             }
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::LogicShiftL
-            | Op::LogicShiftR
-            | Op::ArithShiftL
-            | Op::ArithShiftR => {
+            Op::Add | Op::Sub | Op::Mul => {
                 // If any operand has X/Z, result mask = all-ones for width
                 let is_xz = wide_any_xz(
                     context, builder, x_mask_xz, y_mask_xz, x_is_ptr, y_is_ptr, x_width, y_width,
@@ -3797,7 +4261,7 @@ impl ProtoExpression {
 
 #[cfg(test)]
 mod tests {
-    use super::super::runtime::{LAST_FRAME_SLOTS, build_binary_no_cache};
+    use super::super::runtime::{LAST_FRAME_SLOTS, build_binary_marked};
     use crate::ir::variable::VarOffset;
     use crate::ir::{
         Config, ExpressionContext, Op, ProtoAssignStatement, ProtoExpression, ProtoStatement, Value,
@@ -3833,6 +4297,103 @@ mod tests {
             width: w,
             var_full_width: w,
             expr_context: ctx(w),
+        }
+    }
+
+    #[test]
+    fn dynamic_wide_array_slices_bound_scratch_to_the_result() {
+        use crate::ir::variable::native_bytes;
+
+        for use_4state in [false, true] {
+            for width in [1, 64, 65, 128, 129, 189, 256] {
+                let mut reference_frame = None;
+                for source_width in [320, 4096, 65536] {
+                    let nb = native_bytes(source_width);
+                    let result_nb = native_bytes(width);
+                    let stride = nb * if use_4state { 2 } else { 1 };
+                    let base = 64;
+                    let dst = base + stride * 4;
+                    let stmt = ProtoStatement::Assign(ProtoAssignStatement {
+                        dst: VarOffset::Comb(dst as isize),
+                        dst_width: width,
+                        select: None,
+                        dynamic_select: None,
+                        rhs_select: None,
+                        expr: ProtoExpression::DynamicVariable {
+                            base_offset: VarOffset::Comb(base as isize),
+                            stride: stride as isize,
+                            element_native_bytes: nb,
+                            index_expr: Box::new(cvar(0, 3)),
+                            num_elements: 4,
+                            select: Some((width + 21, 22)),
+                            dynamic_select: None,
+                            width,
+                            expr_context: ctx(width),
+                        },
+                        dst_ff_current_offset: 0,
+                        comb_direct: false,
+                        token: TokenRange::default(),
+                    });
+                    let config = Config {
+                        use_4state,
+                        dump_cranelift: true,
+                        ..Default::default()
+                    };
+                    let (func, _mapping) =
+                        build_binary_marked(&config, vec![stmt], true, None).unwrap();
+                    let frame = LAST_FRAME_SLOTS.with(|c| c.get());
+                    if width <= 128 {
+                        assert_eq!(frame, (0, 0));
+                    } else {
+                        assert!(frame.1 <= (result_nb * 4) as u64);
+                    }
+                    assert_eq!(*reference_frame.get_or_insert(frame), frame);
+
+                    let mut comb = vec![0u64; (dst + result_nb * 2 + 64) / 8];
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            comb.as_mut_ptr().cast::<u8>(),
+                            comb.len() * 8,
+                        )
+                    };
+                    for (i, byte) in bytes[base..dst].iter_mut().enumerate() {
+                        *byte = (i as u8).wrapping_mul(37).wrapping_add(0x5a);
+                    }
+                    let mut ff = [0u64; 16];
+                    let mut log = [0u64; 64];
+                    for (index, unknown) in [(0, 0), (4, 0), (3, 0), (7, 0), (1, 4), (0, 0)] {
+                        bytes[0] = index;
+                        bytes[1] = if use_4state { unknown } else { 0 };
+                        bytes[dst..dst + result_nb * 2].fill(0xaa);
+                        unsafe {
+                            func(
+                                ff.as_mut_ptr().cast(),
+                                bytes.as_mut_ptr(),
+                                log.as_mut_ptr().cast(),
+                                0,
+                            );
+                        }
+                        let valid = index < 4 && (!use_4state || unknown == 0);
+                        for plane in 0..if use_4state { 2 } else { 1 } {
+                            for bit in 0..result_nb * 8 {
+                                let expected = bit < width
+                                    && if valid {
+                                        let source = base + index as usize * stride + plane * nb;
+                                        bytes[source + (bit + 22) / 8] >> ((bit + 22) % 8) & 1 != 0
+                                    } else {
+                                        plane == 1
+                                    };
+                                let actual =
+                                    bytes[dst + plane * result_nb + bit / 8] >> (bit % 8) & 1 != 0;
+                                assert_eq!(
+                                    actual, expected,
+                                    "source={source_width} width={width} four_state={use_4state} index={index} unknown={unknown} plane={plane} bit={bit}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3879,7 +4440,7 @@ mod tests {
         });
 
         assert!(
-            build_binary_no_cache(&Config::default(), vec![stmt]).is_some(),
+            build_binary_marked(&Config::default(), vec![stmt], true, None).is_some(),
             "the concat must compile"
         );
     }
@@ -3911,7 +4472,7 @@ mod tests {
                 })
                 .collect();
             assert!(
-                build_binary_no_cache(&Config::default(), stmts).is_some(),
+                build_binary_marked(&Config::default(), stmts, true, None).is_some(),
                 "the wide chunk must compile"
             );
             LAST_FRAME_SLOTS.with(|c| c.get().0)
@@ -3947,7 +4508,7 @@ mod tests {
                 token: TokenRange::default(),
             });
             assert!(
-                build_binary_no_cache(&Config::default(), vec![stmt]).is_some(),
+                build_binary_marked(&Config::default(), vec![stmt], true, None).is_some(),
                 "the wide bit-select store must compile"
             );
             LAST_FRAME_SLOTS.with(|c| c.get())
@@ -4025,7 +4586,7 @@ mod tests {
                 comb_direct: false,
                 token: TokenRange::default(),
             });
-            let (func, _mmap) = build_binary_no_cache(&Config::default(), vec![stmt])
+            let (func, _mmap) = build_binary_marked(&Config::default(), vec![stmt], true, None)
                 .unwrap_or_else(|| panic!("{name}: the wide bit-select store must compile"));
 
             // Dense, word-distinct patterns so a misplaced word shows up.

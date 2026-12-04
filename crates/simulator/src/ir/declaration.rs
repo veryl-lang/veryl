@@ -1,11 +1,15 @@
-use crate::backend::inst::{ReuseOutcome, try_compile_inst_chunks};
+use crate::backend::inst::{HierOutcome, ReuseOutcome, try_compile_inst_chunks};
 use crate::ir::context::{Context, Conv, ScopeContext};
 use crate::ir::derived_clock::EdgeCandidate;
-use crate::ir::expression::{ExpressionContext, build_dynamic_bit_select};
-use crate::ir::external::{ProtoExternalComponent, ProtoExternalConnect};
+use crate::ir::expression::{
+    ExpressionContext, build_dynamic_write_select, dynamic_ranges_contain,
+};
+use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
+use crate::ir::hier::HierInstance;
 use crate::ir::module::{
     BitRange, ReadOffsets, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
 };
+use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
 use crate::ir::opt::multi_write_analysis::collect_dyn_indexed_vars;
 use crate::ir::opt::version_split;
@@ -15,7 +19,8 @@ use crate::ir::statement::{
     size_literal_rhs,
 };
 use crate::ir::variable::{
-    ModuleVariableMeta, VarOffset, align_up_64, create_variable_meta, ff_cacheline_pad_enabled,
+    ModuleVariableMeta, VarOffset, VariableMeta, align_up_64, collect_string_widths,
+    create_variable_meta, ff_cacheline_pad_enabled,
 };
 use crate::ir::{Event, ProtoExpression, ProtoStatement, Value};
 use crate::simulator_error::SimulatorError;
@@ -23,6 +28,7 @@ use crate::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
+use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 
 /// Read of an `always_ff` reset net, as the `if_reset` condition.  Built as a
@@ -81,6 +87,34 @@ fn reset_active_low(context: &mut Context, id: air::VarId) -> bool {
     }
 }
 
+/// Which element of a `clock [N]` / `reset [N]` an `always_ff` sits on.
+/// A scalar indexes nothing and is element 0.
+fn edge_element(
+    context: &mut Context,
+    id: air::VarId,
+    index: &air::VarIndex,
+    token: &TokenRange,
+) -> Result<u32, SimulatorError> {
+    if index.dimension() == 0 {
+        return Ok(0);
+    }
+    let scope = context.scope();
+    let Some(values) = index
+        .is_const()
+        .then(|| index.eval_value(&mut scope.analyzer_context))
+        .flatten()
+    else {
+        return Err(SimulatorError::unsupported_description(token));
+    };
+    let Some(meta) = scope.variable_meta.get(&id) else {
+        return Ok(0);
+    };
+    let Some(elem) = meta.r#type.array.calc_index(&values) else {
+        return Err(SimulatorError::unsupported_description(token));
+    };
+    Ok(elem as u32)
+}
+
 /// True when the reset asserts as an event of its own rather than being
 /// sampled at a clock edge.
 fn reset_is_async(context: &mut Context, id: air::VarId) -> bool {
@@ -91,29 +125,6 @@ fn reset_is_async(context: &mut Context, id: air::VarId) -> bool {
             .map(|(_, sync)| !sync)
             .unwrap_or(!context.config.abstract_reset_sync),
     }
-}
-
-/// Stable topological sort of comb statements using Kahn's algorithm (BFS/FIFO).
-///
-/// Dependency edges come in two classes:
-///
-/// - SEMANTIC edges the final order must respect for sequential
-///   correctness: single-writer RAW, (same-block) prior-writer binding,
-///   WAR, and WAW.
-/// - BEST-EFFORT edges that only improve settle locality: a reader with no
-///   same-block prior writer (split-driver nets, cross-block reads) is
-///   placed after every overlapping writer so it sees settled values in
-///   one pass.
-///
-/// Offset- and statement-granularity conflation (whole `if` statements,
-/// dynamic indices, shared inlined-function scratch) can fabricate a cycle
-/// out of edges no wire of the circuit closes.  The sort does NOT answer
-/// one by dropping edges: a synthesisable design has an order that needs a
-/// single settle pass, so a cycle here means the statements are tracked
-/// more coarsely than the circuit, and the cure is to split them.  The
-/// cycle is reported to the caller, which splits and asks again.
-pub(crate) fn stable_topo_sort(statements: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
-    stable_topo_sort_impl(statements, None, None).0
 }
 
 /// Which branch a piece kept (1-based; `0` = not a branch of a conditional).
@@ -135,8 +146,8 @@ pub(crate) fn branch_tag(stmt: &ProtoStatement) -> usize {
 
 /// Result of the block-aware sort: the schedule, an exact required-pass
 /// hint (`Some(1)` when one settle pass provably suffices), and whether
-/// the sort fell back to source order (the caller then runs its
-/// combinational-loop diagnostic).
+/// the sort fell back to source order (callers split and ask again, or
+/// decline to use the order).
 pub(crate) type SortOutcome = (Vec<ProtoStatement>, Option<usize>, bool);
 
 /// Block-aware variant: `blocks[i]` is the source block (always_comb /
@@ -149,7 +160,17 @@ pub(crate) fn stable_topo_sort_with_blocks(
     statements: Vec<ProtoStatement>,
     blocks: &[usize],
 ) -> SortOutcome {
-    stable_topo_sort_impl(statements, Some(blocks), None)
+    stable_topo_sort_impl(statements, Some(blocks), None, None)
+}
+
+/// As [`stable_topo_sort_with_blocks`]; on a cycle, `on_cycle[i]` also says
+/// whether statement `i` sits in a nontrivial strongly connected component.
+pub(crate) fn stable_topo_sort_with_blocks_on_cycle(
+    statements: Vec<ProtoStatement>,
+    blocks: &[usize],
+    on_cycle: &mut Vec<bool>,
+) -> SortOutcome {
+    stable_topo_sort_impl(statements, Some(blocks), None, Some(on_cycle))
 }
 
 /// As [`stable_topo_sort_with_blocks`], plus the conditional each statement is
@@ -159,7 +180,7 @@ pub(crate) fn stable_topo_sort_with_pieces(
     blocks: &[usize],
     groups: &[usize],
 ) -> SortOutcome {
-    stable_topo_sort_impl(statements, Some(blocks), Some(groups))
+    stable_topo_sort_impl(statements, Some(blocks), Some(groups), None)
 }
 
 /// First token anywhere in a statement tree.  Only `Assign` carries one, so a
@@ -254,10 +275,31 @@ fn where_branch(stmt: &ProtoStatement) -> String {
     }
 }
 
+/// Stable topological sort of comb statements using Kahn's algorithm (BFS/FIFO).
+///
+/// Dependency edges come in two classes:
+///
+/// - SEMANTIC edges the final order must respect for sequential
+///   correctness: single-writer RAW, (same-block) prior-writer binding,
+///   WAR, and WAW.
+/// - SETTLED-READ edges: a reader with no same-block prior writer
+///   (split-driver nets, cross-block reads) is placed after every
+///   overlapping writer so it sees settled values; without them the order
+///   needs extra settle passes.
+///
+/// Offset- and statement-granularity conflation (whole `if` statements,
+/// dynamic indices, shared inlined-function scratch) can fabricate a cycle
+/// out of edges no wire of the circuit closes.  The sort does NOT answer
+/// one by dropping edges: a synthesisable design has an order that needs a
+/// single settle pass, so a cycle here means the statements are tracked
+/// more coarsely than the circuit, and the cure is to split them.  The
+/// cycle is reported to the caller, which splits and asks again, or declines
+/// to use the order.
 fn stable_topo_sort_impl(
     statements: Vec<ProtoStatement>,
     blocks: Option<&[usize]>,
     groups: Option<&[usize]>,
+    on_cycle: Option<&mut Vec<bool>>,
 ) -> SortOutcome {
     let n = statements.len();
     if n <= 1 {
@@ -318,8 +360,9 @@ fn stable_topo_sort_impl(
     // Dedup per stmt so repeated writes (e.g. multiple case arms touching
     // the same var) don't inflate the downstream in-degree count.
     let mut writers: HashMap<VarOffset, Vec<usize>> = HashMap::default();
+    let mut unique_outs: HashSet<VarOffset> = HashSet::default();
     for (i, outs) in stmt_outputs.iter().enumerate() {
-        let mut unique_outs: HashSet<VarOffset> = HashSet::default();
+        unique_outs.clear();
         for &key in outs {
             if unique_outs.insert(key) {
                 writers.entry(key).or_default().push(i);
@@ -478,12 +521,82 @@ fn stable_topo_sort_impl(
             _ => Vec::new(),
         }
     }
+    // A split If can read a temporary only in the branch which first writes
+    // it. Correlate identical guards whose storage remains unchanged from the
+    // writer through the reader, so both pieces take the same branch.
+    let guarded_write_spans = |writer_idx: usize, reader_idx: usize, key: &VarOffset| {
+        let (ProtoStatement::If(writer), ProtoStatement::If(reader)) =
+            (&statements[writer_idx], &statements[reader_idx])
+        else {
+            return Vec::new();
+        };
+        let (Some(guard), Some(other)) = (writer.cond.as_ref(), reader.cond.as_ref()) else {
+            return Vec::new();
+        };
+        if !guard.same_structure(other) {
+            return Vec::new();
+        }
+        // A runtime index reads every element of its array, but the offset
+        // gather names only the first and last, so test its whole span.
+        let mut guard_reads = Vec::new();
+        guard.gather_variable_offsets(&mut guard_reads);
+        let mut guard_ranges = Vec::new();
+        guard.gather_dynamic_read_ranges(&mut guard_ranges);
+        if guard_ranges.iter().any(|&(_, _, stride, _)| stride <= 0) {
+            return Vec::new();
+        }
+        let guard_reads_offset =
+            |o: &VarOffset| guard_reads.contains(o) || dynamic_ranges_contain(&guard_ranges, *o);
+        let mut write_spans = Vec::new();
+        for s in &statements[writer_idx..=reader_idx] {
+            s.gather_dynamic_write_spans(&mut write_spans);
+        }
+        let span_hits_guard = |&(base, stride, n): &(VarOffset, isize, usize)| {
+            let end = base.raw().saturating_add(stride.saturating_mul(n as isize));
+            stride <= 0
+                || guard_ranges.iter().any(|&(is_ff, b, st, m)| {
+                    is_ff == base.is_ff()
+                        && b < end
+                        && base.raw() < b.saturating_add(st.saturating_mul(m as isize))
+                })
+                || guard_reads
+                    .iter()
+                    .any(|o| dynamic_ranges_contain(&[(base.is_ff(), base.raw(), stride, n)], *o))
+        };
+        if guard_reads_offset(key)
+            || stmt_outputs[writer_idx..=reader_idx]
+                .iter()
+                .any(|outputs| outputs.iter().any(guard_reads_offset))
+            || write_spans.iter().any(span_hits_guard)
+        {
+            return Vec::new();
+        }
+        // An opposite arm not reading key makes every read of it conditional
+        // on this one guard value. A read in the condition itself was
+        // excluded above.
+        let reads_key = |side: &[ProtoStatement]| {
+            side.iter().any(|s| {
+                let (mut ins, mut outs, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
+                s.gather_variable_offsets(&mut ins, &mut outs);
+                s.gather_dynamic_read_ranges(&mut ranges);
+                ins.contains(key) || dynamic_ranges_contain(&ranges, *key)
+            })
+        };
+        let body = match (reads_key(&reader.true_side), reads_key(&reader.false_side)) {
+            (true, false) => &writer.true_side,
+            (false, true) => &writer.false_side,
+            _ => return Vec::new(),
+        };
+        body.iter()
+            .flat_map(|s| guaranteed_write_spans(s, key))
+            .collect()
+    };
+
     // A prior-bound read stays stable across passes iff every bit a LATER
     // overlapping writer can leave in the slot (the only cross-pass leak
-    // channel) is re-produced unconditionally by the reader's own block
-    // before the read (conditional producers reach here via
-    // uncovered-branch latch designs — that diagnostic is a warning).
-    let prior_unconditional_cover = |reader_idx: usize, key: &VarOffset, rr: BitRange| -> bool {
+    // channel) is re-produced by the reader's own block before the read:
+    // unconditionally, or whenever its unchanged guard selects the read.
+    let prior_guaranteed_cover = |reader_idx: usize, key: &VarOffset, rr: BitRange| -> bool {
         let wranges = &writer_ranges[key];
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut last_p = usize::MAX;
@@ -493,6 +606,7 @@ fn stable_topo_sort_impl(
             }
             last_p = *p;
             spans.extend(guaranteed_write_spans(&statements[*p], key));
+            spans.extend(guarded_write_spans(*p, reader_idx, key));
         }
         let merged = merge_spans(spans);
         for (p, wr) in wranges {
@@ -525,8 +639,81 @@ fn stable_topo_sort_impl(
     // RAW, range-filtered: a read of `x[A]` does not depend on a writer
     // of `x[B]` (packed per-bit drivers, pipeline-phase vectors).
     let mut relevant: Vec<usize> = Vec::new();
+    let mut split_reads: Vec<(VarOffset, BitRange)> = Vec::new();
+    // `[lo, hi]` minus `spans`, and its part inside them, as `(hi, lo)`.
+    let carve = |lo: usize, hi: usize, spans: &[BitRange]| -> (Vec<BitRange>, Vec<BitRange>) {
+        let mut sorted: Vec<(usize, usize)> =
+            spans.iter().flatten().map(|&(h, l)| (l, h)).collect();
+        sorted.sort_unstable();
+        let (mut outside, mut inside) = (Vec::new(), Vec::new());
+        let mut next = lo;
+        for (l, h) in sorted {
+            if next > hi {
+                break;
+            }
+            if h < next {
+                continue;
+            }
+            if l > next {
+                outside.push(Some(((l - 1).min(hi), next)));
+            }
+            let start = l.max(next);
+            if start <= hi {
+                inside.push(Some((h.min(hi), start)));
+            }
+            next = h + 1;
+        }
+        if next <= hi {
+            outside.push(Some((hi, next)));
+        }
+        (outside, inside)
+    };
     for (reader_idx, reads) in stmt_reads.iter().enumerate() {
+        // Bits the reader writes itself are produced inside it; of the rest,
+        // the bits an earlier statement of its block writes bind to that
+        // statement, and the others are settled values of other writers.
+        // Each part takes its own edges.
+        split_reads.clear();
         for (key, rr) in reads {
+            let ranges_where = |keep: &dyn Fn(usize) -> bool| -> Vec<BitRange> {
+                writer_ranges
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(p, _)| keep(*p))
+                    .map(|(_, wr)| *wr)
+                    .collect()
+            };
+            let Some((hi, lo)) = *rr else {
+                split_reads.push((*key, *rr));
+                continue;
+            };
+            let bound_here = writer_ranges.get(key).is_some_and(|ws| {
+                ws.iter().any(|(p, _)| {
+                    *p == reader_idx || (*p < reader_idx && same_block(*p, reader_idx))
+                })
+            });
+            if !bound_here {
+                split_reads.push((*key, *rr));
+                continue;
+            }
+            let own = ranges_where(&|p| p == reader_idx);
+            if own.iter().any(|w| w.is_none()) {
+                continue;
+            }
+            let prior = ranges_where(&|p| p < reader_idx && same_block(p, reader_idx));
+            if prior.iter().any(|w| w.is_none()) {
+                let (outside, _) = carve(lo, hi, &own);
+                split_reads.extend(outside.into_iter().map(|r| (*key, r)));
+                continue;
+            }
+            let (outside, _) = carve(lo, hi, &own);
+            for piece in outside.into_iter().flatten() {
+                let (unbound, bound) = carve(piece.1, piece.0, &prior);
+                split_reads.extend(unbound.into_iter().chain(bound).map(|r| (*key, r)));
+            }
+        }
+        for (key, rr) in &split_reads {
             let Some(wranges) = writer_ranges.get(key) else {
                 continue;
             };
@@ -552,18 +739,15 @@ fn stable_topo_sort_impl(
                     cause!(writer_idx, reader_idx, "raw");
                 } else {
                     // Sole overlapping writer comes later: a settled-value
-                    // read, so the edge is best-effort rather than semantic.
+                    // read, so the edge is a settled-read edge, not semantic.
                     adj_opt[writer_idx].insert(reader_idx);
                     cause!(writer_idx, reader_idx, "raw-settled");
                 }
             } else if relevant.binary_search(&reader_idx).is_ok() {
-                // The reader itself writes overlapping bits (shared inlined
-                // scratch, carry chains): the value is produced
-                // intra-statement, so it stays in source order.  KNOWN
-                // LIMITATION: a read its own write does not cover also
-                // depends on the other writers, but edges here close
-                // sem/opt cycles across shared-scratch statement clusters
-                // and collapse real designs to source order.
+                // A read of unknown range from a statement that also writes
+                // the variable: produced intra-statement, so it stays in
+                // source order.  It gets no edges from the other writers, so
+                // a dependency on them is not ordered.
             } else if let Some(&writer_idx) = (!split_driver.contains(key))
                 .then(|| {
                     relevant
@@ -585,7 +769,7 @@ fn stable_topo_sort_impl(
                 if relevant
                     .iter()
                     .any(|&w| w > reader_idx && !exclusive_pieces(reader_idx, w))
-                    && !prior_unconditional_cover(reader_idx, key, *rr)
+                    && !prior_guaranteed_cover(reader_idx, key, *rr)
                 {
                     if !hint_blocked && std::env::var("VERYL_PASS_DIAG").is_ok() {
                         let later: Vec<String> = wranges
@@ -656,11 +840,52 @@ fn stable_topo_sort_impl(
             if !has_prior {
                 continue;
             }
-            if let Some(&(next_writer, _)) = wranges.iter().find(|(p, wr)| {
-                *p > reader_idx && ranges_overlap(*wr, *rr) && !exclusive_pieces(reader_idx, *p)
-            }) {
-                adj_sem[reader_idx].insert(next_writer);
-                cause!(reader_idx, next_writer, "war");
+            // Every bit read must be read before the first later write of it,
+            // and that is not one writer when the later ones are partial.
+            // Only bits a prior same-block writer produces are read as a
+            // version; the rest are settled values a later writer supplies.
+            let (r_lo, r_hi) = match rr {
+                Some((hi, lo)) => (*lo, *hi),
+                None => (0, usize::MAX),
+            };
+            let mut unclobbered: Vec<(usize, usize)> = merge_spans(
+                wranges
+                    .iter()
+                    .filter(|(p, _)| *p < reader_idx && same_block(*p, reader_idx))
+                    .filter_map(|(_, wr)| {
+                        let (lo, hi) = match wr {
+                            Some((hi, lo)) => (*lo, *hi),
+                            None => (0, usize::MAX),
+                        };
+                        let (lo, hi) = (lo.max(r_lo), hi.min(r_hi));
+                        (lo <= hi).then_some((lo, hi))
+                    })
+                    .collect(),
+            );
+            for (p, wr) in wranges.iter() {
+                if unclobbered.is_empty() {
+                    break;
+                }
+                if *p <= reader_idx || exclusive_pieces(reader_idx, *p) {
+                    continue;
+                }
+                let (w_lo, w_hi) = match wr {
+                    Some((hi, lo)) => (*lo, *hi),
+                    None => (0, usize::MAX),
+                };
+                if !unclobbered.iter().any(|&(lo, hi)| lo <= w_hi && w_lo <= hi) {
+                    continue;
+                }
+                adj_sem[reader_idx].insert(*p);
+                cause!(reader_idx, *p, "war");
+                unclobbered = unclobbered
+                    .into_iter()
+                    .flat_map(|(lo, hi)| {
+                        let below = (lo < w_lo).then(|| (lo, (w_lo - 1).min(hi)));
+                        let above = (hi > w_hi).then(|| ((w_hi + 1).max(lo), hi));
+                        below.into_iter().chain(above)
+                    })
+                    .collect();
             }
         }
     }
@@ -725,24 +950,30 @@ fn stable_topo_sort_impl(
         // full width).  Bounding rather than exact: a statement writing two
         // ranges of one variable keeps a single entry, and answering "can these
         // two clobber" too generously only keeps an edge.
-        let mut spans: HashMap<VarOffset, HashMap<usize, BitRange>> = HashMap::default();
-        for (key, wranges) in &writer_ranges {
-            let per_stmt = spans.entry(*key).or_default();
-            for (p, wr) in wranges {
-                match per_stmt.entry(*p) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(*wr);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let merged = match (*e.get(), *wr) {
+        // Built per variable where it is used: `writer_ranges` lists a
+        // statement's entries together and in statement order, so merging runs
+        // of one statement yields a list a binary search reads.
+        let mut per_stmt_spans: Vec<(usize, BitRange)> = Vec::new();
+        let merge_spans_of = |wranges: &[(usize, BitRange)], out: &mut Vec<(usize, BitRange)>| {
+            out.clear();
+            for &(p, wr) in wranges {
+                match out.last_mut() {
+                    Some((last, merged)) if *last == p => {
+                        *merged = match (*merged, wr) {
                             (Some((ah, al)), Some((bh, bl))) => Some((ah.max(bh), al.min(bl))),
                             _ => None,
                         };
-                        e.insert(merged);
                     }
+                    _ => out.push((p, wr)),
                 }
             }
-        }
+        };
+        let span_of = |spans: &[(usize, BitRange)], p: usize| -> BitRange {
+            spans
+                .binary_search_by_key(&p, |(q, _)| *q)
+                .ok()
+                .and_then(|i| spans[i].1)
+        };
         // How far back a writer looks for one it can clobber.  Past this the
         // scan falls back to the immediate predecessor -- the previous
         // behaviour, and conservative, since an extra WAW edge only constrains.
@@ -751,20 +982,26 @@ fn stable_topo_sort_impl(
             if split_driver.contains(key) {
                 continue;
             }
-            let per_stmt = spans.get(key);
+            let per_stmt = writer_ranges.get(key).map(|wranges| {
+                merge_spans_of(wranges, &mut per_stmt_spans);
+                &per_stmt_spans[..]
+            });
             let mut prevs: Vec<usize> = Vec::new();
             for (i, &next) in writer_indices.iter().enumerate().skip(1) {
                 prevs.clear();
                 match per_stmt {
                     Some(per_stmt) => {
                         let window = i.saturating_sub(MAX_LOOKBACK);
-                        let next_span = per_stmt.get(&next).copied().flatten();
+                        let next_span = span_of(per_stmt, next);
                         // EVERY overlapping writer before it: chaining
                         // consecutive pairs made the order transitive, and one
                         // edge does not.
-                        prevs.extend(writer_indices[window..i].iter().copied().filter(|p| {
-                            ranges_overlap(per_stmt.get(p).copied().flatten(), next_span)
-                        }));
+                        prevs.extend(
+                            writer_indices[window..i]
+                                .iter()
+                                .copied()
+                                .filter(|&p| ranges_overlap(span_of(per_stmt, p), next_span)),
+                        );
                         // Only a truncated scan leaves a pair unordered, so
                         // keep the old chaining there and nothing at all when
                         // the whole prefix is disjoint.
@@ -882,7 +1119,8 @@ fn stable_topo_sort_impl(
     mark("kahn", &mut t);
 
     let Some(sorted_indices) = order else {
-        if std::env::var("VERYL_PASS_DIAG").is_ok() {
+        let diag = std::env::var("VERYL_PASS_DIAG").is_ok();
+        if diag || on_cycle.is_some() {
             use daggy::petgraph::Graph;
             use daggy::petgraph::algo::tarjan_scc;
             let mut g: Graph<(), ()> = Graph::new();
@@ -907,21 +1145,22 @@ fn stable_topo_sort_impl(
                     }
                 }
             }
-            log::info!(
-                "pass_diag: stable_topo_sort n={n}: cycle in {nontrivial} SCC(s); \
-                 reporting it for the caller to split",
-            );
-            trace_sort_cycles(&statements, &adj_sem, &adj_opt, &scc_id, &edge_cause);
+            if let Some(on_cycle) = on_cycle {
+                *on_cycle = scc_id.iter().map(|&id| id != usize::MAX).collect();
+            }
+            if diag {
+                log::info!(
+                    "pass_diag: stable_topo_sort n={n}: cycle in {nontrivial} SCC(s); \
+                     reporting it for the caller to split",
+                );
+                trace_sort_cycles(&statements, &adj_sem, &adj_opt, &scc_id, &edge_cause);
+            }
         }
         return (statements, None, true);
     };
 
-    // Reconstruct statement list in sorted order.
-    let mut result: Vec<Option<ProtoStatement>> = statements.into_iter().map(Some).collect();
-    let sorted: Vec<ProtoStatement> = sorted_indices
-        .into_iter()
-        .map(|i| result[i].take().unwrap())
-        .collect();
+    let mut sorted = statements;
+    crate::ir::module::permute_in_place(&mut sorted, &sorted_indices);
     (sorted, (!hint_blocked).then_some(1), false)
 }
 
@@ -1104,9 +1343,139 @@ fn trace_sort_cycles(
     }
 }
 
+/// A comb statement list whose reused parts stay shared with the cache they
+/// came from: a test hitting the comb pipeline cache only fingerprints them.
+#[derive(Default)]
+pub struct CombList(Vec<CombPart>);
+
+enum CombPart {
+    Owned(Vec<ProtoStatement>),
+    Shared(Arc<Vec<ProtoStatement>>),
+}
+
+impl CombPart {
+    fn as_slice(&self) -> &[ProtoStatement] {
+        match self {
+            CombPart::Owned(v) => v,
+            CombPart::Shared(v) => v,
+        }
+    }
+}
+
+impl From<Vec<ProtoStatement>> for CombList {
+    fn from(stmts: Vec<ProtoStatement>) -> Self {
+        Self(vec![CombPart::Owned(stmts)])
+    }
+}
+
+impl CombList {
+    pub fn push(&mut self, stmt: ProtoStatement) {
+        self.extend(std::iter::once(stmt));
+    }
+
+    pub fn shared(stmts: Arc<Vec<ProtoStatement>>) -> Self {
+        Self(vec![CombPart::Shared(stmts)])
+    }
+
+    pub fn append(&mut self, other: &mut CombList) {
+        self.0.append(&mut other.0);
+    }
+
+    pub fn extend(&mut self, stmts: impl IntoIterator<Item = ProtoStatement>) {
+        if !matches!(self.0.last(), Some(CombPart::Owned(_))) {
+            self.0.push(CombPart::Owned(Vec::new()));
+        }
+        if let Some(CombPart::Owned(v)) = self.0.last_mut() {
+            v.extend(stmts);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ProtoStatement> {
+        self.0.iter().flat_map(|p| p.as_slice().iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|p| p.as_slice().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn into_vec(self) -> Vec<ProtoStatement> {
+        let mut out = Vec::with_capacity(self.len());
+        for part in self.0 {
+            match part {
+                CombPart::Owned(mut v) => out.append(&mut v),
+                CombPart::Shared(v) => match Arc::try_unwrap(v) {
+                    Ok(mut v) => out.append(&mut v),
+                    Err(v) => out.extend(v.iter().cloned()),
+                },
+            }
+        }
+        out
+    }
+}
+
+/// The fingerprint of a template subtree's statements before the template
+/// is built, relative to its start, and of the storage it takes.
+fn hier_raw_fingerprint(
+    context: &Context,
+    ff_start: isize,
+    comb_start: isize,
+    comb: &CombList,
+    post_comb_fns: &[ProtoStatement],
+    events: &HashMap<Event, Vec<ProtoStatement>>,
+    nested: &[HierInstance],
+) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let relative = |stmts: &mut dyn Iterator<Item = &ProtoStatement>| -> u128 {
+        let mut h = crate::backend::registry::Fp128::new();
+        for s in stmts {
+            let mut s = s.clone();
+            s.adjust_offsets(-ff_start, -comb_start);
+            s.hash(&mut h);
+        }
+        h.finish_128()
+    };
+    let mut per_event: Vec<u128> = events
+        .iter()
+        .map(|(event, stmts)| {
+            let mut h = crate::backend::registry::Fp128::new();
+            event.hash(&mut h);
+            h.write_u128(relative(&mut stmts.iter()));
+            h.finish_128()
+        })
+        .collect();
+    per_event.sort_unstable();
+    let mut h = crate::backend::registry::Fp128::new();
+    h.write_usize(context.ff_total_bytes - ff_start as usize);
+    h.write_usize(context.comb_total_bytes - comb_start as usize);
+    h.write_u128(relative(&mut comb.iter()));
+    h.write_u128(relative(&mut post_comb_fns.iter()));
+    per_event.hash(&mut h);
+    // A nested template's statements are not in the lists above.
+    for inst in nested {
+        h.write_u128(inst.template.fingerprint());
+        h.write_isize(inst.ff_delta - ff_start);
+        h.write_isize(inst.comb_delta - comb_start);
+    }
+    h.finish_128()
+}
+
+impl std::hash::Hash for CombList {
+    /// Hashes as the concatenated slice would.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        for s in self.iter() {
+            s.hash(state);
+        }
+    }
+}
+
 pub struct ProtoDeclaration {
     pub event_statements: HashMap<Event, Vec<ProtoStatement>>,
-    pub comb_statements: Vec<ProtoStatement>,
+    pub comb_statements: CombList,
     /// Post-comb functions: child comb-only JIT functions for pre-event eval.
     pub post_comb_fns: Vec<ProtoStatement>,
     pub child_modules: Vec<ModuleVariableMeta>,
@@ -1115,8 +1484,15 @@ pub struct ProtoDeclaration {
     /// the top module sees every derived clock and internally produced
     /// reset across the hierarchy, not just its own locals.
     pub derived_clock_candidates: Vec<EdgeCandidate>,
-    /// User-defined component instances declared at this level.
+    /// User-defined component instances declared at this level, and those
+    /// of nested test modules under their hierarchical names.
     pub external_components: Vec<ProtoExternalComponent>,
+    /// Testbench-facing variables of nested test modules.
+    pub tb_variables: Vec<TbVariable>,
+    /// Nested testbench reset nets used to resolve component reference events.
+    pub tb_reset_nets: Vec<ResetNet>,
+    /// Template instances whose comb logic the top schedules (see `ir::hier`).
+    pub(crate) hier_instances: Vec<HierInstance>,
 }
 
 impl Conv<&air::Declaration> for ProtoDeclaration {
@@ -1163,8 +1539,8 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     // allocator as function locals; instance-reuse records
                     // the post-conv size, so cache replay stays consistent.
                     // A temp has no `VariableMeta`; recording it as a
-                    // relocation of the variable it serves lets the cone-gate
-                    // owner table adopt it (see `Context::comb_reloc`).
+                    // relocation of the variable it serves lets the owner
+                    // tables adopt it (see `Context::comb_reloc`).
                     let use_4state = context.config.use_4state;
                     let comb_total = &mut context.comb_total_bytes;
                     let comb_reloc = &mut context.comb_reloc;
@@ -1181,11 +1557,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 }
                 Ok(ProtoDeclaration {
                     event_statements: HashMap::default(),
-                    comb_statements,
+                    comb_statements: comb_statements.into(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
+                    tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Ff(x) => {
@@ -1207,7 +1586,9 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     statements.extend(stmts);
                 }
 
-                let clock_event = Event::Clock(x.clock.id);
+                let clock_elem =
+                    edge_element(context, x.clock.id, &x.clock.index, &x.clock.comptime.token)?;
+                let clock_event = Event::Clock(x.clock.id, clock_elem);
                 let mut event_statements: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
 
                 if let Some(reset) = &x.reset {
@@ -1225,7 +1606,9 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     // through both arms in one step runs its reset branch twice,
                     // as it does in SystemVerilog.  A sync reset has no such arm.
                     if reset_is_async(context, reset.id) {
-                        event_statements.insert(Event::Reset(reset.id), true_side.clone());
+                        let elem =
+                            edge_element(context, reset.id, &reset.index, &reset.comptime.token)?;
+                        event_statements.insert(Event::Reset(reset.id, elem), true_side.clone());
                     }
 
                     // The `if (rst)` of the emitted body: a reset produced by
@@ -1252,11 +1635,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
 
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
+                    tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Inst(x) => Conv::conv(context, x.as_ref()),
@@ -1284,11 +1670,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 event_statements.insert(Event::Initial, initial_statements);
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
+                    tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Final(x) => {
@@ -1301,11 +1690,14 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 event_statements.insert(Event::Final, final_statements);
                 Ok(ProtoDeclaration {
                     event_statements,
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
                     external_components: vec![],
+                    tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Unsupported(token) => {
@@ -1317,18 +1709,35 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     let expr: ProtoExpression = Conv::conv(context, &c.expr)?;
                     // Only a plain (unindexed, unselected) variable
                     // connection can serve as a component output.
-                    let output = c.output.as_ref().and_then(|dst| {
-                        (dst.index.0.is_empty()
+                    let output_id = c.output.as_ref().and_then(|dst| {
+                        (dst.index.indices.is_empty()
                             && dst.select.0.is_empty()
                             && dst.select.1.is_none())
                         .then_some(dst.id)
                     });
+                    let output = match output_id {
+                        Some(id) => {
+                            let meta = context.scope().variable_meta.get(&id);
+                            let Some((meta, element)) =
+                                meta.and_then(|x| Some((x, x.elements.first()?)))
+                            else {
+                                return Err(SimulatorError::unsupported_description(&c.token));
+                            };
+                            Some(ExternalOutput {
+                                offset: element.current,
+                                native_bytes: meta.native_bytes,
+                                width: meta.width,
+                                name: resource_table::insert_str(&meta.path.to_string()),
+                            })
+                        }
+                        None => None,
+                    };
                     // Clock/reset events fire on the connected variable;
                     // input-only (modport) connections carry it in the
                     // expression rather than `output`. Hierarchical
                     // references have no VarId here; their event key is
                     // recovered after hier resolution in module conv.
-                    let event_var = output.or_else(|| {
+                    let event_var = output_id.or_else(|| {
                         if !(c.is_clock || c.is_reset) {
                             return None;
                         }
@@ -1347,16 +1756,17 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                         input: c.input,
                         group: c.group,
                         member: c.member,
-                        event_var,
+                        event_var: event_var.map(|id| (id, 0)),
                         is_clock: c.is_clock,
                         is_reset: c.is_reset,
                         width: c.width,
+                        deferred: None,
                         token: c.token,
                     });
                 }
                 Ok(ProtoDeclaration {
                     event_statements: HashMap::default(),
-                    comb_statements: vec![],
+                    comb_statements: CombList::default(),
                     post_comb_fns: vec![],
                     child_modules: vec![],
                     derived_clock_candidates: vec![],
@@ -1368,18 +1778,831 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                         is_var_form: x.is_var_form,
                         token: x.token,
                     }],
+                    tb_variables: vec![],
+                    tb_reset_nets: vec![],
+                    hier_instances: vec![],
                 })
             }
             air::Declaration::Null => Ok(ProtoDeclaration {
                 event_statements: HashMap::default(),
-                comb_statements: vec![],
+                comb_statements: CombList::default(),
                 post_comb_fns: vec![],
                 child_modules: vec![],
                 derived_clock_candidates: vec![],
                 external_components: vec![],
+                tb_variables: vec![],
+                tb_reset_nets: vec![],
+                hier_instances: vec![],
             }),
         }
     }
+}
+
+fn reference_copies(
+    mask: &num_bigint::BigUint,
+    from: &super::variable::VariableElement,
+    to: &super::variable::VariableElement,
+    full_width: usize,
+    token: TokenRange,
+    initial: bool,
+) -> Vec<ProtoStatement> {
+    let mut statements = vec![];
+    let mut bit = 0;
+    while bit < full_width {
+        if !mask.bit(bit as u64) {
+            bit += 1;
+            continue;
+        }
+        let lsb = bit;
+        while bit + 1 < full_width && mask.bit((bit + 1) as u64) {
+            bit += 1;
+        }
+        let msb = bit;
+        let width = msb - lsb + 1;
+        let select = (width != full_width).then_some((msb, lsb));
+        let expr = ProtoExpression::Variable {
+            var_offset: from.current,
+            select,
+            dynamic_select: None,
+            width,
+            var_full_width: full_width,
+            expr_context: ExpressionContext {
+                width,
+                signed: false,
+            },
+        };
+        let assign = ProtoAssignStatement {
+            dst: to.current,
+            dst_width: full_width,
+            select,
+            dynamic_select: None,
+            rhs_select: None,
+            expr,
+            dst_ff_current_offset: to.current_offset(),
+            comb_direct: to.is_ff() && !initial,
+            token,
+        };
+        // A dual-slot FF read-modify-write preserves other bits
+        // from its next slot. Keep copied bits there too, matching
+        // ordinary combinational assignment lowering.
+        if to.is_ff() && to.next_offset != to.current_offset() {
+            statements.push(ProtoStatement::Assign(ProtoAssignStatement {
+                dst: VarOffset::Ff(to.next_offset),
+                ..assign.clone()
+            }));
+        }
+        statements.push(ProtoStatement::Assign(assign));
+        bit += 1;
+    }
+    statements
+}
+
+/// Port names may denote the same actual interface element. Resolve this
+/// before lowering the child so procedural reads and writes use one slot.
+fn interface_reference_bindings(
+    analyzer: &mut veryl_analyzer::conv::Context,
+    metas: &HashMap<air::VarId, super::variable::VariableMeta>,
+    inst: &air::InstDeclaration,
+    module: &air::Module,
+) -> Result<Vec<air::InstInterfaceBinding>, SimulatorError> {
+    fn targets(
+        analyzer: &mut veryl_analyzer::conv::Context,
+        metas: &HashMap<air::VarId, super::variable::VariableMeta>,
+        module: &air::Module,
+        binding: &air::InstInterfaceBinding,
+    ) -> Option<Vec<VarOffset>> {
+        let child = module.variables.get(&binding.child)?;
+        let parent = metas.get(&binding.parent)?;
+        if !binding.index.is_const()
+            || !binding.select.is_empty()
+            || child.r#type.total_width() != Some(parent.width)
+        {
+            return None;
+        }
+        let selection = binding
+            .index
+            .eval_selection(analyzer, &parent.r#type.array)?;
+        if selection.result_start != 0 || child.r#type.total_array() != Some(selection.length) {
+            return None;
+        }
+        Some(
+            parent.elements[selection.source_start..selection.source_start + selection.length]
+                .iter()
+                .map(|e| e.current)
+                .collect(),
+        )
+    }
+    let mut bindings = vec![];
+    let mut actuals = HashSet::default();
+    for binding in &inst.interface_bindings {
+        if !module
+            .variables
+            .get(&binding.child)
+            .is_some_and(|v| v.kind == air::VarKind::Inout)
+        {
+            continue;
+        }
+        actuals.extend(
+            targets(analyzer, metas, module, binding)
+                .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?,
+        );
+        bindings.push(binding.clone());
+    }
+    if bindings.is_empty() {
+        return Ok(bindings);
+    }
+    let is_modport = |id: &air::VarId| {
+        module.variables.get(id).is_some_and(|v| {
+            module.port_types.iter().any(|(path, (ty, _))| {
+                matches!(ty.kind, air::TypeKind::Modport(..)) && v.path.starts_with(&path.0)
+            })
+        })
+    };
+    let mut candidates = vec![];
+    for input in &inst.inputs {
+        if is_modport(&input.id)
+            && let air::Expression::Term(factor) = &input.expr
+            && let air::Factor::Variable(parent, index, select, _) = factor.as_ref()
+        {
+            candidates.push(air::InstInterfaceBinding {
+                child: input.id,
+                parent: *parent,
+                index: index.clone(),
+                select: select.clone(),
+            });
+        }
+    }
+    for output in &inst.outputs {
+        if is_modport(&output.id)
+            && let [dst] = output.dst.as_slice()
+        {
+            candidates.push(air::InstInterfaceBinding {
+                child: output.id,
+                parent: dst.id,
+                index: dst.index.clone(),
+                select: dst.select.clone(),
+            });
+        }
+    }
+    for binding in candidates {
+        if let Some(selected) = targets(analyzer, metas, module, &binding)
+            && selected.iter().any(|offset| actuals.contains(offset))
+        {
+            bindings.push(binding);
+        }
+    }
+    Ok(bindings)
+}
+
+fn interface_reference_aliases(
+    context: &mut Context,
+    inst: &air::InstDeclaration,
+    module: &air::Module,
+    bindings: &[air::InstInterfaceBinding],
+) -> Result<Vec<Vec<(air::VarId, usize)>>, SimulatorError> {
+    let mut groups: HashMap<VarOffset, Vec<(air::VarId, usize)>> = HashMap::default();
+    for binding in bindings {
+        let Some(child) = module.variables.get(&binding.child) else {
+            continue;
+        };
+        let scope = context.scope();
+        let parent = scope
+            .variable_meta
+            .get(&binding.parent)
+            .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?;
+        if !binding.index.is_const()
+            || !binding.select.is_empty()
+            || child.r#type.total_width() != Some(parent.width)
+        {
+            return Err(SimulatorError::unsupported_description(&inst.token));
+        }
+        let selection = binding
+            .index
+            .eval_selection(&mut scope.analyzer_context, &parent.r#type.array)
+            .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?;
+        if selection.result_start != 0 || child.r#type.total_array() != Some(selection.length) {
+            return Err(SimulatorError::unsupported_description(&inst.token));
+        }
+        for element in 0..selection.length {
+            let group = groups
+                .entry(parent.elements[selection.source_start + element].current)
+                .or_default();
+            let member = (binding.child, element);
+            if !group.contains(&member) {
+                group.push(member);
+            }
+        }
+    }
+    Ok(groups.into_values().filter(|g| g.len() > 1).collect())
+}
+
+fn coalesce_interface_references(
+    groups: &[Vec<(air::VarId, usize)>],
+    metas: &mut HashMap<air::VarId, super::variable::VariableMeta>,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    for group in groups {
+        // An FF writer needs FF storage. Combinational writes to that shared
+        // slot use the existing direct-store and shadow-mirroring lowering.
+        let uniform_ff = group
+            .iter()
+            .find(|(id, _)| metas[id].elements.iter().all(|e| e.is_ff()));
+        let shared = uniform_ff
+            .map(|(id, element)| &metas[id].elements[*element])
+            .or_else(|| {
+                group
+                    .iter()
+                    .map(|(id, element)| &metas[id].elements[*element])
+                    .find(|e| e.is_ff())
+            })
+            .unwrap_or(&metas[&group[0].0].elements[group[0].1])
+            .clone();
+        for (id, element) in group {
+            metas.get_mut(id).unwrap().elements[*element] = shared.clone();
+        }
+    }
+    for meta in metas.values_mut() {
+        if meta.elements.len() < 2 {
+            continue;
+        }
+        let first = &meta.elements[0];
+        let stride = meta.elements[1].current_offset() - first.current_offset();
+        meta.uniform_buffer = meta.elements.iter().enumerate().all(|(i, element)| {
+            element.is_ff() == first.is_ff()
+                && element.current_offset() == first.current_offset() + stride * i as isize
+                && (!first.is_ff()
+                    || element.next_offset == first.next_offset + stride * i as isize)
+        });
+    }
+}
+
+fn connect_interface_references(
+    context: &mut Context,
+    inst: &air::InstDeclaration,
+    module: &air::Module,
+    child_metas: &HashMap<air::VarId, super::variable::VariableMeta>,
+    bindings: &[air::InstInterfaceBinding],
+) -> Result<Vec<ProtoStatement>, SimulatorError> {
+    let mut statements = vec![];
+    let mut output_masks: HashMap<VarOffset, num_bigint::BigUint> = HashMap::default();
+    for binding in bindings {
+        if let Some(child) = child_metas.get(&binding.child) {
+            let elements = child.elements.len();
+            let masks = if module.is_direction_free_member(binding.child) {
+                module.write_summary.driven_masks(binding.child, elements)
+            } else if inst.outputs.iter().any(|o| o.id == binding.child) {
+                vec![(num_bigint::BigUint::from(1u32) << child.width) - 1u32; elements]
+            } else {
+                vec![num_bigint::BigUint::default(); elements]
+            };
+            for (meta, mask) in child.elements.iter().zip(masks) {
+                *output_masks.entry(meta.current).or_default() |= mask;
+            }
+        }
+    }
+    let mut connected = HashSet::default();
+    for binding in bindings {
+        let child = child_metas
+            .get(&binding.child)
+            .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?;
+        let scope = context.scope();
+        let parent = scope
+            .variable_meta
+            .get(&binding.parent)
+            .cloned()
+            .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?;
+        if !binding.index.is_const() {
+            return Err(SimulatorError::unsupported_description(&inst.token));
+        }
+        let selection = binding
+            .index
+            .eval_selection(&mut scope.analyzer_context, &parent.r#type.array)
+            .ok_or_else(|| SimulatorError::unsupported_description(&inst.token))?;
+        if !binding.select.is_empty()
+            || parent.width != child.width
+            || selection.result_start != 0
+            || selection.length != child.elements.len()
+        {
+            return Err(SimulatorError::unsupported_description(&inst.token));
+        }
+        let full = (num_bigint::BigUint::from(1u32) << child.width) - 1u32;
+        for (element, child_element) in child.elements.iter().enumerate() {
+            let parent_element = &parent.elements[selection.source_start + element];
+            if !connected.insert((parent_element.current, child_element.current)) {
+                continue;
+            }
+            let output_mask = output_masks
+                .get(&child_element.current)
+                .cloned()
+                .unwrap_or_default()
+                & &full;
+            let input_mask = &full ^ &output_mask;
+            for (mask, from, to) in [
+                (&input_mask, parent_element, child_element),
+                (&output_mask, child_element, parent_element),
+            ] {
+                statements.extend(reference_copies(
+                    mask,
+                    from,
+                    to,
+                    child.width,
+                    inst.token,
+                    false,
+                ));
+            }
+        }
+    }
+    Ok(statements)
+}
+
+/// Initial stores operate on the referenced net even when its runtime writer
+/// lives in a child. Recover the binding tree from metas so cached subtrees
+/// receive the same initialization as freshly lowered instances.
+pub(crate) fn propagate_interface_initialization(
+    module: &air::Module,
+    metas: &HashMap<air::VarId, super::variable::VariableMeta>,
+    children: &[ModuleVariableMeta],
+    events: &mut HashMap<Event, Vec<ProtoStatement>>,
+) -> Result<(), SimulatorError> {
+    if !events.keys().any(Event::is_initial) {
+        return Ok(());
+    }
+    struct Binding {
+        from: super::variable::VariableElement,
+        to: super::variable::VariableElement,
+        mask: num_bigint::BigUint,
+        width: usize,
+        token: TokenRange,
+    }
+    fn collect(
+        module: &air::Module,
+        metas: &HashMap<air::VarId, super::variable::VariableMeta>,
+        children: &[ModuleVariableMeta],
+        bindings: &mut Vec<Binding>,
+    ) -> Result<(), SimulatorError> {
+        let mut analyzer = None;
+        for decl in &module.declarations {
+            let air::Declaration::Inst(inst) = decl else {
+                continue;
+            };
+            let air::Component::Module(child_module) = inst.component.as_ref() else {
+                continue;
+            };
+            let Some(child_meta) = children
+                .iter()
+                .find(|m| m.name == inst.name && m.hierarchy == inst.hierarchy)
+            else {
+                continue;
+            };
+            let references = if inst.interface_bindings.iter().any(|b| {
+                child_module
+                    .variables
+                    .get(&b.child)
+                    .is_some_and(|v| v.kind == air::VarKind::Inout)
+            }) {
+                let analyzer = analyzer.get_or_insert_with(|| {
+                    let mut analyzer = veryl_analyzer::conv::Context::default();
+                    analyzer.variables = module.variables.clone();
+                    analyzer.functions = module.functions.clone();
+                    analyzer
+                });
+                interface_reference_bindings(analyzer, metas, inst, child_module)?
+            } else {
+                vec![]
+            };
+            for binding in &references {
+                let (Some(parent), Some(child)) = (
+                    metas.get(&binding.parent),
+                    child_meta.variable_meta.get(&binding.child),
+                ) else {
+                    continue;
+                };
+                let analyzer = analyzer.get_or_insert_with(|| {
+                    let mut analyzer = veryl_analyzer::conv::Context::default();
+                    analyzer.variables = module.variables.clone();
+                    analyzer.functions = module.functions.clone();
+                    analyzer
+                });
+                let Some(selection) = binding.index.eval_selection(analyzer, &parent.r#type.array)
+                else {
+                    continue;
+                };
+                let direction_free = child_module.is_direction_free_member(binding.child);
+                let elements = child.elements.len();
+                let full = (num_bigint::BigUint::from(1u32) << child.width) - 1u32;
+                let (output_masks, initial_masks) = if direction_free {
+                    let summary = &child_module.write_summary;
+                    let initial = if summary.writes(binding.child).next().is_some() {
+                        summary.written_masks(binding.child, elements)
+                    } else {
+                        vec![full.clone(); elements]
+                    };
+                    (summary.driven_masks(binding.child, elements), initial)
+                } else if inst.outputs.iter().any(|o| o.id == binding.child) {
+                    (vec![full.clone(); elements], vec![full.clone(); elements])
+                } else {
+                    (
+                        vec![num_bigint::BigUint::default(); elements],
+                        vec![full.clone(); elements],
+                    )
+                };
+                for ((element, child_element), (output_mask, initial_mask)) in child
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .zip(output_masks.into_iter().zip(initial_masks))
+                {
+                    let parent_element = &parent.elements[selection.source_start + element];
+                    if output_mask != 0u32.into() {
+                        bindings.push(Binding {
+                            from: parent_element.clone(),
+                            to: child_element.clone(),
+                            mask: output_mask,
+                            width: child.width,
+                            token: inst.token,
+                        });
+                    }
+                    // Any initial store in the child reaches the same net,
+                    // including bits with a runtime writer in the child.
+                    if initial_mask != 0u32.into() {
+                        bindings.push(Binding {
+                            from: child_element.clone(),
+                            to: parent_element.clone(),
+                            mask: initial_mask,
+                            width: child.width,
+                            token: inst.token,
+                        });
+                    }
+                }
+            }
+            collect(
+                child_module,
+                &child_meta.variable_meta,
+                &child_meta.children,
+                bindings,
+            )?;
+        }
+        Ok(())
+    }
+    let mut bindings = vec![];
+    collect(module, metas, children, &mut bindings)?;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    fn rewrite(statements: &mut Vec<ProtoStatement>, bindings: &HashMap<VarOffset, Vec<&Binding>>) {
+        let mut result = vec![];
+        for mut statement in std::mem::take(statements) {
+            match &mut statement {
+                ProtoStatement::If(x) => {
+                    rewrite(&mut x.true_side, bindings);
+                    rewrite(&mut x.false_side, bindings);
+                    result.push(statement);
+                    continue;
+                }
+                ProtoStatement::Case(x) => {
+                    for arm in &mut x.arms {
+                        rewrite(&mut arm.body, bindings);
+                    }
+                    rewrite(&mut x.default, bindings);
+                    result.push(statement);
+                    continue;
+                }
+                ProtoStatement::For(x) => {
+                    rewrite(&mut x.body, bindings);
+                    result.push(statement);
+                    continue;
+                }
+                ProtoStatement::SequentialBlock(body) => {
+                    rewrite(body, bindings);
+                    result.push(statement);
+                    continue;
+                }
+                ProtoStatement::CompiledBlock(x) if !x.original_stmts.is_empty() => {
+                    let mut body = x.original_stmts.as_ref().clone();
+                    rewrite(&mut body, bindings);
+                    result.extend(body);
+                    continue;
+                }
+                _ => {}
+            }
+            if let ProtoStatement::AssignDynamic(x) = &statement {
+                // Match only referenced elements, keeping unconnected storage
+                // on the original path. Test the index before executing the
+                // store so an RHS/LHS update cannot change which alias receives it.
+                let mut indices: Vec<_> = bindings
+                    .keys()
+                    .filter_map(|offset| {
+                        if offset.is_ff() != x.dst_base.is_ff() {
+                            return None;
+                        }
+                        let delta = offset.raw() - x.dst_base.raw();
+                        if x.dst_stride == 0 || delta % x.dst_stride != 0 {
+                            return None;
+                        }
+                        let index = delta / x.dst_stride;
+                        (index >= 0 && (index as usize) < x.dst_num_elements)
+                            .then_some(index as usize)
+                    })
+                    .collect();
+                if x.dst_stride == 0 && bindings.contains_key(&x.dst_base) {
+                    indices.extend(0..x.dst_num_elements);
+                }
+                // A narrow index cannot address every element. Avoid
+                // truncating an unreachable element into a matching index.
+                let index_bits = x
+                    .dst_index_expr
+                    .width()
+                    .saturating_sub(usize::from(x.dst_index_expr.expr_context().signed));
+                indices.retain(|index| {
+                    index_bits >= usize::BITS as usize || (*index >> index_bits) == 0
+                });
+                indices.sort_unstable();
+                indices.dedup();
+                if !indices.is_empty() {
+                    let mut fallback = vec![statement.clone()];
+                    for index in indices.into_iter().rev() {
+                        let slot = x.dst_base.raw() + x.dst_stride * index as isize;
+                        let mut body = vec![ProtoStatement::Assign(ProtoAssignStatement {
+                            dst: VarOffset::new(x.dst_base.is_ff(), slot),
+                            dst_width: x.dst_width,
+                            select: x.select,
+                            dynamic_select: x.dynamic_select.clone(),
+                            rhs_select: x.rhs_select,
+                            expr: x.expr.clone(),
+                            dst_ff_current_offset: x.dst_ff_current_base_offset
+                                + x.dst_stride * index as isize,
+                            comb_direct: x.comb_direct,
+                            token: TokenRange::default(),
+                        })];
+                        rewrite(&mut body, bindings);
+                        let width = x.dst_index_expr.width();
+                        let operand_context = x.dst_index_expr.expr_context();
+                        let cond = ProtoExpression::Binary {
+                            x: Box::new(x.dst_index_expr.clone()),
+                            op: air::Op::Eq,
+                            y: Box::new(ProtoExpression::Value {
+                                value: Value::new(index as u64, width, operand_context.signed),
+                                width,
+                                expr_context: *operand_context,
+                            }),
+                            width: 1,
+                            expr_context: ExpressionContext {
+                                width: 1,
+                                signed: false,
+                            },
+                        };
+                        fallback = vec![ProtoStatement::If(super::statement::ProtoIfStatement {
+                            cond: Some(cond),
+                            true_side: body,
+                            false_side: fallback,
+                        })];
+                    }
+                    result.extend(fallback);
+                    continue;
+                }
+            }
+            let mut written = vec![];
+            match &statement {
+                ProtoStatement::Assign(x) => written.push((x.dst, x.select)),
+                ProtoStatement::SystemFunctionCall(
+                    super::statement::ProtoSystemFunctionCall::Readmemh { elements, .. },
+                ) => {
+                    written.extend(elements.iter().map(|e| (e.current, None)));
+                }
+                _ => {}
+            }
+            let mut stores = vec![statement];
+            let coverage = |range: BitRange, width: usize| match range {
+                Some((msb, lsb)) => {
+                    ((num_bigint::BigUint::from(1u32) << (msb - lsb + 1)) - 1u32) << lsb
+                }
+                None => (num_bigint::BigUint::from(1u32) << width) - 1u32,
+            };
+            let mut seen: HashMap<VarOffset, num_bigint::BigUint> = HashMap::default();
+            for (offset, range) in &written {
+                if let Some(edges) = bindings.get(offset) {
+                    *seen.entry(*offset).or_default() |= coverage(*range, edges[0].width);
+                }
+            }
+            let mut pending: VecDeque<_> = written.into();
+            while let Some((offset, range)) = pending.pop_front() {
+                let Some(edges) = bindings.get(&offset) else {
+                    continue;
+                };
+                for binding in edges {
+                    let mask = coverage(range, binding.width) & &binding.mask;
+                    let previous = seen.entry(binding.to.current).or_default();
+                    let mask = &mask ^ (&mask & &*previous);
+                    if mask == 0u32.into() {
+                        continue;
+                    }
+                    *previous |= &mask;
+                    let copies = reference_copies(
+                        &mask,
+                        &binding.from,
+                        &binding.to,
+                        binding.width,
+                        binding.token,
+                        true,
+                    );
+                    let mut outputs = vec![];
+                    for copy in &copies {
+                        gather_bit_aware_outputs(copy, &mut outputs);
+                    }
+                    pending.extend(outputs);
+                    stores.extend(copies);
+                }
+            }
+            // A testbench settles comb logic between statements. Keep the
+            // original store and reference updates atomic, or the runtime
+            // output copy can overwrite the new parent value first.
+            if stores.len() > 1 {
+                result.push(ProtoStatement::SequentialBlock(stores));
+            } else {
+                result.extend(stores);
+            }
+        }
+        *statements = result;
+    }
+    let mut edges: HashMap<VarOffset, Vec<&Binding>> = HashMap::default();
+    for binding in &bindings {
+        edges.entry(binding.from.current).or_default().push(binding);
+    }
+    for (event, statements) in events {
+        if event.is_initial() {
+            rewrite(statements, &edges);
+        }
+    }
+    Ok(())
+}
+
+fn input_port_array_elements(
+    context: &mut Context,
+    input: &air::Expression,
+    port: &VariableMeta,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    let count = port.elements.len();
+    let target = &port.r#type;
+    let mut expressions = if let Some(elements) =
+        super::expression::array_slice_elements(context, input, Some(target))?
+    {
+        if elements.len() != count {
+            return Err(SimulatorError::unsupported_description(
+                &input.token_range(),
+            ));
+        }
+        elements
+    } else if let Some(elements) = const_array_element_exprs(context, input, Some(target), count)? {
+        return Ok(Some(elements));
+    } else if let Some(elements) = array_literal_element_exprs(context, input, target, count)? {
+        elements
+    } else {
+        return input_port_array_variable(context, input, port);
+    };
+
+    for expr in &mut expressions {
+        size_literal_rhs(expr, None, None, port.width);
+    }
+    Ok(Some(expressions))
+}
+
+fn input_port_array_variable(
+    context: &mut Context,
+    input: &air::Expression,
+    port: &VariableMeta,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    // The shape also distinguishes a one-element array port from a scalar.
+    if port.r#type.array.is_empty() {
+        return Ok(None);
+    }
+    let air::Expression::Term(factor) = input else {
+        return Ok(None);
+    };
+    let air::Factor::Variable(id, index, select, _) = factor.as_ref() else {
+        return Ok(None);
+    };
+    if !select.is_empty() {
+        return Ok(None);
+    }
+
+    let scope = context.scope();
+    let Some(source) = scope.variable_meta.get(id) else {
+        return Ok(None);
+    };
+    let count = port.elements.len();
+    let base = if index.indices.is_empty() {
+        Some(0)
+    } else {
+        index
+            .eval_value(&mut scope.analyzer_context)
+            .and_then(|indices| {
+                partial_index_base(
+                    source.r#type.array.as_slice(),
+                    &indices,
+                    count,
+                    source.elements.len(),
+                )
+            })
+    };
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let token = input.token_range();
+    let elements = source
+        .elements
+        .get(base..base + count)
+        .ok_or_else(|| SimulatorError::unsupported_description(&token))?;
+    let mut expressions = Vec::with_capacity(count);
+    let source_is_string = source.r#type.is_string();
+    let width = if source_is_string {
+        source.width
+    } else {
+        port.width
+    };
+    for element in elements {
+        let read = ProtoExpression::Variable {
+            var_offset: element.current,
+            select: None,
+            dynamic_select: None,
+            width,
+            var_full_width: width,
+            expr_context: ExpressionContext {
+                width,
+                signed: false,
+            },
+        };
+        let expr = if source_is_string {
+            super::string_type_utils::cast(
+                read,
+                source.string_width,
+                port.r#type.is_string(),
+                "a bit operation",
+                &token,
+                ExpressionContext {
+                    width: port.width,
+                    signed: false,
+                },
+            )?
+        } else {
+            read
+        };
+        expressions.push(expr);
+    }
+    Ok(Some(expressions))
+}
+
+/// At a hierarchy template's boundary, the parent net each clock or reset
+/// port is wired to: the instance's events read it instead of the port, as
+/// aliasing would.  The port copy settles with the comb logic, after the
+/// derived edge that fires the event has already been taken from the parent
+/// net.
+fn clock_reset_inputs(
+    context: &mut Context,
+    src: &air::InstDeclaration,
+    child: &air::Module,
+    child_meta: &HashMap<air::VarId, VariableMeta>,
+) -> HashMap<VarOffset, VarOffset> {
+    let mut map: HashMap<VarOffset, VarOffset> = HashMap::default();
+    let scope = context.scope();
+    for input in &src.inputs {
+        let Some(port) = child.variables.get(&input.id) else {
+            continue;
+        };
+        if !(port.r#type.is_clock() || port.r#type.is_reset()) {
+            continue;
+        }
+        let air::Expression::Term(factor) = &input.expr else {
+            continue;
+        };
+        let air::Factor::Variable(parent_id, index, select, _) = factor.as_ref() else {
+            continue;
+        };
+        if !index.indices.is_empty() || !select.is_empty() {
+            continue;
+        }
+        // An event reading parent storage would race the parent's own NBA.
+        if scope.ff_table.has_ff_writer(*parent_id) {
+            continue;
+        }
+        let (Some(parent_meta), Some(child_port)) = (
+            scope.variable_meta.get(parent_id),
+            child_meta.get(&input.id),
+        ) else {
+            continue;
+        };
+        if parent_meta.elements.len() != child_port.elements.len()
+            || parent_meta.width != child_port.width
+            || parent_meta.native_bytes != child_port.native_bytes
+        {
+            continue;
+        }
+        for (c, p) in child_port.elements.iter().zip(&parent_meta.elements) {
+            map.insert(c.current, p.current);
+        }
+    }
+    map
 }
 
 impl Conv<&air::InstDeclaration> for ProtoDeclaration {
@@ -1393,35 +2616,31 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let mut child_analyzer_context = veryl_analyzer::conv::Context::default();
         child_analyzer_context.variables = child_module.variables.clone();
         child_analyzer_context.functions = child_module.functions.clone();
-        let mut child_ff_table = child_module.ff_table.clone();
-        if context.config.disable_ff_opt {
-            child_ff_table.force_all_ff();
-        }
-
-        // Comb-to-FF hoist: clone child declarations and mutate them —
-        // move comb-side `let` writes into the consuming FF block, then
-        // rebuild the FfTable on the hoisted form.
-        let mut hoisted_child_decls = child_module.declarations.clone();
-        {
-            let plans = veryl_analyzer::ir::comb_to_ff_hoist::plan_hoists(
-                &hoisted_child_decls,
-                &child_ff_table,
-                &child_module.variables,
-            );
-            veryl_analyzer::ir::comb_to_ff_hoist::apply_hoists(
-                &mut hoisted_child_decls,
-                &plans,
-                &child_module.variables,
-            );
-            child_ff_table = air::FfTable::default();
-            for (i, x) in hoisted_child_decls.iter().enumerate() {
-                x.gather_ff(&mut child_analyzer_context, &mut child_ff_table, i);
-            }
-            child_ff_table.update_is_ff(&hoisted_child_decls, &mut child_analyzer_context);
-            if context.config.disable_ff_opt {
-                child_ff_table.force_all_ff();
-            }
-        }
+        crate::ir::module::lower_function_loops(child_module, &mut child_analyzer_context);
+        let peeled = context
+            .peel_cache
+            .entry(Arc::as_ptr(&src.component))
+            .or_insert_with(|| {
+                crate::ir::module::peeled_declarations(child_module, &mut child_analyzer_context)
+            })
+            .clone();
+        let scope = context.scope();
+        let reference_bindings = interface_reference_bindings(
+            &mut scope.analyzer_context,
+            &scope.variable_meta,
+            src,
+            child_module,
+        )?;
+        let reference_aliases =
+            interface_reference_aliases(context, src, child_module, &reference_bindings)?;
+        let reference_ids: HashSet<_> = reference_bindings.iter().map(|b| b.child).collect();
+        let (hoisted_child_decls, child_ff_table) = crate::ir::module::simulated_declarations(
+            child_module,
+            &mut child_analyzer_context,
+            context.config.disable_ff_opt,
+            peeled,
+            &reference_aliases,
+        );
         let child_decls: &[air::Declaration] = &hoisted_child_decls;
 
         let mut ff_start = context.ff_total_bytes as isize;
@@ -1434,15 +2653,26 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         // Analyzer-IR pre-pass to identify multi-RMW FFs.  Same as
         // ProtoModule::conv but for child module.
-        let multi_rmw_set = analyze_multi_write(
+        let mut multi_rmw_set = analyze_multi_write(
             child_decls,
             &mut child_analyzer_context,
             context.config.disable_ff_opt,
         );
         let dyn_indexed = collect_dyn_indexed_vars(child_decls);
+        let has_reference_aliases = !reference_aliases.is_empty();
+        // Writes through different port names can be partial writes to one
+        // FF. Give their common slot a shadow for ordered read-modify-writes.
+        for group in &reference_aliases {
+            multi_rmw_set.extend(group.iter().copied());
+        }
 
         let (mut child_variable_meta, child_ff_count, child_comb_count) = create_variable_meta(
             &child_module.variables,
+            &collect_string_widths(
+                &child_module.variables,
+                &child_analyzer_context.functions,
+                child_decls,
+            )?,
             &child_ff_table,
             &multi_rmw_set,
             &dyn_indexed,
@@ -1453,39 +2683,50 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         context.ff_total_bytes += child_ff_count;
         context.comb_total_bytes += child_comb_count;
+        coalesce_interface_references(&reference_aliases, &mut child_variable_meta);
 
         // Alias child input/output port storage to the parent slot it's wired
         // to, eliminating the inter-module copy at settle_comb.  De-aliased only
         // for the reuse-target DUT boundary — see `port_alias_enabled`.
         let component_key = Arc::as_ptr(&src.component);
-        let alias_enabled = context.dut_reuse.port_alias_enabled(
-            component_key,
-            child_ff_count,
-            child_comb_count,
-            context.in_reuse_dut,
-            context.config.dut_reuse,
-        );
+        // A reused subtree replays its statements only, not the testbench
+        // handles renamed below.
+        let reusable = context.config.dut_reuse
+            && !has_reference_aliases
+            && !nested_tb::has_testbench(context, &src.component);
+        let hier_template = context
+            .dut_reuse
+            .is_hier_template_in(component_key, &context.hier_open)
+            && !has_reference_aliases
+            && !nested_tb::has_testbench(context, &src.component);
+        let alias_enabled = !hier_template
+            && context.dut_reuse.port_alias_enabled(
+                component_key,
+                child_ff_count,
+                child_comb_count,
+                context.in_reuse_dut,
+                reusable,
+            );
         let mut aliased_input_ids: HashSet<air::VarId> = HashSet::default();
         if alias_enabled {
             for input in &src.inputs {
-                let Some(air::Expression::Term(factor)) = input.single() else {
+                if reference_ids.contains(&input.id) {
+                    continue;
+                }
+                let air::Expression::Term(factor) = &input.expr else {
                     continue;
                 };
                 let air::Factor::Variable(parent_id, idx, sel, _) = factor.as_ref() else {
                     continue;
                 };
-                if !idx.0.is_empty() || !sel.is_empty() {
+                if !idx.indices.is_empty() || !sel.is_empty() {
                     continue;
                 }
                 // Reading parent storage directly during an event would
                 // race the parent's own NBA commit; reject when the
                 // parent has any always_ff writer.
                 let parent_scope = context.scope();
-                let parent_has_ff_writer = parent_scope
-                    .ff_table
-                    .table
-                    .iter()
-                    .any(|((vid, _), entry)| *vid == *parent_id && entry.assigned.is_some());
+                let parent_has_ff_writer = parent_scope.ff_table.has_ff_writer(*parent_id);
                 if parent_has_ff_writer {
                     continue;
                 }
@@ -1500,6 +2741,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 if parent_meta.elements.len() != child_meta.elements.len()
                     || parent_meta.width != child_meta.width
                     || parent_meta.native_bytes != child_meta.native_bytes
+                    || parent_meta.r#type.is_string() != child_meta.r#type.is_string()
                 {
                     continue;
                 }
@@ -1522,27 +2764,23 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let mut already_aliased_parent_ids: HashSet<air::VarId> = HashSet::default();
         if alias_enabled {
             for output in &src.outputs {
+                if reference_ids.contains(&output.id) {
+                    continue;
+                }
                 // A concat destructure (multiple dsts) maps each parent var
                 // to a slice of the child port — no whole-var alias exists.
                 let [parent_dst] = output.dst.as_slice() else {
                     continue;
                 };
-                if !parent_dst.index.0.is_empty() || !parent_dst.select.is_empty() {
+                if !parent_dst.index.indices.is_empty() || !parent_dst.select.is_empty() {
                     continue;
                 }
-                let child_output_is_ff = child_ff_table
-                    .table
-                    .iter()
-                    .any(|((vid, _), entry)| *vid == output.id && entry.assigned.is_some());
+                let child_output_is_ff = child_ff_table.has_ff_writer(output.id);
                 if child_output_is_ff {
                     continue;
                 }
                 let parent_scope = context.scope();
-                let parent_has_ff_writer = parent_scope
-                    .ff_table
-                    .table
-                    .iter()
-                    .any(|((vid, _), entry)| *vid == parent_dst.id && entry.assigned.is_some());
+                let parent_has_ff_writer = parent_scope.ff_table.has_ff_writer(parent_dst.id);
                 if parent_has_ff_writer {
                     continue;
                 }
@@ -1560,6 +2798,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 if parent_meta.elements.len() != child_meta.elements.len()
                     || parent_meta.width != child_meta.width
                     || parent_meta.native_bytes != child_meta.native_bytes
+                    || parent_meta.r#type.is_string() != child_meta.r#type.is_string()
                 {
                     continue;
                 }
@@ -1578,41 +2817,67 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         }
 
         let mut all_event_statements: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
-        let mut all_comb_statements: Vec<ProtoStatement> = vec![];
+        let mut all_comb_statements = CombList::default();
         let mut all_post_comb_fns: Vec<ProtoStatement> = vec![];
         let mut all_child_modules: Vec<ModuleVariableMeta> = vec![];
         let mut all_derived_clock_candidates: Vec<EdgeCandidate> = vec![];
+        let mut all_external_components: Vec<ProtoExternalComponent> = vec![];
+        let mut all_tb_variables: Vec<TbVariable> = vec![];
+        let mut all_tb_reset_nets = vec![];
+        let mut all_hier_instances: Vec<HierInstance> = vec![];
+        let mut hier_instance: Option<HierInstance> = None;
 
         // Cross-test DUT reuse: if this component was already converted (earlier
         // test/instance), restore its subtree relocated to this instance's
         // offsets, skipping IR assembly AND codegen.  `child_variable_meta` and
         // the port copies / event remap below are still rebuilt fresh.
-        let (reuse_hit, claim_guard) = match context.dut_reuse.try_reuse_or_claim(
-            component_key,
-            alias_enabled,
-            ff_start,
-            comb_start,
-            context.config.dut_reuse,
-        ) {
-            ReuseOutcome::Hit(r) => (Some(r), None),
-            ReuseOutcome::Compute(g) => (None, Some(g)),
-            ReuseOutcome::Disabled => (None, None),
+        let mut _hier_claim = None;
+        let mut hier_verify = None;
+        let (reuse_hit, claim_guard) = if hier_template {
+            match context
+                .dut_reuse
+                .hier_lookup(component_key, ff_start, comb_start)
+            {
+                HierOutcome::Hit(r, inst) => {
+                    hier_instance = inst;
+                    (Some(r), None)
+                }
+                HierOutcome::Compute(claim) => {
+                    _hier_claim = claim;
+                    (None, None)
+                }
+                HierOutcome::Verify(entry) => {
+                    hier_verify = Some(entry);
+                    (None, None)
+                }
+            }
+        } else {
+            match context.dut_reuse.try_reuse_or_claim(
+                component_key,
+                alias_enabled,
+                ff_start,
+                comb_start,
+                reusable,
+            ) {
+                ReuseOutcome::Hit(r) => (Some(r), None),
+                ReuseOutcome::Compute(g) => (None, Some(g)),
+                ReuseOutcome::Disabled => (None, None),
+            }
         };
         if let Some(reuse) = reuse_hit {
             // Re-key the cached subtree's grandchild derived-clock event ids
             // (minted near u32::MAX) to fresh ones, else they collide with ids
             // this context mints for its own parts.  Small per-scope ids pass through.
-            let threshold = air::VarId::from_raw(u32::MAX / 2);
             let mut id_map: HashMap<air::VarId, air::VarId> = HashMap::default();
             let mut intern = |vid: air::VarId, ctx: &mut Context| {
-                if vid > threshold {
+                if Context::is_internal_event_id(vid) {
                     id_map
                         .entry(vid)
                         .or_insert_with(|| ctx.alloc_internal_event_id());
                 }
             };
             for ev in reuse.event_statements.keys() {
-                if let Event::Clock(v) | Event::Reset(v) = ev {
+                if let Event::Clock(v, _) | Event::Reset(v, _) = ev {
                     intern(*v, context);
                 }
             }
@@ -1621,8 +2886,8 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             }
             let rekey = |ev: Event| -> Event {
                 match ev {
-                    Event::Clock(v) => Event::Clock(id_map.get(&v).copied().unwrap_or(v)),
-                    Event::Reset(v) => Event::Reset(id_map.get(&v).copied().unwrap_or(v)),
+                    Event::Clock(v, e) => Event::Clock(id_map.get(&v).copied().unwrap_or(v), e),
+                    Event::Reset(v, e) => Event::Reset(id_map.get(&v).copied().unwrap_or(v), e),
                     other => other,
                 }
             };
@@ -1634,6 +2899,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             all_comb_statements = reuse.comb_statements;
             all_post_comb_fns = reuse.post_comb_fns;
             all_child_modules = reuse.child_modules;
+            all_hier_instances = reuse.hier_instances;
             all_derived_clock_candidates = reuse
                 .derived_clock_candidates
                 .into_iter()
@@ -1666,6 +2932,24 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             // de-aliased; internals relocate uniformly with the DUT).
             let prev_in_reuse_dut = context.in_reuse_dut;
             context.in_reuse_dut = prev_in_reuse_dut || !alias_enabled;
+            if hier_template {
+                context
+                    .hier_open
+                    .push(context.dut_reuse.hier_group(component_key));
+            }
+            // A template nested in another reads what either lifts.
+            let lifted = match (
+                hier_template
+                    .then(|| context.dut_reuse.hier_lifted(component_key))
+                    .flatten(),
+                context.hier_lifted.clone(),
+            ) {
+                (Some(own), Some(outer)) => {
+                    Some(Arc::new(own.union(&outer).copied().collect::<HashSet<_>>()))
+                }
+                (own, outer) => own.or(outer),
+            };
+            let prev_hier_lifted = std::mem::replace(&mut context.hier_lifted, lifted);
 
             for decl in child_decls {
                 let mut proto_decl: ProtoDeclaration = Conv::conv(context, decl)?;
@@ -1678,30 +2962,158 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 all_post_comb_fns.extend(proto_decl.post_comb_fns);
                 all_child_modules.extend(proto_decl.child_modules);
                 all_derived_clock_candidates.extend(proto_decl.derived_clock_candidates);
+                all_external_components.extend(proto_decl.external_components);
+                all_tb_variables.extend(proto_decl.tb_variables);
+                all_tb_reset_nets.extend(proto_decl.tb_reset_nets);
+                all_hier_instances.extend(proto_decl.hier_instances);
             }
 
             // A nested test module's initial/final statements merge into the
             // parent, where the same instance names may mean other instances;
             // resolve them against its own child tree while its scope is
             // current.
+            crate::ir::external::bind_component_refs(
+                &mut all_event_statements,
+                &mut all_external_components,
+            )?;
             crate::ir::hier_ref::resolve_hier_refs(
                 context,
                 &mut all_event_statements,
                 &all_child_modules,
             )?;
+            crate::ir::hier_ref::resolve_component_connects(
+                context,
+                &mut all_external_components,
+                &all_child_modules,
+                &all_derived_clock_candidates,
+                &nested_tb::signal_offsets(all_tb_variables.iter().map(|x| (&x.id, &x.meta))),
+            )?;
 
             context.in_reuse_dut = prev_in_reuse_dut;
+            if hier_template {
+                context.hier_open.pop();
+            }
+            let lifted = std::mem::replace(&mut context.hier_lifted, prev_hier_lifted);
             context.scope_contexts.pop();
 
-            try_compile_inst_chunks(
-                context,
-                src,
-                ff_start,
-                comb_start,
-                alias_enabled,
-                &mut all_event_statements,
-                &mut all_comb_statements,
-            );
+            let raw_fingerprint = (hier_template && lifted.is_some()).then(|| {
+                hier_raw_fingerprint(
+                    context,
+                    ff_start,
+                    comb_start,
+                    &all_comb_statements,
+                    &all_post_comb_fns,
+                    &all_event_statements,
+                    &all_hier_instances,
+                )
+            });
+            let verifying = hier_verify.is_some();
+            let verified = hier_verify.filter(|entry| {
+                let same =
+                    entry.raw_fingerprint().is_some() && entry.raw_fingerprint() == raw_fingerprint;
+                if crate::ir::hier::diag() {
+                    eprintln!(
+                        "[hier] specialization {} {}",
+                        child_module.name,
+                        if same {
+                            "matches its template"
+                        } else {
+                            "differs, converted flat"
+                        }
+                    );
+                }
+                same
+            });
+            if let Some(entry) = verified {
+                #[cfg(test)]
+                context
+                    .dut_reuse
+                    .hier_matched
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (reused, inst) =
+                    crate::backend::inst::hier_relocate(&entry, ff_start, comb_start);
+                all_event_statements = reused.event_statements;
+                all_comb_statements = reused.comb_statements;
+                all_post_comb_fns = reused.post_comb_fns;
+                all_hier_instances = reused.hier_instances;
+                hier_instance = inst;
+            } else if hier_template && !verifying {
+                let mut stmts = std::mem::take(&mut all_comb_statements).into_vec();
+                stmts.append(&mut all_post_comb_fns);
+                let template = match crate::ir::hier::HierTemplate::build(
+                    context,
+                    child_module.name,
+                    stmts,
+                    ff_start,
+                    comb_start,
+                ) {
+                    Ok(t) => Some(t),
+                    Err(flat) => {
+                        all_comb_statements = CombList::from(flat);
+                        None
+                    }
+                };
+                if let Some(t) = &template
+                    && context.config.use_jit
+                {
+                    t.plan_cells(
+                        &child_module.name.to_string(),
+                        &child_variable_meta,
+                        &all_child_modules,
+                        &crate::ir::statement::flat_events(&all_event_statements),
+                        &context.comb_reloc[comb_reloc_start..],
+                        context.config.use_4state,
+                    );
+                }
+                hier_instance = template.as_ref().map(|t| HierInstance {
+                    template: Arc::clone(t),
+                    ff_delta: 0,
+                    comb_delta: 0,
+                });
+                // Nested templates' events stay their own nodes, beside the
+                // ones over this template's statements.
+                let nested_events = if template.is_some() {
+                    crate::ir::hier::take_nested_events(&mut all_event_statements)
+                } else {
+                    HashMap::default()
+                };
+                let comb = Arc::new(std::mem::take(&mut all_comb_statements).into_vec());
+                all_comb_statements = CombList::shared(Arc::clone(&comb));
+                let nodes = context.dut_reuse.hier_store(
+                    component_key,
+                    ff_start,
+                    comb_start,
+                    context.ff_total_bytes - ff_start as usize,
+                    context.comb_total_bytes - comb_start as usize,
+                    &all_event_statements,
+                    comb,
+                    &all_child_modules,
+                    &all_derived_clock_candidates,
+                    &context.comb_reloc[comb_reloc_start..],
+                    template,
+                    raw_fingerprint,
+                    &all_hier_instances,
+                    &nested_events,
+                );
+                if let Some(nodes) = nodes {
+                    all_event_statements = nodes;
+                }
+                for (event, stmts) in nested_events {
+                    all_event_statements.entry(event).or_default().extend(stmts);
+                }
+            } else if !has_reference_aliases && !hears_component_reset(&all_external_components) {
+                let mut comb = std::mem::take(&mut all_comb_statements).into_vec();
+                try_compile_inst_chunks(
+                    context,
+                    src,
+                    ff_start,
+                    comb_start,
+                    alias_enabled,
+                    &mut all_event_statements,
+                    &mut comb,
+                );
+                all_comb_statements = CombList::from(comb);
+            }
 
             // Publish this component's whole internal subtree (statements +
             // child-module metas + nested derived-clock candidates) for later
@@ -1713,162 +3125,68 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             if let Some(guard) = claim_guard {
                 let ff_size = context.ff_total_bytes - ff_start as usize;
                 let comb_size = context.comb_total_bytes - comb_start as usize;
+                let comb = Arc::new(std::mem::take(&mut all_comb_statements).into_vec());
+                all_comb_statements = CombList::shared(Arc::clone(&comb));
                 guard.store(
                     ff_start,
                     comb_start,
                     ff_size,
                     comb_size,
                     &all_event_statements,
-                    &all_comb_statements,
+                    comb,
                     &all_post_comb_fns,
                     &all_child_modules,
                     &all_derived_clock_candidates,
                     &context.comb_reloc[comb_reloc_start..],
+                    &all_hier_instances,
                 );
             }
         }
+        all_hier_instances.extend(hier_instance);
+
+        // Direction-free interface references exchange only the bits written
+        // on each side. Whole-member copies would overwrite disjoint drivers.
+        all_comb_statements.extend(connect_interface_references(
+            context,
+            src,
+            child_module,
+            &child_variable_meta,
+            &reference_bindings,
+        )?);
 
         // Input ports: parent expr → child port var
         for input in &src.inputs {
-            if aliased_input_ids.contains(&input.id) {
+            if aliased_input_ids.contains(&input.id) || reference_ids.contains(&input.id) {
                 continue;
             }
             let child_meta = child_variable_meta.get(&input.id).unwrap();
 
-            // One expression per port element: an unpacked-array slice, wired
-            // element-wise.
-            if input.exprs.len() != 1 {
-                if input.exprs.len() != child_meta.elements.len() {
-                    return Err(SimulatorError::unsupported_description(&src.token));
-                }
-                for (child_element, expr) in child_meta.elements.iter().zip(&input.exprs) {
-                    let mut proto_expr: ProtoExpression = Conv::conv(context, expr)?;
-                    size_literal_rhs(&mut proto_expr, None, None, child_meta.width);
+            let input_expr = &input.expr;
+            if let Some(expressions) = input_port_array_elements(context, input_expr, child_meta)? {
+                all_comb_statements.extend(context.pending_statements.drain(..));
+                for (element, expr) in child_meta.elements.iter().zip(expressions) {
                     all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
-                        dst_width: child_meta.width,
-                        select: None,
-                        dynamic_select: None,
-                        rhs_select: None,
-                        expr: proto_expr,
-                        dst_ff_current_offset: 0, // not FF
-                        comb_direct: false,
-                        token: TokenRange::default(),
-                    }));
-                }
-                continue;
-            }
-            let input_expr = &input.exprs[0];
-
-            // Array port fed by a const array (`inst u: Sub (i: pk::TBL)`).
-            if let Some(exprs) = const_array_element_exprs(input_expr, child_meta.elements.len()) {
-                for (child_element, expr) in child_meta.elements.iter().zip(exprs) {
-                    all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
+                        dst: element.current,
                         dst_width: child_meta.width,
                         select: None,
                         dynamic_select: None,
                         rhs_select: None,
                         expr,
-                        dst_ff_current_offset: 0, // not FF
+                        dst_ff_current_offset: 0,
                         comb_direct: false,
-                        token: TokenRange::default(),
+                        token: src.token,
                     }));
                 }
                 continue;
             }
 
-            // Array port fed by an array literal (`inst u: Sub (p: '{default: '0})`).
-            if let Some(exprs) = array_literal_element_exprs(
-                context,
-                input_expr,
-                &child_meta.r#type,
-                child_meta.elements.len(),
-            ) {
-                for (child_element, mut expr) in child_meta.elements.iter().zip(exprs) {
-                    size_literal_rhs(&mut expr, None, None, child_meta.width);
-                    all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
-                        dst: child_element.current,
-                        dst_width: child_meta.width,
-                        select: None,
-                        dynamic_select: None,
-                        rhs_select: None,
-                        expr,
-                        dst_ff_current_offset: 0, // not FF
-                        comb_direct: false,
-                        token: TokenRange::default(),
-                    }));
-                }
-                continue;
-            }
-
-            // Array port fed by a bare or constant partial-index variable
-            // (e.g. `w_q[i]` from `logic [N, M]`): expand per-element.
-            // A one-element port is still an ARRAY, so gating on the element
-            // COUNT sent `logic<W> [1]` to the scalar path below, where
-            // `Conv::conv` meets an array-valued expression and raises
-            // `unsupported_description`.
-            if !child_meta.r#type.array.is_empty()
-                && let air::Expression::Term(factor) = input_expr
-                && let air::Factor::Variable(parent_id, index, select, _) = factor.as_ref()
-                && select.is_empty()
-            {
-                let parent_scope = context.scope();
-                if let Some(parent_meta) = parent_scope.variable_meta.get(parent_id).cloned() {
-                    let base_index = if index.0.is_empty() {
-                        Some(0)
-                    } else if let Some(idx_vals) =
-                        index.eval_value(&mut parent_scope.analyzer_context)
-                    {
-                        partial_index_base(
-                            parent_meta.r#type.array.as_slice(),
-                            &idx_vals,
-                            child_meta.elements.len(),
-                            parent_meta.elements.len(),
-                        )
-                    } else {
-                        None
-                    };
-
-                    if let Some(base) = base_index {
-                        for i in 0..child_meta.elements.len() {
-                            let child_element = &child_meta.elements[i];
-                            let parent_element = &parent_meta.elements[base + i];
-                            let parent_expr = ProtoExpression::Variable {
-                                var_offset: parent_element.current,
-                                select: None,
-                                dynamic_select: None,
-                                width: child_meta.width,
-                                var_full_width: child_meta.width,
-                                expr_context: ExpressionContext {
-                                    width: child_meta.width,
-                                    signed: false,
-                                },
-                            };
-                            all_comb_statements.push(ProtoStatement::Assign(
-                                ProtoAssignStatement {
-                                    dst: child_element.current,
-                                    dst_width: child_meta.width,
-                                    select: None,
-                                    dynamic_select: None,
-                                    rhs_select: None,
-                                    expr: parent_expr,
-                                    dst_ff_current_offset: 0, // not FF
-                                    comb_direct: false,
-                                    token: TokenRange::default(),
-                                },
-                            ));
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            let mut proto_expr: ProtoExpression = Conv::conv(context, input_expr)?;
+            // A `string` port takes the handle of the text it is given.
+            let mut proto_expr: ProtoExpression =
+                ProtoExpression::conv_for(context, input_expr, &child_meta.r#type)?;
             // No assignment statement here to size the literal.
             size_literal_rhs(&mut proto_expr, None, None, child_meta.width);
             let element = &child_meta.elements[0];
-            all_comb_statements.push(ProtoStatement::Assign(ProtoAssignStatement {
+            let assign = ProtoStatement::Assign(ProtoAssignStatement {
                 dst: element.current,
                 dst_width: child_meta.width,
                 select: None,
@@ -1878,18 +3196,50 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 dst_ff_current_offset: 0, // not FF
                 comb_direct: false,
                 token: TokenRange::default(),
-            }));
+            });
+            // A function call in the connection is inlined into pending
+            // statements, which must run before the port is assigned; left
+            // pending, they are flushed into whatever block converts next.
+            // They form one block like a `let`, so the function's sequential
+            // reassignments keep their order when statements are sorted.
+            if context.pending_statements.is_empty() {
+                all_comb_statements.push(assign);
+            } else {
+                let mut block = std::mem::take(&mut context.pending_statements);
+                block.push(assign);
+                all_comb_statements.push(ProtoStatement::SequentialBlock(block));
+            }
         }
 
         // Output ports: child port var → parent dst.  A concat destructure
         // (`o: {a, b}`) slices the port value MSB-first within the concat's
         // TOTAL width — truncated / zero-extended like `assign {a, b} = o`.
         for output in &src.outputs {
-            if aliased_output_ids.contains(&output.id) {
+            if aliased_output_ids.contains(&output.id) || reference_ids.contains(&output.id) {
                 continue;
             }
             let child_meta = child_variable_meta.get(&output.id).unwrap();
+            let child_is_string = child_meta.r#type.is_string();
             let multi_dst = output.dst.len() > 1;
+            let mut parent_is_string = Vec::with_capacity(output.dst.len());
+            for parent_dst in &output.dst {
+                let is_string = super::string_type_utils::is_var(context, &parent_dst.id);
+                super::string_type_utils::check_dst(
+                    &parent_dst.comptime.r#type,
+                    &parent_dst.select,
+                    "a bit operation",
+                    &parent_dst.token,
+                )?;
+                // Several non-string destinations slice the port's value,
+                // which for a `string` is its handle, not its text.
+                if child_is_string && !is_string && multi_dst {
+                    return Err(SimulatorError::unsupported_string_operation(
+                        "a bit operation",
+                        &parent_dst.token,
+                    ));
+                }
+                parent_is_string.push(is_string);
+            }
             // One dst per array element (`o: arr[2*n+:2]`) is element-wise
             // wiring, not a concat destructure of a single packed port value.
             let element_wise = multi_dst && child_meta.elements.len() == output.dst.len();
@@ -1981,7 +3331,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 };
 
                 let parent_dynamic_select = if parent_need_dynamic {
-                    Some(build_dynamic_bit_select(
+                    Some(build_dynamic_write_select(
                         context,
                         &parent_width_shape,
                         &parent_dst.select,
@@ -2062,7 +3412,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                             },
                         }
                     } else {
-                        ProtoExpression::Variable {
+                        let read = ProtoExpression::Variable {
                             var_offset: child_element.current,
                             select: None,
                             dynamic_select: None,
@@ -2072,6 +3422,25 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                                 width: child_meta.width,
                                 signed: false,
                             },
+                        };
+                        // A `string` port's handle moves into a `string`; a
+                        // non-string reads the port as the bytes of its text,
+                        // at the width of the child's longest text.
+                        if child_is_string {
+                            super::string_type_utils::cast(
+                                read,
+                                child_meta.string_width,
+                                parent_is_string[dst_idx],
+                                "a bit operation",
+                                &parent_dst.token,
+                                // No context of its own: the bytes' width.
+                                ExpressionContext {
+                                    width: 0,
+                                    signed: false,
+                                },
+                            )?
+                        } else {
+                            read
                         }
                     };
 
@@ -2098,29 +3467,88 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             }
         }
 
-        // Remap child event keys (clock/reset) to parent VarIds via input port connections
-        let mut child_to_parent_var: HashMap<air::VarId, air::VarId> = HashMap::default();
+        // Remap child event keys to the parent net the port is tied to.  The
+        // element rides along as a base: handing over the whole array lines
+        // the child's element k up with the parent's, handing over one
+        // element ties the child's scalar to that element alone.
+        let mut child_to_parent_var: HashMap<air::VarId, (air::VarId, u32)> = HashMap::default();
         for input in &src.inputs {
-            if let Some(air::Expression::Term(factor)) = input.single()
-                && let air::Factor::Variable(parent_var_id, _, _, _) = factor.as_ref()
+            if let air::Expression::Term(factor) = &input.expr
+                && let air::Factor::Variable(parent_var_id, index, _, _) = factor.as_ref()
             {
-                child_to_parent_var.insert(input.id, *parent_var_id);
+                let base = if index.dimension() == 0 {
+                    Some(0)
+                } else if index.is_const() {
+                    let parent_scope = context.scope();
+                    let values = index.eval_value(&mut parent_scope.analyzer_context);
+                    match (values, parent_scope.variable_meta.get(parent_var_id)) {
+                        (Some(values), Some(meta)) => meta.r#type.array.calc_index(&values),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(base) = base {
+                    child_to_parent_var.insert(input.id, (*parent_var_id, base as u32));
+                }
+            }
+        }
+
+        for binding in &src.interface_bindings {
+            if !child_module
+                .variables
+                .get(&binding.child)
+                .is_some_and(|v| v.kind == air::VarKind::Inout)
+            {
+                continue;
+            }
+            let scope = context.scope();
+            if binding.index.is_const()
+                && let Some(meta) = scope.variable_meta.get(&binding.parent)
+                && let Some(selection) = binding
+                    .index
+                    .eval_selection(&mut scope.analyzer_context, &meta.r#type.array)
+            {
+                child_to_parent_var.insert(
+                    binding.child,
+                    (binding.parent, selection.source_start as u32),
+                );
+            }
+        }
+
+        // A template's events compile after this point, so all of them see
+        // the remap; a reused DUT's are already compiled chunks.
+        if hier_template {
+            let map = clock_reset_inputs(context, src, child_module, &child_variable_meta);
+            let mut inputs: Vec<(VarOffset, VarOffset)> =
+                map.iter().map(|(a, b)| (*a, *b)).collect();
+            inputs.sort_unstable_by_key(|(a, _)| (a.is_ff(), a.raw()));
+            for stmts in all_event_statements.values_mut() {
+                for s in stmts {
+                    match s {
+                        ProtoStatement::HierEvents(h) => {
+                            crate::ir::hier::read_from_parent(h, &map, &inputs)
+                        }
+                        other if !map.is_empty() => other.remap_offsets(&map),
+                        _ => {}
+                    }
+                }
             }
         }
 
         let mut remapped_events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         for (event, stmts) in all_event_statements {
             let new_event = match &event {
-                Event::Clock(child_id) => {
-                    if let Some(parent_id) = child_to_parent_var.get(child_id) {
-                        Event::Clock(*parent_id)
+                Event::Clock(child_id, elem) => {
+                    if let Some((parent_id, base)) = child_to_parent_var.get(child_id) {
+                        Event::Clock(*parent_id, base + elem)
                     } else {
                         event.clone()
                     }
                 }
-                Event::Reset(child_id) => {
-                    if let Some(parent_id) = child_to_parent_var.get(child_id) {
-                        Event::Reset(*parent_id)
+                Event::Reset(child_id, elem) => {
+                    if let Some((parent_id, base)) = child_to_parent_var.get(child_id) {
+                        Event::Reset(*parent_id, base + elem)
                     } else {
                         event.clone()
                     }
@@ -2152,6 +3580,38 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let child_port_var_set: HashSet<air::VarId> =
             child_module.ports.values().copied().collect();
         let mut child_inst_reset_kinds = None;
+        // A clock or reset of the child's `$tb` generators gets an id too,
+        // but the testbench fires its events itself, so no edge monitor.
+        let generators: HashMap<air::VarId, StrId> = child_module
+            .tb_handles
+            .generators
+            .iter()
+            .map(|(name, id)| (*id, *name))
+            .collect();
+        let prefixed = |name: StrId| nested_tb::hierarchical_name(&src.hierarchy, src.name, name);
+        let prefixed_path = |path: &air::VarPath| {
+            air::VarPath::new(prefixed(resource_table::insert_str(&path.to_string())))
+        };
+        let tb_variable = |meta: &VariableMeta, id: air::VarId, handle: Option<StrId>| {
+            let mut meta = meta.clone();
+            meta.path = prefixed_path(&meta.path);
+            TbVariable {
+                id,
+                meta,
+                handle: handle.map(prefixed),
+            }
+        };
+        for x in &mut all_tb_variables {
+            x.meta.path = prefixed_path(&x.meta.path);
+            x.handle = x.handle.map(prefixed);
+        }
+        // The id each clock and reset is re-keyed to, for the component
+        // connections that fire on it.
+        let mut rekeyed: HashMap<(air::VarId, u32), air::VarId> = HashMap::default();
+        // A component may hear a reset that fires nothing in the child, when
+        // it copies one that does; give it an id and record its storage so
+        // the top can follow the copy.
+        let track_component_resets = !all_external_components.is_empty();
         for (vid, var) in &child_module.variables {
             let is_clock = var.r#type.is_clock();
             let is_reset = var.r#type.is_reset();
@@ -2161,22 +3621,51 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             if child_port_var_set.contains(vid) {
                 continue;
             }
+            // Inside the child the element told the nets apart; the monitor
+            // below keys on the id alone, so each takes one of its own here.
+            let Some(meta) = child_variable_meta.get(vid) else {
+                continue;
+            };
+            let handle = generators.get(vid).copied();
             if is_reset {
-                if let Some(stmts) = remapped_events.remove(&Event::Reset(*vid)) {
+                let mut reset_kind = None;
+                for (elem_idx, elem) in meta.elements.iter().enumerate() {
+                    let key = (*vid, elem_idx as u32);
+                    let stmts = remapped_events.remove(&Event::Reset(key.0, key.1));
+                    let has_event = stmts.is_some() || handle.is_some();
+                    if !has_event && !track_component_resets {
+                        continue;
+                    }
                     let unique_id = context.alloc_internal_event_id();
-                    remapped_events.insert(Event::Reset(unique_id), stmts);
-                    let inst_kinds = child_inst_reset_kinds.get_or_insert_with(|| {
-                        crate::ir::module::collect_inst_reset_kinds(&child_module.declarations)
+                    rekeyed.insert(key, unique_id);
+                    if track_component_resets {
+                        all_tb_reset_nets.push(ResetNet {
+                            id: unique_id,
+                            offset: elem.current,
+                            kind: var.r#type.kind.clone(),
+                        });
+                    }
+                    if !has_event {
+                        continue;
+                    }
+                    if let Some(stmts) = stmts {
+                        remapped_events.insert(Event::reset(unique_id), stmts);
+                    }
+                    if handle.is_some() {
+                        all_tb_variables.push(tb_variable(meta, unique_id, handle));
+                        continue;
+                    }
+                    let (active_low, is_async) = *reset_kind.get_or_insert_with(|| {
+                        let inst_kinds = child_inst_reset_kinds.get_or_insert_with(|| {
+                            crate::ir::module::collect_inst_reset_kinds(&child_module.declarations)
+                        });
+                        crate::ir::module::resolved_reset_kind(
+                            &var.r#type.kind,
+                            inst_kinds.get(vid).copied().flatten(),
+                            &context.config,
+                        )
                     });
-                    let (active_low, is_async) = crate::ir::module::resolved_reset_kind(
-                        &var.r#type.kind,
-                        inst_kinds.get(vid).copied().flatten(),
-                        &context.config,
-                    );
-                    if is_async
-                        && let Some(meta) = child_variable_meta.get(vid)
-                        && let Some(elem) = meta.elements.first()
-                    {
+                    if is_async {
                         all_derived_clock_candidates.push((
                             unique_id,
                             elem.current,
@@ -2188,12 +3677,15 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 }
                 continue;
             }
-            if let Some(meta) = child_variable_meta.get(vid)
-                && let Some(elem) = meta.elements.first()
-            {
+            for (elem_idx, elem) in meta.elements.iter().enumerate() {
                 let unique_id = context.alloc_internal_event_id();
-                if let Some(stmts) = remapped_events.remove(&Event::Clock(*vid)) {
-                    remapped_events.insert(Event::Clock(unique_id), stmts);
+                if let Some(stmts) = remapped_events.remove(&Event::Clock(*vid, elem_idx as u32)) {
+                    remapped_events.insert(Event::clock(unique_id), stmts);
+                }
+                rekeyed.insert((*vid, elem_idx as u32), unique_id);
+                if handle.is_some() {
+                    all_tb_variables.push(tb_variable(meta, unique_id, handle));
+                    continue;
                 }
                 all_derived_clock_candidates.push((
                     unique_id,
@@ -2205,11 +3697,47 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             }
         }
 
+        nested_tb::rename_handles(&mut remapped_events, &src.hierarchy, src.name);
+        // A re-keyed id passes through every boundary unchanged.
+        let mut returns: HashMap<air::VarId, air::VarId> = HashMap::default();
+        nested_tb::remap_returns(&mut remapped_events, |id| {
+            if Context::is_internal_event_id(id) {
+                return id;
+            }
+            *returns.entry(id).or_insert_with(|| {
+                let new_id = context.alloc_internal_event_id();
+                if let Some(meta) = child_variable_meta.get(&id) {
+                    all_tb_variables.push(tb_variable(meta, new_id, None));
+                }
+                new_id
+            })
+        });
+        for component in &mut all_external_components {
+            component.name = nested_tb::hierarchical_name(&src.hierarchy, src.name, component.name);
+            for connect in &mut component.connects {
+                if let Some(output) = &mut connect.output {
+                    output.name =
+                        nested_tb::hierarchical_name(&src.hierarchy, src.name, output.name);
+                }
+                // Left unset, the event source is recovered from the
+                // connected storage at the top.
+                connect.event_var = connect.event_var.and_then(|(id, element)| {
+                    if let Some(&(parent, base)) = child_to_parent_var.get(&id) {
+                        Some((parent, base + element))
+                    } else if let Some(&id) = rekeyed.get(&(id, element)) {
+                        Some((id, 0))
+                    } else {
+                        Context::is_internal_event_id(id).then_some((id, element))
+                    }
+                });
+            }
+        }
+
         let child_module_meta = ModuleVariableMeta {
             name: src.name,
             hierarchy: src.hierarchy.clone(),
             variable_meta: child_variable_meta,
-            children: all_child_modules,
+            children: Arc::new(all_child_modules),
         };
 
         Ok(ProtoDeclaration {
@@ -2218,7 +3746,18 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             post_comb_fns: all_post_comb_fns,
             child_modules: vec![child_module_meta],
             derived_clock_candidates: all_derived_clock_candidates,
-            external_components: vec![],
+            external_components: all_external_components,
+            tb_variables: all_tb_variables,
+            tb_reset_nets: all_tb_reset_nets,
+            hier_instances: all_hier_instances,
         })
     }
+}
+
+/// Whether a component hears a reset of this subtree. The top follows a
+/// reset copy through the comb statements, so they must stay uncompiled.
+fn hears_component_reset(components: &[ProtoExternalComponent]) -> bool {
+    components
+        .iter()
+        .any(|c| c.connects.iter().any(|connect| connect.is_reset))
 }

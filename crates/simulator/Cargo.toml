@@ -1,6 +1,6 @@
 [package]
 name                  = "veryl-simulator"
-version               = "0.21.0"
+version               = "0.23.0"
 authors.workspace     = true
 repository.workspace  = true
 keywords.workspace    = true
@@ -28,26 +28,26 @@ rand_pcg            = {workspace = true}
 toml                = {workspace = true}
 twox-hash           = {workspace = true}
 vcd                 = {workspace = true}
-veryl-analyzer      = {version = "0.21.0", path = "../analyzer"}
-veryl-component-sys = {version = "0.1.1", path = "../component/sys"}
-veryl-metadata      = {version = "0.21.0", path = "../metadata"}
-veryl-parser        = {version = "0.21.0", path = "../parser"}
-veryl-path          = {version = "0.21.0", path = "../path"}
+veryl-analyzer      = {version = "0.23.0", path = "../analyzer"}
+veryl-component-sys = {version = "0.2.0", path = "../component/sys"}
+veryl-metadata      = {version = "0.23.0", path = "../metadata"}
+veryl-parser        = {version = "0.23.0", path = "../parser"}
+veryl-path          = {version = "0.23.0", path = "../path"}
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-cranelift        = "0.135.0"
-cranelift-native = "0.135.0"
+cranelift        = "0.138.0"
+cranelift-native = "0.138.0"
 libloading       = "0.9"
 memmap2          = "0.9.9"
 target-lexicon   = "0.13.4"
-# Must track cranelift above (cranelift 0.135 <-> wasmtime 48) or
+# Must track cranelift above (cranelift 0.138 <-> wasmtime 51) or
 # cranelift-codegen compiles twice; CI (cargo_deny) enforces it.
-wasmtime         = {version = "48.0", default-features = false, features = ["runtime", "cranelift", "std"]}
+wasmtime         = {version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "std"]}
 
 [dev-dependencies]
 criterion       = {workspace = true}
-mimalloc        = "0.1"
-veryl-component = {version = "0.1.1", path = "../component"}
+mimalloc        = {workspace = true}
+veryl-component = {version = "0.2.0", path = "../component"}
 wellen          = "0.25.5"
 
 # Only the Linux/x86_64 RWX code arena uses libc (raw mmap + MADV_HUGEPAGE).
@@ -62,8 +62,4 @@ profile = []
 
 [[bench]]
 name = "benchmark"
-harness = false
-
-[[bench]]
-name = "heliodor_boot"
 harness = false

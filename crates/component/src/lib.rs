@@ -14,15 +14,30 @@ pub use veryl_component_sys as sys;
 extern crate self as veryl_component;
 
 mod ctx;
+mod reference;
+mod runtime_arg;
 pub mod testing;
 mod value;
+pub mod variable;
 
 #[doc(hidden)]
 pub mod export;
 
 pub use ctx::{BuildCtx, ClockPort, CtxFile, InputPort, OutputPort, ResetPort, SimCtx, TraceVar};
+pub use reference::{
+    BitRange, EventId, EventPort, MemberPort, MethodArg, ModportMember, ModportRef, Port, PortInfo,
+    RefArg,
+};
+pub use runtime_arg::{ArgError, ArgValue, RuntimeArg};
 pub use value::Value;
-pub use veryl_component_macros::{Component, VerylInterface, component_impl};
+pub use variable::{
+    Enum, FixedWidth, InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed,
+};
+// The generated code names these through `::veryl_component`, so that a
+// crate using the macros needs no dependency of its own on them.
+#[doc(hidden)]
+pub use num_bigint;
+pub use veryl_component_macros::{Component, VerylInterface, component_impl, import, modport};
 
 /// Declared shape of a component, carried in the vtable for diagnostics.
 /// `Unspecified` defers the inst/var form check to load-time inference.
@@ -116,7 +131,7 @@ pub trait Component: Send + 'static {
     }
 
     /// Zero-time method call from the testbench (`inst.name(args)`).
-    fn method(&mut self, name: &str, _args: &[Value], _ctx: &mut SimCtx) -> Result<Value> {
+    fn method(&mut self, name: &str, _args: &[MethodArg], _ctx: &mut SimCtx) -> Result<Value> {
         bail!("unknown method: {name}")
     }
 

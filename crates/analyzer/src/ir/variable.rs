@@ -1,20 +1,37 @@
-use crate::BigUint;
 use crate::analyzer_error::{AnalyzerError, InvalidSelectKind};
+use crate::attribute::{AllowItem, Attribute};
+use crate::attribute_table;
 use crate::conv::Context;
 use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::portability::check_initial_assign;
 use crate::conv::utils::eval_width_select;
 use crate::ir::ff_table::AssignTarget;
 use crate::ir::{
-    AssignDestination, Comptime, Expression, Factor, FfTable, Op, Shape, ShapeRef, Type, TypeKind,
+    AssignDestination, Comptime, Expression, Factor, FfTable, MemberSelectDomain, Op, Shape,
+    ShapeRef, Type, TypeKind, ValueVariant,
 };
 use crate::symbol::Affiliation;
 use crate::value::{Value, ValueBigUint};
+use crate::{BigInt, BigUint, HashSet};
+use num_traits::ToPrimitive;
+use std::borrow::Cow;
 use std::fmt;
 use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 
-#[derive(Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct VarId(u32);
 
 impl VarId {
@@ -96,7 +113,11 @@ impl VarPathSelect {
             }
 
             let width_select = if let Some(part_select) = &comptime.part_select {
-                part_select.to_base_select(context, &width_select)?
+                comptime.member_enum = part_select.selected_enum_write(&width_select);
+                let (select, domain) =
+                    part_select.to_base_select_with_domain(context, &width_select)?;
+                comptime.member_select_domain = domain;
+                select
             } else {
                 eval_width_select(context, &path, &comptime.r#type, width_select)?
             };
@@ -229,60 +250,6 @@ impl VarPathSelect {
             .collect()
     }
 
-    /// Read-side counterpart of [`Self::to_assign_destinations`]: an array
-    /// *range* select (`arr[0+:2]`) has no single-value form, so it expands to
-    /// one expression per element. Any other path yields one expression.
-    pub fn to_expressions(self, context: &mut Context) -> Vec<Expression> {
-        let (path, select, token) = self.clone().into();
-
-        let Some((id, base_comptime)) = context.find_path(&path) else {
-            return self.to_expression(context).into_iter().collect();
-        };
-
-        // The expansion below does not model a part_select's width remap
-        // (`to_base_select`), so member paths stay on the single-expression path.
-        let (array_select, width_select) = select.split(base_comptime.r#type.array.dims());
-        if base_comptime.part_select.is_some()
-            || !array_select.is_range()
-            || !array_select.is_const_with_range()
-        {
-            return self.to_expression(context).into_iter().collect();
-        }
-
-        let Some((beg, end)) = array_select.eval_value(context, &base_comptime.r#type, true) else {
-            return self.to_expression(context).into_iter().collect();
-        };
-
-        let mut comptime = base_comptime.clone();
-        comptime.r#type.array.drain(0..array_select.dimension());
-        comptime.is_const &= width_select.is_const();
-        comptime.token = token;
-
-        // `beg..=end` are flat element indices; collapse to outer indices.
-        let d = array_select.dimension();
-        let full_shape = base_comptime.r#type.array.clone();
-        let outer_dims: Vec<Option<usize>> = full_shape.iter().take(d).copied().collect();
-        let outer_shape = ShapeRef::new(&outer_dims);
-        let inner_total = full_shape
-            .iter()
-            .skip(d)
-            .map(|x| x.unwrap_or(1))
-            .product::<usize>()
-            .max(1);
-
-        (beg / inner_total..=end / inner_total)
-            .map(|i| {
-                let src = Factor::Variable(
-                    id,
-                    VarIndex::from_index(i, outer_shape),
-                    width_select.clone(),
-                    comptime.clone(),
-                );
-                Expression::Term(Box::new(src))
-            })
-            .collect()
-    }
-
     /// Whether this path is an array *range* select (e.g. `o[0+:2]`). As an LHS
     /// only a plain `=` expands such a slice; other contexts (op-assign) must
     /// reject it.
@@ -305,10 +272,17 @@ impl VarPathSelect {
             // base's low bits, not the member.
             let array_dims = comptime.rebase_part_select();
             let (array_select, width_select) = select.split(array_dims);
+            if !width_select.is_empty() {
+                comptime.member_signed = None;
+            }
             let width_select = if let Some(part_select) = &comptime.part_select {
-                part_select.to_base_select(context, &width_select)?
+                comptime.member_enum = part_select.selected_enum_read(&width_select);
+                let (select, domain) =
+                    part_select.to_base_select_with_domain(context, &width_select)?;
+                comptime.member_select_domain = domain;
+                select
             } else {
-                width_select
+                eval_width_select(context, &path, &comptime.r#type, width_select)?
             };
             comptime.r#type.array.drain(0..array_select.dimension());
 
@@ -330,7 +304,18 @@ impl From<VarPathSelect> for (VarPath, VarSelect, TokenRange) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct VarPath(pub Vec<StrId>);
 
 impl VarPath {
@@ -392,30 +377,88 @@ impl std::str::FromStr for VarPath {
     }
 }
 
+/// The instance of an interface array that a copy of a function body runs
+/// on. Only the interface's members are per instance: the function's own
+/// variables are shared, as every call runs to completion before the next.
+pub struct InstanceIndex<'a> {
+    pub position: Vec<usize>,
+    pub index: VarIndex,
+    pub shared: &'a HashSet<VarId>,
+    /// Functions replicated per instance, whose calls take the position.
+    pub replicated: &'a HashSet<VarId>,
+}
+
+impl<'a> InstanceIndex<'a> {
+    pub fn new(
+        position: Vec<usize>,
+        shared: &'a HashSet<VarId>,
+        replicated: &'a HashSet<VarId>,
+    ) -> Self {
+        let index = VarIndex::from_position(&position);
+        Self {
+            position,
+            index,
+            shared,
+            replicated,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct VarIndex(pub Vec<Expression>);
+pub struct VarIndex {
+    pub indices: Vec<Expression>,
+    /// A range on the final selected unpacked dimension. Earlier dimensions
+    /// remain point indices; trailing dimensions remain part of the value.
+    pub range: Option<Box<(VarSelectOp, Expression)>>,
+}
+
+/// Valid part of an unpacked selection in storage and in the selected value.
+#[derive(Clone, Copy, Debug)]
+pub struct ArraySelectionRange {
+    pub source_start: usize,
+    pub result_start: usize,
+    pub length: usize,
+}
 
 impl VarIndex {
-    pub fn from_index(index: usize, array: &ShapeRef) -> Self {
-        let mut remaining = index;
-        let mut ret = vec![];
-        for a in array.iter().rev() {
-            let a = a.unwrap_or(1);
-            ret.push(remaining % a);
-            remaining /= a;
+    pub fn new(indices: Vec<Expression>) -> Self {
+        Self {
+            indices,
+            range: None,
         }
+    }
 
+    pub fn is_range(&self) -> bool {
+        self.range.is_some()
+    }
+
+    pub fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.indices
+            .iter()
+            .chain(self.range.as_deref().map(|(_, bound)| bound))
+    }
+
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expression> {
+        self.indices
+            .iter_mut()
+            .chain(self.range.as_deref_mut().map(|(_, bound)| bound))
+    }
+
+    pub fn from_index(index: usize, array: &ShapeRef) -> Self {
+        Self::from_position(&array.position(index))
+    }
+
+    pub fn from_position(position: &[usize]) -> Self {
         let token = TokenRange::default();
-        let ret: Vec<_> = ret
-            .into_iter()
-            .rev()
-            .map(|x| Expression::create_value(Value::new(x as u64, 32, false), token))
+        let ret: Vec<_> = position
+            .iter()
+            .map(|x| Expression::create_value(Value::new(*x as u64, 32, false), token))
             .collect();
-        Self(ret)
+        Self::new(ret)
     }
 
     pub fn push(&mut self, x: Expression) {
-        self.0.push(x)
+        self.indices.push(x)
     }
 
     /// An index is read outside the value expression it sits on, so a register
@@ -429,33 +472,33 @@ impl VarIndex {
         assign_target: Option<&AssignTarget>,
         from_ff: bool,
     ) {
-        for expression in &self.0 {
+        for expression in self.expressions() {
             expression.gather_ff(context, table, decl, assign_target, from_ff);
         }
     }
 
     pub fn dimension(&self) -> usize {
-        self.0.len()
+        self.indices.len()
     }
 
     pub fn add_prelude(&mut self, x: &VarIndex) {
-        let mut x = x.clone();
-        for e in self.0.drain(..) {
-            x.push(e);
-        }
-        self.0 = x.0;
+        debug_assert!(!x.is_range());
+        let mut indices = x.indices.clone();
+        indices.append(&mut self.indices);
+        self.indices = indices;
     }
 
     pub fn append(&mut self, x: &VarIndex) {
-        for x in &x.0 {
-            self.0.push(x.clone());
+        debug_assert!(!self.is_range() && !x.is_range());
+        for x in &x.indices {
+            self.indices.push(x.clone());
         }
     }
 
     pub fn is_const(&self) -> bool {
         let mut ret = true;
 
-        for x in &self.0 {
+        for x in self.expressions() {
             ret &= x.comptime().is_const;
         }
 
@@ -463,26 +506,295 @@ impl VarIndex {
     }
 
     pub fn eval_value(&self, context: &mut Context) -> Option<Vec<usize>> {
+        if self.is_range() {
+            return None;
+        }
         let mut ret = vec![];
-        for x in &self.0 {
+        for x in &self.indices {
             let x = x.eval_value(context)?;
-            ret.push(x.to_usize().unwrap_or(0));
+            if x.signed() && x.is_semantically_not_positive() && x.to_usize_saturating() != Some(0)
+            {
+                return None;
+            }
+            ret.push(x.to_usize_saturating()?);
         }
         Some(ret)
     }
 
     pub fn to_select(self) -> VarSelect {
-        VarSelect(self.0, None)
+        VarSelect(self.indices, self.range.map(|range| *range))
+    }
+
+    /// Shape of an unpacked selection, retaining a range's dimension even
+    /// when it has just one element.
+    pub fn selected_shape(
+        &self,
+        context: &mut Context,
+        shape: &ShapeRef,
+        token: TokenRange,
+    ) -> crate::ir::IrResult<Shape> {
+        let dim = self.dimension();
+        if dim > shape.dims() || (dim == 0 && self.is_range()) {
+            return Err(crate::ir_error!(token));
+        }
+        if !self.is_range() {
+            return Ok(Shape::new(shape.iter().skip(dim).copied().collect()));
+        }
+        let (op, bound) = self
+            .range
+            .as_deref()
+            .ok_or_else(|| crate::ir_error!(token))?;
+        let first = &self.indices[dim - 1];
+        let count = if bound.comptime().is_const {
+            let value = bound.eval_value(context);
+            if !matches!(op, VarSelectOp::Colon)
+                && let Some(value) = &value
+                && value.is_semantically_not_positive()
+                && value.to_usize_saturating() != Some(0)
+            {
+                context.insert_error(AnalyzerError::non_positive_value(
+                    "non-positive",
+                    "array slice width",
+                    &bound.token_range(),
+                ));
+                return Err(crate::ir_error!(token));
+            }
+            value.and_then(|x| x.to_usize_saturating())
+        } else {
+            None
+        };
+        let count = match op {
+            VarSelectOp::Colon if first.comptime().is_const => first
+                .eval_value(context)
+                .and_then(|x| x.to_usize_saturating())
+                .zip(count)
+                .and_then(|(first, last)| last.checked_sub(first)?.checked_add(1)),
+            VarSelectOp::Colon => None,
+            _ => count,
+        };
+        let Some(count) = count else {
+            if !bound.comptime().is_const
+                || (matches!(op, VarSelectOp::Colon) && !first.comptime().is_const)
+            {
+                context.insert_error(AnalyzerError::non_constant_select_width(&token));
+            }
+            return Err(crate::ir_error!(token));
+        };
+        if count == 0 {
+            context.insert_error(AnalyzerError::zero_size(&token));
+            return Err(crate::ir_error!(token));
+        }
+
+        let mut dims = vec![Some(count)];
+        dims.extend(shape.iter().skip(dim).copied());
+        Ok(Shape::new(dims))
+    }
+
+    /// Resolve a selected value's flat element position into source coordinates.
+    pub fn element_index(
+        &self,
+        context: &mut Context,
+        shape: &ShapeRef,
+        element: usize,
+        token: TokenRange,
+    ) -> Self {
+        let dim = self.dimension();
+        let inner = Shape::new(shape.iter().skip(dim).copied().collect());
+        if !self.is_range() {
+            let mut index = self.clone();
+            index.append(&Self::from_index(element, &inner));
+            return index;
+        }
+        let stride = inner.total().unwrap_or(1);
+        let mut indices = self.indices.clone();
+        let base = indices.pop().unwrap();
+        let (op, bound) = self.range.as_deref().unwrap();
+        // Widen before adding/subtracting a position so an index just outside
+        // the array cannot wrap back into it.
+        let size = bound
+            .eval_value(context)
+            .and_then(|v| v.to_usize_saturating())
+            .unwrap_or(1);
+        let size_bits = (usize::BITS - size.leading_zeros()) as usize;
+        let width = base.comptime().expr_context.width.max(size_bits)
+            + if matches!(op, VarSelectOp::Step) {
+                size_bits + 2
+            } else {
+                2
+            };
+        let mut first = Expression::Binary(
+            Box::new(base),
+            Op::As,
+            Box::new(Expression::create_value(
+                Value::new(width as u64, 32, false),
+                token,
+            )),
+            Box::new(Comptime::create_unknown(token)),
+        );
+        first.eval_comptime(context, None);
+        let binary = |left, op, right| {
+            Expression::Binary(
+                Box::new(left),
+                op,
+                Box::new(right),
+                Box::new(Comptime::create_unknown(token)),
+            )
+        };
+        let coordinate_constant = |value| {
+            let mut expression = Expression::create_value(Value::new(value, width, true), token);
+            expression.comptime_mut().r#type.signed = true;
+            expression
+        };
+        first = match op {
+            VarSelectOp::Colon | VarSelectOp::PlusColon => first,
+            VarSelectOp::MinusColon => binary(
+                first,
+                Op::Sub,
+                coordinate_constant(size.saturating_sub(1) as u64),
+            ),
+            VarSelectOp::Step => binary(first, Op::Mul, coordinate_constant(size as u64)),
+        };
+        if element / stride != 0 {
+            first = binary(
+                first,
+                Op::Add,
+                coordinate_constant((element / stride) as u64),
+            );
+        }
+        // Keep coordinate arithmetic signed, including subtraction from an
+        // unsigned base. The extra bits above preserve both its magnitude and
+        // its sign; the cast seals it from unsigned bounds comparisons.
+        let mut coordinate_type = Type::new(TypeKind::Logic);
+        coordinate_type.set_concrete_width(Shape::new(vec![Some(width)]));
+        coordinate_type.signed = true;
+        let mut target_type = Type::new(TypeKind::Type);
+        target_type.signed = true;
+        first = binary(
+            first,
+            Op::As,
+            Expression::Term(Box::new(Factor::Value(Comptime {
+                value: ValueVariant::Type(coordinate_type),
+                r#type: target_type,
+                is_const: true,
+                is_global: true,
+                token,
+                ..Default::default()
+            }))),
+        );
+        first.eval_comptime(context, None);
+        indices.push(first);
+        indices.extend(VarIndex::from_index(element % stride, &inner).indices);
+        Self::new(indices)
+    }
+
+    /// Exact flat interval, inclusive, for the currently evaluable selection.
+    pub fn eval_range(&self, context: &mut Context, shape: &ShapeRef) -> Option<(usize, usize)> {
+        let range = self.eval_selection(context, shape)?;
+        Some((
+            range.source_start,
+            range
+                .source_start
+                .checked_add(range.length)?
+                .checked_sub(1)?,
+        ))
+    }
+
+    /// Clip in the selected dimension before flattening. An invalid prefix
+    /// selects no storage; an invalid slice element must not discard its valid
+    /// neighbors or shift their positions in the result.
+    pub fn eval_selection(
+        &self,
+        context: &mut Context,
+        shape: &ShapeRef,
+    ) -> Option<ArraySelectionRange> {
+        if shape.total()? == 0 {
+            return None;
+        }
+        if !self.is_range() {
+            let indices = self.eval_value(context)?;
+            if indices
+                .iter()
+                .zip(shape.iter())
+                .any(|(i, n)| n.is_some_and(|n| *i >= n))
+            {
+                return None;
+            }
+            let (start, end) = shape.calc_range(&indices)?;
+            return Some(ArraySelectionRange {
+                source_start: start,
+                result_start: 0,
+                length: end.checked_sub(start)?.checked_add(1)?,
+            });
+        }
+        let token = self.indices.last()?.token_range();
+        let selected = self.selected_shape(context, shape, token).ok()?;
+        let dim = self.dimension() - 1;
+        let mut prefix = Self::new(self.indices[..dim].to_vec()).eval_value(context)?;
+        if prefix
+            .iter()
+            .zip(shape.iter())
+            .any(|(i, n)| n.is_some_and(|n| *i >= n))
+        {
+            return None;
+        }
+        let first =
+            self.element_index(context, shape, 0, token).indices[dim].eval_value(context)?;
+        if first.is_xz() {
+            return None;
+        }
+        let mut start = BigInt::from(first.payload().into_owned());
+        if first.signed() && first.payload().bit((first.width() - 1) as u64) {
+            start -= BigInt::from(1) << first.width();
+        }
+        let end = &start + BigInt::from(selected[0]?);
+        let valid_start = start.clone().max(BigInt::from(0));
+        let valid_end = end.min(BigInt::from(shape[dim]?));
+        if valid_start >= valid_end {
+            return None;
+        }
+        let stride = Shape::new(shape.iter().skip(dim + 1).copied().collect()).total()?;
+        let result_start = (&valid_start - start).to_usize()?.checked_mul(stride)?;
+        let length = (valid_end - &valid_start).to_usize()?.checked_mul(stride)?;
+        prefix.push(valid_start.to_usize()?);
+        let (source_start, _) = shape.calc_range(&prefix)?;
+        Some(ArraySelectionRange {
+            source_start,
+            result_start,
+            length,
+        })
+    }
+
+    /// Possible reads stay within any statically known outer-coordinate prefix.
+    pub fn read_range(&self, context: &mut Context, shape: &ShapeRef) -> Option<(usize, usize)> {
+        if self.is_const() {
+            return self.eval_range(context, shape);
+        }
+        let points = self
+            .indices
+            .len()
+            .saturating_sub(usize::from(self.is_range()));
+        let prefix = self.indices[..points]
+            .iter()
+            .take_while(|x| x.comptime().is_const)
+            .cloned()
+            .collect();
+        let prefix = Self::new(prefix).eval_value(context)?;
+        shape.calc_range(&prefix)
     }
 }
 
 impl fmt::Display for VarIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ret = String::new();
-        for i in &self.0 {
-            ret.push_str(&format!("[{i}]"));
+        for (i, index) in self.indices.iter().enumerate() {
+            if i + 1 == self.indices.len()
+                && let Some((op, bound)) = self.range.as_deref()
+            {
+                write!(f, "[{index}{op}{bound}]")?;
+            } else {
+                write!(f, "[{index}]")?;
+            }
         }
-        ret.fmt(f)
+        Ok(())
     }
 }
 
@@ -576,14 +888,53 @@ impl VarSelectOp {
         }
     }
 
+    /// Compute endpoints without clamping. Ordering and storage bounds are caller checks.
+    pub fn checked_eval_value(
+        &self,
+        beg: usize,
+        end: usize,
+        is_array: bool,
+    ) -> Option<(usize, usize)> {
+        let (high, low, swap) = match self {
+            Self::Colon => (beg, end, false),
+            Self::PlusColon => (beg.checked_add(end.checked_sub(1)?)?, beg, is_array),
+            Self::MinusColon => (beg, beg.checked_sub(end.checked_sub(1)?)?, is_array),
+            Self::Step => {
+                let low = beg.checked_mul(end)?;
+                (low.checked_add(end.checked_sub(1)?)?, low, is_array)
+            }
+        };
+        Some(if swap { (low, high) } else { (high, low) })
+    }
+
     pub fn eval_value(&self, beg: usize, end: usize, is_array: bool) -> (usize, usize) {
         let (beg, end, swap) = match self {
             VarSelectOp::Colon => (beg, end, false),
-            VarSelectOp::PlusColon => ((beg + end).saturating_sub(1), beg, is_array),
-            // low = beg - width + 1; compute as (beg + 1) - width so a slice that
-            // reaches index 0 (beg + 1 == width) isn't clamped to 1 by the subtraction.
-            VarSelectOp::MinusColon => (beg, (beg + 1).saturating_sub(end), is_array),
-            VarSelectOp::Step => ((beg * end + end).saturating_sub(1), beg * end, is_array),
+            VarSelectOp::PlusColon => {
+                let high = if end == 0 {
+                    beg.saturating_sub(1)
+                } else {
+                    beg.saturating_add(end - 1)
+                };
+                (high, beg, is_array)
+            }
+            VarSelectOp::MinusColon => {
+                let low = if end == 0 {
+                    beg.saturating_add(1)
+                } else {
+                    beg.saturating_sub(end - 1)
+                };
+                (beg, low, is_array)
+            }
+            VarSelectOp::Step => {
+                let low = beg.saturating_mul(end);
+                let high = if end == 0 {
+                    0
+                } else {
+                    low.saturating_add(end - 1)
+                };
+                (high, low, is_array)
+            }
         };
         if swap { (end, beg) } else { (beg, end) }
     }
@@ -593,13 +944,13 @@ impl VarSelectOp {
 pub struct VarSelect(pub Vec<Expression>, pub Option<(VarSelectOp, Expression)>);
 
 impl VarSelect {
-    pub fn set_index(&mut self, index: &VarIndex) {
+    pub fn set_instance(&mut self, instance: &InstanceIndex) {
         for x in &mut self.0 {
-            x.set_index(index);
+            x.set_instance(instance);
         }
 
         if let Some((_, x)) = &mut self.1 {
-            x.set_index(index);
+            x.set_instance(instance);
         }
     }
 
@@ -667,8 +1018,61 @@ impl VarSelect {
         self.is_const() && self.1.as_ref().is_none_or(|(_, e)| e.comptime().is_const)
     }
 
+    pub fn eval_elaboration_const(&mut self, context: &Context) -> bool {
+        self.0.iter_mut().all(|x| x.eval_elaboration_const(context))
+            && self
+                .1
+                .as_mut()
+                .is_none_or(|(_, x)| x.eval_elaboration_const(context))
+    }
+
+    /// Return the packed base-variable range which this access may touch.
+    ///
+    /// Constant accesses retain their exact range. A dynamic coordinate keeps
+    /// only the constant outer-coordinate prefix, and a rebased member access
+    /// is additionally confined to the domain retained by `PartSelectPath`.
+    pub(crate) fn conservative_packed_range(
+        &self,
+        context: &mut Context,
+        r#type: &Type,
+        member_domain: Option<MemberSelectDomain>,
+    ) -> Option<(usize, usize)> {
+        let coordinate_range = if self.is_const_with_range() {
+            self.eval_value(context, r#type, false)
+        } else {
+            // The final expression of a range is its starting position, not
+            // an outer packed coordinate. It cannot narrow a dynamic range.
+            let coordinate_len = self.0.len().saturating_sub(usize::from(self.1.is_some()));
+            let coordinates = &self.0[..coordinate_len];
+            let prefix_len = coordinates
+                .iter()
+                .take_while(|expression| expression.comptime().is_const)
+                .count();
+            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None);
+            prefix.eval_value(context, r#type, false).or_else(|| {
+                r#type
+                    .total_width()
+                    .and_then(|width| width.checked_sub(1).map(|high| (high, 0)))
+            })
+        };
+        let member_range = member_domain.map(|domain| (domain.high, domain.low));
+
+        match (coordinate_range, member_range) {
+            (Some((coordinate_high, coordinate_low)), Some((member_high, member_low))) => {
+                let high = coordinate_high.min(member_high);
+                let low = coordinate_low.max(member_low);
+                (high >= low).then_some((high, low))
+            }
+            (Some(range), None) | (None, Some(range)) => Some(range),
+            (None, None) => None,
+        }
+    }
+
     pub fn to_index(self) -> VarIndex {
-        VarIndex(self.0)
+        VarIndex {
+            indices: self.0,
+            range: self.1.map(Box::new),
+        }
     }
 
     pub fn token_range(&self) -> TokenRange {
@@ -695,6 +1099,9 @@ impl VarSelect {
         r#type: &Type,
         is_array: bool,
     ) -> Option<Shape> {
+        if self.1.is_some() && self.0.is_empty() {
+            return None;
+        }
         if r#type.is_unknown() {
             None
         } else {
@@ -708,12 +1115,24 @@ impl VarSelect {
                 Some(r#type.to_owned())
             } else {
                 let dim = self.dimension();
+                // A currently evaluable runtime selector is not a constant
+                // bound (a call can also have side effects). The array reference keeps
+                // its fixed width and checks each coordinate at runtime.
+                if is_array && self.is_range() && !self.is_const_with_range() {
+                    return None;
+                }
                 let beg = self.0.last().unwrap();
                 let mut range = beg.token_range();
-                let beg = beg.eval_value(context);
+                let constant_beg = beg.comptime().is_const;
+                // Runtime placeholders are not bounds, even if a 2-state cast clears X/Z.
+                let beg = if constant_beg {
+                    beg.eval_value(context)
+                } else {
+                    Some(Value::new(0, 1, false))
+                };
 
-                let beg = if let Some(beg) = beg {
-                    beg.to_usize().unwrap_or(0)
+                let mut beg = if let Some(beg) = beg {
+                    beg.to_usize_saturating().unwrap_or(0)
                 } else {
                     // Even if beg is unknown, single select can be determined
                     if self.1.is_none() {
@@ -732,10 +1151,18 @@ impl VarSelect {
 
                 let (beg, end) = if let Some((op, x)) = &self.1 {
                     range.set_end(x.token_range());
-                    let end = x.eval_value(context)?.to_usize().unwrap_or(0);
+                    let end_value = x.eval_value(context)?;
+                    let end = end_value.to_usize_saturating().unwrap_or(0);
+                    if !matches!(op, VarSelectOp::Colon) && !end_value.is_xz() && end == 0 {
+                        context.insert_error(AnalyzerError::zero_size(&range));
+                        return None;
+                    }
+                    if !constant_beg && matches!(op, VarSelectOp::MinusColon) {
+                        beg = end.saturating_sub(1);
+                    }
                     // A `-:` width exceeding beg+1 underflows below index 0; `eval_value`
                     // would saturate (hide) the low bound, so reject it as out-of-range.
-                    if matches!(op, VarSelectOp::MinusColon) && end > beg + 1 {
+                    if matches!(op, VarSelectOp::MinusColon) && end > beg.saturating_add(1) {
                         return None;
                     }
                     op.eval_value(beg, end, is_array)
@@ -745,7 +1172,7 @@ impl VarSelect {
 
                 if r#type.dims() < dim {
                     if dim == 1 && r#type.dims() == 0 && !is_array {
-                        let width = beg - end + 1;
+                        let width = beg.checked_sub(end)?.checked_add(1)?;
                         return Some(Shape::new(vec![Some(width)]));
                     } else {
                         context.insert_error(AnalyzerError::invalid_select(
@@ -770,26 +1197,34 @@ impl VarSelect {
                     return None;
                 }
 
-                for (i, beg) in self.0.iter().enumerate() {
+                for (i, index) in self.0.iter().enumerate() {
+                    if !index.comptime().is_const {
+                        continue;
+                    }
                     if let Some(size) = r#type.get(i)
                         && let Some(size) = size
                     {
                         let size = *size;
-                        let beg = beg.eval_value(context)?;
+                        let index = index.eval_value(context)?;
 
-                        if beg.is_xz() {
+                        if index.is_xz() {
                             // skip out_of_range check
                             continue;
                         }
 
-                        let beg = beg.to_usize().unwrap_or(0);
-                        let mut out_of_range = beg >= size;
+                        let index = index.to_usize_saturating().unwrap_or(0);
+                        // The last coordinate is the operator's leading
+                        // expression, and `+:` and `step` lead with the LOW
+                        // bound.  `beg`/`end` hold the normalised pair, high
+                        // first when packed and low first for an array slice.
+                        let (beg, end) = if i == dim - 1 {
+                            (beg, end)
+                        } else {
+                            (index, index)
+                        };
+                        let high = if is_array { end } else { beg };
 
-                        if i == dim - 1 {
-                            out_of_range |= end >= size;
-                        }
-
-                        if out_of_range {
+                        if high >= size {
                             context.insert_error(AnalyzerError::invalid_select(
                                 &InvalidSelectKind::OutOfRange { beg, end, size },
                                 &range,
@@ -801,14 +1236,14 @@ impl VarSelect {
                 }
 
                 let width = if is_array {
-                    end - beg + 1
+                    end.checked_sub(beg)?.checked_add(1)?
                 } else {
-                    beg - end + 1
+                    beg.checked_sub(end)?.checked_add(1)?
                 };
 
                 let mut ret = r#type.to_owned();
 
-                if width == 1 {
+                if width == 1 && (!is_array || self.1.is_none()) {
                     ret.drain(0..dim);
                 } else {
                     ret.drain(0..(dim - 1));
@@ -831,13 +1266,34 @@ impl VarSelect {
         r#type: &Type,
         is_array: bool,
     ) -> Option<(usize, usize)> {
-        if self.0.is_empty() {
-            let total_width: usize = if is_array {
-                r#type.total_array()?
+        let finish = |context: &mut Context, pair: (usize, usize), array: bool| {
+            let (low, high) = if array { pair } else { (pair.1, pair.0) };
+            high.checked_sub(low)?.checked_add(1)?;
+            if self.is_const_with_range() {
+                Some((
+                    context.check_size(pair.0, self.token_range())?,
+                    context.check_size(pair.1, self.token_range())?,
+                ))
             } else {
-                r#type.total_width()?
-            };
-            return Some((total_width.saturating_sub(1), 0));
+                // Failure to evaluate a runtime selection is not a source diagnostic.
+                (pair.0 <= context.config.evaluate_size_limit
+                    && pair.1 <= context.config.evaluate_size_limit)
+                    .then_some(pair)
+            }
+        };
+        let storage = if is_array {
+            r#type.total_array()?
+        } else {
+            r#type.total_width()?
+        };
+        if storage == 0 {
+            return None;
+        }
+        if self.0.is_empty() {
+            if self.1.is_some() {
+                return None;
+            }
+            return finish(context, (storage - 1, 0), false);
         }
 
         // A width select addresses BITS, so the innermost stride is the scalar
@@ -854,27 +1310,29 @@ impl VarSelect {
         };
 
         let r#type = if is_array {
-            &r#type.array
+            Cow::Borrowed(&r#type.array)
+        } else if r#type.is_struct_union() {
+            Cow::Owned(Shape::new(vec![Some(storage)]))
         } else {
-            r#type.width()
+            Cow::Borrowed(r#type.width())
         };
 
-        let mut beg = 0;
-        let mut end = 0;
+        let mut beg: usize = 0;
+        let mut end: usize = 0;
         let mut base = elem_width;
 
         let dim = self.dimension();
         if r#type.dims() < dim {
             if dim == 1 && r#type.dims() == 0 && !is_array {
                 let x = &self.0[0];
-                let x = x.eval_value(context)?.to_usize().unwrap_or(0);
+                let x = x.eval_value(context)?.to_usize_saturating().unwrap_or(0);
                 let (x, y) = if let Some((op, y)) = &self.1 {
-                    let y = y.eval_value(context)?.to_usize().unwrap_or(0);
-                    op.eval_value(x, y, is_array)
+                    let y = y.eval_value(context)?.to_usize_saturating().unwrap_or(0);
+                    op.checked_eval_value(x, y, is_array)?
                 } else {
                     (x, x)
                 };
-                return Some((x, y));
+                return finish(context, (x, y), is_array);
             } else {
                 return None;
             }
@@ -884,40 +1342,38 @@ impl VarSelect {
             if let Some(w) = w {
                 if i == skip {
                     let x = self.0.get(dim - (i - skip) - 1)?;
-                    let x = x.eval_value(context)?.to_usize().unwrap_or(0);
+                    let x = x.eval_value(context)?.to_usize_saturating().unwrap_or(0);
 
                     let (x, y) = if let Some((op, y)) = &self.1 {
-                        let y = y.eval_value(context)?.to_usize().unwrap_or(0);
-                        op.eval_value(x, y, is_array)
+                        let y = y.eval_value(context)?.to_usize_saturating().unwrap_or(0);
+                        op.checked_eval_value(x, y, is_array)?
                     } else {
                         (x, x)
                     };
 
                     if is_array {
-                        beg += x * base;
-                        end += (y + 1) * base - 1;
+                        beg = beg.checked_add(x.checked_mul(base)?)?;
+                        end = end
+                            .checked_add(y.checked_mul(base)?.checked_add(base.checked_sub(1)?)?)?;
                     } else {
-                        beg += (x + 1) * base - 1;
-                        end += y * base;
+                        beg = beg
+                            .checked_add(x.checked_mul(base)?.checked_add(base.checked_sub(1)?)?)?;
+                        end = end.checked_add(y.checked_mul(base)?)?;
                     }
                 } else if i > skip {
                     let x = self.0.get(dim - (i - skip) - 1)?;
-                    let x = x.eval_value(context)?.to_usize().unwrap_or(0);
+                    let x = x.eval_value(context)?.to_usize_saturating().unwrap_or(0);
 
-                    beg += x * base;
-                    end += x * base;
+                    beg = beg.checked_add(x.checked_mul(base)?)?;
+                    end = end.checked_add(x.checked_mul(base)?)?;
                 }
-                base *= w;
+                base = base.checked_mul(*w)?;
             } else {
                 return None;
             }
         }
 
-        let token = self.token_range();
-        let beg = context.check_size(beg, token)?;
-        let end = context.check_size(end, token)?;
-
-        Some((beg, end))
+        finish(context, (beg, end), is_array)
     }
 }
 
@@ -1007,6 +1463,16 @@ pub struct Variable {
 }
 
 impl Variable {
+    /// Writes in `initial` are not drivers (`#[allow(initial_assign)]`).
+    pub fn allow_initial_assign(&self) -> bool {
+        attribute_table::contains(&self.token.beg, Attribute::Allow(AllowItem::InitialAssign))
+    }
+
+    /// Several drivers are accepted (`#[allow(multiple_assign)]`).
+    pub fn allow_multiple_assign(&self) -> bool {
+        attribute_table::contains(&self.token.beg, Attribute::Allow(AllowItem::MultipleAssign))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: VarId,
@@ -1250,6 +1716,33 @@ mod tests {
         }
 
         ret
+    }
+
+    #[test]
+    fn array_slice_clips_in_its_dimension_and_retains_result_positions() {
+        let mut context = Context::default();
+        let shape = Shape::new(vec![Some(2), Some(2), Some(2)]);
+        for (row, first, op, expected) in [
+            (0, 0, VarSelectOp::MinusColon, Some((0, 2, 2))),
+            (1, 0, VarSelectOp::MinusColon, Some((4, 2, 2))),
+            (0, 1, VarSelectOp::PlusColon, Some((2, 0, 2))),
+            (1, 1, VarSelectOp::PlusColon, Some((6, 0, 2))),
+            (0, 2, VarSelectOp::PlusColon, None),
+            (2, 0, VarSelectOp::PlusColon, None),
+        ] {
+            let mut select = gen_var_select(&[row, first], Some(2));
+            select.1.as_mut().unwrap().0 = op;
+            let mut index = select.to_index();
+            for expression in index.expressions_mut() {
+                expression.eval_comptime(&mut context, None);
+            }
+            let range = index.eval_selection(&mut context, &shape);
+            assert_eq!(
+                range.map(|r| (r.source_start, r.result_start, r.length)),
+                expected,
+                "{index}"
+            );
+        }
     }
 
     #[test]

@@ -1,22 +1,19 @@
 use crate::HashMap;
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::context::{Context, Conv};
+use crate::ir::string_type_utils;
 use crate::ir::variable::{
-    VarOffset, is_wide_ptr, native_bytes as calc_native_bytes, read_native_value, value_size,
+    VarOffset, clip_select_to_width, is_wide_ptr, native_bytes as calc_native_bytes,
+    read_native_value, value_size,
 };
 use crate::ir::{Op, ProtoStatement, Value};
 use crate::simulator_error::SimulatorError;
 use num_bigint::BigUint;
 use num_traits::One;
-use std::cmp::Ordering;
 use veryl_analyzer::ir as air;
 use veryl_analyzer::value::{MaskCache, ValueU64};
 use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
-
-/// Recursion cap for `ProtoExpression::unmasked_bits`: running out costs a
-/// mask that may not have been needed, nothing more.
-const UNMASKED_BITS_DEPTH: usize = 16;
 
 /// Value an out-of-range dynamic index reads.
 ///
@@ -29,6 +26,85 @@ pub fn out_of_range_read(width: usize, signed: bool, use_4state: bool) -> Value 
         Value::new_x(width, signed)
     } else {
         Value::new(0, width, signed)
+    }
+}
+
+/// Build a variable read with its constant select clipped to the variable it
+/// names.  `invalid_select` is an error, but an index built from a `for`
+/// variable gets past it: the bounds check does not unroll the loop, and the
+/// simulator does.  The bits past the variable read x (IEEE 1800-2023 11.5.1),
+/// and answering that here, where a user-written select becomes a read, is
+/// what stops the three backends answering it differently.
+///
+/// `beg >= end` throughout: a reversed range is `wrong index order`.
+/// `val`, a variable's whole value (or the bytes of a string's text), with
+/// its select applied: a runtime window, a constant one, or none.
+#[inline(always)]
+fn apply_select(
+    val: Value,
+    select: &Option<(usize, usize)>,
+    dynamic_select: &Option<DynamicBitSelect>,
+    signed: bool,
+    use_4state: bool,
+    mask_cache: &mut MaskCache,
+) -> Value {
+    let mut val = if let Some(dyn_sel) = dynamic_select {
+        let Some(idx) = dyn_sel.index_expr.eval(mask_cache).to_usize() else {
+            return out_of_range_read(dyn_sel.window, signed, use_4state);
+        };
+        dyn_sel.read_value(val, idx, use_4state)
+    } else if let Some((beg, end)) = select {
+        val.select(*beg, *end)
+    } else {
+        val
+    };
+    // `Value::select` drops the sign.
+    val.set_signed(signed);
+    val
+}
+
+pub fn storage_bounded_read(
+    select: Option<(usize, usize)>,
+    var_width: usize,
+    width: usize,
+    expr_context: ExpressionContext,
+    use_4state: bool,
+    build: impl FnOnce(Option<(usize, usize)>, usize, ExpressionContext) -> ProtoExpression,
+) -> ProtoExpression {
+    let Some((beg, end)) = select else {
+        return build(None, width, expr_context);
+    };
+    let span = beg - end + 1;
+    if beg < var_width {
+        return build(select, span, expr_context);
+    }
+    let Some((clipped_beg, clipped_end)) = clip_select_to_width(beg, end, var_width) else {
+        return ProtoExpression::Value {
+            value: out_of_range_read(span, expr_context.signed, use_4state),
+            width: span,
+            expr_context,
+        };
+    };
+    // Only the top overhangs, so the fill is the high element.
+    let kept = clipped_beg - clipped_end + 1;
+    let inner_context = ExpressionContext {
+        width: kept,
+        signed: false,
+    };
+    let inner = build(Some((clipped_beg, clipped_end)), kept, inner_context);
+    let lost = span - kept;
+    let fill = ProtoExpression::Value {
+        value: out_of_range_read(lost, false, use_4state),
+        width: lost,
+        expr_context: ExpressionContext {
+            width: lost,
+            signed: false,
+        },
+    };
+    ProtoExpression::Concatenation {
+        elements: vec![(Box::new(fill), 1, lost), (Box::new(inner), 1, kept)],
+        width: span,
+        expr_context,
     }
 }
 
@@ -48,6 +124,26 @@ pub fn index_may_exceed(index_width: usize, num_elements: usize) -> bool {
 pub struct ExpressionContext {
     pub width: usize,
     pub signed: bool,
+}
+
+impl ExpressionContext {
+    /// Signedness used to evaluate a binary operation. Comparison results
+    /// remain unsigned, but their operands may need signed interpretation.
+    pub(crate) fn binary_operand_signed(&self, op: Op, x: &Self, y: &Self) -> bool {
+        match op {
+            Op::Div
+            | Op::Rem
+            | Op::Greater
+            | Op::GreaterEq
+            | Op::Less
+            | Op::LessEq
+            | Op::Eq
+            | Op::Ne
+            | Op::EqWildcard
+            | Op::NeWildcard => x.signed && y.signed,
+            _ => self.signed,
+        }
+    }
 }
 
 impl From<&air::ExpressionContext> for ExpressionContext {
@@ -82,7 +178,13 @@ pub enum Expression {
         x: Box<Expression>,
         op: Op,
         y: Box<Expression>,
-        expr_context: ExpressionContext,
+        operand_context: ExpressionContext,
+    },
+    Resize {
+        x: Box<Expression>,
+        width: usize,
+        sign_extend: bool,
+        signed: bool,
     },
     Concatenation {
         elements: Vec<(Box<Expression>, usize, usize)>, // (expr, repeat, elem_width)
@@ -110,6 +212,21 @@ pub enum Expression {
         dynamic_select: Option<DynamicBitSelect>,
         width: usize,
         signed: bool,
+    },
+    /// The bytes of the text of a `string_pool` handle, `bytes` bits wide,
+    /// with a select applied as to an [`Expression::Variable`].
+    StringBytes {
+        x: Box<Expression>,
+        bytes: usize,
+        use_4state: bool,
+        select: Option<(usize, usize)>,
+        dynamic_select: Option<DynamicBitSelect>,
+        signed: bool,
+    },
+    /// The handle of the concatenated texts of `string_pool` handles, each
+    /// repeated its count of times.
+    StringConcat {
+        elements: Vec<(Box<Expression>, usize)>,
     },
 }
 
@@ -141,21 +258,46 @@ impl Expression {
                 let val = unsafe {
                     read_native_value(*value, *native_bytes, *use_4state, read_width, *signed)
                 };
-                if let Some(dyn_sel) = dynamic_select {
-                    let idx = dyn_sel.index_expr.eval(mask_cache).to_usize().unwrap_or(0);
-                    if idx >= dyn_sel.num_elements {
-                        return out_of_range_read(*width, *signed, *use_4state);
-                    }
-                    let end = idx * dyn_sel.elem_width;
-                    let beg = end + dyn_sel.window - 1;
-                    val.select(beg, end)
-                } else if let Some((beg, end)) = select {
-                    val.select(*beg, *end)
-                } else {
-                    val
-                }
+                apply_select(
+                    val,
+                    select,
+                    dynamic_select,
+                    *signed,
+                    *use_4state,
+                    mask_cache,
+                )
             }
             Expression::Value { value } => value.clone(),
+            Expression::StringBytes {
+                x,
+                bytes,
+                use_4state,
+                select,
+                dynamic_select,
+                signed,
+            } => {
+                let handle = x.eval(mask_cache).payload_u64();
+                let val = crate::string_pool::to_value(handle, *bytes);
+                apply_select(
+                    val,
+                    select,
+                    dynamic_select,
+                    *signed,
+                    *use_4state,
+                    mask_cache,
+                )
+            }
+            Expression::StringConcat { elements } => {
+                let mut bytes = Vec::new();
+                for (x, repeat) in elements {
+                    let text = crate::string_pool::bytes(x.eval(mask_cache).payload_u64());
+                    for _ in 0..*repeat {
+                        bytes.extend_from_slice(&text);
+                    }
+                }
+                let handle = crate::string_pool::intern_bytes(&bytes);
+                Value::new(handle, crate::string_pool::HANDLE_WIDTH, false)
+            }
             Expression::Unary {
                 op,
                 x,
@@ -168,11 +310,30 @@ impl Expression {
                 x,
                 op,
                 y,
-                expr_context,
+                operand_context,
             } => {
                 let x = x.eval(mask_cache);
                 let y = y.eval(mask_cache);
-                op.eval_value_binary(&x, &y, expr_context.width, expr_context.signed, mask_cache)
+                op.eval_value_binary(
+                    &x,
+                    &y,
+                    operand_context.width,
+                    operand_context.signed,
+                    mask_cache,
+                )
+            }
+            Expression::Resize {
+                x,
+                width,
+                sign_extend,
+                signed,
+            } => {
+                let mut value = x.eval(mask_cache);
+                value.set_signed(*sign_extend);
+                let mut value = value.expand(*width, *sign_extend).into_owned();
+                value.trunc(*width);
+                value.set_signed(*signed);
+                value
             }
             Expression::Concatenation { elements, signed } => {
                 let mut ret = Value::new(0, 0, false);
@@ -222,10 +383,12 @@ impl Expression {
                 signed,
             } => {
                 let idx_val = index_expr.eval(mask_cache);
-                let idx = idx_val.to_usize().unwrap_or(0);
-                if idx >= *num_elements {
+                let Some(idx) = idx_val
+                    .to_usize_saturating()
+                    .filter(|idx| *idx < *num_elements)
+                else {
                     return out_of_range_read(*width, *signed, *use_4state);
-                }
+                };
                 #[cfg(debug_assertions)]
                 debug_assert!(
                     stride.checked_mul(idx as isize).is_some(),
@@ -243,19 +406,14 @@ impl Expression {
                 let value = unsafe {
                     read_native_value(ptr, *native_bytes, *use_4state, read_width, *signed)
                 };
-                if let Some(dyn_sel) = dynamic_select {
-                    let idx = dyn_sel.index_expr.eval(mask_cache).to_usize().unwrap_or(0);
-                    if idx >= dyn_sel.num_elements {
-                        return out_of_range_read(*width, *signed, *use_4state);
-                    }
-                    let end = idx * dyn_sel.elem_width;
-                    let beg = end + dyn_sel.window - 1;
-                    value.select(beg, end)
-                } else if let Some((beg, end)) = select {
-                    value.select(*beg, *end)
-                } else {
-                    value
-                }
+                apply_select(
+                    value,
+                    select,
+                    dynamic_select,
+                    *signed,
+                    *use_4state,
+                    mask_cache,
+                )
             }
         }
     }
@@ -280,8 +438,21 @@ impl Expression {
                 }
             }
             Expression::Value { .. } => (),
-            Expression::Unary { x, .. } => {
+            Expression::Unary { x, .. } | Expression::Resize { x, .. } => {
                 x.gather_variable(inputs, outputs);
+            }
+            Expression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_variable(inputs, outputs);
+                if let Some(dyn_sel) = dynamic_select {
+                    dyn_sel.index_expr.gather_variable(inputs, outputs);
+                }
+            }
+            Expression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_variable(inputs, outputs);
+                }
             }
             Expression::Binary { x, y, .. } => {
                 x.gather_variable(inputs, outputs);
@@ -340,7 +511,22 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
-            ProtoExpression::Unary { x, .. } => x.gather_variable_offsets(inputs),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.gather_variable_offsets(inputs)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_variable_offsets(inputs);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.gather_variable_offsets(inputs);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_variable_offsets(inputs);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.gather_variable_offsets(inputs);
                 y.gather_variable_offsets(inputs);
@@ -420,7 +606,22 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
-            ProtoExpression::Unary { x, .. } => x.gather_reads_expanded_ranged(out),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.gather_reads_expanded_ranged(out)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_reads_expanded_ranged(out);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.gather_reads_expanded_ranged(out);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_reads_expanded_ranged(out);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.gather_reads_expanded_ranged(out);
                 y.gather_reads_expanded_ranged(out);
@@ -487,6 +688,15 @@ impl ProtoExpression {
             signed,
         };
         match self {
+            ProtoExpression::Value {
+                value,
+                expr_context,
+                ..
+            } if value.width() == width => Some(ProtoExpression::Value {
+                value: value.select(hi, lo),
+                width: out_width,
+                expr_context: ctx(expr_context.signed),
+            }),
             ProtoExpression::Variable {
                 var_offset,
                 select,
@@ -534,6 +744,44 @@ impl ProtoExpression {
                 width: out_width,
                 expr_context: ctx(expr_context.signed),
             }),
+            // Each element overlapping the window gives its own window; one
+            // element alone needs no concatenation around it.
+            ProtoExpression::Concatenation {
+                elements,
+                expr_context,
+                ..
+            } => {
+                let total: usize = elements.iter().map(|(_, r, w)| r * w).sum();
+                if total != width {
+                    return None;
+                }
+                let mut parts: Vec<(Box<ProtoExpression>, usize, usize)> = Vec::new();
+                // Elements are most-significant first.
+                let mut top = width;
+                for (expr, repeat, w) in elements {
+                    for _ in 0..*repeat {
+                        let bottom = top - w;
+                        if expr.width() != *w {
+                            return None;
+                        }
+                        if bottom <= hi && lo < top {
+                            let (ehi, elo) = (hi.min(top - 1), lo.max(bottom));
+                            let part = expr.bit_parallel_window(ehi - bottom, elo - bottom)?;
+                            parts.push((Box::new(part), 1, ehi - elo + 1));
+                        }
+                        top = bottom;
+                    }
+                }
+                if parts.len() == 1 {
+                    Some(*parts.pop().unwrap().0)
+                } else {
+                    Some(ProtoExpression::Concatenation {
+                        elements: parts,
+                        width: out_width,
+                        expr_context: ctx(expr_context.signed),
+                    })
+                }
+            }
             // A select is scalar, so it picks the same arm for every bit: each
             // window keeps the whole condition and narrows only the arms.  The
             // condition is then evaluated once per window -- `max_parts` at the
@@ -641,7 +889,22 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
-            ProtoExpression::Unary { x, .. } => x.gather_reads_with_ranges(out),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.gather_reads_with_ranges(out)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_reads_with_ranges(out);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.gather_reads_with_ranges(out);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_reads_with_ranges(out);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.gather_reads_with_ranges(out);
                 y.gather_reads_with_ranges(out);
@@ -718,7 +981,22 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
-            ProtoExpression::Unary { x, .. } => x.gather_variable_offsets_expanded(fold, inputs),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.gather_variable_offsets_expanded(fold, inputs)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_variable_offsets_expanded(fold, inputs);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.gather_variable_offsets_expanded(fold, inputs);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_variable_offsets_expanded(fold, inputs);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.gather_variable_offsets_expanded(fold, inputs);
                 y.gather_variable_offsets_expanded(fold, inputs);
@@ -780,15 +1058,7 @@ impl ProtoExpression {
     pub fn reads_offset(&self, off: VarOffset) -> bool {
         let mut ranges: Vec<(bool, isize, isize, usize)> = Vec::new();
         self.gather_dynamic_read_ranges(&mut ranges);
-        let raw = off.raw();
-        let in_span = ranges.iter().any(|&(is_ff, base, stride, num_elements)| {
-            is_ff == off.is_ff()
-                && stride > 0
-                && raw >= base
-                && raw < base.saturating_add(stride.saturating_mul(num_elements as isize))
-                && (raw - base) % stride == 0
-        });
-        if in_span {
+        if dynamic_ranges_contain(&ranges, off) {
             return true;
         }
         // Everything else — plain reads, index sub-expressions, and the
@@ -808,7 +1078,22 @@ impl ProtoExpression {
                     dyn_sel.index_expr.collect_big_arrays(fold);
                 }
             }
-            ProtoExpression::Unary { x, .. } => x.collect_big_arrays(fold),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.collect_big_arrays(fold)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.collect_big_arrays(fold);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.collect_big_arrays(fold);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.collect_big_arrays(fold);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.collect_big_arrays(fold);
                 y.collect_big_arrays(fold);
@@ -863,7 +1148,22 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
-            ProtoExpression::Unary { x, .. } => x.gather_dynamic_read_ranges(ranges),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.gather_dynamic_read_ranges(ranges)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.gather_dynamic_read_ranges(ranges);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.gather_dynamic_read_ranges(ranges);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.gather_dynamic_read_ranges(ranges);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.gather_dynamic_read_ranges(ranges);
                 y.gather_dynamic_read_ranges(ranges);
@@ -906,12 +1206,31 @@ impl ProtoExpression {
     }
 }
 
+/// Whether `off` is an element of one of `ranges`, as recorded by
+/// `gather_dynamic_read_ranges`.
+pub fn dynamic_ranges_contain(ranges: &[(bool, isize, isize, usize)], off: VarOffset) -> bool {
+    let raw = off.raw();
+    ranges.iter().any(|&(is_ff, base, stride, num_elements)| {
+        is_ff == off.is_ff()
+            && stride > 0
+            && raw >= base
+            && raw < base.saturating_add(stride.saturating_mul(num_elements as isize))
+            && (raw - base) % stride == 0
+    })
+}
+
 /// Dynamic bit selection for packed arrays / part-selects.
-/// At runtime: low = index * elem_width, high = low + window - 1.
+/// Writes start at `(index - low_adjust) * elem_width`, clipping a negative
+/// start along with the corresponding low RHS bits. Reads use the same offset
+/// to place defaults below the available source bits.
 /// `elem_width` is the per-index stride; `window` is the total selected bits
 /// (= elem_width for a plain element select, part-select-count * elem_width for `+:`/`-:`/step).
 #[derive(Clone, Debug, Hash)]
 pub struct ProtoDynamicBitSelect {
+    /// Element offset for descending writes and signed-index normalization.
+    pub low_adjust: usize,
+    /// Encoded rows have a power-of-two stride covering `row_elements + low_adjust`.
+    pub row_elements: Option<usize>,
     pub index_expr: Box<ProtoExpression>,
     pub elem_width: usize,
     pub window: usize,
@@ -921,10 +1240,64 @@ pub struct ProtoDynamicBitSelect {
 /// Runtime dynamic bit selection (after apply_values_ptr).
 #[derive(Clone, Debug)]
 pub struct DynamicBitSelect {
+    pub low_adjust: usize,
+    pub row_elements: Option<usize>,
     pub index_expr: Box<Expression>,
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+}
+
+impl DynamicBitSelect {
+    pub fn read_value(&self, source: Value, index: usize, use_4state: bool) -> Value {
+        let elements = self.row_elements.map_or(self.num_elements, |row| {
+            self.num_elements / ((row + self.low_adjust).next_power_of_two()) * row
+        });
+        let Some(width) = self.elem_width.checked_mul(elements) else {
+            return out_of_range_read(self.window, false, use_4state);
+        };
+        let Some((beg, end, skip)) = self.write_bounds(index, width) else {
+            return out_of_range_read(self.window, false, use_4state);
+        };
+        let selected = source.select(beg, end);
+        if skip == 0 && beg - end + 1 == self.window {
+            return selected;
+        }
+        let mut result = out_of_range_read(self.window, false, use_4state);
+        result.assign(selected, skip + beg - end, skip);
+        result
+    }
+
+    pub fn write_bounds(&self, index: usize, width: usize) -> Option<(usize, usize, usize)> {
+        if self.row_elements.is_some() && index >= self.num_elements {
+            return None;
+        }
+        let (row, index, elements) = if let Some(elements) = self.row_elements {
+            let stride = elements
+                .checked_add(self.low_adjust)?
+                .checked_next_power_of_two()?;
+            (index / stride, index % stride, elements)
+        } else {
+            (0, index, self.num_elements)
+        };
+        let skip = self
+            .low_adjust
+            .saturating_sub(index)
+            .checked_mul(self.elem_width)?;
+        let low = index.saturating_sub(self.low_adjust);
+        if low >= elements || skip >= self.window {
+            return None;
+        }
+        let row_start = row.checked_mul(elements)?.checked_mul(self.elem_width)?;
+        let end = row_start.checked_add(low.checked_mul(self.elem_width)?)?;
+        let limit = row_start
+            .checked_add(elements.checked_mul(self.elem_width)?)?
+            .min(width);
+        let beg = end
+            .checked_add(self.window - skip - 1)?
+            .min(limit.checked_sub(1)?);
+        (end <= beg).then_some((beg, end, skip))
+    }
 }
 
 /// One read gathered by `gather_reads_expanded_ranged`:
@@ -936,6 +1309,14 @@ const READ_EXPAND_CAP_BYTES: usize = (1 << 20) * 8;
 
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoExpression {
+    /// Resize the bit pattern without interpreting X/Z as arithmetic operands.
+    /// `sign_extend` controls extension from x; expr_context describes the result.
+    Resize {
+        x: Box<ProtoExpression>,
+        width: usize,
+        sign_extend: bool,
+        expr_context: ExpressionContext,
+    },
     Variable {
         var_offset: VarOffset,
         select: Option<(usize, usize)>,
@@ -965,6 +1346,8 @@ pub enum ProtoExpression {
         op: Op,
         y: Box<ProtoExpression>,
         width: usize,
+        // Result context exposed to parent expressions. Operand signedness
+        // is derived separately when evaluating the operation.
         expr_context: ExpressionContext,
     },
     Concatenation {
@@ -991,6 +1374,28 @@ pub enum ProtoExpression {
         select: Option<(usize, usize)>,
         dynamic_select: Option<ProtoDynamicBitSelect>,
         width: usize,
+        expr_context: ExpressionContext,
+    },
+    /// The bytes of the text of a `string_pool` handle, for an operation on
+    /// the bits of a `string`. Only the interpreter evaluates it: the compiled
+    /// backends decline any statement that contains it.
+    ///
+    /// `bytes` is the width of the text's bytes; `select`/`dynamic_select`
+    /// select from them as from a `bit<bytes>` variable, and `width` is the
+    /// selected width.
+    StringBytes {
+        x: Box<ProtoExpression>,
+        bytes: usize,
+        select: Option<(usize, usize)>,
+        dynamic_select: Option<ProtoDynamicBitSelect>,
+        width: usize,
+        expr_context: ExpressionContext,
+    },
+    /// A concatenation of strings: the handle of the concatenated texts of
+    /// the handles `elements`, each repeated its count of times. Only the
+    /// interpreter evaluates it, as [`ProtoExpression::StringBytes`].
+    StringConcat {
+        elements: Vec<(Box<ProtoExpression>, usize)>,
         expr_context: ExpressionContext,
     },
     /// Hierarchical testbench reference into a child module instance.
@@ -1040,6 +1445,195 @@ impl std::hash::Hash for ProtoHierVariable {
 }
 
 impl ProtoExpression {
+    /// Whether both trees compute the same value from the same storage.  A
+    /// hierarchical reference is resolved before any caller can ask, so it
+    /// never compares equal.
+    pub fn same_structure(&self, other: &ProtoExpression) -> bool {
+        fn same_dyn(a: &Option<ProtoDynamicBitSelect>, b: &Option<ProtoDynamicBitSelect>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_structure(b),
+                _ => false,
+            }
+        }
+        match (self, other) {
+            (
+                ProtoExpression::Resize {
+                    x,
+                    width,
+                    sign_extend,
+                    expr_context,
+                },
+                ProtoExpression::Resize {
+                    x: x2,
+                    width: width2,
+                    sign_extend: sign_extend2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                width == width2
+                    && sign_extend == sign_extend2
+                    && expr_context == expr_context2
+                    && x.same_structure(x2)
+            }
+            (
+                ProtoExpression::Variable {
+                    var_offset,
+                    select,
+                    dynamic_select,
+                    width,
+                    var_full_width,
+                    expr_context,
+                },
+                ProtoExpression::Variable {
+                    var_offset: var_offset2,
+                    select: select2,
+                    dynamic_select: dynamic_select2,
+                    width: width2,
+                    var_full_width: var_full_width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                var_offset == var_offset2
+                    && select == select2
+                    && width == width2
+                    && var_full_width == var_full_width2
+                    && expr_context == expr_context2
+                    && same_dyn(dynamic_select, dynamic_select2)
+            }
+            (
+                ProtoExpression::Value {
+                    value,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::Value {
+                    value: value2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => value == value2 && width == width2 && expr_context == expr_context2,
+            (
+                ProtoExpression::Unary {
+                    op,
+                    x,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::Unary {
+                    op: op2,
+                    x: x2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                op == op2
+                    && width == width2
+                    && expr_context == expr_context2
+                    && x.same_structure(x2)
+            }
+            (
+                ProtoExpression::Binary {
+                    x,
+                    op,
+                    y,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::Binary {
+                    x: x2,
+                    op: op2,
+                    y: y2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                op == op2
+                    && width == width2
+                    && expr_context == expr_context2
+                    && x.same_structure(x2)
+                    && y.same_structure(y2)
+            }
+            (
+                ProtoExpression::Concatenation {
+                    elements,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::Concatenation {
+                    elements: elements2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                width == width2
+                    && expr_context == expr_context2
+                    && elements.len() == elements2.len()
+                    && elements
+                        .iter()
+                        .zip(elements2)
+                        .all(|((e, r, w), (e2, r2, w2))| r == r2 && w == w2 && e.same_structure(e2))
+            }
+            (
+                ProtoExpression::Ternary {
+                    cond,
+                    true_expr,
+                    false_expr,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::Ternary {
+                    cond: cond2,
+                    true_expr: true_expr2,
+                    false_expr: false_expr2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                width == width2
+                    && expr_context == expr_context2
+                    && cond.same_structure(cond2)
+                    && true_expr.same_structure(true_expr2)
+                    && false_expr.same_structure(false_expr2)
+            }
+            (
+                ProtoExpression::DynamicVariable {
+                    base_offset,
+                    stride,
+                    element_native_bytes,
+                    index_expr,
+                    num_elements,
+                    select,
+                    dynamic_select,
+                    width,
+                    expr_context,
+                },
+                ProtoExpression::DynamicVariable {
+                    base_offset: base_offset2,
+                    stride: stride2,
+                    element_native_bytes: element_native_bytes2,
+                    index_expr: index_expr2,
+                    num_elements: num_elements2,
+                    select: select2,
+                    dynamic_select: dynamic_select2,
+                    width: width2,
+                    expr_context: expr_context2,
+                },
+            ) => {
+                base_offset == base_offset2
+                    && stride == stride2
+                    && element_native_bytes == element_native_bytes2
+                    && num_elements == num_elements2
+                    && select == select2
+                    && width == width2
+                    && expr_context == expr_context2
+                    && index_expr.same_structure(index_expr2)
+                    && same_dyn(dynamic_select, dynamic_select2)
+            }
+            _ => false,
+        }
+    }
+
     /// Adjust all embedded byte offsets by the given deltas.
     /// FF offsets are shifted by `ff_delta`, comb offsets by `comb_delta`.
     pub fn adjust_offsets(&mut self, ff_delta: isize, comb_delta: isize) {
@@ -1068,8 +1662,21 @@ impl ProtoExpression {
                     dyn_sel.index_expr.adjust_offsets(ff_delta, comb_delta);
                 }
             }
-            ProtoExpression::Unary { x, .. } => {
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
                 x.adjust_offsets(ff_delta, comb_delta);
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.adjust_offsets(ff_delta, comb_delta);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.adjust_offsets(ff_delta, comb_delta);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.adjust_offsets(ff_delta, comb_delta);
+                }
             }
             ProtoExpression::Binary { x, y, .. } => {
                 x.adjust_offsets(ff_delta, comb_delta);
@@ -1127,7 +1734,22 @@ impl ProtoExpression {
                     dyn_sel.index_expr.remap_offsets_with(f);
                 }
             }
-            ProtoExpression::Unary { x, .. } => x.remap_offsets_with(f),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                x.remap_offsets_with(f)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                x.remap_offsets_with(f);
+                if let Some(d) = dynamic_select {
+                    d.index_expr.remap_offsets_with(f);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    x.remap_offsets_with(f);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 x.remap_offsets_with(f);
                 y.remap_offsets_with(f);
@@ -1156,9 +1778,13 @@ impl ProtoExpression {
             ProtoExpression::HierVariable(x) => x.width,
             ProtoExpression::Variable { width, .. } => *width,
             ProtoExpression::Value { width, .. } => *width,
-            ProtoExpression::Unary { width, .. } => *width,
+            ProtoExpression::Unary { width, .. } | ProtoExpression::StringBytes { width, .. } => {
+                *width
+            }
+            ProtoExpression::StringConcat { .. } => crate::string_pool::HANDLE_WIDTH,
             ProtoExpression::Binary { width, .. } => *width,
-            ProtoExpression::Concatenation { width, .. } => *width,
+            ProtoExpression::Concatenation { width, .. }
+            | ProtoExpression::Resize { width, .. } => *width,
             ProtoExpression::Ternary { width, .. } => *width,
             ProtoExpression::DynamicVariable { width, .. } => *width,
         }
@@ -1191,6 +1817,8 @@ impl ProtoExpression {
     pub fn effective_bits(&self) -> usize {
         match self {
             ProtoExpression::HierVariable(x) => x.width,
+            ProtoExpression::StringBytes { width, .. } => *width,
+            ProtoExpression::StringConcat { .. } => crate::string_pool::HANDLE_WIDTH,
             ProtoExpression::Variable { width, .. } => *width,
             ProtoExpression::Value {
                 value: Value::U64(v),
@@ -1233,7 +1861,8 @@ impl ProtoExpression {
                 Op::BitOr | Op::BitXor => x.effective_bits().max(y.effective_bits()),
                 _ => *width,
             },
-            ProtoExpression::Concatenation { width, .. } => *width,
+            ProtoExpression::Concatenation { width, .. }
+            | ProtoExpression::Resize { width, .. } => *width,
             ProtoExpression::Ternary {
                 true_expr,
                 false_expr,
@@ -1243,97 +1872,15 @@ impl ProtoExpression {
         }
     }
 
-    /// An upper bound on the significant bits of this expression's value when
-    /// NOTHING masks the intermediates — the shape a backend that evaluates a
-    /// whole expression in one wide register produces.  `None` means no cheap
-    /// bound exists and a caller that needs one must assume the worst.
-    ///
-    /// Deliberately not `effective_bits()`: that bounds the value
-    /// `build_binary` produces, which masks every node to its own width, so
-    /// for a `Binary` it may answer with the declared width even though the
-    /// unmasked value is wider.
-    ///
-    /// A `Some` drops the cast's mask, so every arm has to hold for the widest
-    /// value the backend can hand on.  `expr_emits_clean` cannot cover for a
-    /// wrong answer here: its re-mask lands on the consumer's result, not on
-    /// this operand.
-    pub fn unmasked_bits(&self, depth: usize) -> Option<usize> {
-        if depth == 0 {
-            return None;
-        }
-        let d = depth - 1;
-        match self {
-            ProtoExpression::HierVariable(x) => Some(x.width),
-            ProtoExpression::Variable { width, .. } => Some(*width),
-            ProtoExpression::DynamicVariable { width, .. } => Some(*width),
-            ProtoExpression::Concatenation { width, .. } => Some(*width),
-            ProtoExpression::Value { .. } => Some(self.effective_bits()),
-            ProtoExpression::Ternary {
-                true_expr,
-                false_expr,
-                ..
-            } => Some(
-                true_expr
-                    .unmasked_bits(d)?
-                    .max(false_expr.unmasked_bits(d)?),
-            ),
-            ProtoExpression::Unary { op, x, .. } => match op {
-                Op::BitAnd
-                | Op::BitNand
-                | Op::BitOr
-                | Op::BitNor
-                | Op::LogicNot
-                | Op::BitXor
-                | Op::BitXnor => Some(1),
-                Op::Add => x.unmasked_bits(d),
-                // `~` and unary `-` set every bit above the operand's width.
-                _ => None,
-            },
-            ProtoExpression::Binary {
-                op,
-                x,
-                y,
-                expr_context,
-                ..
-            } => match op {
-                Op::Eq
-                | Op::Ne
-                | Op::EqWildcard
-                | Op::NeWildcard
-                | Op::Greater
-                | Op::GreaterEq
-                | Op::Less
-                | Op::LessEq
-                | Op::LogicAnd
-                | Op::LogicOr => Some(1),
-                Op::BitAnd => Some(x.unmasked_bits(d)?.min(y.unmasked_bits(d)?)),
-                Op::BitOr | Op::BitXor => Some(x.unmasked_bits(d)?.max(y.unmasked_bits(d)?)),
-                Op::Add => Some(
-                    x.unmasked_bits(d)?
-                        .max(y.unmasked_bits(d)?)
-                        .saturating_add(1),
-                ),
-                Op::Mul => Some(x.unmasked_bits(d)?.saturating_add(y.unmasked_bits(d)?)),
-                Op::LogicShiftR => x.unmasked_bits(d),
-                // The signed forms sign-fill every bit above the operand
-                // width, so the bound only holds unsigned — the same reason
-                // `expr_emits_clean` excludes them.
-                Op::Div if !expr_context.signed => x.unmasked_bits(d),
-                Op::Rem if !expr_context.signed => y.unmasked_bits(d),
-                // `-` borrows into every bit above the operands, an arithmetic
-                // right shift copies the sign into them, and a left shift is
-                // bounded by a VALUE (the shift amount), not by a width.
-                _ => None,
-            },
-        }
-    }
-
     pub fn expr_context(&self) -> &ExpressionContext {
         match self {
             ProtoExpression::HierVariable(x) => &x.expr_context,
             ProtoExpression::Variable { expr_context, .. } => expr_context,
             ProtoExpression::Value { expr_context, .. } => expr_context,
-            ProtoExpression::Unary { expr_context, .. } => expr_context,
+            ProtoExpression::Unary { expr_context, .. }
+            | ProtoExpression::Resize { expr_context, .. }
+            | ProtoExpression::StringBytes { expr_context, .. }
+            | ProtoExpression::StringConcat { expr_context, .. } => expr_context,
             ProtoExpression::Binary { expr_context, .. } => expr_context,
             ProtoExpression::Concatenation { expr_context, .. } => expr_context,
             ProtoExpression::Ternary { expr_context, .. } => expr_context,
@@ -1358,8 +1905,22 @@ impl ProtoExpression {
     /// 1473, Ternary 1615, DynamicVariable 1716.  The AOT-C emitter consults
     /// it at the Binary/Unary wide branches and the leaf load/value sites.
     pub fn builds_wide_pointer(&self) -> bool {
+        if let Self::Variable {
+            dynamic_select: Some(ds),
+            ..
+        }
+        | Self::DynamicVariable {
+            dynamic_select: Some(ds),
+            ..
+        } = self
+            && ds.adjusted()
+        {
+            return is_wide_ptr(ds.window);
+        }
         match self {
-            ProtoExpression::HierVariable(_) => false,
+            ProtoExpression::HierVariable(_)
+            | ProtoExpression::StringBytes { .. }
+            | ProtoExpression::StringConcat { .. } => false,
             // A static bit-select with a ≤128-bit result extracts into a
             // register, so only a >128-bit result is a pointer.  A dynamic
             // select reads its window out of the wide source the same way, so
@@ -1385,7 +1946,8 @@ impl ProtoExpression {
             // The all-bit sentinel materializes wider than its 0 `width` field
             // (see `materialized_width`); key on that.
             ProtoExpression::Value { .. } => is_wide_ptr(self.materialized_width()),
-            ProtoExpression::Concatenation { width, .. } => is_wide_ptr(*width),
+            ProtoExpression::Concatenation { width, .. }
+            | ProtoExpression::Resize { width, .. } => is_wide_ptr(*width),
             ProtoExpression::Ternary {
                 width,
                 true_expr,
@@ -1483,8 +2045,20 @@ impl ProtoExpression {
     /// clean branches).  Add/Sub/Mul/Shl/negation/ArithShiftR fall to the
     /// false branch.
     pub fn is_clean_to_width(&self, target_width: usize) -> bool {
+        let operand_clean = |operand: &Self, width: usize, signed: bool| {
+            // Extension past the destination is clean only if the sign bit
+            // (including its X/Z mask) is known zero before the operation.
+            let limit = if signed && width > target_width {
+                target_width.min(operand.materialized_width().saturating_sub(1))
+            } else {
+                target_width
+            };
+            operand.is_clean_to_width(limit)
+        };
         match self {
-            ProtoExpression::HierVariable(_) => false,
+            ProtoExpression::HierVariable(_)
+            | ProtoExpression::StringBytes { .. }
+            | ProtoExpression::StringConcat { .. } => false,
             ProtoExpression::Variable {
                 width,
                 select,
@@ -1511,7 +2085,8 @@ impl ProtoExpression {
                     *width <= target_width
                 }
             }
-            ProtoExpression::Concatenation { width, .. } => *width <= target_width,
+            ProtoExpression::Concatenation { width, .. }
+            | ProtoExpression::Resize { width, .. } => *width <= target_width,
             ProtoExpression::DynamicVariable {
                 width,
                 select,
@@ -1527,7 +2102,12 @@ impl ProtoExpression {
                 };
                 result_width <= target_width
             }
-            ProtoExpression::Unary { op, x, width, .. } => match op {
+            ProtoExpression::Unary {
+                op,
+                x,
+                width,
+                expr_context,
+            } => match op {
                 Op::BitAnd
                 | Op::BitNand
                 | Op::BitOr
@@ -1536,10 +2116,16 @@ impl ProtoExpression {
                 | Op::BitXor
                 | Op::BitXnor => target_width >= 1,
                 Op::BitNot => *width <= target_width,
-                Op::Add => x.is_clean_to_width(target_width),
+                Op::Add => operand_clean(x, expr_context.width, expr_context.signed),
                 _ => false,
             },
-            ProtoExpression::Binary { op, x, y, .. } => match op {
+            ProtoExpression::Binary {
+                op,
+                x,
+                y,
+                expr_context,
+                ..
+            } => match op {
                 Op::Eq
                 | Op::Ne
                 | Op::EqWildcard
@@ -1551,51 +2137,58 @@ impl ProtoExpression {
                 | Op::LogicAnd
                 | Op::LogicOr => target_width >= 1,
                 Op::BitAnd => {
-                    x.is_clean_to_width(target_width) || y.is_clean_to_width(target_width)
+                    operand_clean(x, expr_context.width, expr_context.signed)
+                        || operand_clean(y, expr_context.width, expr_context.signed)
                 }
                 Op::BitOr | Op::BitXor => {
-                    x.is_clean_to_width(target_width) && y.is_clean_to_width(target_width)
+                    operand_clean(x, expr_context.width, expr_context.signed)
+                        && operand_clean(y, expr_context.width, expr_context.signed)
                 }
                 // ~(x^y) sets every bit above the width even for clean
                 // operands, so binary XNOR is never clean.
-                Op::LogicShiftR => x.is_clean_to_width(target_width),
+                Op::LogicShiftR => operand_clean(x, expr_context.width, expr_context.signed),
                 _ => false,
             },
             ProtoExpression::Ternary {
                 true_expr,
                 false_expr,
+                width,
                 ..
             } => {
-                true_expr.is_clean_to_width(target_width)
-                    && false_expr.is_clean_to_width(target_width)
+                let signed = true_expr.expr_context().signed
+                    && false_expr.expr_context().signed
+                    && true_expr.width() > 0
+                    && false_expr.width() > 0;
+                operand_clean(true_expr, *width, signed)
+                    && operand_clean(false_expr, *width, signed)
             }
         }
     }
 
     /// The leaf a store sees, as `(width, signed)`.  Operators already extend
     /// to the context width, so only leaf reads/literals reach a store at
-    /// their natural width; bit/part-selects are unsigned per the LRM, so
-    /// selected leaves are exempt.
+    /// their natural width.
     fn store_leaf(&self) -> Option<(usize, bool)> {
         match self {
             ProtoExpression::Variable {
                 width,
-                select: None,
-                dynamic_select: None,
                 expr_context,
                 ..
             }
             | ProtoExpression::DynamicVariable {
                 width,
-                select: None,
-                dynamic_select: None,
                 expr_context,
                 ..
             } => Some((*width, expr_context.signed)),
             ProtoExpression::Value { value, width, .. } => Some((*width, value.signed())),
-            // A concatenation is unsigned per the LRM, but `$signed({..})` marks
-            // it signed and it reaches the store at its natural width too.
-            ProtoExpression::Concatenation {
+            // Casts and concatenations reach the store at their materialized
+            // width; `$signed` can also mark a concatenation signed.
+            ProtoExpression::Resize {
+                width,
+                expr_context,
+                ..
+            }
+            | ProtoExpression::Concatenation {
                 width,
                 expr_context,
                 ..
@@ -1635,6 +2228,52 @@ impl ProtoExpression {
     ) -> Expression {
         unsafe {
             match self {
+                ProtoExpression::StringBytes {
+                    x,
+                    bytes,
+                    select,
+                    dynamic_select,
+                    expr_context,
+                    ..
+                } => Expression::StringBytes {
+                    x: Box::new(x.apply_values_ptr(
+                        ff_values_ptr,
+                        ff_len,
+                        comb_values_ptr,
+                        comb_len,
+                        use_4state,
+                    )),
+                    bytes: *bytes,
+                    use_4state,
+                    select: *select,
+                    dynamic_select: dynamic_select.as_ref().map(|x| {
+                        x.apply_values_ptr(
+                            ff_values_ptr,
+                            ff_len,
+                            comb_values_ptr,
+                            comb_len,
+                            use_4state,
+                        )
+                    }),
+                    signed: expr_context.signed,
+                },
+                ProtoExpression::StringConcat { elements, .. } => Expression::StringConcat {
+                    elements: elements
+                        .iter()
+                        .map(|(x, repeat)| {
+                            (
+                                Box::new(x.apply_values_ptr(
+                                    ff_values_ptr,
+                                    ff_len,
+                                    comb_values_ptr,
+                                    comb_len,
+                                    use_4state,
+                                )),
+                                *repeat,
+                            )
+                        })
+                        .collect(),
+                },
                 ProtoExpression::HierVariable(_) => {
                     unreachable!(
                         "hierarchical reference must be resolved by resolve_hier_refs first"
@@ -1652,7 +2291,7 @@ impl ProtoExpression {
                     // select doesn't under-size the read (see the doc
                     // comment on `var_full_width` above).
                     let read_width = if let Some(dyn_sel) = dynamic_select {
-                        std::cmp::max(*var_full_width, dyn_sel.elem_width * dyn_sel.num_elements)
+                        std::cmp::max(*var_full_width, dyn_sel.storage_width())
                     } else {
                         match select {
                             Some((beg, _)) => {
@@ -1692,17 +2331,14 @@ impl ProtoExpression {
                         );
                         (comb_values_ptr as *const u8).add(var_offset.raw() as usize)
                     };
-                    let dynamic_select = dynamic_select.as_ref().map(|dyn_sel| DynamicBitSelect {
-                        index_expr: Box::new(dyn_sel.index_expr.apply_values_ptr(
+                    let dynamic_select = dynamic_select.as_ref().map(|dyn_sel| {
+                        dyn_sel.apply_values_ptr(
                             ff_values_ptr,
                             ff_len,
                             comb_values_ptr,
                             comb_len,
                             use_4state,
-                        )),
-                        elem_width: dyn_sel.elem_width,
-                        window: dyn_sel.window,
-                        num_elements: dyn_sel.num_elements,
+                        )
                     });
                     Expression::Variable {
                         value,
@@ -1743,6 +2379,14 @@ impl ProtoExpression {
                     expr_context,
                     ..
                 } => {
+                    let operand_context = ExpressionContext {
+                        signed: expr_context.binary_operand_signed(
+                            *op,
+                            x.expr_context(),
+                            y.expr_context(),
+                        ),
+                        ..*expr_context
+                    };
                     let x = x.apply_values_ptr(
                         ff_values_ptr,
                         ff_len,
@@ -1761,9 +2405,26 @@ impl ProtoExpression {
                         x: Box::new(x),
                         op: *op,
                         y: Box::new(y),
-                        expr_context: *expr_context,
+                        operand_context,
                     }
                 }
+                ProtoExpression::Resize {
+                    x,
+                    width,
+                    sign_extend,
+                    expr_context,
+                } => Expression::Resize {
+                    x: Box::new(x.apply_values_ptr(
+                        ff_values_ptr,
+                        ff_len,
+                        comb_values_ptr,
+                        comb_len,
+                        use_4state,
+                    )),
+                    width: *width,
+                    sign_extend: *sign_extend,
+                    signed: expr_context.signed,
+                },
                 ProtoExpression::Concatenation {
                     elements,
                     expr_context,
@@ -1868,17 +2529,14 @@ impl ProtoExpression {
                         comb_len,
                         use_4state,
                     );
-                    let dynamic_select = dynamic_select.as_ref().map(|dyn_sel| DynamicBitSelect {
-                        index_expr: Box::new(dyn_sel.index_expr.apply_values_ptr(
+                    let dynamic_select = dynamic_select.as_ref().map(|dyn_sel| {
+                        dyn_sel.apply_values_ptr(
                             ff_values_ptr,
                             ff_len,
                             comb_values_ptr,
                             comb_len,
                             use_4state,
-                        )),
-                        elem_width: dyn_sel.elem_width,
-                        window: dyn_sel.window,
-                        num_elements: dyn_sel.num_elements,
+                        )
                     });
                     Expression::DynamicVariable {
                         base_ptr,
@@ -1898,76 +2556,135 @@ impl ProtoExpression {
     }
 }
 
-/// Resize a literal in place; a non-`Value` expression is left alone.
-fn fit_literal_width(expr: &mut ProtoExpression, width: usize) {
-    let ProtoExpression::Value {
-        value,
-        width: value_width,
-        expr_context,
-    } = expr
-    else {
-        return;
-    };
-    match value.width().cmp(&width) {
-        Ordering::Less => *value = value.expand(width, value.signed()).into_owned(),
-        Ordering::Greater => value.trunc(width),
-        Ordering::Equal => {}
+/// Resize independently of the result's propagated signedness. In particular,
+/// an unsigned outer expression must not suppress extension inside a cast.
+pub(crate) fn resize_to_width(
+    expr: ProtoExpression,
+    width: usize,
+    expr_context: ExpressionContext,
+) -> ProtoExpression {
+    let sign_extend = expr.expr_context().signed;
+    if let ProtoExpression::Value { mut value, .. } = expr {
+        value.set_signed(sign_extend);
+        let mut value = value.expand(width, sign_extend).into_owned();
+        value.trunc(width);
+        value.set_signed(expr_context.signed);
+        return ProtoExpression::Value {
+            value,
+            width,
+            expr_context,
+        };
     }
-    *value_width = width;
-    expr_context.width = width;
+    ProtoExpression::Resize {
+        x: Box::new(expr),
+        width,
+        sign_extend,
+        expr_context,
+    }
 }
 
-/// Grow `expr` to `width` bits.  A widening `as` cast lowers to its operand,
-/// so a node can be narrower than its analyzer width; extend by the OPERAND's
-/// signedness, like `N'(x)`.
-fn extend_to_width(mut expr: ProtoExpression, width: usize) -> ProtoExpression {
-    if matches!(expr, ProtoExpression::Value { .. }) {
-        fit_literal_width(&mut expr, width);
-        return expr;
-    }
-    let src_width = expr.width();
-    if src_width == 0 || src_width >= width {
-        return expr;
-    }
-    let signed = expr.expr_context().signed;
-    let expr_context = ExpressionContext {
-        width,
+/// `x ==? k` (or `!=?`) against a constant with x/z digits, as a plain
+/// equality over the digits `k` does specify: `(x & care) == (k & care)`.
+///
+/// The 2-state backends compare payloads only, so a wildcard digit would
+/// otherwise be compared as whatever payload bit encodes it, and a `case`
+/// label such as `2'bz1` would match `3` instead of both `1` and `3`.  Only
+/// for 2-state: the 4-state `==?` keeps an x of the target in the result,
+/// which `==` over the masked operands would turn into a known value.
+fn lower_wildcard_const_compare(
+    x: ProtoExpression,
+    op: Op,
+    k: &Value,
+    k_width: usize,
+    width: usize,
+    expr_context: ExpressionContext,
+) -> ProtoExpression {
+    // The operands carry the signedness of their comparison; the result's own
+    // context is the 1-bit outcome.
+    let signed = x.expr_context().signed;
+    let cmp_width = x.width().max(k_width).max(k.width()).max(1);
+    let k = k.expand(cmp_width, signed);
+    let full = (BigUint::one() << cmp_width) - BigUint::one();
+    let mut care = &full ^ (k.mask_xz().as_ref() & &full);
+    let known = k.payload().as_ref() & &care;
+    let x_width = x.width();
+    let x = if signed {
+        extend_to_width(x, cmp_width)
+    } else {
+        // Zero-extension folded into the mask: bits above the operand are
+        // not guaranteed clean, and here they would be compared.
+        if x_width > 0 && x_width < cmp_width {
+            care &= (BigUint::one() << x_width) - BigUint::one();
+        }
+        x
+    };
+    let ctx = ExpressionContext {
+        width: cmp_width,
         signed: false,
     };
     let value_node = |payload: BigUint| ProtoExpression::Value {
-        value: Value::new_biguint(payload, width, false),
-        width,
-        expr_context,
+        value: Value::new_biguint(payload, cmp_width, false),
+        width: cmp_width,
+        expr_context: ctx,
     };
-
-    // Mask to the operand width first: the bits above a narrow node are not
-    // guaranteed clean, and here they become the extension bits.
-    let mask = (BigUint::one() << src_width) - BigUint::one();
-    let ret = ProtoExpression::Binary {
-        x: Box::new(expr),
+    let masked = ProtoExpression::Binary {
+        x: Box::new(x),
         op: Op::BitAnd,
-        y: Box::new(value_node(mask)),
-        width,
-        expr_context,
+        y: Box::new(value_node(care)),
+        width: cmp_width,
+        expr_context: ctx,
     };
-    if !signed {
-        return ret;
-    }
-    // Sign-extend the masked value: ((v ^ s) - s) mod 2^width.
-    let sign = BigUint::one() << (src_width - 1);
     ProtoExpression::Binary {
-        x: Box::new(ProtoExpression::Binary {
-            x: Box::new(ret),
-            op: Op::BitXor,
-            y: Box::new(value_node(sign.clone())),
-            width,
-            expr_context,
-        }),
-        op: Op::Sub,
-        y: Box::new(value_node(sign)),
+        x: Box::new(masked),
+        op: if op == Op::EqWildcard { Op::Eq } else { Op::Ne },
+        y: Box::new(value_node(known)),
         width,
-        expr_context,
+        expr_context: ExpressionContext {
+            signed: false,
+            ..expr_context
+        },
     }
+}
+
+/// Materialize an element's full width before placing it in a concatenation.
+fn extend_to_width(expr: ProtoExpression, width: usize) -> ProtoExpression {
+    // Unsized literals also need truncation to a struct member's width.
+    if !matches!(expr, ProtoExpression::Value { .. }) && expr.width() >= width {
+        return expr;
+    }
+    let expr_context = ExpressionContext {
+        width,
+        ..*expr.expr_context()
+    };
+    resize_to_width(expr, width, expr_context)
+}
+
+/// Whether the use-site bounds check covers every value a coordinate can take.
+/// It compares against the element count, so a signed coordinate's negatives,
+/// which arrive as the top half of its unsigned range, are covered only once
+/// the array ends below that half. A width the host cannot shift by answers no.
+fn use_site_check_suffices(coordinate: &ProtoExpression, dim_size: usize) -> bool {
+    if !coordinate.expr_context().signed {
+        return true;
+    }
+    coordinate
+        .width()
+        .checked_sub(1)
+        .and_then(|bits| u32::try_from(bits).ok())
+        .and_then(|bits| 1usize.checked_shl(bits))
+        .is_some_and(|negatives_start| dim_size <= negatives_start)
+}
+
+/// Whether a coordinate can hold a value its dimension does not address: a
+/// signed one always can, through its negatives.
+fn can_leave_dimension(coordinate: &ProtoExpression, dim_size: usize) -> bool {
+    if coordinate.expr_context().signed {
+        return true;
+    }
+    u32::try_from(coordinate.width())
+        .ok()
+        .and_then(|bits| 1usize.checked_shl(bits))
+        .is_none_or(|span| span > dim_size)
 }
 
 /// Build a ProtoExpression computing the linear index from a multi-dimensional VarIndex.
@@ -1977,13 +2694,19 @@ pub fn build_linear_index_expr(
     array: &veryl_analyzer::ir::ShapeRef,
     index: &air::VarIndex,
 ) -> Result<ProtoExpression, SimulatorError> {
-    let index_width = 32;
+    let index_width = index
+        .indices
+        .iter()
+        .map(|x| x.comptime().expr_context.width)
+        .max()
+        .unwrap_or(32)
+        .max(64);
     let index_expr_context = ExpressionContext {
         width: index_width,
         signed: false,
     };
 
-    if array.is_empty() || (array.dims() == 1 && array[0] == Some(1) && index.0.is_empty()) {
+    if array.is_empty() || (array.dims() == 1 && array[0] == Some(1) && index.indices.is_empty()) {
         return Ok(ProtoExpression::Value {
             value: Value::new(0, index_width, false),
             width: index_width,
@@ -1993,17 +2716,70 @@ pub fn build_linear_index_expr(
 
     // A partial index (`s[i]` against `logic<8> [2, 3]`) leaves a sub-array,
     // which has no single element to offset to.
-    if index.0.len() != array.dims() {
-        let token = index.0.first().map(|x| x.token_range()).unwrap_or_default();
+    if index.is_range() || index.indices.len() != array.dims() {
+        let token = index
+            .indices
+            .first()
+            .map(|x| x.token_range())
+            .unwrap_or_default();
         return Err(SimulatorError::unsupported_description(&token));
     }
 
     let mut ret: Option<ProtoExpression> = None;
     let mut base: usize = 1;
+    let mut valid: Option<ProtoExpression> = None;
 
     for (i, dim_size) in array.iter().enumerate().rev() {
         let dim_size = dim_size.expect("array dimension size must be known");
-        let idx_proto: ProtoExpression = Conv::conv(context, &index.0[i])?;
+        let mut idx_proto: ProtoExpression = Conv::conv(context, &index.indices[i])?;
+        if !context.config.use_4state
+            && let ProtoExpression::Value { value, .. } = &mut idx_proto
+        {
+            value.clear_xz();
+        }
+        // Dynamic reads and writes already bounds-check a flat index, which for
+        // one dimension is the coordinate itself. Flattening dimensions, or
+        // narrowing a wide coordinate, needs a check of its own first.
+        if array.dims() == 1
+            && (1..=64).contains(&idx_proto.width())
+            && use_site_check_suffices(&idx_proto, dim_size)
+        {
+            return Ok(idx_proto);
+        }
+        // Widening first keeps an invalid inner coordinate from aliasing the
+        // next row, and a negative one from becoming a small positive offset.
+        // One that stays inside needs neither, and the arithmetic below widens
+        // it anyway.
+        let idx_proto = if can_leave_dimension(&idx_proto, dim_size) {
+            let idx_proto = resize_to_width(idx_proto, index_width, index_expr_context);
+            let check = ProtoExpression::Binary {
+                x: Box::new(idx_proto.clone()),
+                op: Op::Less,
+                y: Box::new(ProtoExpression::Value {
+                    value: Value::new(dim_size as u64, index_width, false),
+                    width: index_width,
+                    expr_context: index_expr_context,
+                }),
+                width: 1,
+                expr_context: index_expr_context,
+            };
+            valid = Some(match valid {
+                Some(previous) => ProtoExpression::Binary {
+                    x: Box::new(previous),
+                    op: Op::LogicAnd,
+                    y: Box::new(check),
+                    width: 1,
+                    expr_context: ExpressionContext {
+                        width: 1,
+                        signed: false,
+                    },
+                },
+                None => check,
+            });
+            idx_proto
+        } else {
+            idx_proto
+        };
 
         let mul_expr = if base == 1 {
             idx_proto
@@ -2037,7 +2813,32 @@ pub fn build_linear_index_expr(
         base *= dim_size;
     }
 
-    Ok(ret.expect("non-empty array must produce index expression"))
+    let ret = ret.expect("non-empty array must produce index expression");
+    let native = ExpressionContext {
+        width: 64,
+        signed: false,
+    };
+    let ret = if ret.width() == 64 && !ret.expr_context().signed {
+        ret
+    } else {
+        resize_to_width(ret, 64, native)
+    };
+    let Some(valid) = valid else {
+        return Ok(ret);
+    };
+    // Invalid coordinates produce the one-past-end sentinel understood by both
+    // dynamic reads and writes. Narrow only after checking all dimensions.
+    Ok(ProtoExpression::Ternary {
+        cond: Box::new(valid),
+        true_expr: Box::new(ret),
+        false_expr: Box::new(ProtoExpression::Value {
+            value: Value::new(base as u64, 64, false),
+            width: 64,
+            expr_context: native,
+        }),
+        width: 64,
+        expr_context: native,
+    })
 }
 
 /// Build a `ProtoDynamicBitSelect` from a `VarSelect` containing variable
@@ -2122,6 +2923,21 @@ pub fn build_dynamic_bit_select(
 
     let num_elements: usize = consumed_dims.iter().product();
 
+    if select_dims > 1 && select.1.is_none() {
+        let dimensions: Vec<_> = consumed_dims.iter().copied().map(Some).collect();
+        let shape = veryl_analyzer::ir::ShapeRef::new(&dimensions);
+        let indices = air::VarIndex::new(select.0.clone());
+        let index_expr = build_linear_index_expr(context, shape, &indices)?;
+        return Ok(ProtoDynamicBitSelect {
+            low_adjust: 0,
+            row_elements: None,
+            index_expr: Box::new(index_expr),
+            elem_width,
+            window: elem_width,
+            num_elements,
+        });
+    }
+
     let index_width = 32;
     let index_expr_context = ExpressionContext {
         width: index_width,
@@ -2132,7 +2948,12 @@ pub fn build_dynamic_bit_select(
     let mut base: usize = 1;
 
     for (i, &dim_size) in consumed_dims.iter().enumerate().rev() {
-        let idx_proto: ProtoExpression = Conv::conv(context, &select.0[i])?;
+        let mut idx_proto: ProtoExpression = Conv::conv(context, &select.0[i])?;
+        if !context.config.use_4state
+            && let ProtoExpression::Value { value, .. } = &mut idx_proto
+        {
+            value.clear_xz();
+        }
 
         let mul_expr = if base == 1 {
             idx_proto
@@ -2258,11 +3079,522 @@ pub fn build_dynamic_bit_select(
     };
 
     Ok(ProtoDynamicBitSelect {
+        low_adjust: 0,
+        row_elements: None,
         index_expr: Box::new(index_expr),
         elem_width,
         window,
         num_elements,
     })
+}
+
+pub fn build_dynamic_write_select(
+    context: &mut Context,
+    width_shape: &veryl_analyzer::ir::ShapeRef,
+    select: &air::VarSelect,
+    kind_width: usize,
+    index_is_absolute_bits: bool,
+) -> Result<ProtoDynamicBitSelect, SimulatorError> {
+    let result = build_dynamic_bit_select(
+        context,
+        width_shape,
+        select,
+        kind_width,
+        index_is_absolute_bits,
+    )?;
+    Ok(normalize_dynamic_select(result, select))
+}
+
+// Unsigned endpoint pairs cannot preserve X/Z or an interval below zero.
+pub(crate) fn packed_select_needs_dynamic(
+    select: &air::VarSelect,
+    width_shape: &veryl_analyzer::ir::ShapeRef,
+    context: &mut veryl_analyzer::Context,
+) -> bool {
+    if select.is_empty() {
+        return false;
+    }
+    if !select.is_const() {
+        return true;
+    }
+    let mut coordinates = Vec::new();
+    for (axis, expr) in select.0.iter().enumerate() {
+        let Some(value) = expr.eval_value(context) else {
+            return true;
+        };
+        if value.is_xz()
+            || (value.signed()
+                && value.width() > 0
+                && value.payload().bit((value.width() - 1) as u64))
+        {
+            return true;
+        }
+        if select.dimension() > 1
+            && select.1.is_none()
+            && width_shape
+                .get(axis)
+                .copied()
+                .flatten()
+                .zip(value.to_usize())
+                .is_none_or(|(extent, index)| index >= extent)
+        {
+            return true;
+        }
+        coordinates.push(value);
+    }
+    if let Some((air::VarSelectOp::MinusColon, window)) = &select.1 {
+        let width = window.eval_value(context).and_then(|v| v.to_usize());
+        let high = coordinates.last().and_then(|v| v.to_usize());
+        return high
+            .zip(width)
+            .is_none_or(|(high, width)| high.checked_sub(width.saturating_sub(1)).is_none());
+    }
+    false
+}
+
+/// A constant packed select window `(beg, end)`, or a runtime one.
+pub(crate) type PackedSelect = (Option<(usize, usize)>, Option<ProtoDynamicBitSelect>);
+
+/// A packed select of a value of `r#type`: a constant window `(beg, end)`,
+/// or a runtime one when its position (or a constant one past the shape)
+/// needs evaluating at run time; neither when there is no select.
+pub(crate) fn conv_packed_select(
+    context: &mut Context,
+    select: &air::VarSelect,
+    r#type: &air::Type,
+) -> Result<PackedSelect, SimulatorError> {
+    if select.is_empty() {
+        return Ok((None, None));
+    }
+    let need_dynamic = packed_select_needs_dynamic(
+        select,
+        r#type.width(),
+        &mut context.scope().analyzer_context,
+    );
+    if !need_dynamic {
+        let select_val = select.eval_value(&mut context.scope().analyzer_context, r#type, false);
+        return Ok((select_val, None));
+    }
+    let kind_width = r#type.kind.width().unwrap_or(1);
+    let index_is_absolute_bits = !r#type.kind.is_enum();
+    let dynamic_select = build_dynamic_read_select(
+        context,
+        r#type.width(),
+        select,
+        kind_width,
+        index_is_absolute_bits,
+    )?;
+    Ok((None, Some(dynamic_select)))
+}
+
+pub fn build_dynamic_read_select(
+    context: &mut Context,
+    width_shape: &veryl_analyzer::ir::ShapeRef,
+    select: &air::VarSelect,
+    kind_width: usize,
+    index_is_absolute_bits: bool,
+) -> Result<ProtoDynamicBitSelect, SimulatorError> {
+    let result = build_dynamic_bit_select(
+        context,
+        width_shape,
+        select,
+        kind_width,
+        index_is_absolute_bits,
+    )?;
+    Ok(normalize_dynamic_select(result, select))
+}
+
+fn normalize_dynamic_select(
+    mut result: ProtoDynamicBitSelect,
+    select: &air::VarSelect,
+) -> ProtoDynamicBitSelect {
+    if matches!(&select.1, Some((air::VarSelectOp::MinusColon, _))) {
+        match *result.index_expr {
+            ProtoExpression::Binary { x, op: Op::Sub, .. } => {
+                result.index_expr = x;
+                result.low_adjust = result.window / result.elem_width - 1;
+            }
+            other => result.index_expr = Box::new(other),
+        }
+    }
+    let step = matches!(&select.1, Some((air::VarSelectOp::Step, _)));
+    let coordinate = match &*result.index_expr {
+        ProtoExpression::Binary { x, op: Op::Mul, .. } if step => x.as_ref(),
+        other => other,
+    };
+    let validity = if (32..=64).contains(&coordinate.width()) {
+        let count = result.window / result.elem_width;
+        let lower = if step || result.low_adjust != 0 {
+            0
+        } else {
+            1 - count as i128
+        };
+        let upper = if step {
+            result.num_elements.div_ceil(count)
+        } else {
+            result.num_elements.saturating_add(result.low_adjust)
+        };
+        Some(packed_write_coordinate_valid(
+            coordinate.clone(),
+            lower,
+            upper,
+        ))
+    } else {
+        None
+    };
+    let native = ExpressionContext {
+        width: 64,
+        signed: false,
+    };
+    let signed = if matches!(&select.1, Some((air::VarSelectOp::Step, _))) {
+        match *result.index_expr {
+            ProtoExpression::Binary {
+                x, op: Op::Mul, y, ..
+            } if x.expr_context().signed => {
+                result.index_expr = Box::new(ProtoExpression::Binary {
+                    x: Box::new(resize_to_width(*x, 64, native)),
+                    op: Op::Mul,
+                    y: Box::new(resize_to_width(*y, 64, native)),
+                    width: 64,
+                    expr_context: native,
+                });
+                true
+            }
+            other => {
+                result.index_expr = Box::new(other);
+                false
+            }
+        }
+    } else {
+        let signed = result.index_expr.expr_context().signed;
+        if signed {
+            result.index_expr = Box::new(resize_to_width(*result.index_expr, 64, native));
+        }
+        signed
+    };
+    if signed {
+        // Bias a small negative start into the nonnegative index domain while
+        // retaining its distance below zero in the clipping adjustment.
+        let bias = result.window / result.elem_width;
+        result.index_expr = Box::new(ProtoExpression::Binary {
+            x: result.index_expr,
+            op: Op::Add,
+            y: Box::new(ProtoExpression::Value {
+                value: Value::new(bias as u64, 64, false),
+                width: 64,
+                expr_context: native,
+            }),
+            width: 64,
+            expr_context: native,
+        });
+        result.low_adjust += bias;
+    }
+    if let Some(valid) = validity {
+        // Test the original coordinate before native-width arithmetic can wrap.
+        let outside = result.num_elements.saturating_add(result.low_adjust);
+        result.index_expr = Box::new(ProtoExpression::Ternary {
+            cond: Box::new(valid),
+            true_expr: result.index_expr,
+            false_expr: Box::new(ProtoExpression::Value {
+                value: Value::new(outside as u64, 64, false),
+                width: 64,
+                expr_context: native,
+            }),
+            width: 64,
+            expr_context: native,
+        });
+    }
+    result
+}
+
+fn packed_write_coordinate_valid(
+    coordinate: ProtoExpression,
+    lower: i128,
+    upper: usize,
+) -> ProtoExpression {
+    let signed = coordinate.expr_context().signed;
+    let context = ExpressionContext { width: 64, signed };
+    let coordinate = resize_to_width(coordinate, 64, context);
+    let constant = |n: u64| ProtoExpression::Value {
+        value: Value::new(n, 64, signed),
+        width: 64,
+        expr_context: context,
+    };
+    let below_end = ProtoExpression::Binary {
+        x: Box::new(coordinate.clone()),
+        op: Op::Less,
+        y: Box::new(constant(upper as u64)),
+        width: 1,
+        expr_context: context,
+    };
+    if !signed {
+        return below_end;
+    }
+    let above_start = ProtoExpression::Binary {
+        x: Box::new(coordinate),
+        op: Op::GreaterEq,
+        y: Box::new(constant(lower as u64)),
+        width: 1,
+        expr_context: context,
+    };
+    ProtoExpression::Binary {
+        x: Box::new(above_start),
+        op: Op::LogicAnd,
+        y: Box::new(below_end),
+        width: 1,
+        expr_context: ExpressionContext {
+            width: 1,
+            signed: false,
+        },
+    }
+}
+
+/// Converts `expr`, returning the statements its conversion pushes (inlined
+/// calls, argument snapshots) instead of leaving them in `pending_statements`.
+///
+/// Deferred statements that `is_scratch_only` accepts are left in
+/// `pending_statements` to run unconditionally: skipping them is
+/// unobservable, and a guard would only add a data-dependent branch.
+fn conv_deferred(
+    context: &mut Context,
+    expr: &air::Expression,
+) -> Result<(ProtoExpression, Vec<ProtoStatement>), SimulatorError> {
+    let outer = std::mem::take(&mut context.pending_statements);
+    let fresh_from = context.comb_total_bytes as isize;
+    let result = Conv::conv(context, expr);
+    let deferred = std::mem::replace(&mut context.pending_statements, outer);
+    let result = result?;
+    if is_scratch_only(&deferred, &result, fresh_from) {
+        context.pending_statements.extend(deferred);
+        return Ok((result, Vec::new()));
+    }
+    Ok((result, deferred))
+}
+
+/// True when `stmts` only assign comb storage allocated at or past
+/// `fresh_from`, and every bit of such storage they or `result` read was
+/// written earlier on every path.  Their effect then lies wholly in storage nothing else
+/// reads, and no value survives from a previous run.  Loops and dynamic
+/// writes are refused: they could leave storage unwritten on some path or run
+/// work the guard exists to exclude.
+fn is_scratch_only(stmts: &[ProtoStatement], result: &ProtoExpression, fresh_from: isize) -> bool {
+    let mut written = crate::HashMap::default();
+    walk_scratch(stmts, fresh_from, &mut written) && reads_written(result, fresh_from, &written)
+}
+
+/// Written bit ranges per fresh variable, half-open, sorted and disjoint.
+type Coverage = crate::HashMap<VarOffset, Vec<(usize, usize)>>;
+
+fn walk_scratch(stmts: &[ProtoStatement], fresh_from: isize, written: &mut Coverage) -> bool {
+    for s in stmts {
+        match s {
+            ProtoStatement::Assign(x) => {
+                if x.dynamic_select.is_some()
+                    || !is_fresh(&x.dst, fresh_from)
+                    || !reads_written(&x.expr, fresh_from, written)
+                {
+                    return false;
+                }
+                let (lo, hi) = match x.select {
+                    Some((beg, end)) => (end, (beg + 1).min(x.dst_width)),
+                    None => (0, x.dst_width),
+                };
+                if lo < hi {
+                    let ranges = written.entry(x.dst).or_default();
+                    ranges.push((lo, hi));
+                    normalize_ranges(ranges);
+                }
+            }
+            ProtoStatement::SequentialBlock(body) => {
+                if !walk_scratch(body, fresh_from, written) {
+                    return false;
+                }
+            }
+            ProtoStatement::If(x) => {
+                let Some(cond) = &x.cond else {
+                    return false;
+                };
+                if !reads_written(cond, fresh_from, written)
+                    || !walk_branches(
+                        [x.true_side.as_slice(), x.false_side.as_slice()],
+                        fresh_from,
+                        written,
+                    )
+                {
+                    return false;
+                }
+            }
+            ProtoStatement::Case(x) => {
+                if !x
+                    .arms
+                    .iter()
+                    .all(|arm| reads_written(&arm.cond, fresh_from, written))
+                    || !walk_branches(
+                        x.arms
+                            .iter()
+                            .map(|arm| arm.body.as_slice())
+                            .chain([x.default.as_slice()]),
+                        fresh_from,
+                        written,
+                    )
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Walks each branch from the coverage before it; afterwards only what every
+/// branch wrote counts as written.
+fn walk_branches<'a>(
+    branches: impl IntoIterator<Item = &'a [ProtoStatement]>,
+    fresh_from: isize,
+    written: &mut Coverage,
+) -> bool {
+    let mut joined: Option<Coverage> = None;
+    for branch in branches {
+        let mut w = written.clone();
+        if !walk_scratch(branch, fresh_from, &mut w) {
+            return false;
+        }
+        joined = Some(match joined {
+            None => w,
+            Some(mut j) => {
+                j.retain(|off, f| {
+                    let Some(t) = w.get(off) else {
+                        return false;
+                    };
+                    let mut both: Vec<(usize, usize)> = f
+                        .iter()
+                        .flat_map(|&(a, b)| {
+                            t.iter()
+                                .map(move |&(c, d)| (a.max(c), b.min(d)))
+                                .filter(|(lo, hi)| lo < hi)
+                        })
+                        .collect();
+                    normalize_ranges(&mut both);
+                    *f = both;
+                    !f.is_empty()
+                });
+                j
+            }
+        });
+    }
+    if let Some(j) = joined {
+        *written = j;
+    }
+    true
+}
+
+fn is_fresh(off: &VarOffset, fresh_from: isize) -> bool {
+    matches!(off, VarOffset::Comb(x) if *x >= fresh_from)
+}
+
+fn normalize_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    *ranges = out;
+}
+
+/// True when every bit of fresh storage `expr` reads is in `written`.
+/// Unresolved hierarchical references and runtime-indexed reads of fresh
+/// storage are refused.
+fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) -> bool {
+    let rec = |x: &ProtoExpression| reads_written(x, fresh_from, written);
+    let dyn_ok = |d: &Option<ProtoDynamicBitSelect>| d.as_ref().is_none_or(|d| rec(&d.index_expr));
+    match expr {
+        ProtoExpression::HierVariable(_) => false,
+        ProtoExpression::Value { .. } => true,
+        ProtoExpression::Variable {
+            var_offset,
+            select,
+            dynamic_select,
+            var_full_width,
+            ..
+        } => {
+            if !dyn_ok(dynamic_select) {
+                return false;
+            }
+            if !is_fresh(var_offset, fresh_from) {
+                return true;
+            }
+            let (lo, hi) = match select {
+                Some((beg, end)) if dynamic_select.is_none() => {
+                    (*end, (*beg + 1).min(*var_full_width))
+                }
+                _ => (0, *var_full_width),
+            };
+            lo >= hi
+                || written
+                    .get(var_offset)
+                    .is_some_and(|r| r.iter().any(|&(a, b)| a <= lo && hi <= b))
+        }
+        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => rec(x),
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => rec(x) && dyn_ok(dynamic_select),
+        ProtoExpression::StringConcat { elements, .. } => elements.iter().all(|(x, _)| rec(x)),
+        ProtoExpression::Binary { x, y, .. } => rec(x) && rec(y),
+        ProtoExpression::Concatenation { elements, .. } => elements.iter().all(|(x, _, _)| rec(x)),
+        ProtoExpression::Ternary {
+            cond,
+            true_expr,
+            false_expr,
+            ..
+        } => rec(cond) && rec(true_expr) && rec(false_expr),
+        ProtoExpression::DynamicVariable {
+            index_expr,
+            dynamic_select,
+            ..
+        } => {
+            if !rec(index_expr) || !dyn_ok(dynamic_select) {
+                return false;
+            }
+            let mut ranges = Vec::new();
+            expr.gather_dynamic_read_ranges(&mut ranges);
+            !ranges
+                .iter()
+                .any(|&(is_ff, base, _, _)| !is_ff && base >= fresh_from)
+        }
+    }
+}
+
+/// Runs the deferred statements of a short-circuited operand under `cond`,
+/// sampling `guard` first: those statements may write what `guard` reads,
+/// and both the branch and the returned expression must see the value from
+/// before them.
+fn guard_deferred(
+    context: &mut Context,
+    guard: ProtoExpression,
+    cond: impl FnOnce(&ProtoExpression) -> ProtoExpression,
+    true_side: Vec<ProtoStatement>,
+    false_side: Vec<ProtoStatement>,
+) -> ProtoExpression {
+    if true_side.is_empty() && false_side.is_empty() {
+        return guard;
+    }
+    let guard = if matches!(guard, ProtoExpression::Value { .. }) {
+        guard
+    } else {
+        snapshot_expression(context, guard)
+    };
+    context
+        .pending_statements
+        .push(ProtoStatement::If(super::statement::ProtoIfStatement {
+            cond: Some(cond(&guard)),
+            true_side,
+            false_side,
+        }));
+    guard
 }
 
 /// Inlines a call into `context.pending_statements` and returns the offset of
@@ -2363,11 +3695,579 @@ pub(crate) fn inline_function_call(
     Ok(ret_offsets)
 }
 
+/// Sample before any of an array assignment's destination elements change.
+/// Function calls in selectors also pass through here, so each is evaluated once.
+pub(crate) fn snapshot_expression(context: &mut Context, expr: ProtoExpression) -> ProtoExpression {
+    let width = expr.width();
+    let expr_context = *expr.expr_context();
+    let bytes = value_size(calc_native_bytes(width), context.config.use_4state);
+    let offset = super::variable::align_up_64(context.comb_total_bytes as isize);
+    context.comb_total_bytes = offset as usize + bytes;
+    let var_offset = VarOffset::Comb(offset);
+    context.pending_statements.push(ProtoStatement::Assign(
+        super::statement::ProtoAssignStatement {
+            dst: var_offset,
+            dst_width: width,
+            select: None,
+            dynamic_select: None,
+            rhs_select: None,
+            expr,
+            dst_ff_current_offset: 0,
+            comb_direct: false,
+            token: TokenRange::default(),
+        },
+    ));
+    ProtoExpression::Variable {
+        var_offset,
+        select: None,
+        dynamic_select: None,
+        width,
+        var_full_width: width,
+        expr_context,
+    }
+}
+
+/// Evaluate address expressions once before lowering an aggregate access.
+pub(crate) fn snapshot_selectors(
+    context: &mut Context,
+    indices: &mut [air::Expression],
+) -> Result<(), SimulatorError> {
+    for index in indices {
+        if index.comptime().is_const {
+            continue;
+        }
+        let expr: ProtoExpression = Conv::conv(context, &*index)?;
+        let captured = snapshot_expression(context, expr);
+        let ProtoExpression::Variable {
+            var_offset, width, ..
+        } = captured
+        else {
+            unreachable!()
+        };
+        let mut comptime = index.comptime().clone();
+        comptime.is_const = false;
+        comptime.value = air::ValueVariant::Unknown;
+        let scope = context.scope();
+        while scope
+            .variable_meta
+            .contains_key(&scope.analyzer_context.var_id)
+            || scope
+                .analyzer_context
+                .variables
+                .contains_key(&scope.analyzer_context.var_id)
+        {
+            scope.analyzer_context.var_id.inc();
+        }
+        let id = scope.analyzer_context.var_id;
+        scope.analyzer_context.var_id.inc();
+        let native_bytes = calc_native_bytes(width);
+        // Hierarchical references lower their AIR indices after elaboration,
+        // so their sampled selector metadata must remain in this scope.
+        scope.variable_meta.insert(
+            id,
+            super::variable::VariableMeta {
+                path: air::VarPath::new(veryl_parser::resource_table::insert_str(&format!(
+                    "slice.index.{id}"
+                ))),
+                r#type: comptime.r#type.clone(),
+                width,
+                native_bytes,
+                elements: vec![super::variable::VariableElement {
+                    native_bytes,
+                    current: var_offset,
+                    next_offset: 0,
+                }],
+                initial_values: vec![],
+                uniform_buffer: true,
+                string_width: None,
+            },
+        );
+        *index = air::Expression::Term(Box::new(air::Factor::Variable(
+            id,
+            air::VarIndex::default(),
+            air::VarSelect::default(),
+            comptime,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn packed_range_row_type(
+    context: &mut Context,
+    id: air::VarId,
+    select: &air::VarSelect,
+) -> Option<air::Type> {
+    if select.dimension() < 2 || select.1.is_none() {
+        return None;
+    }
+    let scope = context.scope();
+    let meta = scope.variable_meta.get(&id)?;
+    if meta.r#type.kind.width()? != 1
+        || !meta.r#type.array.is_empty()
+        || meta.r#type.is_struct_union()
+        || select.dimension() > meta.r#type.width().dims()
+    {
+        return None;
+    }
+    // Static in-row ranges retain direct addressing instead of a row snapshot.
+    if select.is_const_with_range()
+        && select
+            .0
+            .iter()
+            .zip(meta.r#type.width().iter())
+            .all(|(coordinate, extent)| {
+                coordinate
+                    .comptime()
+                    .get_value()
+                    .ok()
+                    .and_then(Value::to_usize_saturating)
+                    .zip(*extent)
+                    .is_some_and(|(index, extent)| index < extent)
+            })
+        && let Some(extent) = meta
+            .r#type
+            .width()
+            .get(select.dimension() - 1)
+            .copied()
+            .flatten()
+        && select
+            .1
+            .as_ref()
+            .and_then(|(op, bound)| {
+                let begin = select
+                    .0
+                    .last()?
+                    .comptime()
+                    .get_value()
+                    .ok()?
+                    .to_usize_saturating()?;
+                let bound = bound.comptime().get_value().ok()?.to_usize_saturating()?;
+                op.checked_eval_value(begin, bound, false)
+            })
+            .is_some_and(|(high, low)| high >= low && high < extent)
+    {
+        return None;
+    }
+    let dimensions = meta
+        .r#type
+        .width()
+        .iter()
+        .skip(select.dimension() - 1)
+        .copied()
+        .collect();
+    let mut row_type = meta.r#type.clone();
+    row_type.set_concrete_width(air::Shape::new(dimensions));
+    row_type.signed = false;
+    Some(row_type)
+}
+
+impl ProtoDynamicBitSelect {
+    /// # Safety
+    /// As [`ProtoExpression::apply_values_ptr`].
+    pub(crate) unsafe fn apply_values_ptr(
+        &self,
+        ff_values_ptr: *mut u8,
+        ff_len: usize,
+        comb_values_ptr: *mut u8,
+        comb_len: usize,
+        use_4state: bool,
+    ) -> DynamicBitSelect {
+        DynamicBitSelect {
+            low_adjust: self.low_adjust,
+            row_elements: self.row_elements,
+            index_expr: Box::new(unsafe {
+                self.index_expr.apply_values_ptr(
+                    ff_values_ptr,
+                    ff_len,
+                    comb_values_ptr,
+                    comb_len,
+                    use_4state,
+                )
+            }),
+            elem_width: self.elem_width,
+            window: self.window,
+            num_elements: self.num_elements,
+        }
+    }
+
+    fn same_structure(&self, other: &ProtoDynamicBitSelect) -> bool {
+        let ProtoDynamicBitSelect {
+            low_adjust,
+            row_elements,
+            index_expr,
+            elem_width,
+            window,
+            num_elements,
+        } = self;
+        *low_adjust == other.low_adjust
+            && *row_elements == other.row_elements
+            && *elem_width == other.elem_width
+            && *window == other.window
+            && *num_elements == other.num_elements
+            && index_expr.same_structure(&other.index_expr)
+    }
+
+    pub(crate) fn storage_width(&self) -> usize {
+        let elements = self.row_elements.map_or(self.num_elements, |row| {
+            self.num_elements / ((row + self.low_adjust).next_power_of_two()) * row
+        });
+        elements * self.elem_width
+    }
+
+    pub(crate) fn adjusted(&self) -> bool {
+        self.low_adjust != 0 || self.row_elements.is_some()
+    }
+}
+
+pub(crate) fn build_packed_range_select(
+    context: &mut Context,
+    select: &air::VarSelect,
+    width_shape: &veryl_analyzer::ir::ShapeRef,
+    row_type: &air::Type,
+) -> Result<ProtoDynamicBitSelect, SimulatorError> {
+    let mut select = select.clone();
+    snapshot_selectors(context, &mut select.0)?;
+    let last = select.0.pop().unwrap();
+    let token = last.token_range();
+    let invalid = || SimulatorError::unsupported_description(&token);
+    let dimensions: Vec<_> = width_shape.iter().take(select.0.len()).copied().collect();
+    let shape = veryl_analyzer::ir::ShapeRef::new(&dimensions);
+    let rows = shape
+        .total()
+        .filter(|rows| *rows != 0)
+        .ok_or_else(invalid)?;
+    let row = build_linear_index_expr(context, shape, &air::VarIndex::new(select.0))?;
+    let local = air::VarSelect(vec![last], select.1);
+    let mut result = build_dynamic_read_select(context, row_type.width(), &local, 1, true)?;
+    let elements = result.num_elements;
+    let stride = elements
+        .checked_add(result.low_adjust)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(invalid)?;
+    let total = rows.checked_mul(stride).ok_or_else(invalid)?;
+    let ec = ExpressionContext {
+        width: 64,
+        signed: false,
+    };
+    let constant = |n: usize| ProtoExpression::Value {
+        value: Value::new(n as u64, 64, false),
+        width: 64,
+        expr_context: ec,
+    };
+    let binary = |x: ProtoExpression, op, y: ProtoExpression, width| ProtoExpression::Binary {
+        x: Box::new(x),
+        op,
+        y: Box::new(y),
+        width,
+        expr_context: ec,
+    };
+    let local = resize_to_width(*result.index_expr, 64, ec);
+    let row = resize_to_width(row, 64, ec);
+    let valid = binary(
+        binary(row.clone(), Op::Less, constant(rows), 1),
+        Op::LogicAnd,
+        binary(local.clone(), Op::Less, constant(stride), 1),
+        1,
+    );
+    let index = binary(
+        binary(row, Op::Mul, constant(stride), 64),
+        Op::Add,
+        local,
+        64,
+    );
+    result.index_expr = Box::new(ProtoExpression::Ternary {
+        cond: Box::new(valid),
+        true_expr: Box::new(index),
+        false_expr: Box::new(constant(total)),
+        width: 64,
+        expr_context: ec,
+    });
+    result.num_elements = total;
+    result.row_elements = Some(elements);
+    Ok(result)
+}
+
+/// Lower a slice at the boundary where concrete destination elements are laid
+/// out. Selectors are sampled once, before reading any of the elements.
+pub(crate) fn array_slice_elements(
+    context: &mut Context,
+    expression: &air::Expression,
+    target: Option<&air::Type>,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    let air::Expression::Term(factor) = expression else {
+        return Ok(None);
+    };
+    if !factor.array_index().is_some_and(air::VarIndex::is_range) {
+        return Ok(None);
+    }
+    let shape = match factor.as_ref() {
+        air::Factor::Variable(id, _, _, _) => context
+            .scope()
+            .variable_meta
+            .get(id)
+            .unwrap()
+            .r#type
+            .array
+            .clone(),
+        air::Factor::HierVariable(reference) => reference.array.clone(),
+        _ => unreachable!("only variable references have array indices"),
+    };
+    let mut reference = factor.as_ref().clone();
+    let count = reference
+        .comptime()
+        .r#type
+        .total_array()
+        .ok_or_else(|| SimulatorError::unsupported_description(&reference.token_range()))?;
+    snapshot_selectors(context, &mut reference.array_index_mut().unwrap().indices)?;
+    let mut elements = Vec::with_capacity(count);
+    for i in 0..count {
+        let element = reference
+            .array_element(&mut context.scope().analyzer_context, &shape, i)
+            .ok_or_else(|| SimulatorError::unsupported_description(&reference.token_range()))?;
+        let element = match target {
+            Some(target) => ProtoExpression::conv_for(context, &element, target)?,
+            None => Conv::conv(context, &element)?,
+        };
+        elements.push(element);
+    }
+    Ok(Some(elements))
+}
+
+/// `$clog2(x)` and `$onehot(x)` of an argument known only at run time, as a
+/// balanced sum of per-bit terms over a single read of the argument, so a wide
+/// argument neither repeats its side effects nor builds a deep expression.
+/// `$clog2` counts the powers of two below `x`, so an x/z bit makes the sum
+/// all x; `$onehot` counts only the bits that are 1 (IEEE 1800-2023 20.9).
+fn lower_runtime_system_function(
+    context: &mut Context,
+    call: &air::SystemFunctionCall,
+    input: &air::Expression,
+) -> Result<ProtoExpression, SimulatorError> {
+    let unsupported = || SimulatorError::unsupported_description(&call.comptime.token);
+    let arg_width = input
+        .comptime()
+        .r#type
+        .total_width()
+        .filter(|&w| w > 0)
+        .ok_or_else(unsupported)?;
+    let unsigned = |width| ExpressionContext {
+        width,
+        signed: false,
+    };
+    let arg: ProtoExpression = Conv::conv(context, input)?;
+    let (var_offset, var_full_width) = match arg {
+        ProtoExpression::Variable {
+            var_offset,
+            select: None,
+            dynamic_select: None,
+            width,
+            var_full_width,
+            ..
+        } if width == arg_width => (var_offset, var_full_width),
+        arg => {
+            let arg = resize_to_width(arg, arg_width, unsigned(arg_width));
+            match snapshot_expression(context, arg) {
+                ProtoExpression::Variable { var_offset, .. } => (var_offset, arg_width),
+                _ => unreachable!(),
+            }
+        }
+    };
+    let bit = |i: usize| ProtoExpression::Variable {
+        var_offset,
+        select: Some((i, i)),
+        dynamic_select: None,
+        width: 1,
+        var_full_width,
+        expr_context: unsigned(1),
+    };
+    let whole = || ProtoExpression::Variable {
+        var_offset,
+        select: None,
+        dynamic_select: None,
+        width: arg_width,
+        var_full_width,
+        expr_context: unsigned(arg_width),
+    };
+    let value = |payload: BigUint, width: usize| ProtoExpression::Value {
+        value: Value::new_biguint(payload, width, false),
+        width,
+        expr_context: unsigned(width),
+    };
+    let binary = |x, op, y, expr_context: ExpressionContext| ProtoExpression::Binary {
+        x: Box::new(x),
+        op,
+        y: Box::new(y),
+        width: expr_context.width,
+        expr_context,
+    };
+    let count = ExpressionContext {
+        width: 32,
+        signed: true,
+    };
+    let terms: Vec<ProtoExpression> = match &call.kind {
+        air::SystemFunctionKind::Clog2(_) => (0..arg_width)
+            .map(|k| {
+                let above = value(BigUint::one() << k, arg_width);
+                binary(whole(), Op::Greater, above, unsigned(1))
+            })
+            .collect(),
+        air::SystemFunctionKind::Onehot(_) if context.config.use_4state => (0..arg_width)
+            .map(|i| binary(value(BigUint::ZERO, 1), Op::NeWildcard, bit(i), unsigned(1)))
+            .collect(),
+        air::SystemFunctionKind::Onehot(_) => (0..arg_width).map(bit).collect(),
+        _ => return Err(unsupported()),
+    };
+    let mut sums: Vec<ProtoExpression> = terms
+        .into_iter()
+        .map(|term| resize_to_width(term, 32, count))
+        .collect();
+    while sums.len() > 1 {
+        let mut next = Vec::with_capacity(sums.len().div_ceil(2));
+        let mut it = sums.into_iter();
+        while let Some(x) = it.next() {
+            next.push(match it.next() {
+                Some(y) => binary(x, Op::Add, y, count),
+                None => x,
+            });
+        }
+        sums = next;
+    }
+    let sum = sums.pop().unwrap();
+    let expr_context: ExpressionContext = (&call.comptime.expr_context).into();
+    Ok(match call.kind {
+        air::SystemFunctionKind::Clog2(_) => ProtoExpression::Resize {
+            x: Box::new(sum),
+            width: 32,
+            sign_extend: true,
+            expr_context,
+        },
+        _ => {
+            let one = ProtoExpression::Value {
+                value: Value::new(1, 32, true),
+                width: 32,
+                expr_context: count,
+            };
+            let onehot = binary(sum, Op::Eq, one, unsigned(1));
+            ProtoExpression::Resize {
+                x: Box::new(onehot),
+                width: 1,
+                sign_extend: false,
+                expr_context,
+            }
+        }
+    })
+}
+
+/// `$isunknown(x)` of an argument known only at run time. A 2-state
+/// simulation has no x/z bits. In 4-state, the reduction XOR of the argument
+/// is x exactly when some bit is x/z, and an x bit is the only value that
+/// wildcard-matches both 0 and 1.
+fn lower_runtime_isunknown(
+    context: &mut Context,
+    call: &air::SystemFunctionCall,
+    input: &air::Expression,
+) -> Result<ProtoExpression, SimulatorError> {
+    let expr_context: ExpressionContext = (&call.comptime.expr_context).into();
+    if !context.config.use_4state {
+        return Ok(ProtoExpression::Value {
+            value: Value::new(0, 1, false),
+            width: 1,
+            expr_context,
+        });
+    }
+    let bit = ExpressionContext {
+        width: 1,
+        signed: false,
+    };
+    let arg: ProtoExpression = Conv::conv(context, input)?;
+    let parity = ProtoExpression::Unary {
+        op: Op::BitXor,
+        x: Box::new(arg),
+        width: 1,
+        expr_context: bit,
+    };
+    let parity = snapshot_expression(context, parity);
+    let matches = |value: u64| ProtoExpression::Binary {
+        x: Box::new(ProtoExpression::Value {
+            value: Value::new(value, 1, false),
+            width: 1,
+            expr_context: bit,
+        }),
+        op: Op::EqWildcard,
+        y: Box::new(parity.clone()),
+        width: 1,
+        expr_context: bit,
+    };
+    let unknown = ProtoExpression::Binary {
+        x: Box::new(matches(0)),
+        op: Op::BitAnd,
+        y: Box::new(matches(1)),
+        width: 1,
+        expr_context: bit,
+    };
+    Ok(ProtoExpression::Resize {
+        x: Box::new(unknown),
+        width: 1,
+        sign_extend: false,
+        expr_context,
+    })
+}
+
+impl ProtoExpression {
+    /// `expr` converted for a destination or an operand peer of type
+    /// `target`: a string going into a string is its handle; anything else
+    /// (a string going into bits included) converts as usual, which reads a
+    /// runtime `string` as the bytes of its text.
+    pub(crate) fn conv_for(
+        context: &mut Context,
+        expr: &air::Expression,
+        target: &air::Type,
+    ) -> Result<ProtoExpression, SimulatorError> {
+        if !(target.is_string() && string_type_utils::is_expr(expr)) {
+            return Conv::conv(context, expr);
+        }
+        match expr {
+            air::Expression::Concatenation(items, _) => {
+                string_type_utils::conv_concat(context, items)
+            }
+            // A branch may be a concatenation, which has no handle form in
+            // the analyzer's IR.
+            air::Expression::Ternary(cond, x, y, _) => {
+                let width = crate::string_pool::HANDLE_WIDTH;
+                Ok(ProtoExpression::Ternary {
+                    cond: Box::new(Conv::conv(context, cond.as_ref())?),
+                    true_expr: Box::new(Self::conv_for(context, x, target)?),
+                    false_expr: Box::new(Self::conv_for(context, y, target)?),
+                    width,
+                    expr_context: ExpressionContext {
+                        width,
+                        signed: false,
+                    },
+                })
+            }
+            _ => {
+                let expr = string_type_utils::to_handle_expr(context, expr)?;
+                Conv::conv(context, &expr)
+            }
+        }
+    }
+}
+
 impl Conv<&air::Expression> for ProtoExpression {
     fn conv(context: &mut Context, src: &air::Expression) -> Result<Self, SimulatorError> {
         match src {
             air::Expression::Term(x) => match x.as_ref() {
                 air::Factor::HierVariable(x) => {
+                    // Read as a string, the reference reads the handle
+                    // (`ProtoExpression::conv_for`). Read as bits it would
+                    // need the length of a text the child sets, which is not
+                    // known here.
+                    if x.comptime.r#type.is_string() {
+                        return Err(SimulatorError::unsupported_string_operation(
+                            "a hierarchical reference",
+                            &x.comptime.token,
+                        ));
+                    }
                     let width = x.comptime.r#type.total_width().ok_or_else(|| {
                         SimulatorError::unsupported_description(&x.comptime.token)
                     })?;
@@ -2382,8 +4282,42 @@ impl Conv<&air::Expression> for ProtoExpression {
                     })))
                 }
                 air::Factor::Variable(id, index, select, comptime) => {
-                    let width = comptime.r#type.total_width().unwrap();
-                    let expr_context: ExpressionContext = (&comptime.expr_context).into();
+                    // A runtime `string` read as bits (`ProtoExpression::conv_for`
+                    // reads its handle where it goes into a string).
+                    if comptime.r#type.is_string() && string_type_utils::is_var(context, id) {
+                        return string_type_utils::conv_bits(context, id, index, select, comptime);
+                    }
+                    if let Some(row_type) = packed_range_row_type(context, *id, select) {
+                        let meta = context.scope().variable_meta.get(id).unwrap().clone();
+                        let dynamic_select = build_packed_range_select(
+                            context,
+                            select,
+                            meta.r#type.width(),
+                            &row_type,
+                        )?;
+                        return Ok(ProtoExpression::Variable {
+                            var_offset: meta.elements[0].current,
+                            select: None,
+                            width: dynamic_select.window,
+                            dynamic_select: Some(dynamic_select),
+                            var_full_width: meta.width,
+                            expr_context: (&comptime.expr_context).into(),
+                        });
+                    }
+                    if index.is_range() {
+                        return Err(SimulatorError::unsupported_description(&comptime.token));
+                    }
+                    let mut width = comptime.r#type.total_width().unwrap();
+                    let mut expr_context: ExpressionContext = (&comptime.expr_context).into();
+
+                    // A `string` type answers a nominal 1 bit; the text is as
+                    // wide as the storage `collect_string_widths` sized.
+                    if comptime.r#type.is_string()
+                        && let Some(meta) = context.scope().variable_meta.get(id)
+                    {
+                        width = meta.width;
+                        expr_context.width = expr_context.width.max(width);
+                    }
 
                     // A `param` is never written, so reading one whole is
                     // reading its value.  Lowering it to storage instead hides
@@ -2404,10 +4338,17 @@ impl Conv<&air::Expression> for ProtoExpression {
                     // would grow the code for nothing.  The storage stays
                     // allocated -- hierarchical references and waveform dumps
                     // still resolve the parameter by name.
+                    // A parameter whose value differs between the
+                    // specializations a template runs for stays a read, the
+                    // one place the instances differ.
                     if select.is_empty() && index.dimension() == 0 {
+                        let lifted = context.hier_lifted.clone();
                         let scope = context.scope();
                         if let Some(var) = scope.analyzer_context.variables.get(id)
                             && var.kind == air::VarKind::Param
+                            && !lifted
+                                .as_ref()
+                                .is_some_and(|l| var.path.0.last().is_some_and(|p| l.contains(p)))
                             && let [value @ Value::U64(v)] = var.value.as_slice()
                             && v.width as usize == width
                         {
@@ -2419,80 +4360,76 @@ impl Conv<&air::Expression> for ProtoExpression {
                         }
                     }
 
-                    // Try constant index first
-                    let (
-                        select_val,
-                        const_index,
-                        need_dynamic_select,
-                        width_shape,
-                        kind_width,
-                        index_is_absolute_bits,
-                    ) = {
-                        let scope = context.scope();
-                        let meta = scope.variable_meta.get(id).unwrap();
-                        let select_val = if !select.is_empty() {
-                            // Use the variable's original type (from meta) rather
-                            // than comptime.r#type, which may have had its width
-                            // dimensions drained by gather_context/eval_comptime.
-                            select.eval_value(&mut scope.analyzer_context, &meta.r#type, false)
-                        } else {
-                            None
-                        };
-                        let const_index = if index.is_const() {
-                            index.eval_value(&mut scope.analyzer_context)
-                        } else {
-                            None
-                        };
-                        let need_dynamic = !select.is_empty() && !select.is_const();
-                        let select_val = if need_dynamic { None } else { select_val };
-                        let width_shape = meta.r#type.width().clone();
-                        let kind_width = meta.r#type.kind.width().unwrap_or(1);
-                        let index_is_absolute_bits = !meta.r#type.kind.is_enum();
-                        (
-                            select_val,
-                            const_index,
-                            need_dynamic,
-                            width_shape,
-                            kind_width,
-                            index_is_absolute_bits,
-                        )
-                    };
-                    let dynamic_select = if need_dynamic_select {
-                        Some(build_dynamic_bit_select(
-                            context,
-                            &width_shape,
-                            select,
-                            kind_width,
-                            index_is_absolute_bits,
-                        )?)
+                    let const_index = if index.is_const() {
+                        index.eval_value(&mut context.scope().analyzer_context)
                     } else {
                         None
                     };
+                    // Use the variable's original type (from meta) rather
+                    // than comptime.r#type, which may have had its width
+                    // dimensions drained by gather_context/eval_comptime.
+                    let var_type = context
+                        .scope()
+                        .variable_meta
+                        .get(id)
+                        .unwrap()
+                        .r#type
+                        .clone();
+                    let (select_val, dynamic_select) =
+                        conv_packed_select(context, select, &var_type)?;
+                    let use_4state = context.config.use_4state;
 
                     if let Some(idx_vals) = const_index {
                         let scope = context.scope();
                         let meta = scope.variable_meta.get(id).unwrap();
+                        // A constant index past the end can sit in an arm that
+                        // is never taken, e.g. `if i + 1 <: N ? a[i + 1] : 0`
+                        // in an unrolled loop; it reads like a dynamic one.
+                        let out_of_range = meta
+                            .r#type
+                            .array
+                            .iter()
+                            .zip(&idx_vals)
+                            .any(|(dim, i)| dim.is_some_and(|dim| *i >= dim));
+                        if out_of_range {
+                            return Ok(ProtoExpression::Value {
+                                value: out_of_range_read(width, expr_context.signed, use_4state),
+                                width,
+                                expr_context,
+                            });
+                        }
                         let index = meta.r#type.array.calc_index(&idx_vals).ok_or_else(|| {
                             SimulatorError::unsupported_description(&comptime.token)
                         })?;
                         let element = &meta.elements[index];
-                        let var_full_width = kind_width
-                            * width_shape
-                                .iter()
-                                .map(|d| d.unwrap_or(1))
-                                .product::<usize>();
+                        let var_full_width = meta.width;
 
-                        Ok(ProtoExpression::Variable {
-                            var_offset: element.current,
-                            select: select_val,
-                            dynamic_select,
-                            width,
+                        Ok(storage_bounded_read(
+                            select_val,
                             var_full_width,
+                            width,
                             expr_context,
-                        })
+                            use_4state,
+                            |select, width, expr_context| ProtoExpression::Variable {
+                                var_offset: element.current,
+                                select,
+                                dynamic_select,
+                                width,
+                                var_full_width,
+                                expr_context,
+                            },
+                        ))
                     } else {
                         // Dynamic index: build linear index ProtoExpression directly
-                        let (array_shape, num_elements, base_offset, stride, is_ff, element_nb) = {
+                        let (
+                            array_shape,
+                            num_elements,
+                            base_offset,
+                            stride,
+                            is_ff,
+                            element_nb,
+                            element_width,
+                        ) = {
                             let scope = context.scope();
                             let meta = scope.variable_meta.get(id).unwrap();
                             let dyn_info = meta.dynamic_index_info().ok_or_else(|| {
@@ -2505,22 +4442,30 @@ impl Conv<&air::Expression> for ProtoExpression {
                                 dyn_info.2,
                                 dyn_info.3,
                                 meta.native_bytes,
+                                meta.width,
                             )
                         };
 
                         let index_proto = build_linear_index_expr(context, &array_shape, index)?;
 
-                        Ok(ProtoExpression::DynamicVariable {
-                            base_offset: VarOffset::new(is_ff, base_offset),
-                            stride,
-                            element_native_bytes: element_nb,
-                            index_expr: Box::new(index_proto),
-                            num_elements,
-                            select: select_val,
-                            dynamic_select,
+                        Ok(storage_bounded_read(
+                            select_val,
+                            element_width,
                             width,
                             expr_context,
-                        })
+                            use_4state,
+                            |select, width, expr_context| ProtoExpression::DynamicVariable {
+                                base_offset: VarOffset::new(is_ff, base_offset),
+                                stride,
+                                element_native_bytes: element_nb,
+                                index_expr: Box::new(index_proto),
+                                num_elements,
+                                select,
+                                dynamic_select,
+                                width,
+                                expr_context,
+                            },
+                        ))
                     }
                 }
                 air::Factor::Value(comptime) => {
@@ -2532,6 +4477,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                         .r#type
                         .total_width()
                         .ok_or_else(|| SimulatorError::unresolved_expression(&comptime.token))?;
+                    // A folded operator keeps its operand's type, but its value
+                    // has the context width (`1 << 70` stored to 128 bits).
+                    let width = width.max(value.width());
                     let expr_context: ExpressionContext = (&comptime.expr_context).into();
 
                     Ok(ProtoExpression::Value {
@@ -2542,16 +4490,56 @@ impl Conv<&air::Expression> for ProtoExpression {
                 }
                 air::Factor::FunctionCall(call) => {
                     let ret_offsets = inline_function_call(context, call)?;
-                    let width = call.comptime.r#type.total_width().unwrap();
-                    let var_full_width = width;
                     let expr_context: ExpressionContext = (&call.comptime.expr_context).into();
-
+                    // A `string` return value is a handle: read as a string
+                    // (`ProtoExpression::conv_for`) it is the handle itself,
+                    // read as bits the bytes of its text.
+                    if call.comptime.r#type.is_string() {
+                        let func = context
+                            .scope()
+                            .analyzer_context
+                            .functions
+                            .get(&call.id)
+                            .unwrap();
+                        let body = if let Some(ref idx) = call.index {
+                            func.get_function(idx).unwrap()
+                        } else {
+                            func.get_function(&[]).unwrap()
+                        };
+                        let ret = body.ret.unwrap();
+                        let string_width = context
+                            .scope()
+                            .variable_meta
+                            .get(&ret)
+                            .and_then(|x| x.string_width);
+                        let width = crate::string_pool::HANDLE_WIDTH;
+                        let read = ProtoExpression::Variable {
+                            var_offset: ret_offsets[0],
+                            select: None,
+                            dynamic_select: None,
+                            width,
+                            var_full_width: width,
+                            expr_context: ExpressionContext {
+                                width,
+                                signed: false,
+                            },
+                        };
+                        return string_type_utils::cast(
+                            read,
+                            string_width,
+                            false,
+                            "a bit operation",
+                            &call.comptime.token,
+                            expr_context,
+                        );
+                    }
+                    let width = call.comptime.r#type.total_width().unwrap();
                     Ok(ProtoExpression::Variable {
                         var_offset: ret_offsets[0],
                         select: None,
                         dynamic_select: None,
                         width,
-                        var_full_width,
+                        var_full_width: width,
                         expr_context,
                     })
                 }
@@ -2568,12 +4556,19 @@ impl Conv<&air::Expression> for ProtoExpression {
                             ProtoExpression::Variable { expr_context, .. }
                             | ProtoExpression::Value { expr_context, .. }
                             | ProtoExpression::Unary { expr_context, .. }
+                            | ProtoExpression::StringBytes { expr_context, .. }
+                            | ProtoExpression::StringConcat { expr_context, .. }
+                            | ProtoExpression::Resize { expr_context, .. }
                             | ProtoExpression::Binary { expr_context, .. }
                             | ProtoExpression::Concatenation { expr_context, .. }
                             | ProtoExpression::Ternary { expr_context, .. }
                             | ProtoExpression::DynamicVariable { expr_context, .. } => expr_context,
                         };
                         ctx.signed = signed;
+                        // Constant folding extends by the value's own flag.
+                        if let ProtoExpression::Value { value, .. } = &mut inner {
+                            value.set_signed(signed);
+                        }
                         Ok(inner)
                     }
                     // `$bits`/`$size`/`$clog2`/`$onehot` are elaboration-time
@@ -2585,6 +4580,21 @@ impl Conv<&air::Expression> for ProtoExpression {
                     // `veryl build` and Verilator all accept. Evaluate it,
                     // and report an unsupported description rather than
                     // panicking when it will not evaluate.
+                    //
+                    // A function body is shared by every caller, so an
+                    // argument constant at only some call sites is a runtime
+                    // value here; evaluating it would read a stale binding.
+                    air::SystemFunctionKind::IsUnknown(input)
+                        if !context.config.use_4state || !input.0.comptime().is_const =>
+                    {
+                        lower_runtime_isunknown(context, call, &input.0)
+                    }
+                    air::SystemFunctionKind::Clog2(input)
+                    | air::SystemFunctionKind::Onehot(input)
+                        if !input.0.comptime().is_const =>
+                    {
+                        lower_runtime_system_function(context, call, &input.0)
+                    }
                     _ => {
                         let scope = context.scope();
                         let value = call.eval_value(&mut scope.analyzer_context);
@@ -2593,16 +4603,12 @@ impl Conv<&air::Expression> for ProtoExpression {
                                 &call.comptime.token,
                             ));
                         };
-                        // Sized by the VALUE, not by `comptime`: these calls
-                        // are built on an unknown comptime (`is_const` is all
-                        // it carries), so its type has no width and its
-                        // context has width zero. A literal's own width is
-                        // what the surrounding context then extends.
+                        // Keep the value's own width and the analyzer's
+                        // propagated context, just as for a numeric literal.
+                        // Parent comparisons and conditionals use this
+                        // signedness when extending their operands.
                         let width = value.width();
-                        let expr_context = ExpressionContext {
-                            width,
-                            signed: false,
-                        };
+                        let expr_context: ExpressionContext = (&call.comptime.expr_context).into();
                         Ok(ProtoExpression::Value {
                             value,
                             width,
@@ -2610,6 +4616,22 @@ impl Conv<&air::Expression> for ProtoExpression {
                         })
                     }
                 },
+                air::Factor::ResetValue(kind, polarity, comptime) => {
+                    let active_high = match polarity {
+                        air::ResetPolarity::High => true,
+                        air::ResetPolarity::Low => false,
+                        air::ResetPolarity::Default => context.config.abstract_reset_active_high,
+                    };
+                    let is_active = matches!(kind, air::ResetValueKind::Active);
+                    let value = Value::new((active_high == is_active) as u64, 1, false);
+                    let expr_context: ExpressionContext = (&comptime.expr_context).into();
+
+                    Ok(ProtoExpression::Value {
+                        value,
+                        width: 1,
+                        expr_context,
+                    })
+                }
                 air::Factor::Anonymous(comptime) | air::Factor::Unknown(comptime) => {
                     Err(SimulatorError::unsupported_description(&comptime.token))
                 }
@@ -2680,110 +4702,59 @@ impl Conv<&air::Expression> for ProtoExpression {
                         return Ok(proto);
                     }
 
-                    // Int->int casts are otherwise transparent, but a NARROWING
-                    // cast must still truncate the operand value: mask to the
-                    // cast width, and re-extend by the cast signedness when the
-                    // outer context is wider.  A same-width cast that flips
-                    // signedness needs the same re-extension: a wider context
-                    // must extend by the cast signedness, not the operand's own
-                    // (SV `longint'(a)` sign-extends a 64-bit unsigned `a`).
-                    //
-                    // `operand_width` alone does not decide it: it is the width
-                    // `gather_context` settled on for the operand, which for
-                    // `(b + c) as 2` on two 2-bit operands is 2 — equal to the
-                    // cast, so nothing looks narrowed — while the addition
-                    // still carries into a third bit.
-                    let cast_width = comptime.r#type.total_width();
-                    let operand_width = x.comptime().expr_context.width;
+                    let cast_width = comptime
+                        .r#type
+                        .total_width()
+                        .ok_or_else(|| SimulatorError::unresolved_expression(&comptime.token))?;
                     let proto: ProtoExpression = Conv::conv(context, x.as_ref())?;
                     let outer: ExpressionContext = (&comptime.expr_context).into();
-                    let unmasked = proto.unmasked_bits(UNMASKED_BITS_DEPTH);
-                    let carries_above = |cw: usize| unmasked.is_none_or(|w| w > cw);
-                    let needs_reinterpret = |cw: usize| {
-                        operand_width <= cw
-                            && proto.width() == cw
-                            && proto.expr_context().signed != comptime.r#type.signed
-                    };
-                    if let Some(cw) = cast_width
-                        && cw > 0
-                        && (operand_width > cw || carries_above(cw) || needs_reinterpret(cw))
-                    {
-                        let node_width = outer.width.max(cw);
-                        let value_node = |payload: BigUint| ProtoExpression::Value {
-                            value: Value::new_biguint(payload, node_width, false),
-                            width: node_width,
-                            expr_context: ExpressionContext {
-                                width: node_width,
-                                signed: false,
-                            },
-                        };
-                        let ctx = ExpressionContext {
-                            width: node_width,
-                            signed: false,
-                        };
-                        // A comparison, Div/Rem and a store take signedness
-                        // from their operands, not from their own context, so
-                        // the cast node has to carry it.
-                        let result_ctx = ExpressionContext {
-                            width: node_width,
-                            signed: comptime.r#type.signed,
-                        };
-                        let sign_extends = comptime.r#type.signed && outer.width > cw;
-                        let mask = (BigUint::one() << cw) - BigUint::one();
-                        let mut ret = ProtoExpression::Binary {
-                            x: Box::new(proto),
-                            op: Op::BitAnd,
-                            y: Box::new(value_node(mask)),
-                            width: node_width,
-                            expr_context: if sign_extends { ctx } else { result_ctx },
-                        };
-                        if sign_extends {
-                            // Sign-extend the truncated value to the outer
-                            // width: ((v ^ s) - s) mod 2^node_width.
-                            let sign = BigUint::one() << (cw - 1);
-                            ret = ProtoExpression::Binary {
-                                x: Box::new(ProtoExpression::Binary {
-                                    x: Box::new(ret),
-                                    op: Op::BitXor,
-                                    y: Box::new(value_node(sign.clone())),
-                                    width: node_width,
-                                    expr_context: ctx,
-                                }),
-                                op: Op::Sub,
-                                y: Box::new(value_node(sign)),
-                                width: node_width,
-                                expr_context: result_ctx,
-                            };
-                        }
-                        return Ok(ret);
-                    }
-                    return Ok(proto);
+                    return Ok(resize_to_width(proto, cast_width, outer));
                 }
 
                 let x_kind = x.comptime().r#type.kind.clone();
                 let y_kind = y.comptime().r#type.kind.clone();
-                let x: ProtoExpression = Conv::conv(context, x.as_ref())?;
-                let y: ProtoExpression = Conv::conv(context, y.as_ref())?;
+                // Strings compared for equality compare their handles, each
+                // operand converted for its peer; any other operation reads a
+                // runtime `string` as bits.
+                let (x, y) = if matches!(op, Op::Eq | Op::Ne | Op::EqWildcard | Op::NeWildcard) {
+                    let x_type = x.comptime().r#type.clone();
+                    let y_type = y.comptime().r#type.clone();
+                    (
+                        ProtoExpression::conv_for(context, x, &y_type)?,
+                        ProtoExpression::conv_for(context, y, &x_type)?,
+                    )
+                } else {
+                    let x: ProtoExpression = Conv::conv(context, x.as_ref())?;
+                    match op {
+                        // `&&` skips its right operand only when the left one
+                        // is definitely zero: an X/Z left operand still
+                        // evaluates it (IEEE 1800-2023 11.4.7).
+                        Op::LogicAnd => {
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
+                            let not_x = |x: &ProtoExpression| ProtoExpression::Unary {
+                                op: Op::LogicNot,
+                                x: Box::new(x.clone()),
+                                width: 1,
+                                expr_context: ExpressionContext {
+                                    width: 1,
+                                    signed: false,
+                                },
+                            };
+                            (guard_deferred(context, x, not_x, vec![], y_stmts), y)
+                        }
+                        // `||` skips it only when the left one is definitely
+                        // nonzero, which is what `if` tests.
+                        Op::LogicOr => {
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
+                            (guard_deferred(context, x, Clone::clone, vec![], y_stmts), y)
+                        }
+                        _ => (x, Conv::conv(context, y.as_ref())?),
+                    }
+                };
                 let width = comptime.expr_context.width;
-                let mut expr_context: ExpressionContext = (&comptime.expr_context).into();
-                if matches!(
-                    op,
-                    Op::Div
-                        | Op::Rem
-                        | Op::Greater
-                        | Op::GreaterEq
-                        | Op::Less
-                        | Op::LessEq
-                        | Op::Eq
-                        | Op::Ne
-                        | Op::EqWildcard
-                        | Op::NeWildcard
-                ) {
-                    // See build_binary for the merge() rationale; equality ops
-                    // carry signed=false in their own context but both-signed
-                    // operands must sign-extend to the comparison width.
-                    expr_context.signed = x.expr_context().signed & y.expr_context().signed;
-                }
+                let expr_context: ExpressionContext = (&comptime.expr_context).into();
+                let operand_signed =
+                    expr_context.binary_operand_signed(*op, x.expr_context(), y.expr_context());
 
                 // Float constant folding
                 if (x_kind.is_float() || y_kind.is_float())
@@ -2830,7 +4801,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                 ) = (&x, &y)
                 {
                     let mut mc = MaskCache::default();
-                    let result = op.eval_value_binary(xv, yv, width, expr_context.signed, &mut mc);
+                    let result = op.eval_value_binary(xv, yv, width, operand_signed, &mut mc);
                     if matches!(&result, Value::U64(_)) {
                         return Ok(ProtoExpression::Value {
                             value: result,
@@ -2838,6 +4809,25 @@ impl Conv<&air::Expression> for ProtoExpression {
                             expr_context,
                         });
                     }
+                }
+
+                if matches!(op, Op::EqWildcard | Op::NeWildcard)
+                    && !context.config.use_4state
+                    && let ProtoExpression::Value {
+                        value: yv,
+                        width: y_width,
+                        ..
+                    } = &y
+                    && yv.is_xz()
+                {
+                    return Ok(lower_wildcard_const_compare(
+                        x,
+                        *op,
+                        yv,
+                        *y_width,
+                        width,
+                        expr_context,
+                    ));
                 }
 
                 // Algebraic identity folding: 0 && X = 0, 1 || X = 1, etc.
@@ -2942,8 +4932,11 @@ impl Conv<&air::Expression> for ProtoExpression {
             }
             air::Expression::Ternary(cond, true_expr, false_expr, comptime) => {
                 let cond: ProtoExpression = Conv::conv(context, cond.as_ref())?;
-                let true_expr: ProtoExpression = Conv::conv(context, true_expr.as_ref())?;
-                let false_expr: ProtoExpression = Conv::conv(context, false_expr.as_ref())?;
+                // Only the arm the condition selects runs its calls; an X/Z
+                // condition selects the false arm, as `if` does.
+                let (true_expr, true_stmts) = conv_deferred(context, true_expr.as_ref())?;
+                let (false_expr, false_stmts) = conv_deferred(context, false_expr.as_ref())?;
+                let cond = guard_deferred(context, cond, Clone::clone, true_stmts, false_stmts);
                 let width = comptime.expr_context.width;
                 let expr_context: ExpressionContext = (&comptime.expr_context).into();
 
@@ -3041,6 +5034,93 @@ impl Conv<&air::Expression> for ProtoExpression {
                 })
             }
             _ => panic!("unhandled Expression variant"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VAR_WIDTH: usize = 80;
+
+    fn build(
+        select: Option<(usize, usize)>,
+        width: usize,
+        expr_context: ExpressionContext,
+    ) -> ProtoExpression {
+        ProtoExpression::Variable {
+            var_offset: VarOffset::Comb(0),
+            select,
+            dynamic_select: None,
+            width,
+            var_full_width: VAR_WIDTH,
+            expr_context,
+        }
+    }
+
+    /// Pinned here rather than through Veryl source: every source that
+    /// reaches the out-of-range arms has to stay illegal to be interesting,
+    /// so a tighter bounds check would silently retire the coverage.
+    #[test]
+    fn storage_bounded_read_clips_to_the_variable() {
+        let context = ExpressionContext {
+            width: 24,
+            signed: false,
+        };
+        let read = |select, use_4state| {
+            storage_bounded_read(Some(select), VAR_WIDTH, 24, context, use_4state, build)
+        };
+
+        let kept = read((71, 48), true);
+        assert!(
+            matches!(
+                kept,
+                ProtoExpression::Variable {
+                    select: Some((71, 48)),
+                    width: 24,
+                    ..
+                }
+            ),
+            "{kept:?}"
+        );
+
+        let partial = read((95, 72), true);
+        let ProtoExpression::Concatenation {
+            elements, width, ..
+        } = &partial
+        else {
+            panic!("expected a concatenation: {partial:?}");
+        };
+        assert_eq!(*width, 24);
+        assert_eq!(
+            elements.iter().map(|x| x.2).collect::<Vec<_>>(),
+            vec![16, 8]
+        );
+        let ProtoExpression::Value { value, .. } = elements[0].0.as_ref() else {
+            panic!("expected an x fill: {:?}", elements[0].0);
+        };
+        assert!(value.is_xz(), "{value:?}");
+        assert!(
+            matches!(
+                elements[1].0.as_ref(),
+                ProtoExpression::Variable {
+                    select: Some((79, 72)),
+                    ..
+                }
+            ),
+            "{:?}",
+            elements[1].0
+        );
+
+        // Nothing of the variable survives in either state.
+        for (use_4state, xz) in [(true, true), (false, false)] {
+            let gone = read((119, 96), use_4state);
+            let ProtoExpression::Value { value, width, .. } = &gone else {
+                panic!("expected a folded value: {gone:?}");
+            };
+            assert_eq!(*width, 24);
+            assert_eq!(value.is_xz(), xz, "{value:?}");
         }
     }
 }

@@ -1,5 +1,6 @@
 use crate::AnalyzerError;
 use crate::namespace::Namespace;
+use crate::post_pass1_scope::{self, PostPass1Scope};
 use crate::symbol::{ParameterKind, Symbol, SymbolId, SymbolKind};
 use crate::symbol_path::{GenericSymbolPath, GenericSymbolPathNamespace, SymbolPath};
 use crate::symbol_table;
@@ -131,9 +132,16 @@ impl TypeDag {
         self.candidates.push(cand);
     }
 
-    fn apply(&mut self) -> Vec<AnalyzerError> {
+    fn apply(&mut self, scope: PostPass1Scope) -> Vec<AnalyzerError> {
         symbol_table::suppress_cache_clear();
-        let candidates: Vec<_> = std::mem::take(&mut self.candidates);
+        let candidates: Vec<_> = scope.take(&mut self.candidates, |x| match x {
+            TypeDagCandidate::Path { namespace, .. } => {
+                post_pass1_scope::in_exported_namespace(namespace)
+            }
+            TypeDagCandidate::Symbol { id, .. } => {
+                symbol_table::get_rc(*id).is_some_and(|x| x.exported)
+            }
+        });
 
         // Process symbol declarations at first to construct dag_owned
         for cand in &candidates {
@@ -160,6 +168,12 @@ impl TypeDag {
                             continue;
                         }
 
+                        // A global function is emitted into its caller, which
+                        // records a call-site argument as its own dependency.
+                        if symbol.is_global_function() && !Self::is_written_in(&symbol, arg_path) {
+                            continue;
+                        }
+
                         let arg_namespace = Self::get_arg_namespace(&symbol, arg_path);
 
                         // insert edge between given generic arg and base symbol
@@ -183,6 +197,13 @@ impl TypeDag {
 
         symbol_table::resume_cache_clear();
         self.errors.drain(..).map(|x| x.into()).collect()
+    }
+
+    fn is_written_in(symbol: &Symbol, path: &GenericSymbolPath) -> bool {
+        path.paths
+            .first()
+            .and_then(|x| Namespace::from_token(x.base))
+            .is_some_and(|x| x.included(&symbol.inner_namespace()))
     }
 
     fn get_arg_namespace(base_symbol: &Symbol, path: &GenericSymbolPath) -> Namespace {
@@ -242,12 +263,12 @@ impl TypeDag {
                             } else {
                                 Context::Package
                             };
-                            (Rc::new(symbol), context)
+                            (symbol, context)
                         } else {
                             (parent_symbol, parent_context)
                         };
                     let base_symbol = if let Some(symbol) = base_symbol.get_parent_component() {
-                        Rc::new(symbol)
+                        symbol
                     } else {
                         base_symbol
                     };
@@ -759,8 +780,8 @@ pub fn export_candidates_since(watermark: usize) -> Vec<TypeDagCandidate> {
     TYPE_DAG.with(|f| f.borrow().candidates[watermark..].to_vec())
 }
 
-pub fn apply() -> Vec<AnalyzerError> {
-    TYPE_DAG.with(|f| f.borrow_mut().apply())
+pub fn apply(scope: PostPass1Scope) -> Vec<AnalyzerError> {
+    TYPE_DAG.with(|f| f.borrow_mut().apply(scope))
 }
 
 pub fn toposort_file() -> Vec<PathId> {

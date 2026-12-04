@@ -1,5 +1,9 @@
+use crate::analyzer_error::{AnalyzerError, InvalidInlineFunctionKind};
+use crate::attribute::Attribute;
+use crate::attribute_table;
 use crate::connect_operation_table;
 use crate::conv::Context;
+use crate::definition_table::{self, Definition};
 use crate::ir::Signature;
 use crate::namespace::{DefineContext, Namespace};
 use crate::symbol::{
@@ -8,14 +12,28 @@ use crate::symbol::{
 use crate::symbol_path::GenericSymbolPath;
 use crate::symbol_table;
 use crate::{HashMap, HashSet, scope};
+use std::rc::Rc;
 use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
+use veryl_parser::veryl_grammar_trait::{
+    FunctionDeclaration, Statement, StatementBlockGroupGroup, StatementBlockItem,
+};
 
-pub fn resolve_function(list: &[Symbol]) {
-    for symbol in list {
+/// Resolves the functions of `effects` which are `covered`, and the side
+/// effects of all of `effects` (more than covered where callees outside
+/// propagate theirs).
+pub fn resolve_function(
+    effects: &[Rc<Symbol>],
+    covered: impl Fn(&Symbol) -> bool,
+) -> Vec<AnalyzerError> {
+    let mut errors = Vec::new();
+    for symbol in effects.iter().filter(|x| covered(x)) {
         resolve_constantable(symbol, &mut Vec::new());
+        // `symbol` keeps `reference_paths` though `resolve_constantable` clears them in the symbol table
+        check_inline_function(symbol, &mut errors);
     }
-    resolve_side_effects(list);
+    resolve_side_effects(effects);
+    errors
 }
 
 fn resolve_constantable(symbol: &Symbol, visited: &mut Vec<SymbolId>) -> bool {
@@ -292,23 +310,106 @@ pub fn function_call_generic_maps(
     let mut parent = callee.clone();
     parent.paths.pop();
 
-    if !parent.is_empty()
-        && let Ok(symbol) = symbol_table::resolve(&parent)
-    {
-        let mut parent_maps = match &symbol.found.kind {
-            SymbolKind::Instance(instance) => instance.type_name.to_generic_maps(),
-            SymbolKind::Port(port) => port
-                .r#type
-                .get_user_defined()
-                .map(|ty| ty.path.to_generic_maps())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+    if parent.is_empty() {
+        // A mixed-in function called from the interface it was mixed into;
+        // that interface's own parameters are bound by the enclosing call.
+        if let Some(host) = enclosing_interface(&callee.paths[0].base, signature.symbol)
+            && let Some(map) = mixin_generic_map(signature.symbol, &host, &[])
+        {
+            maps.insert(0, map);
+        }
+    } else if let Ok(symbol) = symbol_table::resolve(&parent) {
+        let type_path = match &symbol.found.kind {
+            SymbolKind::Instance(instance) => Some(instance.type_name.clone()),
+            SymbolKind::Port(port) => port.r#type.get_user_defined().map(|ty| ty.path.clone()),
+            _ => None,
         };
+        let mut parent_maps = match type_path {
+            Some(mut path) => {
+                // An alias binds no parameters of its own; its target does.
+                path.unalias(None);
+                path.to_generic_maps()
+            }
+            None => Vec::new(),
+        };
+        if let Some(map) = mixin_member_map(signature.symbol, &parent_maps) {
+            parent_maps.push(map);
+        }
         parent_maps.append(&mut maps);
         maps = parent_maps;
     }
 
     maps
+}
+
+fn enclosing_interface(
+    token: &veryl_parser::veryl_token::Token,
+    function: SymbolId,
+) -> Option<Symbol> {
+    let (scope, define_context) = scope::token_scope(token.id)?;
+    let mut namespace = scope::namespace(scope, &define_context);
+    // A function declared around the call site is not a mixed-in one.
+    if namespace.included(&symbol_table::get(function)?.namespace) {
+        return None;
+    }
+    while namespace.depth() > 1 {
+        if let Some(symbol) = symbol_table::get_namespace_symbol(&namespace)
+            && symbol.kind.has_mixin_sources()
+        {
+            return Some((*symbol).clone());
+        }
+        namespace.pop();
+    }
+    None
+}
+
+/// `maps` bind the parameters of an interface. A member it mixed in from
+/// another interface reads that interface's parameters instead; returns the
+/// map the arguments of the `mixin` bind them by.
+pub fn mixin_member_map(member: SymbolId, maps: &[GenericMap]) -> Option<GenericMap> {
+    let host = maps.iter().rev().find_map(|x| {
+        let mut symbol = symbol_table::get(x.parameter_owner?)?;
+        if let SymbolKind::GenericInstance(x) = &symbol.kind {
+            symbol = symbol_table::get(x.base)?;
+        }
+        symbol.kind.has_mixin_sources().then_some(symbol)
+    })?;
+    mixin_generic_map(member, &host, maps)
+}
+
+/// A member mixed into `host` reads the parameters of the interface it was
+/// declared in, bound by the arguments of the `mixin`.
+fn mixin_generic_map(
+    member: SymbolId,
+    host: &Symbol,
+    parent_maps: &[GenericMap],
+) -> Option<GenericMap> {
+    let member = symbol_table::get(member)?;
+    for source in host.kind.get_mixin_sources() {
+        let mut source = source.clone();
+        source.unalias(None);
+        let Ok(mixin) = symbol_table::resolve(&source) else {
+            continue;
+        };
+        if !member.namespace.included(&mixin.found.inner_namespace()) {
+            continue;
+        }
+        let Some(last) = source.paths.last() else {
+            continue;
+        };
+        let mut arguments = last.arguments.clone();
+        for x in &mut arguments {
+            x.apply_map(parent_maps);
+        }
+        // Omitted arguments take their defaults, which `generic_map` leaves
+        // out when none is given.
+        return Some(GenericMap {
+            id: None,
+            parameter_owner: Some(mixin.found.id),
+            map: mixin.found.generic_table(&arguments),
+        });
+    }
+    None
 }
 
 pub fn find_external_write(
@@ -495,7 +596,7 @@ pub fn find_external_write(
     })
 }
 
-fn resolve_side_effects(list: &[Symbol]) {
+fn resolve_side_effects(list: &[Rc<Symbol>]) {
     let mut direct = HashMap::default();
     for original in list {
         let symbol = symbol_table::get(original.id).unwrap();
@@ -655,4 +756,111 @@ fn is_constantable_function(
     }
 
     true
+}
+
+fn is_single_return(arg: &FunctionDeclaration) -> bool {
+    let [item] = arg.statement_block.statement_block_list.as_slice() else {
+        return false;
+    };
+
+    let group = &item.statement_block_group;
+    if !group.statement_block_group_list.is_empty() {
+        return false;
+    }
+
+    if let StatementBlockGroupGroup::StatementBlockItem(x) =
+        group.statement_block_group_group.as_ref()
+        && let StatementBlockItem::Statement(x) = x.statement_block_item.as_ref()
+    {
+        matches!(x.statement.as_ref(), Statement::ReturnStatement(_))
+    } else {
+        false
+    }
+}
+
+fn get_parent_interface(function: &Symbol) -> Option<Symbol> {
+    let parent = function.get_parent()?;
+    matches!(parent.kind, SymbolKind::Interface(_)).then(|| (*parent).clone())
+}
+
+fn is_interface_local_item(symbol: &Symbol, interface_namespace: &Namespace) -> bool {
+    let is_target_kind = matches!(
+        symbol.kind,
+        SymbolKind::Parameter(_)
+            | SymbolKind::TypeDef(_)
+            | SymbolKind::Struct(_)
+            | SymbolKind::Union(_)
+            | SymbolKind::Enum(_)
+            | SymbolKind::EnumMember(_)
+            | SymbolKind::GenericConst(_)
+    );
+    is_target_kind && symbol.namespace.included(interface_namespace)
+}
+
+fn check_function(
+    symbol: &Symbol,
+    property: &FunctionProperty,
+    arg: &FunctionDeclaration,
+    errors: &mut Vec<AnalyzerError>,
+) {
+    let name = symbol.token.to_string();
+    let identifier: TokenRange = arg.identifier.as_ref().into();
+    let mut push_error = |kind, token: &TokenRange| {
+        errors.push(AnalyzerError::invalid_inline_function(kind, &name, token));
+    };
+
+    let Some(interface) = get_parent_interface(symbol) else {
+        push_error(InvalidInlineFunctionKind::NotInInterface, &identifier);
+        return;
+    };
+
+    if !property.ports.is_empty() {
+        push_error(InvalidInlineFunctionKind::HasArgument, &identifier);
+    }
+
+    if property.ret.is_none() {
+        push_error(InvalidInlineFunctionKind::NoReturnType, &identifier);
+        return;
+    }
+
+    if !is_single_return(arg) {
+        push_error(InvalidInlineFunctionKind::NotSingleReturn, &identifier);
+        return;
+    }
+
+    // `reference_paths` covers the return type and the return expression
+    // because the function has no arguments and its body is a single return statement.
+    let interface_namespace = interface.inner_namespace();
+    for path in &property.reference_paths {
+        let Ok(referred) = symbol_table::resolve(path) else {
+            continue;
+        };
+
+        if referred.found.id == symbol.id {
+            push_error(InvalidInlineFunctionKind::RecursiveCall, &path.range);
+        } else if is_interface_local_item(&referred.found, &interface_namespace) {
+            push_error(
+                InvalidInlineFunctionKind::InterfaceLocalReference,
+                &path.range,
+            );
+        }
+    }
+}
+
+fn check_inline_function(symbol: &Symbol, errors: &mut Vec<AnalyzerError>) {
+    let SymbolKind::Function(property) = &symbol.kind else {
+        return;
+    };
+    if !attribute_table::contains(&symbol.token, Attribute::Inline) {
+        return;
+    }
+
+    let Some(definition) = property.definition.and_then(definition_table::get) else {
+        return;
+    };
+    let Definition::Function(arg) = definition.as_ref() else {
+        return;
+    };
+
+    check_function(symbol, property, arg, errors);
 }

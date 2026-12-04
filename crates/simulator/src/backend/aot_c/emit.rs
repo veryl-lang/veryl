@@ -1,17 +1,22 @@
-//! Emit a Module's comb network and per-event FF-next logic as C,
-//! compile with `cc -O3` to a `.so`, and dispatch the loaded function
-//! instead of per-chunk Cranelift.  One big C function lets the host
-//! compiler keep values in registers across statements, closing the
-//! codegen gap vs Cranelift's per-chunk spill/reload.
+//! Emit a Module's dataflow comb settle and per-event FF-next logic as C,
+//! compile with `cc -O3` to a `.so`, and dispatch the loaded functions
+//! instead of per-chunk Cranelift.  Each part of a cell, and each event, is
+//! one C function, so the host compiler keeps values in registers across its
+//! statements instead of spilling them at every chunk boundary.
 //!
 //! Uncovered constructs return `None` from the emitters and fall back
 //! to Cranelift (per-module for comb, per-event for events).
+
+#[path = "bit_readers.rs"]
+mod bit_readers;
+#[path = "selection.rs"]
+mod selection;
 
 use crate::FuncPtr;
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain, same_var_read};
 use crate::ir::opt::event_gate::{
     EVENT_GATE_AUTO_OFF_STREAK, EVENT_GATE_REARM_CAP, EVENT_GATE_REARM_FIRES, EventGate,
-    GATE_COUNT, GATE_IDLE, GATE_OFF, GATE_PERIOD,
+    GATE_COUNT, GATE_HELD, GATE_IDLE, GATE_OFF, GATE_PERIOD,
 };
 use crate::ir::write_log::static_field_byte_span;
 use crate::ir::{
@@ -21,14 +26,14 @@ use crate::ir::{
 };
 use crate::{HashMap, HashSet};
 use std::cell::RefCell;
+use std::collections::BinaryHeap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use veryl_analyzer::ir::Op;
@@ -71,7 +76,7 @@ __attribute__((visibility(\"default\"))) void veryl_set_wideops(const void* t) {
 const WIDEOPS_C_INLINE: &str = r##"
 #define VW_RD(p,i) (((const veryl_u64_ua*)(p))[(i)])
 #define VW_WR(p,i,v) (((veryl_u64_ua*)(p))[(i)] = (v))
-/* `native_bytes` returns 4 for widths <= 32, so a truncating `/ 8` would
+/* `native_bytes` is below 8 for widths <= 32, so a truncating `/ 8` would
    make every helper below a silent no-op.  Mirrors Rust-side `wide_words`. */
 #define VW_NW(nb) (((nb) + 7) / 8)
 static inline void vw_band(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
@@ -141,7 +146,7 @@ static inline int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap
 static inline void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
   unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
-  for(unsigned i=n;i-->0;){ long si=(long)i-(long)ws;
+  for(unsigned i=n;i-->0;){ int64_t si=(int64_t)i-(int64_t)ws;
     uint64_t lo = si>=0 ? VW_RD(a,(unsigned)si) : 0;
     uint64_t hi = si>0 ? VW_RD(a,(unsigned)si-1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo<<bs)|(hi>>(64-bs))); } }
@@ -269,7 +274,7 @@ fn wideops_table() -> WideOpsTable {
 // the whole block — unlike nested statement-expressions, whose locals would
 // dangle once each inner `({...})` closes.  The 64-bit chunks are accessed
 // through `veryl_u64_ua` (1-byte-aligned alias) on the buffer side, since wide
-// values can land at 4-byte-aligned offsets; the helpers themselves access
+// values can land at unaligned offsets; the helpers themselves access
 // memory unaligned.  2-state only; 4-state wide bails to None.
 
 thread_local! {
@@ -277,14 +282,14 @@ thread_local! {
 }
 /// 64-bit word count for a `native_bytes` size class — the length of the
 /// `uint64_t _wN[]` scratch that holds a value of that size.  Must round UP:
-/// `native_bytes` returns 4 for widths <= 32, and a truncating `/ 8` would
+/// `native_bytes` is below 8 for widths <= 32, and a truncating `/ 8` would
 /// declare a zero-length array whose word-0 store is out of bounds.
 fn wide_words(nb: usize) -> usize {
     nb.div_ceil(8)
 }
 
 /// Fresh `_wN` index, unique within a function emit (monotonic; reset by
-/// `emit_function` / `emit_event_function` so emitted source is deterministic).
+/// `emit_dataflow_function` / `emit_event_function` so emitted source is deterministic).
 fn next_wide_tmp() -> usize {
     WIDE_TMP_CTR.with(|c| {
         let v = c.get();
@@ -340,20 +345,20 @@ thread_local! {
     static LOCALIZE_RANGES: RefCell<Vec<(isize, usize, isize)>> =
         const { RefCell::new(Vec::new()) };
     /// Byte ranges (offset, native_bytes) localized in the just-emitted comb —
-    /// these comb_values bytes are intentionally left stale, so the validate
-    /// dual-run must skip them.  Read by `prepare_comb` right after emit.
+    /// these comb_values bytes are intentionally left stale, so the dataflow
+    /// CHECK must skip them.  Read by the caller of `prepare_dataflow`.
     static LAST_LOCALIZED_BYTES: RefCell<Vec<(isize, usize)>> =
         const { RefCell::new(Vec::new()) };
     /// Set only between `set_localize_blocklist`/`clear_localize_blocklist`, i.e.
-    /// when `module.rs` has installed a sound read-set.  `emit_function`
+    /// when `module.rs` has installed a sound read-set.  `local_sets_of`
     /// localizes ONLY when armed, so a direct call (tests, diagnostics) never
     /// localizes unsoundly.
     static LOCALIZE_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Take the (offset, native_bytes) ranges localized by the most recent
-/// `emit_function` call.  `prepare_comb` hands these to the compiled handle so
-/// the validate dual-run can skip the intentionally-stale comb bytes.
+/// dataflow emit, so the dataflow CHECK can skip the intentionally-stale comb
+/// bytes.
 pub fn take_last_localized_bytes() -> Vec<(isize, usize)> {
     LAST_LOCALIZED_BYTES.with(|b| std::mem::take(&mut *b.borrow_mut()))
 }
@@ -378,64 +383,6 @@ pub fn clear_localize_blocklist() {
     LOCALIZE_BLOCKLIST.with(|b| b.borrow_mut().clear());
     LOCALIZE_RANGES.with(|r| r.borrow_mut().clear());
     LOCALIZE_ARMED.with(|a| a.set(false));
-}
-
-thread_local! {
-    /// Comb offsets written by EVENT statements (misclassified-FF: ICG
-    /// enables and other event-written comb).  Reading or writing one
-    /// disqualifies a statement from the const cone; the split only arms
-    /// once this sound set has been installed.
-    static CONST_UNSAFE_COMB: RefCell<HashSet<isize>> = RefCell::new(HashSet::default());
-    static CONST_SKIP_ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Install the event-written comb offsets and arm the const-cone split for
-/// the next comb emit.  Paired with `clear_const_unsafe`.
-pub fn set_const_unsafe(set: HashSet<isize>) {
-    CONST_UNSAFE_COMB.with(|b| *b.borrow_mut() = set);
-    CONST_SKIP_ARMED.with(|a| a.set(true));
-}
-
-pub fn clear_const_unsafe() {
-    CONST_UNSAFE_COMB.with(|b| b.borrow_mut().clear());
-    CONST_SKIP_ARMED.with(|a| a.set(false));
-}
-
-#[inline]
-fn const_skip_armed() -> bool {
-    CONST_SKIP_ARMED.with(|a| a.get())
-        && std::env::var("VERYL_AOT_C_CONST_SKIP").as_deref() != Ok("0")
-}
-
-thread_local! {
-    /// Cone-gate segments for the next whole-comb emit.
-    /// Non-empty: the emitter keeps the caller's statement order (no const
-    /// split, no field gather), forces chunk boundaries at the segment edges,
-    /// and guards the dispatcher's calls with the segment compares.
-    static CONE_SEGMENTS: std::cell::RefCell<Vec<crate::ir::opt::cone_gate::ConeSegment>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static CONE_GROUPS: std::cell::RefCell<Vec<crate::ir::opt::cone_gate::ConeGroup>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// Comb offset of the pending trigger mask.
-    static CONE_TRIGGER_OFF: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Install the cone-gate segments and groups for the next comb emit.
-/// Paired with `clear_cone_segments`.
-pub fn set_cone_segments(
-    segs: Vec<crate::ir::opt::cone_gate::ConeSegment>,
-    groups: Vec<crate::ir::opt::cone_gate::ConeGroup>,
-    trigger_off: u32,
-) {
-    CONE_SEGMENTS.with(|s| *s.borrow_mut() = segs);
-    CONE_GROUPS.with(|g| *g.borrow_mut() = groups);
-    CONE_TRIGGER_OFF.with(|t| t.set(trigger_off));
-}
-
-pub fn clear_cone_segments() {
-    CONE_SEGMENTS.with(|s| s.borrow_mut().clear());
-    CONE_GROUPS.with(|g| g.borrow_mut().clear());
-    CONE_TRIGGER_OFF.with(|t| t.set(0));
 }
 
 fn clear_current_local() {
@@ -467,7 +414,8 @@ struct LocalAnalysis {
     /// consumes the PREVIOUS settle's value from `comb_values` (a certified
     /// backward edge), which a fresh zero-initialized local cannot supply.
     read_before_write: HashSet<isize>,
-    /// off -> native storage byte width (for the validate skip-range).
+    /// off -> native storage byte width (for the array-range test and the
+    /// stale bytes the dataflow CHECK skips).
     width: HashMap<isize, usize>,
 }
 
@@ -505,7 +453,22 @@ impl LocalAnalysis {
                 }
             }
             ProtoExpression::Value { .. } => {}
-            ProtoExpression::Unary { x, .. } => self.walk_reads(x, i),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                self.walk_reads(x, i)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                self.walk_reads(x, i);
+                if let Some(d) = dynamic_select {
+                    self.walk_reads(&d.index_expr, i);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    self.walk_reads(x, i);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 self.walk_reads(x, i);
                 self.walk_reads(y, i);
@@ -599,6 +562,15 @@ impl LocalAnalysis {
                     self.poison(s);
                 }
             }
+            // A template class reaches the parent's comb only through its
+            // ports; its body's other offsets belong to its own partition.
+            ProtoStatement::CompiledBlock(x) if x.hier.is_some() => {
+                for o in x.input_offsets.iter().chain(&x.output_offsets) {
+                    if let VarOffset::Comb(o) = o {
+                        self.bad.insert(*o);
+                    }
+                }
+            }
             ProtoStatement::CompiledBlock(x) => {
                 for s in x.original_stmts.iter() {
                     self.poison(s);
@@ -609,6 +581,9 @@ impl LocalAnalysis {
             | ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -624,7 +599,22 @@ impl LocalAnalysis {
                 }
             }
             ProtoExpression::Value { .. } => {}
-            ProtoExpression::Unary { x, .. } => self.poison_expr(x),
+            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+                self.poison_expr(x)
+            }
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                self.poison_expr(x);
+                if let Some(d) = dynamic_select {
+                    self.poison_expr(&d.index_expr);
+                }
+            }
+            ProtoExpression::StringConcat { elements, .. } => {
+                for (x, _) in elements {
+                    self.poison_expr(x);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 self.poison_expr(x);
                 self.poison_expr(y);
@@ -772,53 +762,61 @@ impl LocalAnalysis {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
 }
 
-/// Per-chunk localization sets: comb offsets safe to keep in a C local within
-/// each chunk (written by one clean top-level scalar Assign there, read only in
-/// that chunk, not blocklisted).  Empty vec of empty sets when the knob is off.
-fn compute_localize_sets(
-    chunks: &[&[ProtoStatement]],
-    blocklist: &HashSet<isize>,
-    ranges: &[(isize, usize, isize)],
-) -> (Vec<HashSet<isize>>, HashMap<isize, usize>) {
-    let in_range = |off: isize| -> bool {
-        ranges.iter().any(|&(base, num, stride)| {
-            if stride == 0 || num == 0 {
-                return false;
-            }
-            let delta = off - base;
-            delta >= 0 && delta % stride == 0 && (delta / stride) < num as isize
-        })
-    };
-    let mut a = LocalAnalysis::default();
-    for (i, chunk) in chunks.iter().enumerate() {
-        for s in *chunk {
-            a.walk_stmt(s, i, true);
-        }
+/// Whether the `w` bytes at comb offset `off` meet a localize range: an
+/// element of a strided array, or with stride 1 any byte of a byte range.
+fn range_hit((base, num, stride): (isize, usize, isize), off: isize, w: usize) -> bool {
+    if stride == 0 || num == 0 {
+        return false;
     }
-    let mut sets: Vec<HashSet<isize>> = vec![HashSet::default(); chunks.len()];
-    for (off, wc) in &a.write_chunk {
-        let Some(i) = wc else { continue };
-        if a.bad.contains(off)
-            || a.read_before_write.contains(off)
-            || blocklist.contains(off)
-            || in_range(*off)
-        {
-            continue;
-        }
-        // Reads must be confined to the write chunk (or absent — a dead local
-        // assign that gcc removes).
-        match a.read_chunk.get(off) {
-            Some(Some(k)) if k == i => {}
-            None => {}
-            _ => continue,
-        }
-        sets[*i].insert(*off);
+    if stride == 1 {
+        return off < base + num as isize && base < off + w.max(1) as isize;
     }
-    (sets, a.width)
+    let delta = off - base;
+    delta >= 0 && delta % stride == 0 && (delta / stride) < num as isize
+}
+
+/// `range_hit` over many ranges: sorted by base, with the running
+/// maximum end, so a query visits only the ranges whose span can meet it.
+struct RangeIndex {
+    ranges: Vec<(isize, usize, isize)>,
+    max_end: Vec<isize>,
+}
+
+impl RangeIndex {
+    fn new(ranges: &[(isize, usize, isize)]) -> Self {
+        let mut ranges: Vec<_> = ranges
+            .iter()
+            .copied()
+            .filter(|&(_, num, stride)| stride > 0 && num > 0)
+            .collect();
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut end = isize::MIN;
+        let max_end = ranges
+            .iter()
+            .map(|&(base, num, stride)| {
+                end = end.max(base + num as isize * stride);
+                end
+            })
+            .collect();
+        Self { ranges, max_end }
+    }
+
+    fn hit(&self, off: isize, w: usize) -> bool {
+        let upto = self
+            .ranges
+            .partition_point(|r| r.0 < off + w.max(1) as isize);
+        (0..upto)
+            .rev()
+            .take_while(|&j| self.max_end[j] > off)
+            .any(|j| range_hit(self.ranges[j], off, w))
+    }
 }
 
 /// Pack `nb` (byte count) into the low 16 bits and `width` (bit count) into
@@ -897,8 +895,14 @@ fn emit_wide_const(
 /// reduction, which produce a narrow register handled in `emit_expr_inner`).
 /// Returns `None` (→ module bails to Cranelift) for any uncovered shape.
 fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
+    if selection::handles(expr) {
+        return selection::read(expr, pre);
+    }
+
     match expr {
-        ProtoExpression::HierVariable(_) => None,
+        ProtoExpression::HierVariable(_)
+        | ProtoExpression::StringBytes { .. }
+        | ProtoExpression::StringConcat { .. } => None,
         ProtoExpression::Value {
             value,
             width,
@@ -1007,12 +1011,18 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
             expr_context,
             ..
         } => emit_wide_binary(x, *op, y, expr_context, pre),
+        ProtoExpression::Resize {
+            x,
+            width,
+            sign_extend,
+            ..
+        } => emit_wide_resize(x, *width, *sign_extend, pre),
         ProtoExpression::Unary {
             op,
             x,
             expr_context,
             ..
-        } => emit_wide_unary(*op, x, expr_context.width, pre),
+        } => emit_wide_unary(*op, x, expr_context, pre),
         ProtoExpression::Ternary {
             cond,
             true_expr,
@@ -1160,7 +1170,7 @@ fn emit_wide_operand(
     // Do NOT gate on `expr.width()`: a node's `width` field can spuriously
     // exceed its evaluation width (some IR shapes do), and emit_expr
     // still produces a valid scalar — bailing on the field would force the
-    // whole comb module off the AOT-C fast path.  Promote via `__uint128_t`
+    // whole dataflow comb off the AOT-C fast path.  Promote via `__uint128_t`
     // (lossless for both u64 and 65-128-bit scalars) into the zeroed slot.
     let scalar = emit_expr(expr)?;
     let t = next_wide_tmp();
@@ -1599,11 +1609,26 @@ fn emit_wide_binary(
             })
         }
         Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR | Op::ArithShiftR => {
-            // `>>>` in an unsigned context is a logical shift (mirrors Cranelift
-            // and the interpreter); signed, x is sign-extended to the full op_nb
-            // buffer so the fill comes from the buffer's top bit.
+            // All shifts extend the left operand according to expression
+            // signedness. Only signed >>> fills vacated bits with the sign.
             let is_ashr = matches!(op, Op::ArithShiftR) && expr_context.signed;
-            let x_ref = emit_wide_operand_signed(x, op_nb, is_ashr, pre)?;
+            let mut x_ref = emit_wide_operand_signed(x, op_nb, expr_context.signed, pre)?;
+            let shift_width = width.max(x.materialized_width());
+            if matches!(op, Op::LogicShiftR | Op::ArithShiftR)
+                && !is_ashr
+                && shift_width < op_nb * 8
+            {
+                // Logical right shifts must not pull native-buffer padding
+                // into the result. Copy first: the input may alias a variable.
+                let t = next_wide_tmp();
+                pre.push_str(&format!(
+                    "uint64_t _w{t}[{nw}]; vw_copy((uint8_t*)_w{t}, {x}, {op_nb}u); \
+                     vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
+                    x = x_ref.addr,
+                    pack = wpack(op_nb, shift_width),
+                ));
+                x_ref.addr = format!("((uint8_t*)_w{t})");
+            }
             let amount = wide_shift_amount(y, pre)?;
             let fname = match op {
                 Op::LogicShiftL | Op::ArithShiftL => "shl",
@@ -1638,24 +1663,66 @@ fn emit_wide_binary(
     }
 }
 
+/// Copy a resized bit pattern into fresh storage; never mask an aliased input.
+fn emit_wide_resize(
+    x: &ProtoExpression,
+    width: usize,
+    sign_extend: bool,
+    pre: &mut String,
+) -> Option<WideRef> {
+    let src_width = x.materialized_width();
+    let src_nb = native_bytes(src_width).max(8);
+    let nb = native_bytes(width).max(8);
+    let src = emit_wide_operand(x, src_nb, pre)?;
+    let t = next_wide_tmp();
+    pre.push_str(&format!(
+        "uint64_t _w{t}[{nw}] = {{0}}; ",
+        nw = wide_words(nb)
+    ));
+    let extends = sign_extend && src_width > 0 && src_width < width;
+    if extends {
+        pre.push_str(&format!(
+            "vw_sext_copy((uint8_t*)_w{t}, {src}, {src_width}u, {nb}u); ",
+            src = src.addr,
+        ));
+    } else {
+        pre.push_str(&format!(
+            "vw_copy((uint8_t*)_w{t}, {src}, {copy_nb}u); ",
+            src = src.addr,
+            copy_nb = nb.min(src_nb),
+        ));
+    }
+    let mask_width = if extends { width } else { width.min(src_width) };
+    pre.push_str(&format!(
+        "vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
+        pack = wpack(nb, mask_width),
+    ));
+    Some(WideRef {
+        addr: format!("((uint8_t*)_w{t})"),
+        nb,
+        width,
+    })
+}
+
 /// Wide unary non-reduction (`Add` identity / `Sub` negate / `BitNot`).
-/// Mirrors `build_binary_wide_unary` (expression.rs 1925-1955): negate/bnot
-/// mask after the op; identity is unmasked.
-fn emit_wide_unary(op: Op, x: &ProtoExpression, width: usize, pre: &mut String) -> Option<WideRef> {
+/// Extend the operand before the operation and mask the result width.
+fn emit_wide_unary(
+    op: Op,
+    x: &ProtoExpression,
+    expr_context: &ExpressionContext,
+    pre: &mut String,
+) -> Option<WideRef> {
+    let width = expr_context.width;
     let nb = native_bytes(width);
     let nw = wide_words(nb);
-    let x_ref = emit_wide_operand(x, nb, pre)?;
+    let x_ref = emit_wide_operand_signed(x, nb, expr_context.signed, pre)?;
     match op {
-        Op::Add => Some(WideRef {
-            addr: x_ref.addr,
-            nb,
-            width,
-        }),
-        Op::Sub | Op::BitNot => {
-            let fname = if matches!(op, Op::Sub) {
-                "negate"
-            } else {
-                "bnot"
+        Op::Add | Op::Sub | Op::BitNot => {
+            let fname = match op {
+                Op::Add => "copy",
+                Op::Sub => "negate",
+                Op::BitNot => "bnot",
+                _ => unreachable!(),
             };
             let t = next_wide_tmp();
             pre.push_str(&format!(
@@ -1940,17 +2007,20 @@ fn emit_wide_cmp_binary(
     y: &ProtoExpression,
     expr_context: &ExpressionContext,
 ) -> Option<String> {
+    let signed = expr_context.binary_operand_signed(op, x.expr_context(), y.expr_context());
     let mut pre = String::new();
     let op_nb = native_bytes(expr_context.width.max(x.width()).max(y.width()));
-    let x_ref = emit_wide_operand(x, op_nb, &mut pre)?;
-    let y_ref = emit_wide_operand(y, op_nb, &mut pre)?;
+    // Equality also compares operands after extension to a common width
+    // (IEEE 1800-2023 11.4.5), even though its result is unsigned.
+    let x_ref = emit_wide_operand_signed(x, op_nb, signed, &mut pre)?;
+    let y_ref = emit_wide_operand_signed(y, op_nb, signed, &mut pre)?;
     let a = x_ref.addr;
     let b = y_ref.addr;
     let result = match op {
         Op::Eq | Op::EqWildcard => format!("(uint64_t)vw_eq({a}, {b}, {op_nb}u)"),
         Op::Ne | Op::NeWildcard => format!("(uint64_t)vw_ne({a}, {b}, {op_nb}u)"),
         Op::Greater | Op::GreaterEq | Op::Less | Op::LessEq => {
-            let cmp = if expr_context.signed {
+            let cmp = if signed {
                 // Sign-extend each operand from its OWN width: the result width
                 // is 1 (useless for sign location) and a single common width
                 // mislocates a narrower operand's sign.
@@ -2010,8 +2080,8 @@ fn emit_wide_reduce_unary(op: Op, x: &ProtoExpression) -> Option<String> {
 /// variable: funnel-shift + mask the `[lo .. lo+nbits)` range out of the
 /// little-endian u64 words at `buf + off`, producing a `uint64_t` C
 /// expression.  Mirrors Cranelift `emit_wide_bit_select_read_narrow`.
-/// Reads through `veryl_u64_ua` (the value can sit at a 4-byte-aligned
-/// offset).  `nbits` must be in 1..=64.
+/// Reads through `veryl_u64_ua`, since the value can sit at an unaligned
+/// offset. `nbits` must be in 1..=64.
 fn emit_wide_var_select_read(buf: &str, off: isize, lo: usize, nbits: usize) -> String {
     emit_wide_select_read_at(&format!("{buf} + {off:#x}"), lo, nbits)
 }
@@ -2093,19 +2163,110 @@ fn mask_u128(s: &str, width: usize) -> String {
     format!("(({s}) & (((__uint128_t)0x{hi:x}ULL << 64) | (__uint128_t)0x{lo:x}ULL))")
 }
 
+/// Extend an operand to the scalar operation's width before applying the
+/// operator (IEEE 1800-2023 11.8.2). Use an unsigned C type so arithmetic wraps.
+fn extend_scalar_operand(s: &str, src_width: usize, width: usize, signed: bool) -> String {
+    let (uty, ity, bits) = if width > 64 {
+        ("__uint128_t", "__int128_t", 128)
+    } else {
+        ("uint64_t", "int64_t", 64)
+    };
+    let value = format!("(({uty})({s}))");
+    if src_width == 0 || src_width >= width {
+        value
+    } else if signed {
+        let shift = bits - src_width;
+        format!("(({uty})((({ity})(({value}) << {shift})) >> {shift}))")
+    } else if width > 64 {
+        mask_u128(&value, src_width)
+    } else {
+        format!("(({value}) & {mask:#x}ULL)", mask = width_mask(src_width))
+    }
+}
+
+/// An FF byte offset as event code logs it.  Every offset a push records
+/// goes through this type (and `log_const`), so code shared by several
+/// instances has one place to make it relative.
+#[derive(Clone)]
+pub(super) enum LogOffset {
+    /// Known when the code is generated.
+    At(u32),
+    /// A C expression evaluated at run time.
+    Runtime(String),
+}
+
+impl LogOffset {
+    pub(super) fn constant(off: isize) -> Self {
+        match u32::try_from(off) {
+            Ok(o) => LogOffset::At(o),
+            Err(_) => LogOffset::Runtime(format!("{off:#x}")),
+        }
+    }
+
+    fn c(&self) -> String {
+        match self {
+            LogOffset::At(o) => log_const(*o as isize),
+            LogOffset::Runtime(e) => e.clone(),
+        }
+    }
+
+    /// `self + k`, folded for a constant so that `df_ff_push_target` can
+    /// place the push instead of marking every reader.
+    fn plus(&self, k: usize) -> Self {
+        match self {
+            LogOffset::At(o) => LogOffset::At(o + k as u32),
+            LogOffset::Runtime(e) if k == 0 => LogOffset::Runtime(e.clone()),
+            LogOffset::Runtime(e) => LogOffset::Runtime(format!("(({e}) + {k}u)")),
+        }
+    }
+}
+
+/// A logged FF offset written into a runtime offset expression.  Code shared
+/// by template instances logs relative to the instance's FF delta, `_ffr`.
+pub(super) fn log_const(off: isize) -> String {
+    if shared_event() {
+        format!("({off:#x} + _ffr)")
+    } else {
+        format!("{off:#x}")
+    }
+}
+
+/// `log_const` as an `unsigned` operand.
+fn log_const_u(off: isize) -> String {
+    if shared_event() {
+        format!("(unsigned)({off:#x} + _ffr)")
+    } else {
+        format!("{off:#x}u")
+    }
+}
+
+/// `log_const` as an `unsigned long long` operand.
+pub(super) fn log_const_ull(off: isize) -> String {
+    if shared_event() {
+        format!("(unsigned long long)({off} + _ffr)")
+    } else {
+        format!("{off}ull")
+    }
+}
+
 /// Emit one or more `WriteLogWideEntry` pushes covering `nb` payload bytes
-/// from `src_ptr` (a `uint8_t*` C expression) at FF byte offset `base_off`
-/// (a C expression).  Each entry holds ≤56 bytes; larger values chunk.
+/// from `src_ptr` (a `uint8_t*` C expression) at FF byte offset `base_off`,
+/// known to lie in FF bytes `span` (see `emit_log_push_in`).  Each entry holds ≤56 bytes; larger values chunk.
 /// Unchecked: the event prologue's bulk reserve guarantees room.
-/// Mirrors `event_write_log_push_wide` / `emit_wide_log_chunks`.
-fn emit_wide_log_chunks(src_ptr: &str, base_off: &str, nb: usize) -> String {
+/// Mirrors `event_write_log_push_wide` and Cranelift's `emit_wide_log_chunks`.
+fn emit_wide_log_chunks(
+    src_ptr: &str,
+    base_off: &LogOffset,
+    nb: usize,
+    span: Option<(u32, u32)>,
+) -> String {
     use crate::ir::write_log::{
         WRITE_LOG_WIDE_ENTRY_OFFSET_NB, WRITE_LOG_WIDE_ENTRY_OFFSET_OFFSET,
         WRITE_LOG_WIDE_ENTRY_OFFSET_PAYLOAD, WRITE_LOG_WIDE_ENTRY_PAYLOAD_BYTES,
         WRITE_LOG_WIDE_ENTRY_SIZE, WRITE_LOG_WIDE_OFFSET_COUNT, WRITE_LOG_WIDE_OFFSET_ENTRIES_PTR,
     };
     let cap = WRITE_LOG_WIDE_ENTRY_PAYLOAD_BYTES;
-    let mut out = String::new();
+    let mut out = df_ff_wide_push_mark(base_off, src_ptr, nb, span);
     let mut written = 0usize;
     while written < nb {
         let chunk = (nb - written).min(cap);
@@ -2113,7 +2274,7 @@ fn emit_wide_log_chunks(src_ptr: &str, base_off: &str, nb: usize) -> String {
         out.push_str(&format!(
             "{{ unsigned char* _lb = (unsigned char*)write_log; \
                 unsigned int _lc = *(unsigned int*)(_lb + {cnt}); \
-                unsigned char* _ls = (*(unsigned char**)(_lb + {eptr})) + (unsigned long)_lc * {esz}ul; \
+                unsigned char* _ls = (*(unsigned char**)(_lb + {eptr})) + (uintptr_t)_lc * {esz}u; \
                 *(unsigned int*)(_ls + {o_off}) = (unsigned int)(({base}) + {w}u); \
                 *(unsigned char*)(_ls + {o_nb}) = (unsigned char){chunk}u; \
                 __builtin_memcpy(_ls + {o_pay}, ({src}) + {w}u, {chunk}u); \
@@ -2125,11 +2286,40 @@ fn emit_wide_log_chunks(src_ptr: &str, base_off: &str, nb: usize) -> String {
             o_off = WRITE_LOG_WIDE_ENTRY_OFFSET_OFFSET,
             o_nb = WRITE_LOG_WIDE_ENTRY_OFFSET_NB,
             o_pay = WRITE_LOG_WIDE_ENTRY_OFFSET_PAYLOAD,
-            base = base_off,
+            base = base_off.c(),
             src = src_ptr,
             w = written,
         ));
         written += chunk;
+    }
+    out
+}
+
+/// Log bytes `[blo, blo + blen)` of an FF element of `ff_nb` bytes, read from
+/// `elem_ptr` and placed from FF byte `elem_off`.  An element up to 16 bytes
+/// goes to the narrow pool, as the interpreter and Cranelift log it: events of
+/// different backends can share a commit, and the commit applies the narrow
+/// pool before the wide one.  The narrow entries are the 8-byte words around
+/// the range, so `elem_ptr` must hold the pending value over those words.
+fn emit_ff_elem_log(
+    elem_ptr: &str,
+    elem_off: &LogOffset,
+    ff_nb: usize,
+    (blo, blen): (usize, usize),
+    span: Option<(u32, u32)>,
+) -> String {
+    let from = format!("(({elem_ptr}) + {blo}u)");
+    let at = elem_off.plus(blo);
+    if ff_nb > 16 {
+        return emit_wide_log_chunks(&from, &at, blen, span);
+    }
+    let mut out = df_ff_wide_push_mark(&at, &from, blen, span);
+    for w in blo / 8..(blo + blen).div_ceil(8) {
+        out.push_str(&emit_log_entry(
+            &elem_off.plus(w * 8),
+            &format!("*(const veryl_u64_ua *)(({elem_ptr}) + {}u)", w * 8),
+            8,
+        ));
     }
     out
 }
@@ -2145,6 +2335,19 @@ pub type AotCell = Arc<OnceLock<EmittedModule>>;
 // everything else bails to Cranelift.
 use std::cell::Cell;
 thread_local! {
+    /// Emitting a template's event statements shared by its instances.
+    static SHARED_EVENT: Cell<bool> = const { Cell::new(false) };
+    /// Port storage a shared template body reads through an input pointer.
+    static SHARED_INPUTS: RefCell<Vec<(VarOffset, String)>> = const { RefCell::new(Vec::new()) };
+    /// The marks a shared template body sets, in the reference instance's
+    /// offsets, each with its first entry in the instance's mark table.
+    static SHARED_MARKS: RefCell<Vec<MarkSite>> = const { RefCell::new(Vec::new()) };
+    /// Every instance's deltas of each shared body, by the body's address:
+    /// a write is marked when any of them has readers there.
+    static TEV_PEERS: RefCell<TevPeers> =
+        RefCell::new(HashMap::default());
+    /// The peers of the body being emitted.
+    static SHARED_PEERS: RefCell<Arc<Vec<(isize, isize)>>> = RefCell::new(Arc::new(Vec::new()));
     static EVENT_MODE: Cell<bool> = const { Cell::new(false) };
     static EVENT_SKIP_UNCHANGED: Cell<bool> = const { Cell::new(false) };
     // Worst-case narrow/wide pushes per `veryl_aot_eval` invocation,
@@ -2157,15 +2360,95 @@ thread_local! {
 fn event_mode() -> bool {
     EVENT_MODE.with(|c| c.get())
 }
+fn shared_event() -> bool {
+    SHARED_EVENT.with(|c| c.get())
+}
+/// The input pointer a shared template body reads `off` through.
+fn input_read(off: &VarOffset) -> Option<String> {
+    SHARED_INPUTS.with(|v| {
+        v.borrow()
+            .iter()
+            .find(|(o, _)| o == off)
+            .map(|(_, nm)| nm.clone())
+    })
+}
 fn set_event_mode(on: bool) {
     EVENT_MODE.with(|c| c.set(on));
 }
 
-/// Whether a wide FF write may leave the log unadvanced when the value it
-/// deposits is what its write slot already holds.  Wide only: a wide entry
-/// costs 64 bytes to push and to commit, a narrow one too little to be worth
-/// a compare at every write site.  Sound because the write slot carries the
-/// pending value: a dual-slot FF's next slot accumulates the step's writes,
+thread_local! {
+    /// Bodies of the event functions `outline_block` split off, in emit
+    /// order, so a callee always precedes its callers.
+    static OUTLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Emitted `for` bodies enclosing the current statement: a block there may
+    /// `break` or read the loop's C index, so it must stay inline.
+    static FOR_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A block smaller than this stays inline: splitting it saves the host
+/// compiler nothing.
+const OUTLINE_MIN_BYTES: usize = 512 * 1024;
+
+/// Join the emitted statements of one block, moving runs of them into
+/// separate event functions when the block is big.
+///
+/// An always_ff unrolled into a wide tree would otherwise be one C function
+/// past what the host compiler handles, or past [`max_stmt_bytes`].  The parts
+/// run in source order on the same buffers and FF stores go through the write
+/// log either way, so splitting does not change the result.  `pieces` pairs
+/// each statement's C with whether a part may end after it.
+fn outline_block(pieces: Vec<(String, bool)>) -> String {
+    let total: usize = pieces.iter().map(|(p, _)| p.len() + 1).sum();
+    let outline = event_mode()
+        && total >= OUTLINE_MIN_BYTES
+        && FOR_DEPTH.with(|d| d.get()) == 0
+        && std::env::var("VERYL_AOT_C_OUTLINE").as_deref() != Ok("0");
+    let mut out = String::new();
+    if !outline {
+        for (p, _) in pieces {
+            out.push_str(&p);
+            out.push(' ');
+        }
+        return out;
+    }
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut String| {
+        if cur.is_empty() {
+            return;
+        }
+        let k = OUTLINED.with(|o| {
+            let mut o = o.borrow_mut();
+            o.push(std::mem::take(cur));
+            o.len() - 1
+        });
+        out.push_str(&format!("veryl_aot_ol{k}{ENTRY_ARGS}; "));
+    };
+    for (p, may_end) in pieces {
+        cur.push_str(&p);
+        cur.push(' ');
+        if may_end && cur.len() >= ENTRY_PART_BYTES {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// The definitions of the functions [`outline_block`] split off.
+fn take_outlined() -> String {
+    let bodies = OUTLINED.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let mut out = String::new();
+    for (k, body) in bodies.iter().enumerate() {
+        out.push_str(&format!(
+            "static __attribute__((noinline)) void veryl_aot_ol{k}{ENTRY_SIG} {{\n{}}}\n\n",
+            df_local_marks(body)
+        ));
+    }
+    out
+}
+
+/// Whether an FF write may omit a log entry when the write slot already
+/// holds the new value. A dual-slot FF's next slot accumulates the step's writes,
 /// and a packed FF's current slot is written once per event and changed only
 /// by the commit.  Off for reset events: they fire after the clock events of
 /// the same step (`Simulator::eval_assertion_edges`, the derived reset
@@ -2186,9 +2469,8 @@ fn changed_flag(name: &str, cond: &str) -> String {
 const LOG_ADVANCE: &str = "= _lc + 1u;";
 
 /// `push` with its count advance conditional on `changed` (a C expression).
-/// The entry is still written, into a slot the next push then reuses: an
-/// event body runs straight through once per fire, so a branch around the
-/// push costs more in code than the stores it would save.
+/// The next push can reuse the entry, so wide write sites can keep their
+/// straight-line stores and advance only the count conditionally.
 fn guard_push(changed: &str, push: &str) -> String {
     if skip_unchanged() {
         debug_assert!(push.contains(LOG_ADVANCE));
@@ -2198,10 +2480,20 @@ fn guard_push(changed: &str, push: &str) -> String {
     }
 }
 
-/// Inline narrow WriteLogEntry push.  `offset_expr` / `payload_expr`
-/// are C expressions; `wc` is native bytes ∈ {1,2,4,8}.  Unchecked: the
-/// event prologue's bulk reserve guarantees room.
-fn emit_log_push(offset_expr: &str, payload_expr: &str, wc: usize) -> String {
+/// Push a narrow FF value. For a runtime offset, `span` covers all possible
+/// destinations so the change can mark every reader.
+fn emit_log_push_in(
+    offset: &LogOffset,
+    payload_expr: &str,
+    wc: usize,
+    span: Option<(u32, u32)>,
+) -> String {
+    let mark = df_ff_push_mark(offset, payload_expr, wc, span);
+    format!("{mark}{}", emit_log_entry(offset, payload_expr, wc))
+}
+
+/// The narrow entry push of `emit_log_push_in`, without its dataflow mark.
+fn emit_log_entry(offset: &LogOffset, payload_expr: &str, wc: usize) -> String {
     // Offsets shared with the Cranelift push via write_log.rs consts,
     // so a layout change can't silently desync this emitted C.
     use crate::ir::write_log::{
@@ -2213,7 +2505,7 @@ fn emit_log_push(offset_expr: &str, payload_expr: &str, wc: usize) -> String {
     format!(
         "{{ unsigned char* _lb = (unsigned char*)write_log; \
             unsigned int _lc = *(unsigned int*)(_lb + {cnt}); \
-            unsigned char* _ls = (*(unsigned char**)(_lb + {eptr})) + (unsigned long)_lc * {esz}ul; \
+            unsigned char* _ls = (*(unsigned char**)(_lb + {eptr})) + (uintptr_t)_lc * {esz}u; \
             *(unsigned int*)(_ls + {o_off}) = (unsigned int)({off}); \
             *(unsigned short*)(_ls + {o_mask}) = 0; \
             *(unsigned short*)(_ls + {o_wc}) = (unsigned short){wc}u; \
@@ -2227,7 +2519,7 @@ fn emit_log_push(offset_expr: &str, payload_expr: &str, wc: usize) -> String {
         o_mask = WRITE_LOG_ENTRY_OFFSET_MASK_XZ,
         o_wc = WRITE_LOG_ENTRY_OFFSET_WIDTH_CLASS,
         o_pay = WRITE_LOG_ENTRY_OFFSET_PAYLOAD,
-        off = offset_expr,
+        off = offset.c(),
         pay = payload_expr,
         wc = wc,
     )
@@ -2236,7 +2528,8 @@ fn emit_log_push(offset_expr: &str, payload_expr: &str, wc: usize) -> String {
 /// AOT-C fallback diagnostics gate (`VERYL_AOT_C_DIAG=1` covers both
 /// comb and event; legacy `VERYL_AOT_C_EVENT_DIAG=1` is event-only).
 pub fn diag_enabled() -> bool {
-    std::env::var("VERYL_AOT_C_DIAG").as_deref() == Ok("1")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VERYL_AOT_C_DIAG").as_deref() == Ok("1"))
 }
 
 /// `VERYL_AOT_C_BOOLFOLD`: branchless LogicAnd/LogicOr (see `emit_expr_inner`).
@@ -2268,6 +2561,11 @@ fn is_cheap_boolfold_arm(e: &ProtoExpression, depth: u32) -> bool {
         ProtoExpression::Unary {
             x, expr_context, ..
         } => expr_context.width <= 64 && is_cheap_boolfold_arm(x, depth - 1),
+        ProtoExpression::Resize { x, width, .. } => {
+            // Scalar casts are shifts/masks, just like the bitwise trees
+            // used before casts had their own IR node.
+            *width <= 64 && x.materialized_width() <= 64 && is_cheap_boolfold_arm(x, depth - 1)
+        }
         ProtoExpression::Binary {
             op,
             x,
@@ -2304,26 +2602,17 @@ fn is_cheap_boolfold_arm(e: &ProtoExpression, depth: u32) -> bool {
 fn ev_diag(msg: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
-    if (std::env::var("VERYL_AOT_C_EVENT_DIAG").as_deref() == Ok("1") || diag_enabled())
-        && N.fetch_add(1, Ordering::Relaxed) < 24
-    {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("VERYL_AOT_C_EVENT_DIAG").as_deref() == Ok("1") || diag_enabled()
+    });
+    if on && N.fetch_add(1, Ordering::Relaxed) < 24 {
         eprintln!("[aot_event_ff] {msg}");
     }
 }
 
-/// Short description of the first uncovered statement after a comb
-/// bail.  Re-runs the emit, so call only when already bailing.
-pub fn comb_fallback_reason(stmts: &[ProtoStatement]) -> String {
-    for s in stmts {
-        if emit_stmt(s).is_none() {
-            return diag_find_fail(s);
-        }
-    }
-    "no single stmt isolated".to_string()
-}
-
 /// Census of EVERY uncovered comb leaf statement (not just the first), so the
-/// `VERYL_AOT_C_DIAG` whole-comb fallback report shows all distinct reasons a
+/// `VERYL_DATAFLOW_DIAG` decline report shows all distinct reasons a
 /// module bails — guiding which wide constructs still need native coverage.
 pub fn comb_uncovered_census(stmts: &[ProtoStatement]) -> Vec<String> {
     let mut out = Vec::new();
@@ -2343,6 +2632,7 @@ pub fn event_uncovered_census(stmts: &[ProtoStatement]) -> Vec<String> {
     for s in stmts {
         collect_uncovered(s, &mut out);
     }
+    OUTLINED.with(|o| o.borrow_mut().clear());
     set_event_mode(prev);
     out
 }
@@ -2353,7 +2643,7 @@ fn collect_uncovered(stmt: &ProtoStatement, out: &mut Vec<String>) {
     }
     match stmt {
         ProtoStatement::CompiledBlock(cb) => {
-            for s in cb.original_stmts.iter() {
+            for s in cb.originals().iter() {
                 collect_uncovered(s, out);
             }
         }
@@ -2430,6 +2720,9 @@ fn collect_uncovered(stmt: &ProtoStatement, out: &mut Vec<String>) {
         ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
+        ProtoStatement::HierEvents(_) => {
+            unreachable!("template events are expanded by expand_hier_events")
+        }
     }
 }
 
@@ -2472,9 +2765,12 @@ fn concat_evaluates_empty(elements: &[(Box<ProtoExpression>, usize, usize)]) -> 
 fn diag_expr_kind(e: &ProtoExpression) -> &'static str {
     match e {
         ProtoExpression::HierVariable(_) => "HierVar",
+        ProtoExpression::StringBytes { .. } => "StrConv",
+        ProtoExpression::StringConcat { .. } => "StrCat",
         ProtoExpression::Variable { .. } => "Var",
         ProtoExpression::Value { .. } => "Val",
         ProtoExpression::Unary { .. } => "Un",
+        ProtoExpression::Resize { .. } => "Resize",
         ProtoExpression::Binary { .. } => "Bin",
         ProtoExpression::Ternary { .. } => "Tern",
         ProtoExpression::Concatenation { .. } => "Concat",
@@ -2491,6 +2787,8 @@ fn classify_uncovered_expr(e: &ProtoExpression) -> String {
     }
     match e {
         ProtoExpression::HierVariable(_) => "hier_variable".to_string(),
+        ProtoExpression::StringBytes { .. } => "string_conv".to_string(),
+        ProtoExpression::StringConcat { .. } => "string_concat".to_string(),
         ProtoExpression::Variable {
             var_full_width,
             select,
@@ -2503,6 +2801,9 @@ fn classify_uncovered_expr(e: &ProtoExpression) -> String {
             dynamic_select.is_some()
         ),
         ProtoExpression::Value { width, .. } => format!("Val(w={width})"),
+        ProtoExpression::Resize { x, width, .. } => {
+            format!("Resize(w={width})/{}", classify_uncovered_expr(x))
+        }
         ProtoExpression::Unary { op, x, width, .. } => {
             if !expr_covered(x) {
                 format!("Un({op:?})/{}", classify_uncovered_expr(x))
@@ -2587,7 +2888,7 @@ fn classify_uncovered_expr(e: &ProtoExpression) -> String {
 fn diag_find_fail(stmt: &ProtoStatement) -> String {
     match stmt {
         ProtoStatement::CompiledBlock(cb) => {
-            for s in cb.original_stmts.iter() {
+            for s in cb.originals().iter() {
                 if emit_stmt(s).is_none() {
                     return format!("CB/{}", diag_find_fail(s));
                 }
@@ -2701,915 +3002,6 @@ fn oob_read(value: String, conds: &[Option<String>]) -> String {
     }
 }
 
-/// How a bit-field store may treat the sub-word it writes into, when the
-/// whole sub-word is redefined by a group of disjoint stores (see
-/// `plan_field_groups`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FieldRole {
-    /// First store of the group: define the window outright.
-    Init,
-    /// Later store: the bit is known clear, so OR it in.
-    OrIn,
-}
-
-thread_local! {
-    /// `(window address, bit mask)` -> role, for the comb list being emitted.
-    /// Keyed by the field rather than by position because `emit_stmt` sees one
-    /// statement at a time and the group's members are disjoint by
-    /// construction.  Empty unless `plan_field_groups` armed it.
-    static FIELD_ROLES: RefCell<HashMap<(isize, u64), FieldRole>> =
-        RefCell::new(HashMap::default());
-}
-
-fn field_role(addr: isize, pmask: u64) -> Option<FieldRole> {
-    FIELD_ROLES.with(|r| r.borrow().get(&(addr, pmask)).copied())
-}
-
-/// How far apart a window's stores may sit and still be gathered
-/// (`VERYL_AOT_C_GATHER_SPAN`, 0 disables gathering entirely).
-fn gather_span_limit() -> usize {
-    env_span("VERYL_AOT_C_GATHER_SPAN", 512)
-}
-
-/// How far a single-reader def may be sunk to reach its reader
-/// (`VERYL_AOT_C_SINK_SPAN`, 0 disables sinking entirely).
-fn sink_span_limit() -> usize {
-    env_span("VERYL_AOT_C_SINK_SPAN", usize::MAX)
-}
-
-fn env_span(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
-
-/// Clears `FIELD_ROLES` on the way out, including the `?` returns in
-/// `emit_function` — a plan left behind would mis-role another module's
-/// stores.
-struct FieldRolesGuard;
-
-impl Drop for FieldRolesGuard {
-    fn drop(&mut self) {
-        FIELD_ROLES.with(|r| r.borrow_mut().clear());
-    }
-}
-
-/// Comb byte ranges a statement reads and writes, at field granularity — a
-/// bit-select touches only the bytes its bits live in, because the wider load
-/// the emit uses around it masks away everything else.  `false` means the
-/// statement is opaque (a pre-compiled child, a testbench call) and the caller
-/// must treat it as touching every byte.
-///
-/// FF offsets are ignored on purpose: comb-list FF writes land in the next
-/// slot (NBA) and are invisible to same-eval readers, so they cannot order
-/// against these windows.
-fn comb_touches(
-    s: &ProtoStatement,
-    reads: &mut Vec<(isize, usize)>,
-    writes: &mut Vec<(isize, usize)>,
-) -> bool {
-    /// Bytes spanned by `[lo .. lo+nbits)` of a variable based at `off`.
-    fn field(off: isize, select: Option<(usize, usize)>, width: usize) -> (isize, usize) {
-        match select {
-            Some((hi, lo)) if hi >= lo => (off + (lo / 8) as isize, (hi / 8) - (lo / 8) + 1),
-            _ => (off, native_bytes(width).max(1)),
-        }
-    }
-    fn expr(e: &ProtoExpression, out: &mut Vec<(isize, usize)>) -> bool {
-        match e {
-            ProtoExpression::HierVariable(_) => false,
-            ProtoExpression::Variable {
-                var_offset,
-                select,
-                dynamic_select,
-                width,
-                var_full_width,
-                ..
-            } => {
-                if let VarOffset::Comb(o) = var_offset {
-                    let full = (*var_full_width).max(*width);
-                    // A runtime bit-select lands anywhere in the variable.
-                    let sel = if dynamic_select.is_some() {
-                        None
-                    } else {
-                        *select
-                    };
-                    out.push(field(*o, sel, full));
-                }
-                dynamic_select
-                    .as_ref()
-                    .is_none_or(|ds| expr(&ds.index_expr, out))
-            }
-            ProtoExpression::Value { .. } => true,
-            ProtoExpression::Unary { x, .. } => expr(x, out),
-            ProtoExpression::Binary { x, y, .. } => expr(x, out) && expr(y, out),
-            ProtoExpression::Concatenation { elements, .. } => {
-                elements.iter().all(|(e, _, _)| expr(e, out))
-            }
-            ProtoExpression::Ternary {
-                cond,
-                true_expr,
-                false_expr,
-                ..
-            } => expr(cond, out) && expr(true_expr, out) && expr(false_expr, out),
-            ProtoExpression::DynamicVariable {
-                base_offset,
-                stride,
-                element_native_bytes,
-                index_expr,
-                num_elements,
-                ..
-            } => {
-                if let VarOffset::Comb(o) = base_offset {
-                    // The index is a runtime value, so the whole array is live.
-                    let span = stride.unsigned_abs() * num_elements.saturating_sub(1)
-                        + element_native_bytes;
-                    let base = if *stride < 0 {
-                        o + stride * (num_elements.saturating_sub(1) as isize)
-                    } else {
-                        *o
-                    };
-                    out.push((base, span));
-                }
-                expr(index_expr, out)
-            }
-        }
-    }
-    match s {
-        ProtoStatement::Assign(a) => {
-            if let VarOffset::Comb(o) = a.dst {
-                // A runtime bit-select writes anywhere in the variable.
-                let sel = if a.dynamic_select.is_some() {
-                    None
-                } else {
-                    a.select
-                };
-                writes.push(field(o, sel, a.dst_width));
-            }
-            a.dynamic_select
-                .as_ref()
-                .is_none_or(|ds| expr(&ds.index_expr, reads))
-                && expr(&a.expr, reads)
-        }
-        ProtoStatement::AssignDynamic(a) => {
-            if let VarOffset::Comb(o) = a.dst_base {
-                let span = a.dst_stride.unsigned_abs() * a.dst_num_elements.saturating_sub(1)
-                    + native_bytes(a.dst_width).max(1);
-                writes.push((
-                    o.min(o + a.dst_stride * (a.dst_num_elements as isize - 1)),
-                    span,
-                ));
-            }
-            expr(&a.dst_index_expr, reads)
-                && expr(&a.expr, reads)
-                && a.dynamic_select
-                    .as_ref()
-                    .is_none_or(|ds| expr(&ds.index_expr, reads))
-        }
-        ProtoStatement::If(x) => {
-            x.cond.as_ref().is_none_or(|c| expr(c, reads))
-                && x.true_side.iter().all(|s| comb_touches(s, reads, writes))
-                && x.false_side.iter().all(|s| comb_touches(s, reads, writes))
-        }
-        ProtoStatement::Case(x) => {
-            x.arms.iter().all(|arm| {
-                expr(&arm.cond, reads) && arm.body.iter().all(|s| comb_touches(s, reads, writes))
-            }) && x.default.iter().all(|s| comb_touches(s, reads, writes))
-        }
-        ProtoStatement::For(x) => {
-            if let VarOffset::Comb(o) = x.var_offset {
-                writes.push((o, 8));
-            }
-            let (start, end) = match &x.range {
-                ProtoForRange::Forward { start, end, .. }
-                | ProtoForRange::Reverse { start, end, .. }
-                | ProtoForRange::Stepped { start, end, .. } => (start, end),
-            };
-            [start, end].into_iter().all(|b| match b {
-                ProtoForBound::Dynamic(e) => expr(e, reads),
-                _ => true,
-            }) && x.body.iter().all(|s| comb_touches(s, reads, writes))
-        }
-        ProtoStatement::SequentialBlock(body) => {
-            body.iter().all(|s| comb_touches(s, reads, writes))
-        }
-        ProtoStatement::SystemFunctionCall(x) => match x {
-            ProtoSystemFunctionCall::Display { args, .. }
-            | ProtoSystemFunctionCall::Write { args, .. } => args.iter().all(|a| expr(a, reads)),
-            ProtoSystemFunctionCall::Assert {
-                condition, args, ..
-            } => expr(condition, reads) && args.iter().all(|a| expr(a, reads)),
-            ProtoSystemFunctionCall::Readmemh { .. } | ProtoSystemFunctionCall::Finish => true,
-        },
-        // A pre-compiled child reads and writes comb_values directly, and a
-        // testbench call can reach anything.
-        ProtoStatement::CompiledBlock(_) | ProtoStatement::TbMethodCall { .. } => false,
-        ProtoStatement::Break => true,
-        &ProtoStatement::HierAssign(_) => {
-            unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
-        }
-    }
-}
-
-/// Find the sub-words that a run of bit-field stores redefines completely, and
-/// assign each store its role.
-///
-/// A window qualifies when disjoint top-level stores cover every one of its
-/// bits and nothing between the first and the last of them touches the window:
-/// then the first store may define the window instead of merging into it, and
-/// the rest may OR their bit in.  Statements outside that span are unaffected —
-/// before it they see the previous settle's value, after it the window is
-/// fully defined either way.
-fn plan_field_groups(stmts: &[ProtoStatement]) -> FieldPlan {
-    /// `(window address, bytes, bit mask)` of the narrowed store a statement
-    /// emits, if it emits one.
-    fn narrowed_store(s: &ProtoStatement) -> Option<(isize, usize, u64)> {
-        let ProtoStatement::Assign(a) = s else {
-            return None;
-        };
-        let (VarOffset::Comb(off), Some((hi, lo))) = (a.dst, a.select) else {
-            return None;
-        };
-        if a.dynamic_select.is_some() || a.dst_width <= 64 || a.dst_width > 128 || hi < lo {
-            return None;
-        }
-        let (start, bytes) = narrow_field_window(lo, hi - lo + 1)?;
-        Some((
-            off + start as isize,
-            bytes,
-            width_mask(hi - lo + 1) << (lo - start * 8),
-        ))
-    }
-    /// Every narrowed store in the tree, nested ones included.  Roles are keyed
-    /// by field, so a nested store sharing a member's key would pick up that
-    /// member's role; counting them lets the group be dropped instead.
-    fn all_narrowed(s: &ProtoStatement, out: &mut HashMap<(isize, u64), usize>) {
-        if let Some((addr, _, pmask)) = narrowed_store(s) {
-            *out.entry((addr, pmask)).or_default() += 1;
-        }
-        let mut nested = |body: &[ProtoStatement]| {
-            for s in body {
-                all_narrowed(s, out);
-            }
-        };
-        match s {
-            ProtoStatement::If(x) => {
-                nested(&x.true_side);
-                nested(&x.false_side);
-            }
-            ProtoStatement::Case(x) => {
-                for arm in &x.arms {
-                    nested(&arm.body);
-                }
-                nested(&x.default);
-            }
-            ProtoStatement::For(x) => nested(&x.body),
-            ProtoStatement::SequentialBlock(b) => nested(b),
-            ProtoStatement::CompiledBlock(x) => nested(&x.original_stmts),
-            _ => {}
-        }
-    }
-
-    struct Member {
-        idx: usize,
-        pmask: u64,
-    }
-    let mut occurrences: HashMap<(isize, u64), usize> = HashMap::default();
-    for s in stmts {
-        all_narrowed(s, &mut occurrences);
-    }
-    let mut groups: HashMap<(isize, usize), Vec<Member>> = HashMap::default();
-    for (idx, s) in stmts.iter().enumerate() {
-        let Some((addr, bytes, pmask)) = narrowed_store(s) else {
-            continue;
-        };
-        if occurrences.get(&(addr, pmask)) != Some(&1) {
-            continue;
-        }
-        groups
-            .entry((addr, bytes))
-            .or_default()
-            .push(Member { idx, pmask });
-    }
-
-    // Windows whose bits are covered exactly once each.
-    groups.retain(|&(_, bytes), members| {
-        let full = width_mask(bytes * 8);
-        let mut seen = 0u64;
-        members.len() > 1
-            && members.iter().all(|m| {
-                let fresh = seen & m.pmask == 0;
-                seen |= m.pmask;
-                fresh
-            })
-            && seen == full
-    });
-
-    // Byte -> statements touching it, for the ranges narrow enough to index
-    // that way.  A memory array's range spans its whole storage, so those go
-    // in a list that is scanned instead of expanded — otherwise one dynamic
-    // write to a 128 KB array would cost 128 K map insertions, and this pass
-    // runs on every emit.
-    const EXPAND_LIMIT: usize = 16;
-    #[derive(Default)]
-    struct Index {
-        /// byte -> statement indices, for ranges narrow enough to expand
-        by_byte: HashMap<isize, Vec<usize>>,
-        /// (start, end, statement) for the rest
-        wide: Vec<(isize, isize, usize)>,
-    }
-    impl Index {
-        fn add(&mut self, idx: usize, ranges: &[(isize, usize)]) {
-            for &(base, len) in ranges {
-                let end = base.saturating_add(len as isize);
-                if len > EXPAND_LIMIT {
-                    self.wide.push((base, end, idx));
-                    continue;
-                }
-                for b in base..end {
-                    let e = self.by_byte.entry(b).or_default();
-                    if e.last() != Some(&idx) {
-                        e.push(idx);
-                    }
-                }
-            }
-        }
-        /// Any indexed statement overlapping `[start, end)` that `f` accepts.
-        fn any(&self, start: isize, end: isize, f: impl Fn(usize) -> bool) -> bool {
-            self.wide
-                .iter()
-                .any(|&(s, e, i)| s < end && e > start && f(i))
-                || (start..end).any(|b| {
-                    self.by_byte
-                        .get(&b)
-                        .is_some_and(|list| list.iter().any(|&i| f(i)))
-                })
-        }
-        /// Every indexed statement overlapping `[start, end)`, ascending per
-        /// byte; a statement spanning several of them is visited once each.
-        fn for_each(&self, start: isize, end: isize, mut f: impl FnMut(usize)) {
-            for &(s, e, i) in &self.wide {
-                if s < end && e > start {
-                    f(i);
-                }
-            }
-            for b in start..end {
-                if let Some(list) = self.by_byte.get(&b) {
-                    list.iter().for_each(|&i| f(i));
-                }
-            }
-        }
-    }
-
-    let mut touched = Index::default();
-    let mut written = Index::default();
-    let mut readers = Index::default();
-    let mut read_ranges: Vec<Vec<(isize, usize)>> = vec![Vec::new(); stmts.len()];
-    let mut barriers: Vec<usize> = Vec::new();
-    for (idx, s) in stmts.iter().enumerate() {
-        let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        if !comb_touches(s, &mut reads, &mut writes) {
-            barriers.push(idx);
-            continue;
-        }
-        touched.add(idx, &reads);
-        touched.add(idx, &writes);
-        written.add(idx, &writes);
-        readers.add(idx, &reads);
-        read_ranges[idx] = reads;
-    }
-
-    // Bytes owned by some candidate window.  A member that reads or writes a
-    // window other than its own could be carried into that window's span by
-    // its own group's move, so those windows are dropped rather than
-    // re-checked against every possible destination.
-    let mut window_bytes: HashMap<isize, (isize, usize)> = HashMap::default();
-    for &(addr, bytes) in groups.keys() {
-        for b in addr..addr + bytes as isize {
-            window_bytes.insert(b, (addr, bytes));
-        }
-    }
-    let mut foreign: HashSet<(isize, usize)> = HashSet::default();
-    for (&(addr, bytes), members) in groups.iter() {
-        for m in members {
-            for &(base, len) in &read_ranges[m.idx] {
-                for b in base..base.saturating_add(len as isize) {
-                    if let Some(&w) = window_bytes.get(&b)
-                        && w != (addr, bytes)
-                    {
-                        foreign.insert(w);
-                    }
-                }
-            }
-        }
-    }
-    // Overlapping windows would move into each other's spans for the same
-    // reason.
-    let mut overlapping: HashSet<(isize, usize)> = HashSet::default();
-    for &(addr, bytes) in groups.keys() {
-        for b in addr..addr + bytes as isize {
-            if window_bytes.get(&b) != Some(&(addr, bytes)) {
-                overlapping.insert((addr, bytes));
-            }
-        }
-    }
-
-    let mut roles = HashMap::default();
-    let mut moves: Vec<(usize, usize)> = Vec::new(); // (statement, destination)
-    for ((addr, bytes), mut members) in groups {
-        members.sort_by_key(|m| m.idx);
-        let (first, last) = (members[0].idx, members[members.len() - 1].idx);
-        let window = addr..addr + bytes as isize;
-        let member_at = |i: usize| members.iter().any(|m| m.idx == i);
-        if barriers.iter().any(|&b| b > first && b < last) {
-            continue;
-        }
-        // Nothing outside the group may touch the window while it is being
-        // built.
-        if touched.any(window.start, window.end, |i| {
-            i > first && i < last && !member_at(i)
-        }) {
-            continue;
-        }
-        // A member reading its own window would see Init's zeroed bits where
-        // the interpreter reads the previous settle's value.
-        if members.iter().any(|m| {
-            read_ranges[m.idx].iter().any(|&(base, len)| {
-                base < window.end && base.saturating_add(len as isize) > window.start
-            })
-        }) {
-            continue;
-        }
-        // Everything below decides only whether to GATHER; dropping the merge
-        // is sound for any group that got this far.  The span cap keeps a
-        // group from being dragged far out of its neighbourhood.
-        let mut gather = last - first <= gather_span_limit()
-            && !foreign.contains(&(addr, bytes))
-            && !overlapping.contains(&(addr, bytes));
-        // Sinking a member past a write to anything it reads would let it
-        // capture the new value.
-        gather = gather
-            && members[..members.len() - 1].iter().all(|m| {
-                read_ranges[m.idx].iter().all(|&(base, len)| {
-                    !written.any(base, base.saturating_add(len as isize), |i| {
-                        i > m.idx && i <= last && !member_at(i)
-                    })
-                })
-            });
-        for (n, m) in members.iter().enumerate() {
-            roles.insert(
-                (addr, m.pmask),
-                if n == 0 {
-                    FieldRole::Init
-                } else {
-                    FieldRole::OrIn
-                },
-            );
-            if gather && m.idx != last {
-                moves.push((m.idx, last));
-            }
-        }
-    }
-
-    // A def next to its only reader shares its chunk, so chunk-local
-    // localization can turn it into a C local.
-    let blocklist = LOCALIZE_BLOCKLIST.with(|b| b.borrow().clone());
-    let ranges = LOCALIZE_RANGES.with(|r| r.borrow().clone());
-    let in_range = |off: isize| -> bool {
-        ranges.iter().any(|&(base, num, stride)| {
-            stride != 0
-                && num != 0
-                && (off - base) >= 0
-                && (off - base) % stride == 0
-                && (off - base) / stride < num as isize
-        })
-    };
-    let moved: HashSet<usize> = moves.iter().map(|&(s, _)| s).collect();
-    let mut sinks: Vec<(usize, usize)> = Vec::new();
-    if localize_armed() {
-        for (d, s) in stmts.iter().enumerate() {
-            if moved.contains(&d) {
-                continue; // already a field-group member
-            }
-            let ProtoStatement::Assign(a) = s else {
-                continue;
-            };
-            let VarOffset::Comb(off) = a.dst else {
-                continue;
-            };
-            // Localization's own candidate shape: a clean full-width scalar
-            // store nothing outside the comb schedule can observe.
-            if a.select.is_some()
-                || a.dynamic_select.is_some()
-                || a.rhs_select.is_some()
-                || a.dst_width == 0
-                || a.dst_width > 64
-                || blocklist.contains(&off)
-                || in_range(off)
-            {
-                continue;
-            }
-            let (start, end) = (off, off + native_bytes(a.dst_width).max(1) as isize);
-            // Exactly one writer (this one) and exactly one reader, both found
-            // through the byte index so a wider access that overlaps counts.
-            if written.any(start, end, |i| i != d) {
-                continue;
-            }
-            // The same statement is indexed once per byte it covers, so the
-            // fanout has to be counted over distinct statements.
-            let mut seen: Vec<usize> = Vec::new();
-            readers.for_each(start, end, |i| {
-                if !seen.contains(&i) {
-                    seen.push(i);
-                }
-            });
-            let [r] = seen[..] else { continue };
-            if r <= d || barriers.iter().any(|&b| b > d && b < r) {
-                continue;
-            }
-            sinks.push((d, r));
-        }
-    }
-
-    // Where a statement ends up once every move is applied: a def whose reader
-    // is itself moved travels with it, so legality has to be checked against
-    // that final position, not the reader's current one.
-    let mut dest: HashMap<usize, usize> = moves.iter().copied().collect();
-    for &(d, r) in &sinks {
-        dest.insert(d, r);
-    }
-    fn terminal(mut i: usize, dest: &HashMap<usize, usize>, cap: usize) -> usize {
-        for _ in 0..cap {
-            match dest.get(&i) {
-                Some(&n) => i = n,
-                None => break,
-            }
-        }
-        i
-    }
-    let limit = sink_span_limit();
-    let mut drop: Vec<usize> = Vec::new();
-    for &(d, r) in &sinks {
-        let t = terminal(r, &dest, stmts.len());
-        let ok = t - d <= limit
-            && read_ranges[d].iter().all(|&(base, len)| {
-                !written.any(base, base.saturating_add(len as isize), |i| i > d && i <= t)
-            });
-        if !ok {
-            drop.push(d);
-        }
-    }
-    for d in drop {
-        dest.remove(&d);
-    }
-
-    // Arrivals emit just ahead of their destination, recursively — a chain
-    // of single-reader defs lands as one run.
-    let mut pending: HashMap<usize, Vec<usize>> = HashMap::default();
-    for (&src, &dst) in &dest {
-        pending.entry(dst).or_default().push(src);
-    }
-    for v in pending.values_mut() {
-        v.sort_unstable();
-    }
-    let mut order = Vec::with_capacity(stmts.len());
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    // Explicit stack: sink chains nest arbitrarily deep.
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    for i in 0..stmts.len() {
-        if dest.contains_key(&i) {
-            continue; // travels to its destination instead
-        }
-        let before = order.len();
-        stack.push((i, false));
-        while let Some((n, expanded)) = stack.pop() {
-            if expanded {
-                order.push(n);
-                continue;
-            }
-            stack.push((n, true));
-            if let Some(arrivals) = pending.get(&n) {
-                for &a in arrivals.iter().rev() {
-                    stack.push((a, false));
-                }
-            }
-        }
-        if order.len() - before > 1 {
-            spans.push((before, order.len() - before));
-        }
-    }
-    debug_assert_eq!(order.len(), stmts.len());
-    FieldPlan {
-        roles,
-        order,
-        atoms: spans,
-    }
-}
-
-/// What `plan_field_groups` decided: the per-field roles, the statement order
-/// that puts each group's members together, and where those groups sit in it.
-struct FieldPlan {
-    roles: HashMap<(isize, u64), FieldRole>,
-    order: Vec<usize>,
-    /// `(start, len)` runs in `order` a chunk boundary must not split.
-    atoms: Vec<(usize, usize)>,
-}
-
-/// `VERYL_AOT_C_SINK_DIAG=1`: counts single-writer / single-reader comb
-/// bytes, how many the blocklist frees for localization, and how many
-/// already share a chunk with their reader.
-fn sink_census(stmts: &[ProtoStatement], chunks: &[&[ProtoStatement]]) {
-    let mut chunk_of = Vec::with_capacity(stmts.len());
-    for (c, chunk) in chunks.iter().enumerate() {
-        chunk_of.extend(std::iter::repeat_n(c, chunk.len()));
-    }
-    let blocklist = LOCALIZE_BLOCKLIST.with(|b| b.borrow().clone());
-    let mut readers: HashMap<isize, Vec<usize>> = HashMap::default();
-    let mut writers: HashMap<isize, Vec<usize>> = HashMap::default();
-    let mut opaque = 0usize;
-    for (i, s) in stmts.iter().enumerate() {
-        let (mut r, mut w) = (Vec::new(), Vec::new());
-        if !comb_touches(s, &mut r, &mut w) {
-            opaque += 1;
-            continue;
-        }
-        for &(base, len) in &r {
-            for b in base..base.saturating_add(len as isize) {
-                readers.entry(b).or_default().push(i);
-            }
-        }
-        for &(base, len) in &w {
-            for b in base..base.saturating_add(len as isize) {
-                writers.entry(b).or_default().push(i);
-            }
-        }
-    }
-    let (mut defs, mut single, mut free, mut same_chunk) = (0, 0, 0, 0);
-    for (&off, w) in &writers {
-        if w.len() != 1 {
-            continue;
-        }
-        defs += 1;
-        let Some(r) = readers.get(&off) else { continue };
-        if r.len() != 1 {
-            continue;
-        }
-        single += 1;
-        if blocklist.contains(&off) {
-            continue;
-        }
-        free += 1;
-        if chunk_of.get(w[0]) == chunk_of.get(r[0]) {
-            same_chunk += 1;
-        }
-    }
-    eprintln!(
-        "[sink_census] stmts={} chunks={chunks_n} opaque={opaque} | single-writer bytes={defs} \
-         single-reader={single} not-blocklisted={free} already-same-chunk={same_chunk} \
-         => sinkable={sinkable}",
-        stmts.len(),
-        chunks_n = chunks.len(),
-        sinkable = free - same_chunk,
-    );
-}
-
-/// Const-cone partition: reorder `stmts` so that statements whose inputs are
-/// constants all the way down come first, returning the reordered list and
-/// the prefix length.  Those statements compute the same value on every
-/// settle, so the module exports them as a separate `veryl_aot_eval_const`
-/// entry the runtime runs ONCE per simulator instance instead of every
-/// settle.  Soundness rests on five exclusions (each of the first four
-/// was once missing, and VALIDATE caught the divergence):
-/// - every statement is walked to the END even once disqualified, so its
-///   writes still register for co-writer demotion (no short-circuit);
-/// - a CompiledBlock's ORIGINAL statements are walked (its input/output
-///   offset lists compress dynamic accesses to base + last element and
-///   would hide interior writes);
-/// - a reader whose writer does not PRECEDE it (back-edge / self-RMW)
-///   reads last settle's value and is never const;
-/// - any offset covered by a dynamic-write range (AssignDynamic) demotes
-///   const candidates that touch it;
-/// - a statement reading OR writing an event-written offset
-///   (`unsafe_comb`) is never const — the per-settle rerun is what keeps
-///   clobbering the event's value.
-///
-/// `None` disarms the split entirely (a Readmemh / TB-method statement,
-/// or a CompiledBlock without original statements, writes storage this
-/// walker cannot bound).
-fn const_cone_partition(
-    stmts: &[ProtoStatement],
-    unsafe_comb: &HashSet<isize>,
-) -> Option<(Vec<ProtoStatement>, usize, Vec<bool>)> {
-    #[derive(Default)]
-    struct Io {
-        /// (is_ff, base offset) of every scalar read.
-        reads: Vec<(bool, isize)>,
-        /// Comb base offsets written (incl. CompiledBlock outputs and For
-        /// loop counters).
-        writes: Vec<isize>,
-        /// The statement itself can never be const (but its I/O above still
-        /// participates in demotion).
-        opaque: bool,
-    }
-    /// Dynamic comb WRITE ranges (base, num, stride).
-    type WRanges = Vec<(isize, usize, isize)>;
-    fn expr_io(e: &ProtoExpression, io: &mut Io) {
-        match e {
-            ProtoExpression::HierVariable(_) => io.opaque = true,
-            ProtoExpression::Value { .. } => {}
-            ProtoExpression::Variable {
-                var_offset,
-                dynamic_select,
-                ..
-            } => {
-                match var_offset {
-                    VarOffset::Ff(o) => io.reads.push((true, *o)),
-                    VarOffset::Comb(o) => io.reads.push((false, *o)),
-                }
-                if let Some(d) = dynamic_select {
-                    io.opaque = true;
-                    expr_io(&d.index_expr, io);
-                }
-            }
-            ProtoExpression::Unary { x, .. } => expr_io(x, io),
-            ProtoExpression::Binary { x, y, .. } => {
-                expr_io(x, io);
-                expr_io(y, io);
-            }
-            ProtoExpression::Concatenation { elements, .. } => {
-                for (e, _, _) in elements {
-                    expr_io(e, io);
-                }
-            }
-            ProtoExpression::Ternary {
-                cond,
-                true_expr,
-                false_expr,
-                ..
-            } => {
-                expr_io(cond, io);
-                expr_io(true_expr, io);
-                expr_io(false_expr, io);
-            }
-            ProtoExpression::DynamicVariable { index_expr, .. } => {
-                // Disqualifies only the reader: the (run-once) writers it
-                // might read hold the same values either way.
-                io.opaque = true;
-                expr_io(index_expr, io);
-            }
-        }
-    }
-    /// Returns false when the module must disarm entirely.
-    fn stmt_io(s: &ProtoStatement, io: &mut Io, wranges: &mut WRanges) -> bool {
-        match s {
-            ProtoStatement::Assign(a) => {
-                if a.dynamic_select.is_some() || a.dst.is_ff() {
-                    io.opaque = true;
-                }
-                if !a.dst.is_ff() {
-                    io.writes.push(a.dst.raw());
-                }
-                if let Some(d) = &a.dynamic_select {
-                    expr_io(&d.index_expr, io);
-                }
-                expr_io(&a.expr, io);
-                true
-            }
-            ProtoStatement::AssignDynamic(a) => {
-                io.opaque = true;
-                if !a.dst_base.is_ff() && a.dst_stride != 0 {
-                    wranges.push((a.dst_base.raw(), a.dst_num_elements, a.dst_stride));
-                }
-                expr_io(&a.dst_index_expr, io);
-                expr_io(&a.expr, io);
-                true
-            }
-            ProtoStatement::If(x) => {
-                if let Some(c) = &x.cond {
-                    expr_io(c, io);
-                }
-                x.true_side
-                    .iter()
-                    .chain(x.false_side.iter())
-                    .all(|s| stmt_io(s, io, wranges))
-            }
-            ProtoStatement::Case(x) => {
-                x.arms.iter().all(|arm| {
-                    expr_io(&arm.cond, io);
-                    arm.body.iter().all(|s| stmt_io(s, io, wranges))
-                }) && x.default.iter().all(|s| stmt_io(s, io, wranges))
-            }
-            ProtoStatement::SequentialBlock(inner) => inner.iter().all(|s| stmt_io(s, io, wranges)),
-            ProtoStatement::CompiledBlock(cb) => {
-                // `input_offsets`/`output_offsets` compress a dynamic array
-                // access to base + last element, hiding interior elements
-                // from the co-writer and wrange rules — walk the original
-                // statements instead.  No originals = unboundable: disarm.
-                io.opaque = true;
-                if cb.original_stmts.is_empty() {
-                    return false;
-                }
-                cb.original_stmts.iter().all(|s| stmt_io(s, io, wranges))
-            }
-            ProtoStatement::For(f) => {
-                io.opaque = true;
-                if !f.var_offset.is_ff() {
-                    io.writes.push(f.var_offset.raw());
-                }
-                f.body.iter().all(|s| stmt_io(s, io, wranges))
-            }
-            ProtoStatement::Break => true,
-            ProtoStatement::SystemFunctionCall(c) => {
-                io.opaque = true;
-                // Readmemh writes storage this walker does not model.
-                !matches!(c, crate::ir::ProtoSystemFunctionCall::Readmemh { .. })
-            }
-            // TB-method writes are not modeled either.
-            ProtoStatement::TbMethodCall { .. } => false,
-            &ProtoStatement::HierAssign(_) => {
-                unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
-            }
-        }
-    }
-    let mut wranges: WRanges = Vec::new();
-    let mut ios: Vec<Io> = Vec::with_capacity(stmts.len());
-    for s in stmts {
-        let mut io = Io::default();
-        if !stmt_io(s, &mut io, &mut wranges) {
-            return None;
-        }
-        ios.push(io);
-    }
-    let in_wrange = |off: isize| -> bool {
-        wranges.iter().any(|&(base, num, stride)| {
-            let d = off - base;
-            d >= 0 && d % stride == 0 && (d / stride) < num as isize
-        })
-    };
-    let mut writers: HashMap<isize, Vec<usize>> = HashMap::default();
-    for (i, io) in ios.iter().enumerate() {
-        for &w in &io.writes {
-            writers.entry(w).or_default().push(i);
-        }
-    }
-    let mut is_const: Vec<bool> = ios
-        .iter()
-        .map(|io| {
-            !io.opaque
-                && io.reads.iter().all(|&(ff, o)| {
-                    !ff && !unsafe_comb.contains(&o) && writers.contains_key(&o) && !in_wrange(o)
-                })
-                // An event co-writes `w`: rerunning the (const) comb write
-                // every settle is what keeps clobbering the event's value,
-                // so freezing it after one run changes what readers see.
-                && io
-                    .writes
-                    .iter()
-                    .all(|&w| !in_wrange(w) && !unsafe_comb.contains(&w))
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for i in 0..ios.len() {
-            if !is_const[i] {
-                continue;
-            }
-            let ok = ios[i].reads.iter().all(|&(_, o)| {
-                writers
-                    .get(&o)
-                    .is_none_or(|ws| ws.iter().all(|&j| is_const[j] && j < i))
-            }) && ios[i]
-                .writes
-                .iter()
-                .all(|&w| writers[&w].iter().all(|&j| is_const[j]));
-            if !ok {
-                is_const[i] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let n = is_const.iter().filter(|&&c| c).count();
-    if n == 0 {
-        return None;
-    }
-    let mut out: Vec<ProtoStatement> = Vec::with_capacity(stmts.len());
-    for (i, s) in stmts.iter().enumerate() {
-        if is_const[i] {
-            out.push(s.clone());
-        }
-    }
-    for (i, s) in stmts.iter().enumerate() {
-        if !is_const[i] {
-            out.push(s.clone());
-        }
-    }
-    Some((out, n, is_const))
-}
-
 /// The aligned `(start_byte, width_bytes)` sub-word of a 16-byte container
 /// that holds the field `[lo .. lo+nbits)`, narrowest first.  `None` when the
 /// field is wider than 64 bits or straddles every candidate window's
@@ -3635,8 +3027,8 @@ fn narrow_field_window(lo: usize, nbits: usize) -> Option<(usize, usize)> {
 /// container.  `None` leaves the caller on the 128-bit form.
 ///
 /// Bytes outside the field keep their old values, which is what the wide form
-/// does too, so `comb_values` ends up byte-identical.  Slot offsets are only
-/// 4-byte aligned in general, hence the unaligned typedefs.
+/// does too, so `comb_values` ends up byte-identical. Slot offsets carry no
+/// alignment guarantee, hence the unaligned typedefs.
 fn narrow_field_store(
     rhs: &str,
     buf: &str,
@@ -3657,23 +3049,19 @@ fn narrow_field_store(
     let vmask: u64 = width_mask(nbits);
     let pmask: u64 = vmask << shift;
     let addr = store_off + start as isize;
-    let value = format!("({cty})((((uint64_t)({rhs})) & 0x{vmask:x}ULL) << {shift})");
-    match field_role(addr, pmask) {
-        Some(FieldRole::Init) => Some(format!("*(({cty}*)({buf} + {addr:#x})) = {value};")),
-        Some(FieldRole::OrIn) => Some(format!("*(({cty}*)({buf} + {addr:#x})) |= {value};")),
-        None => Some(format!(
-            "{{ uint64_t _v = ((uint64_t)({rhs})) & 0x{vmask:x}ULL; \
-                {cty} _o = *(({cty}*)({buf} + {addr:#x})); \
-                *(({cty}*)({buf} + {addr:#x})) = \
-                  ({cty})((_o & ({cty})(~(uint64_t)0x{pmask:x}ULL)) | ({cty})(_v << {shift})); }}",
-        )),
-    }
+    Some(format!(
+        "{{ uint64_t _v = ((uint64_t)({rhs})) & 0x{vmask:x}ULL; \
+            {cty} _o = *(({cty}*)({buf} + {addr:#x})); \
+            *(({cty}*)({buf} + {addr:#x})) = \
+              ({cty})((_o & ({cty})(~(uint64_t)0x{pmask:x}ULL)) | ({cty})(_v << {shift})); }}",
+    ))
 }
 
 /// Clean-bits mask elision knob (`VERYL_AOT_C_CLEAN`, default on, `=0` to
 /// opt out — the A/B lever for the redundant-mask removal).
 fn clean_elide() -> bool {
-    std::env::var("VERYL_AOT_C_CLEAN").as_deref() != Ok("0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VERYL_AOT_C_CLEAN").as_deref() != Ok("0"))
 }
 
 /// Conservative cleanliness analysis: true when the C value that
@@ -3697,6 +3085,8 @@ fn expr_emits_clean(e: &ProtoExpression) -> bool {
         return false;
     }
     match e {
+        // Only the interpreter converts strings.
+        ProtoExpression::StringBytes { .. } | ProtoExpression::StringConcat { .. } => false,
         // emit_value masks the payload to the node width.
         ProtoExpression::Value { .. } => true,
         ProtoExpression::Variable {
@@ -3719,6 +3109,7 @@ fn expr_emits_clean(e: &ProtoExpression) -> bool {
         }
         // Element loads read canonical storage; select forms mask.
         ProtoExpression::DynamicVariable { .. } => true,
+        ProtoExpression::Resize { .. } => true,
         ProtoExpression::Unary { op, .. } => match op {
             // Predicates and reductions produce 0/1.
             Op::LogicNot
@@ -3764,7 +3155,10 @@ fn expr_emits_clean(e: &ProtoExpression) -> bool {
                 Op::LogicShiftR => sub_clean(x),
                 Op::ArithShiftR => !expr_context.signed && sub_clean(x),
                 // Unsigned quotient/remainder never exceed the dividend.
-                Op::Div | Op::Rem => !expr_context.signed && sub_clean(x),
+                Op::Div | Op::Rem => {
+                    !expr_context.binary_operand_signed(*op, x.expr_context(), y.expr_context())
+                        && sub_clean(x)
+                }
                 // The cast op passes its operand through unchanged.
                 Op::As => sub_clean(x),
                 // Add/Sub/Mul (carry/borrow), Shl, xnor/nand/nor (~) are
@@ -3800,14 +3194,14 @@ fn expr_emits_clean(e: &ProtoExpression) -> bool {
 }
 
 /// Event-path WIDE FF write (static dst, `dst_width > 64`): materialize the
-/// masked RHS into a scratch and push it through the 64-byte WriteLogWideEntry
-/// pool (≤56-byte payload chunks).  Covers 65-128 bit (scalar promoted) and
-/// `>128` bit (helper-table value).  A static slice covering whole words
-/// reduces to the full-width form at a shifted offset: the commit is a plain
-/// byte-range copy, so a byte-exact subrange needs no read-modify-write
-/// against uncommitted state.  A slice that covers neither (`ff4232[1287:1196]`
-/// — 92-bit fields never land on a word boundary) goes through the general
-/// read-modify-write in `emit_event_ff_assign_wide_select`; a runtime index
+/// masked RHS into a scratch and log it (`emit_ff_elem_log`).  Covers 65-128
+/// bit (scalar promoted) and `>128` bit (helper-table value).  A static slice
+/// covering whole words reduces to the full-width form at a shifted offset:
+/// the commit is a plain byte-range copy, so a byte-exact subrange needs no
+/// read-modify-write against uncommitted state.  A slice that covers neither
+/// (`ff4232[1287:1196]`: 92-bit fields never land on a word boundary) goes
+/// through the general read-modify-write in
+/// `emit_event_ff_assign_wide_select`; a runtime index
 /// goes to the `_dynsel*` siblings.  rhs_select bails.  2-state only.
 fn emit_event_ff_assign_wide(a: &ProtoAssignStatement, se_from: Option<usize>) -> Option<String> {
     // A sign-extended RHS is only expressible on the static-select path below;
@@ -3917,12 +3311,17 @@ fn emit_event_ff_assign_wide(a: &ProtoAssignStatement, se_from: Option<usize>) -
     );
     let push = guard_push(
         &format!("_c{d}"),
-        &emit_wide_log_chunks(&format!("(uint8_t*)_w{d}"), &format!("{cur_off:#x}"), nb),
+        &emit_ff_elem_log(
+            &format!("(uint8_t*)_w{d}"),
+            &LogOffset::constant(cur_off),
+            native_bytes(a.dst_width),
+            (0, nb),
+            None,
+        ),
     );
     Some(format!("{{ {pre}{flag}{store}{push} }}"))
 }
 
-/// Read a wide FF into a fresh register and clear everything at or above its
 /// Read a wide FF into a fresh register and clear everything at or above its
 /// width, ready for a field merge.  A field reaching past the width never
 /// reaches this form -- the callers gate on `dst_width`.
@@ -3952,7 +3351,7 @@ fn emit_wide_ff_rmw_prologue(
 /// Shared tail for the wide-FF read-modify-write paths.  `span` is the byte
 /// range the write changed, `None` for the whole register; a narrowed span
 /// still composes, since entries apply in push order, last-write-wins per
-/// byte, and one FF's entries all share the wide pool.
+/// byte, and one FF's entries all share a pool.
 fn emit_wide_ff_rmw_tail(
     reg: &str,
     nb: usize,
@@ -3977,18 +3376,19 @@ fn emit_wide_ff_rmw_tail(
     }
     out.push_str(&guard_push(
         &flag,
-        &emit_wide_log_chunks(
-            &format!("((uint8_t*){reg} + {blo}u)"),
-            &format!("{:#x}", cur_off + blo as isize),
-            blen,
+        &emit_ff_elem_log(
+            &format!("(uint8_t*){reg}"),
+            &LogOffset::constant(cur_off),
+            nb,
+            (blo, blen),
+            None,
         ),
     ));
     out
 }
 
-/// Event-path wide FF write through a static bit-select covering neither a
-/// single word nor whole words.  Logs the whole element, not the field,
-/// because `eval_step` logs the merged `current`.
+/// Event-path wide FF write of a static field of at most 64 bits, merged into
+/// the register one or two words at a time.  Logs the bytes the field covers.
 fn emit_event_ff_assign_wide_field(
     a: &ProtoAssignStatement,
     hi: usize,
@@ -4025,10 +3425,12 @@ fn emit_event_ff_assign_wide_field(
     // `emit_event_ff_assign_wide_select`.
     if !packed && hi < a.dst_width {
         let (blo, blen) = static_field_byte_span(hi, lo, nb).unwrap_or((0, nb));
-        let log = emit_wide_log_chunks(
-            &format!("((uint8_t*)(ff_values + {dst_raw:#x}) + {blo}u)"),
-            &format!("{:#x}", cur_off + blo as isize),
-            blen,
+        let log = emit_ff_elem_log(
+            &format!("(uint8_t*)(ff_values + {dst_raw:#x})"),
+            &LogOffset::constant(cur_off),
+            nb,
+            (blo, blen),
+            None,
         );
         if let Some(store) =
             emit_wide_narrow_field_store(&a.expr, hi, lo, a.dst_width, None, Some(&log), |k| {
@@ -4170,11 +3572,7 @@ fn emit_event_ff_assign_wide_select(
         let (blo, blen) = static_field_byte_span(hi, lo, nb).unwrap_or((0, nb));
         body.push_str(&guard_push(
             &flag,
-            &emit_wide_log_chunks(
-                &format!("({dst} + {blo}u)"),
-                &format!("{:#x}", cur_off + blo as isize),
-                blen,
-            ),
+            &emit_ff_elem_log(&dst, &LogOffset::constant(cur_off), nb, (blo, blen), None),
         ));
         return Some(format!("{{ {body} }}"));
     }
@@ -4210,7 +3608,7 @@ fn emit_event_ff_assign_wide_select(
 
 /// `dst[idx*ew +: win] = src` in place over `nb` bytes.  Mirrors `eval_step`'s
 /// `Value::assign(_sh+win-1, _sh)`; the width-mask intersection is
-/// `clip_window_to_width`, so a top-index overhang is dropped, not wrapped.
+/// `clip_select_to_width`, so a top-index overhang is dropped, not wrapped.
 fn emit_wide_dynsel_merge(
     dst: &str,
     src: &str,
@@ -4263,7 +3661,7 @@ fn emit_event_ff_assign_wide_dynsel_field(
     let nw = wide_words(nb);
     // The limb form has no width mask, so a window that can reach past
     // `dst_width` goes to the general path below, which clips like
-    // `clip_window_to_width`.
+    // `clip_select_to_width`.
     if (ne - 1).checked_mul(ew)?.checked_add(win)? > a.dst_width {
         return None;
     }
@@ -4366,7 +3764,7 @@ fn emit_event_ff_assign_wide_dynsel_general(
     inner.push_str(&emit_wide_ff_rmw_tail(
         &reg, nb, packed, dst_raw, cur_off, None,
     ));
-    // `clip_window_to_width` drops the write outright once the window's LOW
+    // `clip_select_to_width` drops the write outright once the window's LOW
     // bit is past the width, so the guard covers the log push too: an
     // out-of-range index must leave no entry, not re-log the old value.
     let (g0, g1) = oob_guard("_di_raw", ds.index_expr.width(), ne);
@@ -4435,10 +3833,17 @@ fn emit_event_ff_assign_wide_dynsel(
     );
     let push = guard_push(
         &format!("_c{d}"),
-        &emit_wide_log_chunks(
+        &emit_ff_elem_log(
             &format!("(uint8_t*)_w{d}"),
-            &format!("({cur_off:#x}u + (unsigned)(_di{d} * {nb}u))"),
-            nb,
+            &LogOffset::Runtime(format!(
+                "({} + (unsigned)(_di{d} * {nb}u))",
+                log_const_u(cur_off)
+            )),
+            native_bytes(a.dst_width),
+            (0, nb),
+            u32::try_from(cur_off)
+                .ok()
+                .and_then(|lo| Some((lo, lo.checked_add(u32::try_from(ne * nb).ok()?)?))),
         ),
     );
     let (g0, g1) = oob_guard(&format!("_dir{d}"), ds.index_expr.width(), ne);
@@ -4450,6 +3855,9 @@ fn emit_event_ff_assign_wide_dynsel(
 /// Event-path FF write (static dst): pushes a WriteLogEntry at the
 /// canonical current offset.  2-state narrow packed FFs only.
 fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Option<String> {
+    if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
+        return selection::assign(a);
+    }
     if a.dst_width == 0 {
         ev_diag("static FF: width=0");
         return None;
@@ -4479,8 +3887,22 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     // Dual-slot FF: dst is the next slot (cur_off + nb); mirror the interpret
     // path by writing the next slot directly AND pushing the log at cur_off.
     let packed = dst_raw == cur_off;
-    let log_off = format!("{:#x}", cur_off);
+    let log_off = LogOffset::constant(cur_off);
     let dst_off = format!("{:#x}", dst_raw);
+    let push_value = |value: &str| {
+        if packed && skip_unchanged() {
+            // A single comparison guards both the reader marks and the log stores.
+            let mark = df_ff_push_target(&log_off, nb, None)
+                .map(|(_, words, kind)| df_mark_set(&words, kind))
+                .unwrap_or_default();
+            let entry = emit_log_entry(&log_off, value, nb);
+            format!(
+                "if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {mark}{entry} }}"
+            )
+        } else {
+            emit_log_push_in(&log_off, value, nb, None)
+        }
+    };
     let dwmask = width_mask(a.dst_width);
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
@@ -4521,7 +3943,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
                 dst = dst_off
             )
         };
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         let (g0, g1) = oob_guard("_di_raw", dyn_sel.index_expr.width(), ne);
         return Some(format!(
             "{{ uint64_t _di_raw = (uint64_t)({idx}); {g0}{body} {store} {push}{g1} }}"
@@ -4552,7 +3974,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             lo = lo,
             dw = dwmask,
         );
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         if packed {
             Some(format!("{{ uint64_t _m = {merged}; {push} }}"))
         } else {
@@ -4568,7 +3990,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             rhs = rhs,
             dw = dwmask
         );
-        let push = emit_log_push(&log_off, "_v", nb);
+        let push = push_value("_v");
         if packed {
             Some(format!("{{ uint64_t _v = {payload}; {push} }}"))
         } else {
@@ -4581,14 +4003,25 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     }
 }
 
+/// The FF bytes every element of the dynamic-indexed array `a` covers, from
+/// its current base `cur_base` with `nb`-byte elements.
+fn dyn_ff_span(a: &ProtoAssignDynamicStatement, cur_base: isize, nb: usize) -> Option<(u32, u32)> {
+    let (lo, hi) = crate::ir::strided_span(cur_base, a.dst_stride, a.dst_num_elements, nb)?;
+    Some((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?))
+}
+
 /// Event-path FF write to a dynamic-indexed array.  Writes the element
 /// slot and pushes a WriteLogEntry at `current_base + stride*idx`.
-/// 2-state, narrow; a static bit-select does an element RMW (mirroring
-/// AssignDynamicStatement::eval_step: merge into the NEXT slot — same-event
-/// prior writes must be visible — and push the merged element).  A dynamic
-/// bit-select still bails.
+/// 2-state.  A static or dynamic bit-select does an element RMW, mirroring
+/// AssignDynamicStatement::eval_step: merge into the NEXT slot, since
+/// same-event prior writes must be visible, and push the merged element.
 fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<String> {
-    if a.dynamic_select.is_some() {
+    if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
+        return selection::assign_dynamic(a);
+    }
+    if let Some(ds) = &a.dynamic_select
+        && (ds.elem_width == 0 || ds.window == 0 || ds.index_expr.width() > 64)
+    {
         ev_diag("dyn FF: dynsel");
         return None;
     }
@@ -4616,7 +4049,34 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
     let idx = emit_expr(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
-    let payload = if let Some((hi, lo)) = a.select {
+    // `eval_step` takes the dynamic select over `select`.  The width mask on
+    // the payload clips a window running past the element.
+    let (sel_guard, sel_close) = match &a.dynamic_select {
+        Some(ds) => (
+            format!(
+                "uint64_t _si = (uint64_t)({si}); uint64_t _se = _si * {ew}ull; \
+                 if (_si < {ne}ull && _se < {dw}ull) {{ \
+                 uint64_t _vm = 0x{vm:x}ULL; ",
+                si = emit_expr(&ds.index_expr)?,
+                ew = ds.elem_width,
+                ne = ds.num_elements,
+                dw = a.dst_width,
+                vm = width_mask(ds.window.min(64)),
+            ),
+            " }".to_string(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let payload = if a.dynamic_select.is_some() {
+        format!(
+            "((((uint64_t)*((const {ct}*)(ff_values + {wbase:#x} + (intptr_t){stride} * (intptr_t)_idx)) & ~(_vm << _se)) \
+              | ((((uint64_t)({rhs})) & _vm) << _se)) & 0x{dw:x}ULL)",
+            ct = cty,
+            wbase = dst_base_raw,
+            stride = a.dst_stride,
+            dw = dwmask,
+        )
+    } else if let Some((hi, lo)) = a.select {
         let nbits = hi.checked_sub(lo)?.checked_add(1)?;
         if hi >= a.dst_width || nbits > 64 {
             ev_diag(&format!("dyn FF: select={:?} w={}", a.select, a.dst_width));
@@ -4643,7 +4103,8 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
             dw = dwmask
         )
     };
-    let push = emit_log_push("_woff", "_wval", nb);
+    let span = dyn_ff_span(a, cur_base, nb);
+    let push = emit_log_push_in(&LogOffset::Runtime("_woff".into()), "_wval", nb, span);
     // Packed: skip the in-place store; the log push delivers it read-OLD (NBA).
     // See AssignDynamicStatement::ff_is_packed. Unpacked keeps it.
     let ff_is_packed = dst_base_raw == cur_base;
@@ -4661,25 +4122,25 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
     Some(format!(
         "({{ uint64_t _idx_raw = (uint64_t)({idx}); \
             uint64_t _idx = _idx_raw < {max} ? _idx_raw : {max}; \
-            {g0}uint64_t _wval = {pay}; \
+            {g0}{sel_guard}uint64_t _wval = {pay}; \
             {store}\
-            unsigned int _woff = (unsigned int)((intptr_t){cbase:#x} + (intptr_t){stride} * (intptr_t)_idx); \
-            {push}{g1} }});",
+            unsigned int _woff = (unsigned int)((intptr_t){cbase} + (intptr_t){stride} * (intptr_t)_idx); \
+            {push}{sel_close}{g1} }});",
         idx = idx,
         max = max_idx,
         pay = payload,
         store = store,
-        cbase = cur_base,
+        cbase = log_const(cur_base),
         stride = a.dst_stride,
         push = push,
     ))
 }
 
 /// Wide (>64-bit) analogue of `emit_event_ff_assign_dynamic`, routing through
-/// the wide write-log pool.  2-state only.  A static bit-select into the
-/// indexed element (`mem[idx][15:8] <= b`, a byte lane of a 160-bit word) is a
-/// read-modify-write of that element, mirroring the ≤64-bit sibling; rhs_select
-/// still bails.
+/// the wide write-log pool.  2-state only.  A static or dynamic bit-select
+/// into the indexed element (`mem[idx][15:8] <= b`, a byte lane of a 160-bit
+/// word) is a read-modify-write of that element, mirroring the ≤64-bit
+/// sibling; rhs_select still bails.
 fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<String> {
     if a.rhs_select.is_some() {
         ev_diag(&format!(
@@ -4714,8 +4175,40 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
         wbase = dst_base_raw,
         stride = a.dst_stride,
     );
-    match a.select {
-        None => pre.push_str(&format!(
+    let mut sel_close = "";
+    match (&a.dynamic_select, a.select) {
+        (Some(ds), _) => {
+            if ds.window > nb * 8 {
+                ev_diag(&format!("dyn FF wide: dynsel window={}", ds.window));
+                return None;
+            }
+            pre.push_str(&format!(
+                "uint64_t _si = (uint64_t)({si}); uint64_t _sh = _si * {ew}ull; \
+                 if (_si < {ne}ull && _sh < {dw}ull) {{ ",
+                si = emit_expr(&ds.index_expr)?,
+                ew = ds.elem_width,
+                ne = ds.num_elements,
+                dw = a.dst_width,
+            ));
+            sel_close = " }";
+            pre.push_str(&emit_wide_ff_rmw_prologue(
+                &format!("_w{d}"),
+                a.dst_width,
+                nb,
+                nw,
+                &elem,
+            ));
+            pre.push_str(&emit_wide_dynsel_merge(
+                &format!("(uint8_t*)_w{d}"),
+                &r.addr,
+                "_sh",
+                ds.window,
+                a.dst_width,
+                nb,
+                nw,
+            ));
+        }
+        (None, None) => pre.push_str(&format!(
             "uint64_t _w{d}[{nw}]; vw_copy((uint8_t*)_w{d}, {src}, {nb}u); \
              vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
             src = r.addr,
@@ -4725,7 +4218,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
         // element has to be read back and merged before the log push (which
         // carries all `nb` bytes).  Same width-clamp restriction as the
         // static sibling, and the same one the ≤64-bit path already applies.
-        Some((hi, lo)) => {
+        (None, Some((hi, lo))) => {
             let nbits = hi.checked_sub(lo)?.checked_add(1)?;
             if nbits == 0 || hi >= a.dst_width || hi >= nb * 8 {
                 ev_diag(&format!(
@@ -4766,38 +4259,59 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
         &format!("_c{d}"),
         &format!("__builtin_memcmp((const uint8_t*)_w{d}, {elem}, {nb}u) != 0"),
     );
+    let span = dyn_ff_span(a, cur_base, nb);
     let push = guard_push(
         &format!("_c{d}"),
-        &emit_wide_log_chunks(&format!("(uint8_t*)_w{d}"), "_woff", nb),
+        &emit_ff_elem_log(
+            &format!("(uint8_t*)_w{d}"),
+            &LogOffset::Runtime("_woff".into()),
+            nb,
+            (0, nb),
+            span,
+        ),
     );
     let (g0, g1) = oob_guard("_idx_raw", a.dst_index_expr.width(), a.dst_num_elements);
     Some(format!(
         "{{ uint64_t _idx_raw = (uint64_t)({idx}); \
             uint64_t _idx = _idx_raw < {max} ? _idx_raw : {max}; \
             {g0}{pre}{flag}{store}\
-            unsigned int _woff = (unsigned int)((intptr_t){cbase:#x} + (intptr_t){stride} * (intptr_t)_idx); \
-            {push}{g1} }}",
+            unsigned int _woff = (unsigned int)((intptr_t){cbase} + (intptr_t){stride} * (intptr_t)_idx); \
+            {push}{sel_close}{g1} }}",
         idx = idx,
         max = max_idx,
         pre = pre,
         flag = flag,
         store = store,
-        cbase = cur_base,
+        cbase = log_const(cur_base),
         stride = a.dst_stride,
         push = push,
     ))
 }
+
+/// Instance storage passed to the generated C entry as a `veryl_instance_t`.
+#[repr(C)]
+pub(crate) struct TemplateInstance {
+    pub ff: *const u8,
+    pub comb: *const u8,
+    pub dirty: *mut u64,
+}
+
+type TemplateBatchFn = unsafe extern "C" fn(*const TemplateInstance, usize, u32, u32, u32);
 
 /// Compiled AOT-C eval handle.  Owns the loaded shared library so the
 /// `func` pointer remains valid.  Drop order: `func` is invalidated when
 /// `_lib` drops, so this struct must outlive every dispatch.
 pub struct EmittedModule {
     pub func: FuncPtr,
-    /// Run-once constant-cone entry (`veryl_aot_eval_const`); absent when the
-    /// module has no const prefix.  Same ABI as `func`.
-    pub const_func: Option<FuncPtr>,
-    /// Keep-alive: dropping unloads the library and invalidates `func`.
-    _lib: libloading::Library,
+    /// A dataflow comb's whole-settle entry (`veryl_aot_eval_coarse`): every
+    /// statement, no per-cell test.  Same ABI as `func`.
+    pub coarse_func: Option<FuncPtr>,
+    /// `func` counting `[statements, calls]` through its log argument.
+    pub counted: Option<FuncPtr>,
+    pub(crate) template_batch: Option<TemplateBatchFn>,
+    /// Keep-alive: dropping unloads the library and invalidates `func`.  The
+    /// events of one batch share it.
+    _lib: Arc<libloading::Library>,
 }
 
 /// A background compile request: build `src` and publish the result through
@@ -4805,6 +4319,35 @@ pub struct EmittedModule {
 struct CompileJob {
     src: String,
     cell: AotCell,
+    /// A batch's events, filled from its table instead of `cell`.
+    fanout: Vec<AotCell>,
+}
+
+// Largest source first: cold, longest-job-first shortens the makespan; warm,
+// the biggest module, where the run spends its time, loads before the small ones.
+impl PartialEq for CompileJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.src.len() == other.src.len()
+    }
+}
+
+impl Eq for CompileJob {}
+
+impl PartialOrd for CompileJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompileJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.src.len().cmp(&other.src.len())
+    }
+}
+
+struct CompileQueue {
+    jobs: Mutex<BinaryHeap<CompileJob>>,
+    ready: Condvar,
 }
 
 /// Concurrent external `cc` cap — the `-jN` knob for the compile pool (see
@@ -4853,94 +4396,706 @@ fn renice_compile_thread() {
 fn renice_compile_thread() {}
 
 /// Lazily-started global pool of `compile_jobs()` workers draining a shared
-/// queue; returns the job sender.
+/// queue.
 ///
 /// In async mode each whole-module compile used to get its own detached
 /// `thread::spawn` → `cc`.  The simulator never blocks on them (it stays
 /// on Cranelift until the `.so` lands), so the ~220-test fast suite spawned
 /// `cc` faster than they finished — hundreds at once, load average over 100.
 /// The pool caps in-flight `cc` like `make -jN`.
-fn compile_pool() -> &'static Sender<CompileJob> {
-    static POOL: OnceLock<Sender<CompileJob>> = OnceLock::new();
+static POOL: OnceLock<Arc<CompileQueue>> = OnceLock::new();
+
+fn compile_pool() -> &'static CompileQueue {
     POOL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<CompileJob>();
-        // Shared receiver behind a Mutex: a worker holds the lock only to
-        // dequeue, then releases it before compiling.  recv blocks under the
-        // lock only when the queue is empty, so this never serializes compiles.
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = Arc::new(CompileQueue {
+            jobs: Mutex::new(BinaryHeap::new()),
+            ready: Condvar::new(),
+        });
         for _ in 0..compile_jobs() {
-            let rx = Arc::clone(&rx);
+            let queue = Arc::clone(&queue);
             let _ = thread::Builder::new()
                 .name("veryl-aot-cc".into())
                 .spawn(move || {
                     renice_compile_thread();
                     loop {
                         let job = {
-                            let guard = match rx.lock() {
-                                Ok(g) => g,
-                                Err(_) => break, // poisoned: drop this worker
+                            let Ok(mut jobs) = queue.jobs.lock() else {
+                                break; // poisoned: drop this worker
                             };
-                            guard.recv()
+                            loop {
+                                if let Some(job) = jobs.pop() {
+                                    break job;
+                                }
+                                jobs = match queue.ready.wait(jobs) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
                         };
-                        // Err only if every sender dropped; the sender is
-                        // 'static, so this never fires — but exit cleanly.
-                        let Ok(job) = job else { break };
                         // Isolate a compile panic so it can't permanently shrink
                         // the pool (compile_source returns Err for all expected
                         // failures, so this only ever fires on a bug).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let Ok(m) = compile_source(&job.src) {
-                                let _ = job.cell.set(m);
+                            if let Ok(m) = compile_source(&job.src)
+                                && tev_ready(&job.src)
+                            {
+                                publish(m, &job.cell, &job.fanout);
                             }
                         }));
                     }
                 });
         }
-        tx
+        queue
     })
+}
+
+/// `m` into `cell`, or a batch's slots into `fanout`.
+fn publish(m: EmittedModule, cell: &AotCell, fanout: &[AotCell]) {
+    if fanout.is_empty() {
+        let _ = cell.set(m);
+    } else if let Some(mods) = batch_modules(&m, fanout.len()) {
+        for (c, m) in fanout.iter().zip(mods) {
+            let _ = c.set(m);
+        }
+    }
 }
 
 /// Compile `src` to an `EmittedModule` published through a `OnceLock`.  When
 /// `async_mode` is true the compile is queued on the bounded global pool
 /// (see [`compile_pool`]) and the cell stays empty until the `.so` is ready →
-/// callers stay on Cranelift, then hot-swap to AOT-C the cycle it lands —
+/// callers stay on Cranelift, then hot-swap to AOT-C the cycle it lands,
 /// hiding the cold gcc latency; otherwise it is filled synchronously before
 /// return.  A compile failure (e.g. missing `cc`) leaves the cell empty →
 /// graceful Cranelift fallback either way.
 fn compile_or_spawn(src: String, async_mode: bool) -> AotCell {
+    compile_or_spawn_fanout(src, async_mode, Vec::new())
+}
+
+fn compile_or_spawn_fanout(src: String, async_mode: bool, fanout: Vec<AotCell>) -> AotCell {
     let cell = Arc::new(OnceLock::new());
+    compile_into(src, async_mode, Arc::clone(&cell), fanout);
+    cell
+}
+
+fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCell>) {
     if async_mode {
         let job = CompileJob {
             src,
             cell: Arc::clone(&cell),
+            fanout,
         };
-        // A failed send just leaves the cell empty → Cranelift handles it.
-        let _ = compile_pool().send(job);
-    } else if let Ok(m) = compile_source(&src) {
-        let _ = cell.set(m);
+        let pool = compile_pool();
+        // A poisoned queue just leaves the cell empty → Cranelift handles it.
+        if let Ok(mut jobs) = pool.jobs.lock() {
+            jobs.push(job);
+            pool.ready.notify_one();
+        }
+    } else if let Ok(m) = compile_source(&src)
+        && tev_ready(&src)
+    {
+        publish(m, &cell, &fanout);
     }
-    cell
 }
 
-/// Prepare the comb AOT-C eval handle.  Whether to attempt AOT-C at all is the
-/// caller's decision (gated on `Config::aot_c` in `conv`); this only emits +
-/// compiles.  `None` when the emitter can't cover every comb stmt; `Some(cell)`
-/// otherwise — `cell.get()` is `None` until the `.so` is ready (`async_mode`).
-pub fn prepare_comb(stmts: &[ProtoStatement], async_mode: bool) -> Option<AotCell> {
-    let src = emit_function(stmts)?; // coverage gate (sync, fast)
-    Some(compile_or_spawn(src, async_mode))
-}
-
-/// Event-path `prepare_comb`.  Caller gates on `Config::aot_c_event`.
+/// Emit and compile an event's AOT-C eval handle: `None` when the emitter
+/// cannot cover every statement.  Caller gates on `Config::aot_c_event`.  The
+/// flags say whether the event's comb stores and FF pushes mark every
+/// dataflow reader they can reach.
 pub fn prepare_event(
     stmts: &[ProtoStatement],
     async_mode: bool,
     skip_unchanged: bool,
     gates: &[EventGate],
-) -> Option<AotCell> {
-    let src = emit_event_function(stmts, skip_unchanged, gates)?;
-    Some(compile_or_spawn(src, async_mode))
+) -> Option<(AotCell, bool, bool)> {
+    let input = event_input_key(stmts, skip_unchanged, gates);
+    match load_indexed_event(input) {
+        Some(IndexedEvent::Compiled(module, comb_marked, ff_marked)) => {
+            let cell = Arc::new(OnceLock::new());
+            let _ = cell.set(module);
+            return Some((cell, comb_marked, ff_marked));
+        }
+        Some(IndexedEvent::Declined) => return None,
+        None => {}
+    }
+    DF_COVERED.with(|c| c.borrow_mut().clear());
+    DF_FF_UNCOVERED.with(|c| c.set(false));
+    DF_FF_UNCOVERED_WHY.with(|c| c.set([0; 2]));
+    let Some(src) = emit_event_function(stmts, skip_unchanged, gates) else {
+        index_declined("event", input);
+        return None;
+    };
+    #[cfg(test)]
+    EVENT_SOURCES.with(|v| v.borrow_mut().push(src.clone()));
+    let marks = DF_EVENT_MARKS.with(|m| m.borrow().clone());
+    let comb_marked = marks
+        .as_ref()
+        .is_some_and(|marks| dataflow_event_covered(&crate::ir::flat_stmts(stmts), marks));
+    let ff_marked = marks.is_some() && !DF_FF_UNCOVERED.with(|c| c.get());
+    if marks.is_some() && crate::ir::opt::dataflow::diag() {
+        let why = DF_FF_UNCOVERED_WHY.with(|c| c.replace([0; 2]));
+        eprintln!(
+            "[dataflow] event: comb_marked={comb_marked} ff_marked={ff_marked} unmarked pushes: runtime offset {}, odd width {}",
+            why[0], why[1]
+        );
+    }
+    if src.len() <= BATCH_EVENT_MAX_BYTES && !is_compiled(&src) {
+        let cell: AotCell = Arc::new(OnceLock::new());
+        let queued = EVENT_BATCH.with(|b| match b.borrow_mut().as_mut() {
+            Some(pending) => {
+                pending.push(PendingEvent {
+                    input,
+                    src: src.clone(),
+                    cell: Arc::clone(&cell),
+                    comb_marked,
+                    ff_marked,
+                });
+                true
+            }
+            None => false,
+        });
+        if queued {
+            return Some((cell, comb_marked, ff_marked));
+        }
+    }
+    index_event(input, &src, comb_marked, ff_marked);
+    Some((compile_or_spawn(src, async_mode), comb_marked, ff_marked))
 }
+
+/// An event source above this compiles on its own.
+const BATCH_EVENT_MAX_BYTES: usize = 256 * 1024;
+
+/// An event source `prepare_event` left for `finish_event_batch` to compile.
+struct PendingEvent {
+    input: Option<u128>,
+    src: String,
+    cell: AotCell,
+    comb_marked: bool,
+    ff_marked: bool,
+}
+
+thread_local! {
+    static EVENT_BATCH: RefCell<Option<Vec<PendingEvent>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static EVENT_BATCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The event batches this thread built since the last call.
+#[cfg(test)]
+pub(crate) fn take_event_batches() -> usize {
+    EVENT_BATCHES.with(|n| n.replace(0))
+}
+
+/// Collect the event sources this thread emits until `finish_event_batch`.
+pub fn begin_event_batch() {
+    EVENT_BATCH.with(|b| *b.borrow_mut() = Some(Vec::new()));
+}
+
+/// Compile the collected event sources as few modules: the events sharing a
+/// header go into one source, the header once and each event's functions
+/// renamed apart, so one compiler pass and one load serve them all.  A
+/// lone event compiles as it would have unbatched.
+pub fn finish_event_batch(async_mode: bool) {
+    let Some(pending) = EVENT_BATCH.with(|b| b.borrow_mut().take()) else {
+        return;
+    };
+    let mut groups: Vec<(String, Vec<(PendingEvent, String)>)> = Vec::new();
+    for p in pending {
+        let Some((header, body)) = split_event_source(&p.src) else {
+            index_event(p.input, &p.src, p.comb_marked, p.ff_marked);
+            compile_into(p.src, async_mode, p.cell, Vec::new());
+            continue;
+        };
+        let (header, body) = (header.to_string(), body.to_string());
+        match groups.iter_mut().find(|g| g.0 == header) {
+            Some(g) => g.1.push((p, body)),
+            None => groups.push((header, vec![(p, body)])),
+        }
+    }
+    for (header, events) in groups {
+        if events.len() == 1 {
+            let (p, _) = events.into_iter().next().unwrap();
+            index_event(p.input, &p.src, p.comb_marked, p.ff_marked);
+            compile_into(p.src, async_mode, p.cell, Vec::new());
+            continue;
+        }
+        #[cfg(test)]
+        EVENT_BATCHES.with(|n| n.set(n.get() + 1));
+        let src = batch_source(&header, events.iter().map(|e| e.1.as_str()));
+        let (_, _, hash) = compile_key(&src);
+        for (k, (p, _)) in events.iter().enumerate() {
+            index_event_slot(p.input, &hash, k, (p.comb_marked, p.ff_marked), &p.src);
+        }
+        let async_mode = async_mode && !is_compiled(&src);
+        let cells = events.into_iter().map(|(p, _)| p.cell).collect();
+        compile_or_spawn_fanout(src, async_mode, cells);
+    }
+}
+
+/// An event source's shared header and its own functions: the header ends
+/// where the first function of the event starts.
+fn split_event_source(src: &str) -> Option<(&str, &str)> {
+    let mut at = 0usize;
+    let mut prev: Option<&str> = None;
+    for line in src.split_inclusive('\n') {
+        if line.starts_with(SPLIT_FN_PREFIX) {
+            return Some(src.split_at(at));
+        }
+        if line.starts_with("void veryl_aot_eval(")
+            && let Some(p) = prev
+            && p.trim_end() == ENTRY_ATTR
+        {
+            return Some(src.split_at(at - p.len()));
+        }
+        at += line.len();
+        prev = Some(line);
+    }
+    None
+}
+
+/// One source for the events of `bodies`, which share `header`: each body's
+/// functions renamed by its slot, its entry made a movable function, and a
+/// table of the entries exported in their place.
+fn batch_source<'a>(header: &str, bodies: impl Iterator<Item = &'a str>) -> String {
+    let mut src = String::from(header);
+    let mut n = 0usize;
+    for body in bodies {
+        let body = body.replacen(
+            &format!("{ENTRY_ATTR}\nvoid veryl_aot_eval("),
+            &format!("{SPLIT_FN_PREFIX}void veryl_aot_eval("),
+            1,
+        );
+        src.push_str(&rename_event_symbols(&body, n));
+        src.push('\n');
+        n += 1;
+    }
+    src.push_str(ENTRY_SECTION_MARKER);
+    src.push_str(
+        "\ntypedef void (*veryl_event_t)(uint8_t *__restrict__, uint8_t *__restrict__, uint64_t *__restrict__, intptr_t);\n",
+    );
+    src.push_str(&format!(
+        "static const veryl_event_t veryl_batch_table[{n}] = {{\n"
+    ));
+    for k in 0..n {
+        src.push_str(&format!("    veryl_aot_b{k}_eval,\n"));
+    }
+    src.push_str("};\n");
+    src.push_str(&format!(
+        "{ENTRY_ATTR}\nconst veryl_event_t *veryl_aot_batch(void) {{ return veryl_batch_table; }}\n\
+         {ENTRY_ATTR}\nvoid veryl_aot_eval(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+         \x20   (void)ff_values; (void)comb_values; (void)write_log; (void)ff_delta;\n\
+         }}\n"
+    ));
+    src
+}
+
+/// `body` with every name it defines prefixed by its slot `k`: the entry and
+/// its parts (`veryl_aot_eval*`), outlined blocks (`veryl_aot_ol*`) and gate
+/// parts (`veryl_evg_*`).  The gate log check is the same in every event and
+/// sits in the shared header, so its calls keep the header's name.
+fn rename_event_symbols(body: &str, k: usize) -> String {
+    let mut out = String::with_capacity(body.len() + 64);
+    let mut rest = body;
+    while let Some(i) = rest.find("veryl_") {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let boundary = head
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            && !tail.starts_with(EVENT_GATE_UNCHANGED);
+        let renamed = boundary
+            .then(|| {
+                [
+                    ("veryl_aot_eval", "veryl_aot_b", "_eval"),
+                    ("veryl_aot_ol", "veryl_aot_b", "_ol"),
+                    ("veryl_evg_", "veryl_evg_b", "_"),
+                ]
+                .into_iter()
+                .find_map(|(from, head, tail_part)| {
+                    tail.strip_prefix(from)
+                        .map(|t| (format!("{head}{k}{tail_part}"), t))
+                })
+            })
+            .flatten();
+        match renamed {
+            Some((name, t)) => {
+                out.push_str(&name);
+                rest = t;
+            }
+            None => {
+                out.push_str("veryl_");
+                rest = &tail["veryl_".len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Fingerprint of everything `emit_event_function` reads: the statements and
+/// gates, plus the emitter state of `hash_emitter_state`.  Equal fingerprints
+/// emit equal sources, so a source's `.so` can be found without emitting it.
+fn event_input_key(
+    stmts: &[ProtoStatement],
+    skip_unchanged: bool,
+    gates: &[EventGate],
+) -> Option<u128> {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::backend::registry::Fp128::new();
+    h.write(b"veryl_aot_event");
+    hash_emitter_state(&mut h, stmts, false)?;
+    stmts.hash(&mut h);
+    skip_unchanged.hash(&mut h);
+    for gate in gates {
+        (
+            gate.lo,
+            gate.hi,
+            gate.state_off,
+            &gate.compare,
+            &gate.out_comb,
+        )
+            .hash(&mut h);
+    }
+    Some(h.finish_128())
+}
+
+/// Fingerprint of everything `emit_dataflow_function` reads: the statements
+/// and the plan, plus the emitter state of `hash_emitter_state`.
+fn dataflow_input_key(
+    stmts: &[ProtoStatement],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+) -> Option<u128> {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::backend::registry::Fp128::new();
+    h.write(b"veryl_aot_dataflow");
+    hash_emitter_state(&mut h, stmts, true)?;
+    event_mode().hash(&mut h);
+    stmts.hash(&mut h);
+    plan.hash(&mut h);
+    Some(h.finish_128())
+}
+
+/// What the statement emitter reads besides its arguments: the dataflow marks
+/// and localization the caller set on this thread, the `VERYL_` environment,
+/// the version and the running binary.  `None` when the inputs cannot be
+/// pinned: the binary is unknown, or `stmts` hold a compiled block, whose hash
+/// leaves out the statements the emitter inlines.  With `hier_calls` a
+/// template class block is not one of those: it emits as a call naming its
+/// class and delta, both in its hash.
+fn hash_emitter_state(
+    h: &mut crate::backend::registry::Fp128,
+    stmts: &[ProtoStatement],
+    hier_calls: bool,
+) -> Option<()> {
+    use std::hash::Hash;
+    if contains_inlined_block(stmts, hier_calls) {
+        return None;
+    }
+    veryl_metadata::VERYL_VERSION.hash(h);
+    binary_identity()?.hash(h);
+    veryl_environment().hash(h);
+    DF_MARKS_FINGERPRINT.with(|x| x.get().hash(h));
+    LOCALIZE_FORCED_OFF.load(Ordering::Relaxed).hash(h);
+    localize_armed().hash(h);
+    let mut blocklist: Vec<isize> =
+        LOCALIZE_BLOCKLIST.with(|x| x.borrow().iter().copied().collect());
+    blocklist.sort_unstable();
+    blocklist.hash(h);
+    LOCALIZE_RANGES.with(|x| x.borrow().hash(h));
+    Some(())
+}
+
+/// Whether `stmts` hold a compiled block the emitter would inline.
+fn contains_inlined_block(stmts: &[ProtoStatement], hier_calls: bool) -> bool {
+    stmts.iter().any(|s| match s {
+        ProtoStatement::CompiledBlock(cb) => !(hier_calls && cb.hier.is_some()),
+        ProtoStatement::SequentialBlock(body) => contains_inlined_block(body, hier_calls),
+        ProtoStatement::If(x) => {
+            contains_inlined_block(&x.true_side, hier_calls)
+                || contains_inlined_block(&x.false_side, hier_calls)
+        }
+        ProtoStatement::Case(x) => {
+            x.arms
+                .iter()
+                .any(|arm| contains_inlined_block(&arm.body, hier_calls))
+                || contains_inlined_block(&x.default, hier_calls)
+        }
+        ProtoStatement::For(x) => contains_inlined_block(&x.body, hier_calls),
+        _ => false,
+    })
+}
+
+/// The running binary, by size and modification time: a rebuild changes the
+/// emitter without changing any input above, and the version tells apart only
+/// builds that stamp `VERSION`.
+fn binary_identity() -> Option<(u64, std::time::SystemTime)> {
+    static ID: OnceLock<Option<(u64, std::time::SystemTime)>> = OnceLock::new();
+    *ID.get_or_init(|| {
+        let meta = fs::metadata(std::env::current_exe().ok()?).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    })
+}
+
+/// The `VERYL_` variables, which switch emitter and compiler options.
+fn veryl_environment() -> &'static [(String, String)] {
+    static ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut vars: Vec<_> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("VERYL_"))
+            .collect();
+        vars.sort();
+        vars
+    })
+}
+
+fn index_path(kind: &str, input: Option<u128>) -> Option<PathBuf> {
+    let input = input?;
+    #[cfg(test)]
+    if !TEST_AOT_INDEX.with(|x| x.get()) {
+        return None;
+    }
+    Some(
+        aot_c_cache_dir()
+            .ok()?
+            .join(format!("veryl_aot_{kind}_{input:032x}.idx")),
+    )
+}
+
+/// Records which `.so` the event source of `input` compiles to, with the
+/// dataflow flags its emission computed.
+fn index_event(input: Option<u128>, src: &str, comb_marked: bool, ff_marked: bool) {
+    let Some(path) = index_path("event", input) else {
+        return;
+    };
+    let (_, _, hash) = compile_key(src);
+    let _ = veryl_path::atomic_write(
+        &path,
+        format!(
+            "{hash} {} {}{}\n",
+            comb_marked as u8,
+            ff_marked as u8,
+            index_deps(src)
+        )
+        .as_bytes(),
+    );
+}
+
+/// The shared template bodies `src` calls, as an index field.
+fn index_deps(src: &str) -> String {
+    let deps = tev_deps(src);
+    if deps.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = deps.iter().map(|d| format!("{d:016x}")).collect();
+    format!(" d:{}", list.join(","))
+}
+
+/// Records that the event of `input` is slot `slot` of the batch whose source
+/// hashes to `hash`.
+fn index_event_slot(
+    input: Option<u128>,
+    hash: &str,
+    slot: usize,
+    (comb_marked, ff_marked): (bool, bool),
+    src: &str,
+) {
+    let Some(path) = index_path("event", input) else {
+        return;
+    };
+    let _ = veryl_path::atomic_write(
+        &path,
+        format!(
+            "{hash} {} {} {slot}{}\n",
+            comb_marked as u8,
+            ff_marked as u8,
+            index_deps(src)
+        )
+        .as_bytes(),
+    );
+}
+
+/// Records that the emitter cannot cover the `kind` source of `input`.
+fn index_declined(kind: &str, input: Option<u128>) {
+    if let Some(path) = index_path(kind, input) {
+        let _ = veryl_path::atomic_write(&path, b"declined\n");
+    }
+}
+
+enum IndexedEvent {
+    /// The `.so` and the dataflow flags.
+    Compiled(EmittedModule, bool, bool),
+    Declined,
+}
+
+/// What a previous run found for the event of `input`: its compiled `.so`,
+/// once published, or that the emitter declined it.
+fn load_indexed_event(input: Option<u128>) -> Option<IndexedEvent> {
+    let path = index_path("event", input)?;
+    let text = fs::read_to_string(&path).ok()?;
+    mark_used(&path);
+    let mut fields = text.split_whitespace();
+    let hash = fields.next()?;
+    if hash == "declined" {
+        return Some(IndexedEvent::Declined);
+    }
+    let comb_marked = fields.next()? == "1";
+    let ff_marked = fields.next()? == "1";
+    let mut slot: Option<usize> = None;
+    for f in fields {
+        match f.strip_prefix("d:") {
+            Some(deps) => {
+                for d in deps.split(',') {
+                    if !ensure_tev(u64::from_str_radix(d, 16).ok()?) {
+                        return None;
+                    }
+                }
+            }
+            None => slot = f.parse().ok(),
+        }
+    }
+    let so_path = path.with_file_name(format!("veryl_aot_{hash}.so"));
+    if !so_path.exists() {
+        return None;
+    }
+    let module = match slot {
+        Some(k) => load_batch_slot(&so_path, k)?,
+        None => load_module(&so_path).ok()?,
+    };
+    Some(IndexedEvent::Compiled(module, comb_marked, ff_marked))
+}
+
+/// Slot `k` of the batch module at `so_path`, opening each batch once per
+/// process however many of its events a build loads.
+fn load_batch_slot(so_path: &Path, k: usize) -> Option<EmittedModule> {
+    static OPEN: Mutex<Option<HashMap<PathBuf, EmittedModule>>> = Mutex::new(None);
+    let mut open = OPEN.lock().ok()?;
+    let open = open.get_or_insert_with(HashMap::default);
+    if !open.contains_key(so_path) {
+        open.insert(so_path.to_path_buf(), load_module(so_path).ok()?);
+    }
+    batch_slot(&open[so_path], k)
+}
+
+/// Slot `k` of the batch module `m`.
+fn batch_slot(m: &EmittedModule, k: usize) -> Option<EmittedModule> {
+    type Table = unsafe extern "C" fn() -> *const FuncPtr;
+    // SAFETY: a batch module exports the table, and the index names its slot.
+    let table = unsafe { *m._lib.get::<Table>(b"veryl_aot_batch\0").ok()? };
+    Some(EmittedModule {
+        func: unsafe { *table().add(k) },
+        coarse_func: None,
+        counted: None,
+        template_batch: None,
+        _lib: Arc::clone(&m._lib),
+    })
+}
+
+/// Records which `.so` the dataflow source of `input` compiles to, with the
+/// comb bytes its emission localized.
+fn index_dataflow(input: Option<u128>, src: &str, localized: &[(isize, usize)]) {
+    let Some(path) = index_path("dataflow", input) else {
+        return;
+    };
+    let (_, _, hash) = compile_key(src);
+    let mut text = hash;
+    for (off, nb) in localized {
+        text.push_str(&format!(" {off} {nb}"));
+    }
+    text.push('\n');
+    let _ = veryl_path::atomic_write(&path, text.as_bytes());
+}
+
+enum IndexedDataflow {
+    /// The `.so` and the localized comb bytes.
+    Compiled(EmittedModule, Vec<(isize, usize)>),
+    Declined,
+}
+
+/// What a previous run found for the dataflow settle of `input`: its compiled
+/// `.so`, once published, or that the emitter declined it.
+fn load_indexed_dataflow(input: Option<u128>) -> Option<IndexedDataflow> {
+    let path = index_path("dataflow", input)?;
+    let text = fs::read_to_string(&path).ok()?;
+    mark_used(&path);
+    let mut fields = text.split_whitespace();
+    let hash = fields.next()?;
+    if hash == "declined" {
+        return Some(IndexedDataflow::Declined);
+    }
+    let mut localized = Vec::new();
+    while let Some(off) = fields.next() {
+        localized.push((off.parse().ok()?, fields.next()?.parse().ok()?));
+    }
+    let so_path = path.with_file_name(format!("veryl_aot_{hash}.so"));
+    if !so_path.exists() {
+        return None;
+    }
+    load_module(&so_path)
+        .ok()
+        .map(|module| IndexedDataflow::Compiled(module, localized))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off in tests unless asked for, as a hit emits no source to inspect.
+    static TEST_AOT_INDEX: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_aot_index(on: bool) {
+    TEST_AOT_INDEX.with(|x| x.set(on));
+}
+
+#[cfg(test)]
+thread_local! {
+    static EVENT_SOURCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The event sources `prepare_event` emitted on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_event_sources() -> Vec<String> {
+    EVENT_SOURCES.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+/// Whether every comb range with a dataflow reader that the event can write
+/// was covered by a marking store.
+fn dataflow_event_covered(stmts: &[ProtoStatement], marks: &DataflowMarks) -> bool {
+    let mut spans = DF_COVERED.with(|c| c.borrow().clone());
+    spans.sort_unstable();
+    let mut covered: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match covered.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => covered.push((a, b)),
+        }
+    }
+    let mut ins: Vec<VarOffset> = Vec::new();
+    let mut outs: Vec<VarOffset> = Vec::new();
+    for st in stmts {
+        st.gather_variable_offsets(&mut ins, &mut outs);
+        // `emit_for` stores the loop variable without a mark.
+        crate::ir::opt::dataflow::loop_vars(st, &mut outs);
+    }
+    outs.iter().all(|o| match o {
+        VarOffset::Comb(off) if *off >= 0 => {
+            let x = *off as u32;
+            let i = marks.partition_point(|t| t.1 <= x);
+            match marks.get(i) {
+                Some(t) if t.0 <= x => {
+                    let j = covered.partition_point(|c| c.1 <= x);
+                    covered.get(j).is_some_and(|c| c.0 <= x)
+                }
+                _ => true,
+            }
+        }
+        _ => true,
+    })
+}
+
+const EVENT_GATE_UNCHANGED: &str = "veryl_evg_unchanged(";
 
 /// The idle-subtree gates of `emit_event_function`, applied innermost first:
 /// each replaces its statement range with one unit that checks the gate and
@@ -4969,7 +5124,7 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
                unsigned int n1 = *(unsigned int*)(lb + {ncnt}), w1 = *(unsigned int*)(lb + {wcnt});
                unsigned char *ne = *(unsigned char**)(lb + {neptr});
                for (unsigned int z = n0; z < n1; z++) {{
-                 unsigned char *e = ne + (unsigned long)z * {nesz};
+                 unsigned char *e = ne + (uintptr_t)z * {nesz}u;
                  const uint8_t *cur = ff_values + *(unsigned int*)(e + {neoff});
                  unsigned long long pay = *(unsigned long long*)(e + {nepay});
                  switch (*(unsigned short*)(e + {newc})) {{
@@ -4981,7 +5136,7 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
                }}
                unsigned char *we = *(unsigned char**)(lb + {weptr});
                for (unsigned int z = w0; z < w1; z++) {{
-                 unsigned char *e = we + (unsigned long)z * {wesz};
+                 unsigned char *e = we + (uintptr_t)z * {wesz}u;
                  if (__builtin_memcmp(e + {wepay}, ff_values + *(unsigned int*)(e + {weoff}), *(unsigned char*)(e + {wenb})) != 0) return 0;
                }}
                return 1;
@@ -5018,12 +5173,13 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         let mut calls = String::new();
         for (m, part) in parts.iter().enumerate() {
             fns.push_str(&format!(
-                "static __attribute__((noinline)) void veryl_evg_{k}_{m}{ENTRY_SIG} {{\n{part}}}\n\n"
+                "static __attribute__((noinline)) void veryl_evg_{k}_{m}{ENTRY_SIG} {{\n{}}}\n\n",
+                df_local_marks(part)
             ));
             calls.push_str(&format!("        veryl_evg_{k}_{m}{ENTRY_ARGS};\n"));
         }
-        // Past the settle filter's cap a compare costs more per fire than a
-        // skip saves.  Ungating only makes the group run more often.
+        // Past the cap a compare costs more per fire than a skip saves.
+        // Ungating only makes the group run more often.
         let spans = g.compare_spans();
         if spans
             .iter()
@@ -5096,19 +5252,15 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         } else {
             String::new()
         };
-        // Off: the range runs plain until the re-arm period passes; the
-        // first fire after re-arming runs and takes a fresh snapshot.  On: a
-        // checked fire whose reads all matched skips; otherwise the range
-        // runs, and a run that turned out idle without having been checked
-        // snapshots its reads (a checked one refreshed them span by span).
-        // A dirty streak turns the gate off, for twice as long each time; a
-        // skip resets that.
+        // Mirrors `RtEventGate::enter`/`exit` on the same state bytes.
         units[g.lo] = format!(
             "    {{ uint8_t *eg = comb_values + {st:#x};\n\
              \x20     if (eg[{off}]) {{ uint32_t eg_n, eg_b; __builtin_memcpy(&eg_n, eg + {cnt}, 4); __builtin_memcpy(&eg_b, eg + {per}, 4);\n\
-             \x20       if (++eg_n >= eg_b) {{ eg[{off}] = 0; eg[{idle}] = 0; eg_n = 0; }} __builtin_memcpy(eg + {cnt}, &eg_n, 4);\n\
-             {calls}      }} else {{ int eg_run = 1, eg_chk = 0;\n\
-             \x20     if (eg[{idle}]) {{ eg_run = 0; eg_chk = 1;\n{cmp}      }}\n{check}\
+             \x20       if (++eg_n >= eg_b) {{ eg[{off}] = 0; eg[{idle}] = 0; eg[{held}] = 0; eg_n = 0; }} __builtin_memcpy(eg + {cnt}, &eg_n, 4);\n\
+             {calls}      }} else {{ int eg_run = 0;\n\
+             \x20     if (eg[{held}]) {{\n{cmp}      }} else {{\n{snap}        eg[{held}] = 1; eg_run = 1; }}\n\
+             \x20     int eg_match = !eg_run;\n\
+             \x20     if (!eg[{idle}]) eg_run = 1;\n{check}\
              \x20     if (eg_run) {{\n\
              \x20       uint32_t eg_stk; __builtin_memcpy(&eg_stk, eg + {cnt}, 4);\n\
              \x20       if (++eg_stk >= {streak}u) {{ uint32_t eg_b; __builtin_memcpy(&eg_b, eg + {per}, 4);\n\
@@ -5117,14 +5269,13 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
              \x20       unsigned char *eg_lb = (unsigned char*)write_log;\n\
              \x20       unsigned int eg_n0 = *(unsigned int*)(eg_lb + {ncnt}), eg_w0 = *(unsigned int*)(eg_lb + {wcnt});\n\
              {osnap}{calls}\
-             \x20       int eg_idle = (veryl_evg_unchanged(ff_values, write_log, eg_n0, eg_w0){ocmp});\n\
-             \x20       if (eg_idle && !eg_chk) {{\n{snap}        }}\n\
-             \x20       eg[{idle}] = (uint8_t)eg_idle;\n\
+             \x20       eg[{idle}] = (uint8_t)(eg_match && veryl_evg_unchanged(ff_values, write_log, eg_n0, eg_w0){ocmp});\n\
              \x20     }} else {{ uint32_t eg_z = 0; __builtin_memcpy(eg + {cnt}, &eg_z, 4); __builtin_memcpy(eg + {per}, &eg_z, 4); }} }} }}\n",
             rearm = EVENT_GATE_REARM_FIRES,
             cap = EVENT_GATE_REARM_CAP,
             st = g.state_off as usize,
             idle = GATE_IDLE,
+            held = GATE_HELD,
             off = GATE_OFF,
             cnt = GATE_COUNT,
             per = GATE_PERIOD,
@@ -5139,6 +5290,462 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
     fns
 }
 
+thread_local! {
+    /// The shared template bodies the event being emitted defines: the body's
+    /// address and input ports, then its definition and per-call pushes.
+    static TEV_BODIES: RefCell<Vec<TevBody>> = const { RefCell::new(Vec::new()) };
+    /// The instances' mark tables the event being emitted defines.
+    static TEV_TABLES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct TevBody {
+    key: (usize, Vec<VarOffset>),
+    /// The hash of the body's own source (see `ensure_tev`).
+    hash: u64,
+    /// The body's C type, for the call.
+    fn_type: String,
+    narrow: u64,
+    wide: u64,
+    sites: Vec<MarkSite>,
+}
+
+/// An instance's mark table: its entries, the directory of each site's first
+/// entry (one past the last site at the end), and the comb spans it covers.
+struct InstanceMarks {
+    entries: Vec<(u32, u64)>,
+    dir: Vec<u32>,
+    covered: Vec<(u32, u32)>,
+}
+
+/// The readers' `(word, mask)` of the bytes `kind` names, moved to an
+/// instance, with the comb spans they cover.
+fn site_words(
+    kind: MarkKind,
+    ff: Option<&DataflowMarks>,
+    comb: Option<&DataflowMarks>,
+    ff_delta: isize,
+    comb_delta: isize,
+) -> Option<(MarkWords, Vec<(u32, u32)>)> {
+    let shift = |x: u32, d: isize| u32::try_from(x as isize + d).ok();
+    match kind {
+        MarkKind::Ff { lo, hi } => Some((
+            ff_mark_words(ff?, shift(lo, ff_delta)?, shift(hi, ff_delta)?),
+            Vec::new(),
+        )),
+        MarkKind::Comb { lo, hi } => {
+            let marks = comb?;
+            let (lo, hi) = (shift(lo, comb_delta)?, shift(hi, comb_delta)?);
+            let first = marks.partition_point(|t| t.1 <= lo);
+            let hit: Vec<&crate::ir::opt::dataflow::MarkSpan> =
+                marks[first..].iter().take_while(|t| t.0 < hi).collect();
+            let mut words: Vec<(u32, u64)> = Vec::new();
+            for (_, _, c) in &hit {
+                for &(w, m) in c {
+                    match words.iter_mut().find(|x| x.0 == w) {
+                        Some(x) => x.1 |= m,
+                        None => words.push((w, m)),
+                    }
+                }
+            }
+            Some((words, hit.iter().map(|t| (t.0, t.1)).collect()))
+        }
+    }
+}
+
+/// Whether any instance of the body being emitted has readers of `kind`.
+fn peers_read(kind: MarkKind) -> bool {
+    let ff = DF_FF_MARKS.with(|m| m.borrow().clone());
+    let comb = DF_EVENT_MARKS.with(|m| m.borrow().clone());
+    let peers = SHARED_PEERS.with(|p| Arc::clone(&p.borrow()));
+    peers.iter().any(|&(f, c)| {
+        site_words(kind, ff.as_ref(), comb.as_ref(), f, c).is_some_and(|(w, _)| !w.is_empty())
+    })
+}
+
+/// The readers' spans `[lo, hi)` overlaps in any instance of the body being
+/// emitted, joined and moved back to the body's offsets: the bytes a watch of
+/// a store there compares, as a store names only its first byte.
+fn peers_comb_span(lo: u32, hi: u32) -> Option<(u32, u32)> {
+    let comb = DF_EVENT_MARKS.with(|m| m.borrow().clone())?;
+    let peers = SHARED_PEERS.with(|p| Arc::clone(&p.borrow()));
+    let shift = |x: u32, d: isize| u32::try_from(x as isize + d).ok();
+    let mut span: Option<(u32, u32)> = None;
+    for &(_, d) in peers.iter() {
+        let (Some(l), Some(h)) = (shift(lo, d), shift(hi, d)) else {
+            continue;
+        };
+        let first = comb.partition_point(|t| t.1 <= l);
+        let mut hit = comb[first..].iter().take_while(|t| t.0 < h);
+        let Some(head) = hit.next() else {
+            continue;
+        };
+        let tail = hit.last().unwrap_or(head);
+        let (a, b) = (shift(head.0, -d)?, shift(tail.1, -d)?);
+        span = Some(span.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+    }
+    span
+}
+
+/// The `(ff_delta, comb_delta)` of every instance calling a shared body, by
+/// the body's address.
+pub type TevPeers = HashMap<usize, Arc<Vec<(isize, isize)>>>;
+
+/// Every instance's deltas of each shared body, for the events compiled
+/// next; `None` clears them.
+pub fn set_tev_peers(peers: Option<TevPeers>) {
+    TEV_PEERS.with(|p| *p.borrow_mut() = peers.unwrap_or_default());
+}
+
+/// One instance's mark table for `sites`.
+fn instance_marks(sites: &[MarkSite], ff_delta: isize, comb_delta: isize) -> Option<InstanceMarks> {
+    let ff = DF_FF_MARKS.with(|m| m.borrow().clone());
+    let comb = DF_EVENT_MARKS.with(|m| m.borrow().clone());
+    let mut marks = InstanceMarks {
+        entries: Vec::new(),
+        dir: Vec::with_capacity(sites.len() + 1),
+        covered: Vec::new(),
+    };
+    for site in sites {
+        let (words, covered) =
+            site_words(site.kind, ff.as_ref(), comb.as_ref(), ff_delta, comb_delta)?;
+        marks.dir.push(marks.entries.len() as u32);
+        marks.entries.extend(words);
+        marks.covered.extend(covered);
+    }
+    marks.dir.push(marks.entries.len() as u32);
+    Some(marks)
+}
+
+/// One template instance's statements of the event: a call to the template's
+/// shared body, or the statements laid out when the body cannot be shared.
+fn emit_hier_events(h: &crate::ir::ProtoHierEvents) -> Option<String> {
+    let inputs: Vec<(VarOffset, VarOffset)> = h
+        .inputs
+        .iter()
+        .map(|(from, to)| (from.adjust(-h.ff_delta, -h.comb_delta), *to))
+        .collect();
+    let key = (
+        Arc::as_ptr(&h.stmts) as usize,
+        inputs.iter().map(|x| x.0).collect::<Vec<_>>(),
+    );
+    let found = TEV_BODIES.with(|b| b.borrow().iter().position(|t| t.key == key));
+    let k = match found {
+        Some(k) => k,
+        None => {
+            let k = TEV_BODIES.with(|b| b.borrow().len());
+            let peers = TEV_PEERS
+                .with(|p| p.borrow().get(&key.0).cloned())
+                .unwrap_or_else(|| Arc::new(vec![(h.ff_delta, h.comb_delta)]));
+            SHARED_PEERS.with(|p| *p.borrow_mut() = peers);
+            let Some(body) = emit_tev_body(k, &h.stmts, &key.1) else {
+                if crate::ir::hier::diag() {
+                    eprintln!("[hier] event body of {} statements laid out", h.stmts.len());
+                }
+                return emit_laid_out(h);
+            };
+            TEV_BODIES.with(|b| {
+                b.borrow_mut().push(TevBody {
+                    key,
+                    hash: body.0,
+                    fn_type: body.1,
+                    narrow: body.2,
+                    wide: body.3,
+                    sites: body.4,
+                })
+            });
+            k
+        }
+    };
+    let marks = TEV_BODIES.with(|b| {
+        let b = b.borrow();
+        instance_marks(&b[k].sites, h.ff_delta, h.comb_delta)
+    });
+    let Some(marks) = marks else {
+        if crate::ir::hier::diag() {
+            eprintln!(
+                "[hier] event instance at {} laid out: its marks differ",
+                h.ff_delta
+            );
+        }
+        return emit_laid_out(h);
+    };
+    DF_COVERED.with(|c| c.borrow_mut().extend(marks.covered));
+    let table = if marks.dir.len() == 1 {
+        "(const veryl_mk_t *)0, (const unsigned *)0".to_string()
+    } else {
+        TEV_TABLES.with(|t| {
+            let mut t = t.borrow_mut();
+            let name = format!("veryl_tev_{k}_m{}", t.len());
+            let mut list: Vec<String> = marks
+                .entries
+                .iter()
+                .map(|(w, m)| format!("{{{w}u, {m:#x}ULL}}"))
+                .collect();
+            // C has no empty array.
+            if list.is_empty() {
+                list.push("{0u, 0ULL}".to_string());
+            }
+            let dir: Vec<String> = marks.dir.iter().map(|d| format!("{d}u")).collect();
+            t.push(format!(
+                "static const veryl_mk_t {name}[] = {{{}}};\nstatic const unsigned {name}_d[] = {{{}}};\n",
+                list.join(", "),
+                dir.join(", ")
+            ));
+            format!("{name}, {name}_d")
+        })
+    };
+    let (narrow, wide, hash, fn_type) = TEV_BODIES.with(|b| {
+        let t = &b.borrow()[k];
+        (t.narrow, t.wide, t.hash, t.fn_type.clone())
+    });
+    EVENT_NARROW_PUSHES.with(|c| c.set(c.get() + narrow));
+    EVENT_WIDE_PUSHES.with(|c| c.set(c.get() + wide));
+    // The body is found once per call site, then called directly.
+    let mut call = format!(
+        "(({fn_type})({{ static void *_tb; if (__builtin_expect(!_tb, 0)) _tb = veryl_tev_resolve_cb({hash:#018x}ULL); _tb; }}))\
+         (ff_values + ({ff}), comb_values + ({comb}), write_log, ff_delta, (intptr_t)({ff}), {table}",
+        ff = h.ff_delta,
+        comb = h.comb_delta,
+    );
+    for (_, to) in &inputs {
+        let buf = if to.is_ff() {
+            "ff_values"
+        } else {
+            "comb_values"
+        };
+        call.push_str(&format!(", {buf} + {:#x}", to.raw()));
+    }
+    call.push_str(");");
+    Some(call)
+}
+
+fn emit_laid_out(h: &crate::ir::ProtoHierEvents) -> Option<String> {
+    let mut out = String::new();
+    for s in &h.expand() {
+        out.push_str(&emit_stmt(s)?);
+        out.push(' ');
+    }
+    Some(out)
+}
+
+/// The shared body `veryl_tev_<k>` over `stmts`, in the reference instance's
+/// offsets, with the pushes one call makes; `None` when some part of it
+/// cannot be relative to the instance.
+fn emit_tev_body(
+    k: usize,
+    stmts: &[ProtoStatement],
+    inputs: &[VarOffset],
+) -> Option<(u64, String, u64, u64, Vec<MarkSite>)> {
+    let _ = k;
+    let narrow0 = EVENT_NARROW_PUSHES.with(|c| c.get());
+    let wide0 = EVENT_WIDE_PUSHES.with(|c| c.get());
+    let outlined0 = OUTLINED.with(|o| o.borrow().len());
+    SHARED_EVENT.with(|c| c.set(true));
+    SHARED_MARKS.with(|s| s.borrow_mut().clear());
+    SHARED_INPUTS.with(|v| {
+        *v.borrow_mut() = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (*o, format!("_in{i}")))
+            .collect()
+    });
+    let units = (|| {
+        let mut units = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            units.push(format!("    {}\n", emit_stmt(s)?));
+        }
+        Some(units)
+    })();
+    SHARED_EVENT.with(|c| c.set(false));
+    SHARED_INPUTS.with(|v| v.borrow_mut().clear());
+    let sites = SHARED_MARKS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let narrow = EVENT_NARROW_PUSHES.with(|c| c.replace(narrow0)) - narrow0;
+    let wide = EVENT_WIDE_PUSHES.with(|c| c.replace(wide0)) - wide0;
+    // An outlined block takes no `_ffr` or input pointer.
+    let outlined = OUTLINED.with(|o| {
+        let mut o = o.borrow_mut();
+        let grew = o.len() > outlined0;
+        o.truncate(outlined0);
+        grew
+    });
+    if crate::ir::hier::diag() {
+        eprintln!(
+            "[hier] event body: emitted={} outlined={outlined}",
+            units.is_some()
+        );
+    }
+    let units = units?;
+    if outlined {
+        return None;
+    }
+    // A read the input hook did not reach would take the port copy, which
+    // settles after the event fires.
+    for o in inputs {
+        let buf = if o.is_ff() {
+            "ff_values"
+        } else {
+            "comb_values"
+        };
+        let unreached = format!("{buf} + {:#x}", o.raw());
+        let names = |u: &str| {
+            u.match_indices(&unreached).any(|(i, m)| {
+                !u[i + m.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_hexdigit())
+            })
+        };
+        if units.iter().any(|u| names(u)) {
+            if crate::ir::hier::diag() {
+                eprintln!("[hier] event body reads input {unreached} directly");
+            }
+            return None;
+        }
+    }
+    let mut params = String::from(
+        "uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta, intptr_t _ffr, const veryl_mk_t *_mt, const unsigned *_md",
+    );
+    let mut args = String::from("ff_values, comb_values, write_log, ff_delta, _ffr, _mt, _md");
+    let mut types = String::from(
+        "uint8_t *, uint8_t *, uint64_t *, intptr_t, intptr_t, const veryl_mk_t *, const unsigned *",
+    );
+    for i in 0..inputs.len() {
+        params.push_str(&format!(", const uint8_t *_in{i}"));
+        args.push_str(&format!(", _in{i}"));
+        types.push_str(", const uint8_t *");
+    }
+    let src = tev_body_source(&params, &args, &units);
+    let (_, _, hash) = compile_key(&src);
+    let hash = u64::from_str_radix(&hash, 16).ok()?;
+    // Compiled from the first event that needs it, alongside the events.
+    let first = tev_sources()
+        .lock()
+        .ok()?
+        .insert(hash, Arc::new(src.clone()))
+        .is_none();
+    if first {
+        compile_into(src, true, Arc::new(OnceLock::new()), Vec::new());
+    }
+    Some((hash, format!("void (*)({types})"), narrow, wide, sites))
+}
+
+/// A shared template body as a source of its own, compiled once whatever
+/// events call it: part functions over `units` behind one exported entry.
+fn tev_body_source(params: &str, args: &str, units: &[String]) -> String {
+    let mut src = event_header("// AOT-C event template body; do not edit.\n");
+    src.push_str("typedef struct { unsigned w; unsigned long long m; } veryl_mk_t;\n");
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for u in units {
+        cur.push_str(u);
+        if cur.len() >= ENTRY_PART_BYTES {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() || parts.is_empty() {
+        parts.push(cur);
+    }
+    for (k, part) in parts.iter().enumerate() {
+        src.push_str(&format!(
+            "static __attribute__((noinline)) void veryl_aot_tevp{k}({params}) {{\n{part}}}\n\n"
+        ));
+    }
+    src.push_str(ENTRY_SECTION_MARKER);
+    src.push_str(&format!(
+        "\n{ENTRY_ATTR}\nvoid veryl_tev_body({params}) {{\n"
+    ));
+    for k in 0..parts.len() {
+        src.push_str(&format!("    veryl_aot_tevp{k}({args});\n"));
+    }
+    src.push_str("}\n");
+    // `load_module` takes every module by this entry.
+    src.push_str(&format!(
+        "{ENTRY_ATTR}\nvoid veryl_aot_eval{ENTRY_SIG} {{ (void)ff_values; (void)comb_values; (void)write_log; (void)ff_delta; }}\n"
+    ));
+    src
+}
+
+/// The sources of the shared template bodies emitted in this process, by
+/// the hash of each.
+fn tev_sources() -> &'static Mutex<HashMap<u64, Arc<String>>> {
+    static SOURCES: std::sync::LazyLock<Mutex<HashMap<u64, Arc<String>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::default()));
+    &SOURCES
+}
+
+/// The shared template bodies loaded in this process: each module, kept
+/// alive, and its entry.
+fn tev_loaded() -> &'static Mutex<HashMap<u64, (EmittedModule, usize)>> {
+    static LOADED: std::sync::LazyLock<Mutex<HashMap<u64, (EmittedModule, usize)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::default()));
+    &LOADED
+}
+
+/// Load the shared template body `hash`, compiling it from the source this
+/// process emitted when the cache does not hold it; `false` when neither can.
+fn ensure_tev(hash: u64) -> bool {
+    if tev_loaded().lock().is_ok_and(|l| l.contains_key(&hash)) {
+        return true;
+    }
+    let Ok(cache_dir) = aot_c_cache_dir() else {
+        return false;
+    };
+    let so_path = cache_dir.join(format!("veryl_aot_{hash:016x}.so"));
+    let module = if so_path.exists() {
+        load_module(&so_path).ok()
+    } else {
+        let src = tev_sources()
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&hash).cloned());
+        src.and_then(|src| compile_source(&src).ok())
+    };
+    let Some(module) = module else {
+        return false;
+    };
+    type Body = unsafe extern "C" fn();
+    // SAFETY: a body module exports `veryl_tev_body`.
+    let Some(entry) = (unsafe { module._lib.get::<Body>(b"veryl_tev_body\0") })
+        .ok()
+        .map(|f| *f as usize)
+    else {
+        return false;
+    };
+    if let Ok(mut l) = tev_loaded().lock() {
+        l.entry(hash).or_insert((module, entry));
+    }
+    true
+}
+
+/// The shared template bodies `src` calls.
+fn tev_deps(src: &str) -> Vec<u64> {
+    const AT: &str = "veryl_tev_resolve_cb(0x";
+    let mut deps: Vec<u64> = src
+        .match_indices(AT)
+        .filter_map(|(i, _)| {
+            u64::from_str_radix(src.get(i + AT.len()..i + AT.len() + 16)?, 16).ok()
+        })
+        .collect();
+    deps.sort_unstable();
+    deps.dedup();
+    deps
+}
+
+/// Whether every shared template body `src` calls is loaded, loading them.
+fn tev_ready(src: &str) -> bool {
+    tev_deps(src).into_iter().all(ensure_tev)
+}
+
+/// The entry of the loaded shared template body `hash`, for the calls an
+/// event makes; null only for a body no published event calls.
+unsafe extern "C" fn veryl_tev_resolve(hash: u64) -> *const c_void {
+    tev_loaded()
+        .lock()
+        .ok()
+        .and_then(|l| l.get(&hash).map(|x| x.1 as *const c_void))
+        .unwrap_or(std::ptr::null())
+}
+
 /// Emit one `veryl_aot_eval` function for an event statement sequence.
 /// FF-target assigns push WriteLogEntries via `write_log` (unused in
 /// the comb path).
@@ -5148,11 +5755,15 @@ fn emit_event_function(
     gates: &[EventGate],
 ) -> Option<String> {
     reset_wide_tmp();
+    TEV_BODIES.with(|b| b.borrow_mut().clear());
+    TEV_TABLES.with(|t| t.borrow_mut().clear());
+    DF_WRAP_SEQ.with(|c| c.set(0));
     // Localization never applies to the event path; clear any residue a failed
     // comb emit may have left so event reads never hit `_cl_*`.
     clear_current_local();
     EVENT_NARROW_PUSHES.with(|c| c.set(0));
     EVENT_WIDE_PUSHES.with(|c| c.set(0));
+    OUTLINED.with(|o| o.borrow_mut().clear());
     let diag = std::env::var("VERYL_AOT_C_EVENT_DIAG").as_deref() == Ok("1");
     set_event_mode(true);
     EVENT_SKIP_UNCHANGED.with(|c| c.set(skip_unchanged));
@@ -5161,6 +5772,10 @@ fn emit_event_function(
         // them over several part functions instead of one enormous body.
         let mut units: Vec<String> = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
+            if let ProtoStatement::HierEvents(h) = stmt {
+                units.push(format!("    {}\n", emit_hier_events(h)?));
+                continue;
+            }
             let s = match emit_stmt(stmt) {
                 Some(s) => s,
                 None => {
@@ -5209,7 +5824,7 @@ fn emit_event_function(
                         );
                         // Full census of ALL uncovered event stmts (event_mode
                         // is set), so a single fix doesn't just surface the
-                        // next bail.  Mirrors the whole_comb census.
+                        // next bail.
                         let mut census: Vec<String> = Vec::new();
                         for s in stmts {
                             collect_uncovered(s, &mut census);
@@ -5264,26 +5879,28 @@ fn emit_event_function(
     })();
     set_event_mode(false);
     EVENT_SKIP_UNCHANGED.with(|c| c.set(false));
-    let mut units = body_res?;
+    let Some(mut units) = body_res else {
+        OUTLINED.with(|o| o.borrow_mut().clear());
+        return None;
+    };
+    let outlined = take_outlined();
     let gate_fns = apply_event_gates(&mut units, gates);
     // > u32::MAX pushes per eval can't be reserved in one call; bail to
     // Cranelift (which checks per push) rather than under-reserving.
     let narrow_pushes = u32::try_from(EVENT_NARROW_PUSHES.with(|c| c.get())).ok()?;
     let wide_pushes = u32::try_from(EVENT_WIDE_PUSHES.with(|c| c.get())).ok()?;
-    let mut src = String::from(
-        "// AOT-C event; do not edit.\n\
-         #include <stdint.h>\n\
-         typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
-         typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
-         typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
-         typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n\
-         typedef void (*veryl_sysfn_t)(const unsigned char*, unsigned long, const unsigned long long*, const unsigned int*, unsigned long, unsigned);\n\
-         __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb = 0;\n\
-         __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
-    );
-    src.push_str(WIDEOPS_C_DECLS);
-    src.push_str(WIDEOPS_C_INLINE);
-    src.push('\n');
+    let mut src = event_header("// AOT-C event; do not edit.\n");
+    // Ahead of every function, so each translation unit sees them.
+    if TEV_BODIES.with(|b| !b.borrow().is_empty()) {
+        src.push_str(TEV_CB_C);
+        TEV_TABLES.with(|t| {
+            for table in t.borrow_mut().drain(..) {
+                src.push_str(&table);
+            }
+        });
+    }
+    TEV_BODIES.with(|b| b.borrow_mut().clear());
+    src.push_str(&outlined);
     src.push_str(&gate_fns);
     // The bulk reserve is the ENTRY PREAMBLE, not body text: split or not it
     // stays in `veryl_aot_eval` ahead of the parts, so it dominates every
@@ -5293,6 +5910,62 @@ fn emit_event_function(
         &units,
     ));
     Some(src)
+}
+
+/// The declarations every event source starts with, after its first line.
+fn event_header(first_line: &str) -> String {
+    let mut src = String::from(first_line);
+    src.push_str(
+        "#include <stdint.h>\n\
+         typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
+         typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
+         typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
+         typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n\
+         typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+         __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb = 0;\n\
+         __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
+    );
+    src.push_str(WIDEOPS_C_DECLS);
+    src.push_str(WIDEOPS_C_INLINE);
+    src.push_str(selection::INLINE);
+    src.push('\n');
+    src
+}
+
+/// `body` with the `_dfm_<word>` its marks collect in declared ahead of it
+/// and flushed into `ff_delta` after it.  Every C function holding marks gets
+/// its own: a read-modify-write of `ff_delta` per mark would chain the marks
+/// through store forwarding.  Only the words the body touches are declared,
+/// since the dirty buffer spans every partition.
+fn df_local_marks(body: &str) -> String {
+    let mut words: Vec<u32> = body
+        .match_indices("_dfm_")
+        .filter_map(|(i, m)| {
+            let digits = &body[i + m.len()..];
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            digits[..end].parse().ok()
+        })
+        .collect();
+    if words.is_empty() {
+        return body.to_string();
+    }
+    words.sort_unstable();
+    words.dedup();
+    let mut out = String::new();
+    for w in &words {
+        out.push_str(&format!("    uint64_t _dfm_{w} = 0;\n"));
+    }
+    out.push_str(body);
+    out.push_str("    if (ff_delta) {\n");
+    for w in &words {
+        out.push_str(&format!(
+            "        ((uint64_t *)ff_delta)[{w}] |= _dfm_{w};\n"
+        ));
+    }
+    out.push_str("    }\n");
+    out
 }
 
 /// Prologue for `veryl_aot_eval`: one bulk reserve covering the body's
@@ -5336,8 +6009,9 @@ fn emit_reserve_prologue(narrow: u32, wide: u32) -> String {
 /// Event-path `$display` / `$write` → a call into the Rust formatter
 /// (`veryl_sysfn_cb`, wired by `compile_source`), instead of bailing.  Reuses
 /// the interpret path's formatting + `output_buffer` for byte-identical,
-/// correctly-buffered output.  Args must be ≤ 64 bits (wider → bail to
-/// Cranelift, preserving correctness).  `newline` = true for `$display`.
+/// correctly-buffered output.  Each argument takes `ceil(width / 64)`
+/// consecutive words of `_v`, least significant first; `_w` holds one entry
+/// per argument.  `newline` = true for `$display`.
 fn emit_event_print(format_str: &str, args: &[ProtoExpression], newline: bool) -> Option<String> {
     let n = args.len();
     let nl = newline as u32;
@@ -5351,31 +6025,54 @@ fn emit_event_print(format_str: &str, args: &[ProtoExpression], newline: bool) -
     let mut s = format!("{{ static const unsigned char _f[] = {{ {fbytes}0 }};");
     if n == 0 {
         s.push_str(&format!(
-            " if (veryl_sysfn_cb) veryl_sysfn_cb(_f, {flen}ul, 0, 0, 0ul, {nl}u); }}"
+            " if (veryl_sysfn_cb) veryl_sysfn_cb(_f, (uintptr_t){flen}u, 0, 0, (uintptr_t)0, {nl}u); }}"
         ));
         return Some(s);
     }
-    s.push_str(&format!(
-        " unsigned long long _v[{n}]; unsigned int _w[{n}];"
-    ));
+    let mut body = String::new();
+    let mut nv = 0usize;
     for (i, arg) in args.iter().enumerate() {
         let w = arg.width();
-        if w == 0 || w > 64 {
-            return None; // wide arg → bail to Cranelift
+        // The width field is 16 bits wide in the packed `_w` entry.
+        if w == 0 || w > 0xffff {
+            return None;
         }
-        let e = emit_expr(arg)?;
-        let mask = width_mask(w);
         // Pack signedness (bit 16) alongside the width so the Rust formatter
         // rebuilds the AnalyzerValue exactly as the interpreter's eval() would
         // — signedness changes %d/%s output (signed decimal) and the event
         // path must match the Cranelift/interpret path byte-for-byte.
         let packed = w | ((arg.expr_context().signed as usize) << 16);
-        s.push_str(&format!(
-            " _v[{i}] = (unsigned long long)({e}) & 0x{mask:x}ULL; _w[{i}] = {packed}u;"
-        ));
+        if w <= 64 {
+            let e = emit_expr(arg)?;
+            let mask = width_mask(w);
+            body.push_str(&format!(
+                " _v[{nv}] = (unsigned long long)({e}) & 0x{mask:x}ULL;"
+            ));
+            nv += 1;
+        } else {
+            let nw = w.div_ceil(64);
+            let mut pre = String::new();
+            let r = emit_wide_operand(arg, native_bytes(w), &mut pre)?;
+            body.push_str(&format!(" {{ {pre}"));
+            for k in 0..nw {
+                let bits = (w - 64 * k).min(64);
+                body.push_str(&format!(
+                    " _v[{}] = (unsigned long long)VW_RD({addr}, {k}) & 0x{mask:x}ULL;",
+                    nv + k,
+                    addr = r.addr,
+                    mask = width_mask(bits),
+                ));
+            }
+            body.push_str(" }");
+            nv += nw;
+        }
+        body.push_str(&format!(" _w[{i}] = {packed}u;"));
     }
     s.push_str(&format!(
-        " if (veryl_sysfn_cb) veryl_sysfn_cb(_f, {flen}ul, _v, _w, {n}ul, {nl}u); }}"
+        " unsigned long long _v[{nv}]; unsigned int _w[{n}];{body}"
+    ));
+    s.push_str(&format!(
+        " if (veryl_sysfn_cb) veryl_sysfn_cb(_f, (uintptr_t){flen}u, _v, _w, (uintptr_t){n}u, {nl}u); }}"
     ));
     Some(s)
 }
@@ -5436,24 +6133,35 @@ fn gc_age() -> Option<Duration> {
     (hours != 0).then(|| Duration::from_secs(hours * 3600))
 }
 
-/// A compile's own temp files, `veryl_aot_<hash>.<pid>.<n>.<ext>`; published
+/// A compile's own temp files, `veryl_aot_<hash>.<pid>.<n>.<ext>`, and the
+/// split units it compiles, `….u<i>.c` and their `….u<i>.c.o`; published
 /// artifacts carry no such infix.  A failed compile's `.log` is left alone:
 /// it is the only record of why it failed.
 fn is_temp_artifact(name: &str) -> bool {
-    let mut parts = name.split('.');
-    let (Some(stem), Some(pid), Some(ctr), Some(ext), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
+    let mut parts = name.splitn(4, '.');
+    let (Some(stem), Some(pid), Some(ctr), Some(rest)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return false;
+    };
+    let is_unit = |rest: &str| {
+        let unit = rest
+            .strip_suffix(".c.o")
+            .or_else(|| rest.strip_suffix(".c"));
+        unit.and_then(|u| u.strip_prefix('u'))
+            .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
     };
     stem.starts_with("veryl_aot_")
         && pid.parse::<u64>().is_ok()
         && ctr.parse::<u64>().is_ok()
-        && matches!(ext, "c" | "so")
+        && (matches!(rest, "c" | "so" | "job" | "list") || is_unit(rest))
+}
+
+/// A compile lock, `veryl_aot_<hash>.lock`.  Its owner releases it when the
+/// compile ends, so one past the sweep cutoff belongs to a compile that died.
+fn is_compile_lock(name: &str) -> bool {
+    name.strip_suffix(".lock")
+        .is_some_and(|stem| stem.starts_with("veryl_aot_") && !stem.contains('.'))
 }
 
 fn sweep_temp_artifacts(dir: &Path, cutoff: std::time::SystemTime) {
@@ -5463,7 +6171,7 @@ fn sweep_temp_artifacts(dir: &Path, cutoff: std::time::SystemTime) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !is_temp_artifact(name) {
+        if !is_temp_artifact(name) && !is_compile_lock(name) {
             continue;
         }
         let stale = entry
@@ -5476,7 +6184,7 @@ fn sweep_temp_artifacts(dir: &Path, cutoff: std::time::SystemTime) {
     }
 }
 
-/// Sweep the temp files of compiles that never published.
+/// Sweep the temp files and locks of compiles that never published.
 ///
 /// The compiler is detached so it can publish after the run exits; nothing
 /// observes it dying either, so its temp files would stay forever.  Their
@@ -5494,9 +6202,127 @@ fn gc_orphan_temps(cache_dir: &Path) {
     });
 }
 
-/// The chunked emit writes this a few hundred lines above, so the split below
-/// cannot drift from it.
+/// How long a published artifact may go unused before the cache drops it
+/// (`VERYL_AOT_C_RETAIN_DAYS`, default 7; 0 keeps everything).  Use bumps the
+/// mtime of `.so` and `.idx` files, so the age is time since last use; a
+/// dropped entry costs one recompile.
+fn retention() -> Option<Duration> {
+    let days = std::env::var("VERYL_AOT_C_RETAIN_DAYS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(7);
+    (days != 0).then(|| Duration::from_secs(days * 24 * 3600))
+}
+
+/// How often a cache directory is scanned for unused artifacts.  A scan
+/// stats every entry, which runs to seconds on a directory of a few hundred
+/// thousand files.
+const GC_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// How long a started scan holds others off.  A scan dies with its process,
+/// so a claim that never completes expires after this and another process
+/// takes the scan over.
+const GC_LEASE: Duration = Duration::from_secs(600);
+
+/// The cache's own record of its unused-artifact scans: its mtime is when the
+/// next one is due, less [`GC_INTERVAL`].
+const GC_STAMP: &str = "veryl_aot_gc.stamp";
+
+/// A published cache entry: an object, its index, a kept source or the log of
+/// a failed compile.  Temps and locks have their own rules.
+fn is_published_artifact(name: &str) -> bool {
+    name.starts_with("veryl_aot_")
+        && [".so", ".idx", ".c", ".log"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        && !is_temp_artifact(name)
+}
+
+fn sweep_unused_artifacts(dir: &Path, cutoff: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_published_artifact(name) {
+            continue;
+        }
+        let unused = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m < cutoff);
+        if unused {
+            // A `.so` another process still has loaded refuses deletion on
+            // Windows; it was used too recently to get here anyway.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Sets the stamp so the next scan of `dir` is due after `wait`.
+fn set_gc_stamp(dir: &Path, wait: Duration) -> bool {
+    let stamp = dir.join(GC_STAMP);
+    let Some(time) = (std::time::SystemTime::now() + wait).checked_sub(GC_INTERVAL) else {
+        return false;
+    };
+    fs::write(&stamp, b"").is_ok()
+        && fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .and_then(|f| f.set_modified(time))
+            .is_ok()
+}
+
+/// Takes this interval's scan of `dir` for [`GC_LEASE`].  Two processes may
+/// both take it; deleting twice is harmless.
+fn claim_gc_scan(dir: &Path) -> bool {
+    // A stamp in the future means the clock went back; waiting for it to
+    // catch up could stall the cache for as long.
+    let due = fs::metadata(dir.join(GC_STAMP))
+        .and_then(|m| m.modified())
+        .map_or(true, |t| t.elapsed().map_or(true, |e| e >= GC_INTERVAL));
+    due && set_gc_stamp(dir, GC_LEASE)
+}
+
+/// Records a finished scan, holding the next one off for [`GC_INTERVAL`].
+fn finish_gc_scan(dir: &Path) {
+    set_gc_stamp(dir, GC_INTERVAL);
+}
+
+/// Drops published artifacts unused for longer than [`retention`], at most
+/// once per [`GC_INTERVAL`] per cache directory.
+///
+/// The scan runs on its own thread so no simulation waits for it.  A process
+/// that exits first leaves the rest to whoever takes the scan once its lease
+/// runs out.  Losing a race with a process about to load an entry the scan
+/// deletes only drops that process to Cranelift.
+fn gc_unused_artifacts(dir: &Path) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let Some(cutoff) =
+            retention().and_then(|age| std::time::SystemTime::now().checked_sub(age))
+        else {
+            return;
+        };
+        if !claim_gc_scan(dir) {
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let _ = thread::Builder::new()
+            .name("veryl-aot-gc".into())
+            .spawn(move || {
+                sweep_unused_artifacts(&dir, cutoff);
+                finish_gc_scan(&dir);
+            });
+    });
+}
+
+/// The head of every emitted chunk function.  The emitters and the split
+/// below share it, so the split cannot drift from what they write.
 const CHUNK_FN_MARKER: &str = "static __attribute__((noinline)) void veryl_aot_chunk_";
+/// A dataflow cell: returns the marks it sets in its own dirty word.
+const CELL_FN_MARKER: &str = "static __attribute__((noinline)) uint64_t veryl_aot_chunk_";
 
 /// Bytes of C per translation unit, and the ceiling on how many to make.
 ///
@@ -5544,11 +6370,11 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
     if n < 2 {
         return None;
     }
-    let lines: Vec<&str> = src.split('\n').collect();
+    let (lines, helpers_at) = hoist_static_helpers(src.split('\n').collect())?;
     let chunk_starts: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.starts_with(CHUNK_FN_MARKER))
+        .filter(|(_, l)| split_fn_signature(l).is_some())
         .map(|(i, _)| i)
         .collect();
     // Fewer chunks than units would leave empty ones; the entry functions must
@@ -5570,13 +6396,11 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
 
     let header = &lines[..chunk_starts[0]];
     let entries = &lines[entry_start..];
-    // Only the wide-op table may cross units, and only because the split gives
-    // it one definition and the rest a declaration.  Anything else exported
-    // from the header would lose its definition in the non-entry units, so
-    // leave such a source whole.
+    // Any other exported header line would lose its definition in the
+    // non-entry units.
     if header
         .iter()
-        .any(|l| l.starts_with(ENTRY_ATTR) && !l.contains(WIDEOPS_DEF) && !l.contains(WIDEOPS_SET))
+        .any(|l| l.starts_with(ENTRY_ATTR) && !CROSS_UNIT.iter().any(|x| cross_unit_hit(l, x)))
     {
         return None;
     }
@@ -5586,12 +6410,10 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
     let decls: Vec<String> = chunk_starts
         .iter()
         .filter_map(|&i| {
-            let name = lines[i]
-                .strip_prefix(CHUNK_FN_MARKER)?
-                .split('(')
-                .next()?
-                .trim();
-            Some(format!("{CHUNK_DECL_ATTR} void veryl_aot_chunk_{name}(uint8_t *__restrict__, uint8_t *__restrict__, uint64_t *__restrict__);"))
+            Some(format!(
+                "{CHUNK_DECL_ATTR} {};",
+                split_fn_signature(lines[i])?
+            ))
         })
         .collect();
     if decls.len() != chunk_starts.len() {
@@ -5642,20 +6464,33 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
             chunk_starts[bound[part + 1]]
         };
         let mut out: Vec<String> = Vec::with_capacity(header.len() + decls.len() + (hi - lo) + 16);
-        for l in header {
-            // The wide-op table has one definition, in the entry unit; the
-            // others reach it through the dynamic symbol the setter publishes.
+        for (i, l) in header.iter().enumerate() {
+            // The hoisted helpers may call any chunk, an outlined block in particular.
+            if i == helpers_at {
+                out.extend(decls.iter().cloned());
+            }
+            // Not weak per unit: PE exports no weak definition.
             if part == 0 || !l.starts_with(ENTRY_ATTR) {
                 out.push((*l).to_string());
-            } else if l.contains(WIDEOPS_DEF) {
-                out.push(format!("extern {WIDEOPS_DEF}"));
+            } else if let Some(def) = [WIDEOPS_DEF, SYSFN_DEF, HIER_DEF, HIER_BATCH_DEF, TEV_DEF]
+                .into_iter()
+                .find(|x| cross_unit_hit(l, x))
+            {
+                out.push(format!("extern {def}"));
             }
         }
-        out.extend(decls.iter().cloned());
+        if helpers_at >= header.len() {
+            out.extend(decls.iter().cloned());
+        }
         out.extend(
             lines[lo..hi]
                 .iter()
-                .map(|l| l.replace(CHUNK_FN_MARKER, CHUNK_DEF_PREFIX)),
+                .map(|l| match l.strip_prefix(SPLIT_FN_PREFIX) {
+                    Some(rest) if split_fn_signature(l).is_some() => {
+                        format!("{CHUNK_DECL_ATTR} {rest}")
+                    }
+                    _ => (*l).to_string(),
+                }),
         );
         if part == 0 {
             out.extend(entries.iter().map(|l| (*l).to_string()));
@@ -5665,6 +6500,60 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
     Some(units)
 }
 
+/// How every function the split can move between units starts.
+const SPLIT_FN_PREFIX: &str = "static __attribute__((noinline)) ";
+
+/// The signature of the movable function `line` opens, written on that one
+/// line: chunks and cells of a comb, parts, outlined blocks and gated groups of
+/// an event.  Whatever is not movable is repeated in every unit.
+fn split_fn_signature(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix(SPLIT_FN_PREFIX)?;
+    let sig = rest.strip_suffix(" {")?;
+    let movable = [" veryl_aot_", " veryl_evg_", " veryl_tev_"];
+    (movable.iter().any(|m| sig.contains(m)) && sig.ends_with(')')).then_some(sig)
+}
+
+/// Whether the header line `line` is the cross-unit definition `def`,
+/// initialized or not.
+fn cross_unit_hit(line: &str, def: &str) -> bool {
+    line.contains(def)
+        || def
+            .strip_suffix(';')
+            .is_some_and(|d| line.contains(&format!("{d} = 0;")))
+}
+
+/// `lines` with every `static` helper defined between the movable functions
+/// moved ahead of the first one, so each unit gets its own copy, and the line
+/// the helpers start at; the entry section after the last one stays.  `None`
+/// when a helper does not end at a closing brace of its own.
+fn hoist_static_helpers(lines: Vec<&str>) -> Option<(Vec<&str>, usize)> {
+    let is_start = |l: &&str| split_fn_signature(l).is_some();
+    let Some(first) = lines.iter().position(is_start) else {
+        let n = lines.len();
+        return Some((lines, n));
+    };
+    let last = lines.iter().rposition(is_start).unwrap_or(first);
+    let mut helpers: Vec<&str> = Vec::new();
+    let mut rest: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = first;
+    while i < lines.len() {
+        let l = lines[i];
+        if i < last && l.starts_with("static ") && split_fn_signature(l).is_none() {
+            let end = i + lines[i..].iter().position(|x| *x == "}")?;
+            helpers.extend(&lines[i..=end]);
+            i = end + 1;
+        } else {
+            rest.push(l);
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    out.extend(&lines[..first]);
+    out.extend(helpers);
+    out.extend(rest);
+    Some((out, first))
+}
+
 const ENTRY_ATTR: &str = "__attribute__((visibility(\"default\")))";
 /// Written once, right after the last chunk function.  Everything below it is
 /// reachable only from the entry unit; locating the boundary by the first
@@ -5672,63 +6561,101 @@ const ENTRY_ATTR: &str = "__attribute__((visibility(\"default\")))";
 const ENTRY_SECTION_MARKER: &str = "// AOT-C entry section; keep with the entry unit.";
 const WIDEOPS_DEF: &str = "veryl_wideops_t veryl_wideops;";
 const WIDEOPS_SET: &str = "void veryl_set_wideops(";
+const SYSFN_DEF: &str = "veryl_sysfn_t veryl_sysfn_cb;";
+const SYSFN_SET: &str = "void veryl_set_sysfn_cb(";
+const HIER_DEF: &str = "veryl_hier_t veryl_hier_cb;";
+const HIER_SET: &str = "void veryl_set_hier_cb(";
+const HIER_BATCH_DEF: &str = "veryl_hier_batch_t veryl_hier_batch_cb;";
+const HIER_BATCH_SET: &str = "void veryl_set_hier_batch_cb(";
+const TEV_DEF: &str = "veryl_tev_resolve_t veryl_tev_resolve_cb;";
+const TEV_SET: &str = "void veryl_set_tev_resolve_cb(";
+const CROSS_UNIT: [&str; 10] = [
+    HIER_BATCH_DEF,
+    HIER_BATCH_SET,
+    WIDEOPS_DEF,
+    WIDEOPS_SET,
+    SYSFN_DEF,
+    SYSFN_SET,
+    HIER_DEF,
+    HIER_SET,
+    TEV_DEF,
+    TEV_SET,
+];
+/// Declares the mark table entry of a shared template body and the callback
+/// an event finds a body through, by the hash of the body's source.
+const TEV_CB_C: &str = "typedef struct { unsigned w; unsigned long long m; } veryl_mk_t;\n\
+     typedef void *(*veryl_tev_resolve_t)(unsigned long long);\n\
+     __attribute__((visibility(\"default\"))) veryl_tev_resolve_t veryl_tev_resolve_cb;\n\
+     __attribute__((visibility(\"default\"))) void veryl_set_tev_resolve_cb(void *p) { veryl_tev_resolve_cb = (veryl_tev_resolve_t)p; }\n";
+/// Declares the callback a dataflow cell runs a hierarchy template class
+/// through, for a plan that holds one.
+const HIER_CB_C: &str = "typedef void (*veryl_hier_t)(unsigned);\n\
+     __attribute__((visibility(\"default\"))) veryl_hier_t veryl_hier_cb;\n\
+     __attribute__((visibility(\"default\"))) void veryl_set_hier_cb(void *p) { veryl_hier_cb = (veryl_hier_t)p; }\n\
+     typedef void (*veryl_hier_batch_t)(unsigned, const unsigned *);\n\
+     __attribute__((visibility(\"default\"))) veryl_hier_batch_t veryl_hier_batch_cb;\n\
+     __attribute__((visibility(\"default\"))) void veryl_set_hier_batch_cb(void *p) { veryl_hier_batch_cb = (veryl_hier_batch_t)p; }\n";
 const CHUNK_DECL_ATTR: &str = "__attribute__((noinline,visibility(\"hidden\")))";
-const CHUNK_DEF_PREFIX: &str =
-    "__attribute__((noinline,visibility(\"hidden\"))) void veryl_aot_chunk_";
 
-/// `compile_source` with an explicit cache directory instead of resolving
-/// it from `VERYL_AOT_CACHE_DIR`/`XDG_CACHE_HOME`/`HOME`.  Tests pass a
-/// per-test dir here directly: the cache dir is a *process-global* env var,
-/// so mutating it from one test perturbs every other test compiling
-/// concurrently (libtest runs tests multi-threaded by default).  Passing it
-/// as an argument keeps each test hermetic without touching shared state.
-fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, String> {
-    fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all: {e}"))?;
-    gc_orphan_temps(cache_dir);
+/// The compiler, its source-independent flags, and whether event sources
+/// drop SLP vectorization.  Read once: every emitted unit asks.
+fn compile_toolchain() -> &'static (String, Vec<String>, bool) {
+    static TOOL: std::sync::OnceLock<(String, Vec<String>, bool)> = std::sync::OnceLock::new();
+    TOOL.get_or_init(|| {
+        let cc_name = std::env::var("VERYL_AOT_CC").unwrap_or_else(|_| "cc".to_string());
+        // Full flag list, built once and used for both the cache key and the
+        // invocation so they can never drift apart.
+        let mut flags: Vec<String> = [
+            // -fstrict-aliasing (default at -O3) lets gcc assume the differently
+            // typed pointer views of one FF (e.g. uint64_t store vs uint32_t
+            // bit-select read) don't alias and cache stale values; -fno-strict-
+            // aliasing prevents that.  -fvisibility=hidden frees LTO to inline/DCE.
+            "-O3",
+            "-fPIC",
+            "-shared",
+            "-fvisibility=hidden",
+            "-fno-strict-aliasing",
+            "-Wno-unused-but-set-variable",
+            "-Wno-overflow",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Without -march, gcc expands the fixed-size shadow copies (event
+        // gates, dataflow boundaries) as `rep movsq`, whose startup stall
+        // dominates at these sizes.  Guarded: clang rejects the flag, and the
+        // failing compile would silently drop the module to Cranelift.  Name
+        // check instead of a probe: a subprocess here would sit on the
+        // async-compile path.
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) && !cc_name.contains("clang") {
+            flags
+                .push("-mmemcpy-strategy=unrolled_loop:256:noalign,libcall:-1:noalign".to_string());
+        }
+        // Optional extra flags via VERYL_AOT_CFLAGS (e.g. PGO sweeps).
+        if let Ok(extra) = std::env::var("VERYL_AOT_CFLAGS") {
+            flags.extend(extra.split_whitespace().map(str::to_string));
+        }
+        // Event sources compile without SLP vectorization: on the single big
+        // event function SLP's dependence checking (alias stmt walking) blows
+        // up superlinearly, and its vectorized stores have not shown run-time
+        // wins on event .so.  The header comment is emitted by this file, so
+        // the match can't drift.  VERYL_AOT_C_EVENT_NOSLP=0 opts back in.
+        let event_noslp = std::env::var("VERYL_AOT_C_EVENT_NOSLP").map_or(true, |v| v != "0");
+        (cc_name, flags, event_noslp)
+    })
+}
 
-    let cc_name = std::env::var("VERYL_AOT_CC").unwrap_or_else(|_| "cc".to_string());
-    // Full flag list — built once and used for *both* the cache key and the
-    // actual invocation so they can never drift apart.
-    let mut flags: Vec<String> = [
-        // -fstrict-aliasing (default at -O3) lets gcc assume the differently
-        // typed pointer views of one FF (e.g. uint64_t store vs uint32_t
-        // bit-select read) don't alias and cache stale values; -fno-strict-
-        // aliasing prevents that.  -fvisibility=hidden frees LTO to inline/DCE.
-        "-O3",
-        "-fPIC",
-        "-shared",
-        "-fvisibility=hidden",
-        "-fno-strict-aliasing",
-        "-Wno-unused-but-set-variable",
-        "-Wno-overflow",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    // Without -march, gcc expands the cone gate's shadow save/restore
-    // memcpy as `rep movsq`, whose startup stall dominates at these
-    // sizes.  Guarded: clang rejects the flag, and the failing compile
-    // would silently drop the module to Cranelift.  Name check instead
-    // of a probe — a subprocess here would sit on the async-compile path.
-    if cfg!(all(target_arch = "x86_64", target_os = "linux")) && !cc_name.contains("clang") {
-        flags.push("-mmemcpy-strategy=unrolled_loop:256:noalign,libcall:-1:noalign".to_string());
-    }
-    // Optional extra flags via VERYL_AOT_CFLAGS (e.g. PGO sweeps).
-    if let Ok(extra) = std::env::var("VERYL_AOT_CFLAGS") {
-        flags.extend(extra.split_whitespace().map(str::to_string));
-    }
-    // Event sources compile without SLP vectorization: on the single big
-    // event function SLP's dependence checking (alias stmt walking) blows
-    // up superlinearly, and its vectorized stores have not shown run-time
-    // wins on event .so.  The header comment is emitted by this file, so
-    // the match can't drift.  VERYL_AOT_C_EVENT_NOSLP=0 opts back in.
-    let event_noslp = std::env::var("VERYL_AOT_C_EVENT_NOSLP").map_or(true, |v| v != "0");
-    if event_noslp && src.starts_with("// AOT-C event") {
+/// The compiler, its flags and the cache hash for `src`.
+fn compile_key(src: &str) -> (String, Vec<String>, String) {
+    let (cc_name, base_flags, event_noslp) = compile_toolchain();
+    let cc_name = cc_name.clone();
+    let mut flags = base_flags.clone();
+    if *event_noslp && src.starts_with("// AOT-C event") {
         flags.push("-fno-tree-slp-vectorize".to_string());
     }
     // Comb sources carry the (noslp) header marker when their wide-op
     // density is below the static threshold (see the SLP policy in
-    // emit_function).
+    // emit_dataflow_function).
     if src.starts_with("// AOT-C generated (noslp)") {
         flags.push("-fno-tree-slp-vectorize".to_string());
     }
@@ -5743,6 +6670,29 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         std::env::consts::OS,
         src,
     ]);
+    (cc_name, flags, hash)
+}
+
+/// Has `src` already been compiled into the cache?
+fn is_compiled(src: &str) -> bool {
+    let Ok(cache_dir) = aot_c_cache_dir() else {
+        return false;
+    };
+    let (_, _, hash) = compile_key(src);
+    cache_dir.join(format!("veryl_aot_{hash}.so")).exists()
+}
+
+/// `compile_source` with an explicit cache directory instead of resolving
+/// it from `VERYL_AOT_CACHE_DIR`/`XDG_CACHE_HOME`/`HOME`.  Tests pass a
+/// per-test dir here directly: the cache dir is a *process-global* env var,
+/// so mutating it from one test perturbs every other test compiling
+/// concurrently (libtest runs tests multi-threaded by default).  Passing it
+/// as an argument keeps each test hermetic without touching shared state.
+fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all: {e}"))?;
+    gc_orphan_temps(cache_dir);
+
+    let (cc_name, flags, hash) = compile_key(src);
     let so_path = cache_dir.join(format!("veryl_aot_{hash}.so"));
 
     // One compiler per artifact hash, across processes and pool workers alike.
@@ -5761,42 +6711,31 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         CompileTicket::Published | CompileTicket::Unlocked => None,
     };
     if !matches!(ticket, CompileTicket::Published) && !so_path.exists() {
-        // Identical sources hash to the same `so_path`, so a `cc -o so_path`
-        // from one thread can be dlopened half-written by another. Compile to a
-        // unique temp, then `rename`/`mv` (atomic within the dir) to publish.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_CTR: AtomicU64 = AtomicU64::new(0);
-        let uniq = format!(
-            "{}.{}",
-            std::process::id(),
-            TMP_CTR.fetch_add(1, Ordering::Relaxed)
-        );
-        let c_path = cache_dir.join(format!("veryl_aot_{hash}.c"));
-        let tmp_c = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.c"));
-        let tmp_so = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.so"));
-        // Where the compiler's own output goes: removed on success, left
-        // beside the kept `.c` on failure.
-        let log_path = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.log"));
-        fs::write(&tmp_c, src).map_err(|e| format!("write {}: {}", tmp_c.display(), e))?;
-
-        // Split units are compiled in parallel and linked; `tmp_c` above stays
-        // the source that gets published, so the cache entry keeps naming the
-        // whole module however it was built.
         #[cfg(unix)]
-        let unit_paths: Vec<PathBuf> = split_translation_units(src, tu_split_count(src))
-            .map(|units| {
-                units
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| {
-                        let p = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.u{i}.c"));
-                        fs::write(&p, u).map(|_| p)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()
-            .map_err(|e| format!("write split unit: {e}"))?
-            .unwrap_or_default();
+        let staged = stage_compile(
+            cache_dir,
+            src,
+            &CompileKey {
+                cc: &cc_name,
+                flags: &flags,
+                hash: &hash,
+            },
+            lock_path.as_deref(),
+        )?;
+        #[cfg(unix)]
+        let (tmp_c, log_path) = (staged.tmp_c.clone(), staged.log.clone());
+        #[cfg(not(unix))]
+        let (tmp_c, tmp_so, c_path, log_path) = {
+            let uniq = temp_infix();
+            let tmp_c = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.c"));
+            fs::write(&tmp_c, src).map_err(|e| format!("write {}: {}", tmp_c.display(), e))?;
+            (
+                tmp_c,
+                cache_dir.join(format!("veryl_aot_{hash}.{uniq}.so")),
+                cache_dir.join(format!("veryl_aot_{hash}.c")),
+                cache_dir.join(format!("veryl_aot_{hash}.{uniq}.log")),
+            )
+        };
 
         // The compile AND the publish run through one shell so the cache
         // entry lands even when this process exits first: a short run
@@ -5807,25 +6746,8 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         // shell-quoting territory.
         #[cfg(unix)]
         let out = {
-            let paths = CompileScriptPaths {
-                cc: &cc_name,
-                tmp_so: &tmp_so,
-                tmp_c: &tmp_c,
-                published_c: &c_path,
-                published_so: &so_path,
-                lock: lock_path.as_deref(),
-                log: &log_path,
-            };
             let mut cmd = Command::new("/bin/sh");
-            if unit_paths.is_empty() {
-                cmd.arg("-c")
-                    .arg(COMPILE_SCRIPT)
-                    .args(compile_script_args(&paths, &flags));
-            } else {
-                cmd.arg("-c")
-                    .arg(SPLIT_COMPILE_SCRIPT)
-                    .args(split_script_args(&paths, &flags, &unit_paths));
-            }
+            cmd.arg("-c").arg(staged.script).args(&staged.args);
             // Own process group: a group-delivered signal (Ctrl-C on the
             // run, a harness killing its group) must not take the publish
             // down with it.
@@ -5840,7 +6762,7 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
             // The shell, not us, owns the publish, so its pid is what tells
             // a waiter whether the lock is still live (see `owner_alive`).
             if let Some(lp) = &lock_path {
-                let _ = fs::write(lp, format!("{}\n", child.id()));
+                let _ = fs::write(lp, format!("{}\n", owner_record(child.id())));
             }
             child
                 .wait_with_output()
@@ -5856,7 +6778,11 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
             if out.status.success() {
                 // A racing peer publishes an equally valid file (same
                 // source), so an overwrite either way is fine.
-                let _ = fs::rename(&tmp_c, &c_path);
+                if keep_source() {
+                    let _ = fs::rename(&tmp_c, &c_path);
+                } else {
+                    let _ = fs::remove_file(&tmp_c);
+                }
                 fs::rename(&tmp_so, &so_path)
                     .map_err(|e| format!("rename {}: {}", tmp_so.display(), e))?;
             }
@@ -5879,18 +6805,48 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         }
     }
 
+    load_module(&so_path)
+}
+
+/// Bumps the mtime of a cached `.so` or `.idx` so a cache pruner can tell
+/// entries still in use from ones nothing reaches anymore. Best effort.
+fn mark_used(path: &Path) {
+    let mut options = fs::File::options();
+    // Write access to a loaded DLL is refused; the attributes alone are not.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    #[cfg(not(windows))]
+    options.write(true);
+    if let Ok(file) = options.open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Opens a published `.so` and wires up its runtime hooks.
+fn load_module(so_path: &Path) -> Result<EmittedModule, String> {
+    mark_used(so_path);
+    if let Some(dir) = so_path.parent() {
+        gc_unused_artifacts(dir);
+    }
     // SAFETY: the .so was just compiled by us (or previously cached) and
     // exposes only `veryl_aot_eval`.  We never unload while the FuncPtr
     // is in use because EmittedModule keeps the library alive.
-    let lib = unsafe { libloading::Library::new(&so_path) }
+    let lib = unsafe { libloading::Library::new(so_path) }
         .map_err(|e| format!("dlopen {}: {}", so_path.display(), e))?;
     let func: FuncPtr = unsafe {
         *lib.get::<FuncPtr>(b"veryl_aot_eval\0")
             .map_err(|e| format!("dlsym veryl_aot_eval: {e}"))?
     };
-    let const_func: Option<FuncPtr> = unsafe { lib.get::<FuncPtr>(b"veryl_aot_eval_const\0") }
+    let coarse_func: Option<FuncPtr> = unsafe { lib.get::<FuncPtr>(b"veryl_aot_eval_coarse\0") }
         .ok()
         .map(|s| *s);
+    let counted: Option<FuncPtr> = unsafe { lib.get::<FuncPtr>(b"veryl_aot_eval_counted\0") }
+        .ok()
+        .map(|f| *f);
     // Publish the wide-op helper table into the .so so emitted wide-op calls
     // dispatch to the same `wide_ops::*` Rust helpers Cranelift uses.  The
     // setter is always present (decls emitted unconditionally) and copies the
@@ -5901,10 +6857,7 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         let table = wideops_table();
         unsafe { setter(&table as *const WideOpsTable as *const c_void) };
     }
-    // Event modules that emitted $display/$write expose `veryl_set_sysfn_cb`;
-    // wire it to the Rust formatter so their output goes through `output_buffer`
-    // (byte-identical, correctly buffered).  Absent on comb / sysfn-free
-    // modules, where the dlsym simply fails and we skip.
+    // Routes the module's `$display`/`$write` into `output_buffer`.
     if let Ok(setter) =
         unsafe { lib.get::<unsafe extern "C" fn(*mut c_void)>(b"veryl_set_sysfn_cb\0") }
     {
@@ -5912,12 +6865,243 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
             veryl_aot_sysfn_print;
         unsafe { setter(cb as *mut c_void) };
     }
+    if let Ok(setter) =
+        unsafe { lib.get::<unsafe extern "C" fn(*mut c_void)>(b"veryl_set_hier_cb\0") }
+    {
+        let cb: unsafe extern "C" fn(u32) = crate::ir::hier_cells::veryl_aot_hier_run;
+        unsafe { setter(cb as *mut c_void) };
+    }
+    if let Ok(setter) =
+        unsafe { lib.get::<unsafe extern "C" fn(*mut c_void)>(b"veryl_set_tev_resolve_cb\0") }
+    {
+        let cb: unsafe extern "C" fn(u64) -> *const c_void = veryl_tev_resolve;
+        unsafe { setter(cb as *mut c_void) };
+    }
+    if let Ok(setter) =
+        unsafe { lib.get::<unsafe extern "C" fn(*mut c_void)>(b"veryl_set_hier_batch_cb\0") }
+    {
+        let cb: unsafe extern "C" fn(u32, *const u32) =
+            crate::ir::hier_cells::veryl_aot_hier_run_batch;
+        unsafe { setter(cb as *mut c_void) };
+    }
     Ok(EmittedModule {
         func,
-        const_func,
-        _lib: lib,
+        coarse_func,
+        counted,
+        template_batch: unsafe { lib.get::<TemplateBatchFn>(b"veryl_aot_template_batch\0") }
+            .ok()
+            .map(|f| *f),
+        _lib: Arc::new(lib),
     })
 }
+
+/// The event functions of a batch module, in slot order (see
+/// `finish_event_batch`), each keeping the library alive.
+fn batch_modules(m: &EmittedModule, n: usize) -> Option<Vec<EmittedModule>> {
+    type Table = unsafe extern "C" fn() -> *const FuncPtr;
+    // SAFETY: a batch module exports the table with `n` entries.
+    let table = unsafe { *m._lib.get::<Table>(b"veryl_aot_batch\0").ok()? };
+    let table = unsafe { table() };
+    Some(
+        (0..n)
+            .map(|k| EmittedModule {
+                func: unsafe { *table.add(k) },
+                coarse_func: None,
+                counted: None,
+                template_batch: None,
+                _lib: Arc::clone(&m._lib),
+            })
+            .collect(),
+    )
+}
+
+fn temp_infix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Seeded per process: in a PID namespace consecutive runs share a pid,
+    // and a detached runner may still be compiling under the last run's names.
+    static TMP_CTR: OnceLock<AtomicU64> = OnceLock::new();
+    let ctr = TMP_CTR.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        AtomicU64::new(u64::from(nanos) << 16)
+    });
+    format!(
+        "{}.{}",
+        std::process::id(),
+        ctr.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(unix)]
+struct CompileKey<'a> {
+    cc: &'a str,
+    flags: &'a [String],
+    hash: &'a str,
+}
+
+/// One artifact's compile with its temp sources written: running
+/// `/bin/sh -c script args` compiles and publishes it.
+#[cfg(unix)]
+struct StagedCompile {
+    script: &'static str,
+    args: Vec<std::ffi::OsString>,
+    tmp_c: PathBuf,
+    log: PathBuf,
+    temps: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+fn stage_compile(
+    cache_dir: &Path,
+    src: &str,
+    key: &CompileKey,
+    lock: Option<&Path>,
+) -> Result<StagedCompile, String> {
+    let hash = key.hash;
+    // Identical sources hash to the same published path, so a `cc -o` straight
+    // to it could be dlopened half-written by another thread. Compile to a
+    // unique temp, then `mv` (atomic within the dir) to publish.
+    let uniq = temp_infix();
+    let c_path = cache_dir.join(format!("veryl_aot_{hash}.c"));
+    let so_path = cache_dir.join(format!("veryl_aot_{hash}.so"));
+    let tmp_c = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.c"));
+    let tmp_so = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.so"));
+    // Where the compiler's own output goes: removed on success, left
+    // beside the temp `.c` on failure.
+    let log = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.log"));
+    fs::write(&tmp_c, src).map_err(|e| format!("write {}: {}", tmp_c.display(), e))?;
+
+    // Split units are compiled in parallel and linked; `tmp_c` above stays
+    // the source that gets kept, so the cache entry keeps naming the whole
+    // module however it was built.
+    let unit_paths: Vec<PathBuf> = split_translation_units(src, tu_split_count(src))
+        .map(|units| {
+            units
+                .iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let p = cache_dir.join(format!("veryl_aot_{hash}.{uniq}.u{i}.c"));
+                    fs::write(&p, u).map(|_| p)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|e| format!("write split unit: {e}"))?
+        .unwrap_or_default();
+
+    let paths = CompileScriptPaths {
+        cc: key.cc,
+        tmp_so: &tmp_so,
+        tmp_c: &tmp_c,
+        published_c: keep_source().then_some(c_path.as_path()),
+        published_so: &so_path,
+        lock,
+        log: &log,
+    };
+    let (script, args) = if unit_paths.is_empty() {
+        (COMPILE_SCRIPT, compile_script_args(&paths, key.flags))
+    } else {
+        (
+            SPLIT_COMPILE_SCRIPT,
+            split_script_args(&paths, key.flags, &unit_paths),
+        )
+    };
+    let mut temps = vec![tmp_c.clone()];
+    temps.extend(unit_paths);
+    Ok(StagedCompile {
+        script,
+        args,
+        tmp_c,
+        log,
+        temps,
+    })
+}
+
+/// A running compile survives the exit on its own, but a queued one would be
+/// dropped, so a run shorter than the queue would never leave the cache warm.
+#[cfg(unix)]
+pub fn detach_pending_compiles() {
+    let Some(pool) = POOL.get() else {
+        return;
+    };
+    let mut jobs = Vec::new();
+    if let Ok(mut heap) = pool.jobs.lock() {
+        while let Some(job) = heap.pop() {
+            jobs.push(job);
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let Ok(cache_dir) = aot_c_cache_dir() else {
+        return;
+    };
+    let quote = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"));
+    let mut list = String::new();
+    let mut seen = HashSet::default();
+    for job in &jobs {
+        let (cc, flags, hash) = compile_key(&job.src);
+        let so_path = cache_dir.join(format!("veryl_aot_{hash}.so"));
+        if !seen.insert(hash.clone()) || so_path.exists() {
+            continue;
+        }
+        let lock_path = cache_dir.join(format!("veryl_aot_{hash}.lock"));
+        let key = CompileKey {
+            cc: &cc,
+            flags: &flags,
+            hash: &hash,
+        };
+        let Ok(staged) = stage_compile(&cache_dir, &job.src, &key, Some(&lock_path)) else {
+            continue;
+        };
+        // `exec` keeps the pid written into the lock for the compile.
+        let temps: Vec<String> = staged.temps.iter().map(|t| quote(t.as_os_str())).collect();
+        let mut body = format!(
+            "rm -f \"$0\"\n[ -e {so} ] && {{ rm -f {t}; exit 0; }}\n( set -C; {rec} > {lk} ) 2>/dev/null || {{ rm -f {t}; exit 0; }}\nexec /bin/sh -c {}",
+            quote(staged.script.as_ref()),
+            so = quote(so_path.as_os_str()),
+            lk = quote(lock_path.as_os_str()),
+            rec = LOCK_RECORD_SH,
+            t = temps.join(" "),
+        );
+        for a in &staged.args {
+            body.push(' ');
+            body.push_str(&quote(a));
+        }
+        body.push('\n');
+        let job_path = cache_dir.join(format!("veryl_aot_{hash}.{}.job", temp_infix()));
+        if fs::write(&job_path, body).is_ok() {
+            list.push_str(&job_path.to_string_lossy());
+            list.push('\0');
+        }
+    }
+    if list.is_empty() {
+        return;
+    }
+    let list_path = cache_dir.join(format!("veryl_aot_handoff.{}.list", temp_infix()));
+    if fs::write(&list_path, list).is_err() {
+        return;
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#"nice -n "$1" xargs -0 -P "$2" -n 1 /bin/sh < "$3"; rm -f "$3""#)
+        .arg("sh")
+        .arg(compile_nice().to_string())
+        .arg(compile_jobs().to_string())
+        .arg(&list_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd.spawn();
+}
+
+#[cfg(not(unix))]
+pub fn detach_pending_compiles() {}
 
 /// Compile one source and publish it, releasing the compile lock (`$lk`) at
 /// the end — from the script, not just from `Drop`, because the shell outlives
@@ -5933,11 +7117,11 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
 /// that argument list must agree, or a compiler flag silently lands in the
 /// slot after it and never reaches the compile.
 #[cfg(unix)]
-const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; if "$cc" "$@" -o "$tso" "$tc"; then mv -f "$tc" "$pc"; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; if "$cc" "$@" -o "$tso" "$tc"; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// [`COMPILE_SCRIPT`] for a source split into units: compile them at once,
 /// link, publish.  Same contract otherwise — one shell owns the publish and
-/// the lock, and the whole source (`$tc`) is what lands beside the `.so`.
+/// the lock, and the whole source (`$tc`) is what is kept beside the `.so`.
 ///
 /// The compile flags arrive as one word-split parameter because the unit paths
 /// take the variadic slot.  `-shared` belongs to the link, so the caller sends
@@ -5947,7 +7131,16 @@ const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; l
 /// invocation compiles them in sequence, which is the latency this exists to
 /// remove.
 #[cfg(unix)]
-const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; cf="$9"; shift 9; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; for u in "$@"; do "$cc" $cf -c "$u" -o "$u.o" & ps="$ps $!"; os="$os $u.o"; done; ok=1; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then mv -f "$tc" "$pc"; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; cf="$9"; shift 9; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; for u in "$@"; do "$cc" $cf -c "$u" -o "$u.o" & ps="$ps $!"; os="$os $u.o"; done; ok=1; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+
+/// Whether a successful compile keeps its C source beside the `.so`
+/// (`VERYL_AOT_C_KEEP_SOURCE=1`).  Off by default: nothing reads it back, and
+/// it is several times the size of the object.  A failed compile keeps its
+/// source regardless.
+fn keep_source() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("VERYL_AOT_C_KEEP_SOURCE").as_deref() == Ok("1"))
+}
 
 /// Address-space ceiling for the compiler, in KiB (`VERYL_AOT_C_MAX_MEM_MB`
 /// gives it in MB; 0 disables).  The compile is detached on purpose — it has
@@ -5968,7 +7161,8 @@ struct CompileScriptPaths<'a> {
     cc: &'a str,
     tmp_so: &'a Path,
     tmp_c: &'a Path,
-    published_c: &'a Path,
+    /// `None` drops the source once the compile succeeds.
+    published_c: Option<&'a Path>,
     published_so: &'a Path,
     lock: Option<&'a Path>,
     log: &'a Path,
@@ -5983,7 +7177,9 @@ fn compile_script_args(p: &CompileScriptPaths, flags: &[String]) -> Vec<std::ffi
         p.cc.into(),
         p.tmp_so.as_os_str().to_os_string(),
         p.tmp_c.as_os_str().to_os_string(),
-        p.published_c.as_os_str().to_os_string(),
+        p.published_c
+            .map(|q| q.as_os_str().to_os_string())
+            .unwrap_or_default(),
         p.published_so.as_os_str().to_os_string(),
         p.lock
             .map(|q| q.as_os_str().to_os_string())
@@ -6016,7 +7212,9 @@ fn split_script_args(
         p.cc.into(),
         p.tmp_so.as_os_str().to_os_string(),
         p.tmp_c.as_os_str().to_os_string(),
-        p.published_c.as_os_str().to_os_string(),
+        p.published_c
+            .map(|q| q.as_os_str().to_os_string())
+            .unwrap_or_default(),
         p.published_so.as_os_str().to_os_string(),
         p.lock
             .map(|q| q.as_os_str().to_os_string())
@@ -6059,18 +7257,60 @@ enum CompileTicket {
 /// taken over at once instead — see [`owner_alive`].
 const COMPILE_LOCK_STALE: Duration = Duration::from_secs(600);
 
+/// A lock file's owner record, `pid pidns starttime`: a pid alone is
+/// ambiguous across pid namespaces and after reuse.  Either extra field is
+/// empty when procfs cannot tell.
+fn owner_record(pid: u32) -> String {
+    let ns = pid_namespace().unwrap_or_default();
+    let start = proc_start_time(pid).unwrap_or_default();
+    format!("{pid} {ns} {start}")
+}
+
+/// This process's pid namespace (`pid:[inode]`), when procfs shows it.
+fn pid_namespace() -> Option<String> {
+    let ns = fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(ns.to_string_lossy().into_owned())
+}
+
+/// Field 22 of `/proc/<pid>/stat`, the start time in clock ticks since boot.
+/// The command name in field 2 may itself hold spaces and parentheses, so the
+/// fields are counted from its closing parenthesis.
+fn proc_start_time(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19).map(str::to_string)
+}
+
+/// [`owner_record`] of the running shell, for a lock the shell takes itself.
+#[cfg(unix)]
+const LOCK_RECORD_SH: &str = r#"s=$(cat /proc/$$/stat 2>/dev/null); s=${s##*) }; set -- $s; echo "$$ $(readlink /proc/self/ns/pid 2>/dev/null) ${20}""#;
+
 /// Is the compile shell recorded in a lock file still running?
 ///
 /// The publishing shell outlives us on purpose, so its pid — not ours — is
 /// what makes a lock meaningful.  Without this check a run killed mid-compile
 /// would hold the artifact hostage for [`COMPILE_LOCK_STALE`].
-/// `None` = no pid recorded yet; fall back to the age rule.
+/// `None` = the owner cannot be identified (no pid recorded yet, or one that
+/// procfs cannot vouch for); fall back to the age rule.
 fn owner_alive(lock_path: &Path) -> Option<bool> {
-    let pid: u32 = fs::read_to_string(lock_path).ok()?.trim().parse().ok()?;
+    let text = fs::read_to_string(lock_path).ok()?;
+    let mut fields = text.split_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
     // Linux: procfs is authoritative and free.  Guarded by /proc/self so a
     // system without procfs doesn't read every pid as dead.
     if Path::new("/proc/self").exists() {
-        return Some(Path::new(&format!("/proc/{pid}")).exists());
+        // A pid from another pid namespace names an unrelated process here,
+        // or none; trusting a live-looking one would hold the lock forever.
+        let ns = fields.next()?;
+        if pid_namespace().as_deref() != Some(ns) {
+            return None;
+        }
+        let Some(now) = proc_start_time(pid) else {
+            return Some(false);
+        };
+        // A different start time is a reused pid; none recorded leaves the
+        // pid's existence as the only evidence.
+        return Some(fields.next().is_none_or(|start| start == now));
     }
     // Other unix: `kill -0` through the shell we already use, so this needs
     // no libc dependency.
@@ -6142,11 +7382,8 @@ fn aot_c_cache_dir() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("VERYL_AOT_CACHE_DIR") {
         return Ok(PathBuf::from(p));
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .ok_or("neither XDG_CACHE_HOME nor HOME set")?;
-    Ok(base.join("veryl").join("aot_c"))
+    let base = veryl_path::try_cache_path().ok_or("no cache directory for this platform")?;
+    Ok(base.join("aot_c"))
 }
 
 /// FNV-1a 64-bit (hex), with a 0xFF separator between parts so e.g.
@@ -6177,81 +7414,29 @@ fn fnv1a_64_hex_parts(parts: &[&str]) -> String {
 /// refusing it is the only lever.  The default sits orders of magnitude above
 /// what healthy designs emit per statement.
 fn max_stmt_bytes() -> usize {
-    std::env::var("VERYL_AOT_C_MAX_STMT_MB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(16)
-        * 1024
+    static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VERYL_AOT_C_MAX_STMT_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16)
+    }) * 1024
         * 1024
 }
 
 /// Bytes of dispatcher per emitted function.  Host-compiler time is not
-/// monotonic in function size — 4.6 MB took 51 s, 1.2 MB parts 59 s, and only
-/// below ~0.5 MB did it drop (29 s) — and a byte target keeps the layout a
-/// function of the text, so the artifact hash does not move with the design.
+/// monotonic in function size and drops only for small functions, and a byte
+/// target keeps the layout a function of the text, so the artifact hash does
+/// not move with the design.
 const ENTRY_PART_BYTES: usize = 192 * 1024;
 
 /// Don't split a dispatcher that was never going to be expensive: the extra
 /// calls are free, but the emitted source and the .so both grow a little.
 const ENTRY_SPLIT_MIN_BYTES: usize = 512 * 1024;
 
-/// Bytes of bookkeeping a cone-gate guard keeps at `Segment::state_off`,
-/// ahead of its prerun / pre-shadow / shadow / replay storage: `[0]` primed,
-/// `[1]` converged, `[2]` auto-off, `[3]` diagnostic reason, `[4..8)` the
-/// dirty streak as a `u32`.
-use crate::ir::opt::cone_gate::{GROUP_STATE_HEADER_BYTES, GUARD_STATE_HEADER_BYTES};
-
-/// Epoch re-arm: every `rearm_mask + 1` evals, retry the auto-offed segments
-/// (mirrors `ConeGateState::tick_rearm`).  Zero the WHOLE header: an off
-/// segment stopped refreshing shadow/replay, so a stale match could skip.
-fn cone_gate_rearm_preamble(state_offs: &[u32], rearm_mask: u64) -> String {
-    if state_offs.is_empty() || rearm_mask == u64::MAX {
-        return String::new();
-    }
-    format!(
-        "    {{ static unsigned long long cg_ep;\n\
-         \x20     if (((++cg_ep) & {rearm_mask:#x}ULL) == 0) {{\n\
-         \x20       static const unsigned cg_ro[{n}] = {{{offs}}};\n\
-         \x20       for (unsigned _z = 0; _z < {n}; _z++) {{\n\
-         \x20         uint8_t *st = comb_values + cg_ro[_z];\n\
-         \x20         if (st[2]) {{ __builtin_memset(st, 0, {hdr}); }}\n\
-         \x20       }}\n\
-         \x20     }} }}\n",
-        n = state_offs.len(),
-        hdr = GUARD_STATE_HEADER_BYTES,
-        offs = state_offs
-            .iter()
-            .map(|off| format!("{off:#x}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
-}
-
 const ENTRY_SIG: &str = "(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, \
                          uint64_t *__restrict__ write_log, intptr_t ff_delta)";
 const ENTRY_ARGS: &str = "(ff_values, comb_values, write_log, ff_delta)";
-
-/// The emitted twin of `ConeGateState::mask_clean`.  With a backedge the
-/// convergence byte is kept only while the guard is on.  `None` for a mask
-/// with no bit set, which would ignore a widened pending set.
-fn trigger_pretest_cond(trigger: &[u64], trigger_off: usize, has_backedge: bool) -> Option<String> {
-    let words: Vec<String> = trigger
-        .iter()
-        .enumerate()
-        .filter(|&(_, &m)| m != 0)
-        .map(|(w, &m)| {
-            format!("(((const veryl_u64_ua*)(comb_values + {trigger_off:#x}))[{w}] & {m:#x}ULL)")
-        })
-        .collect();
-    if words.is_empty() {
-        return None;
-    }
-    let off = if has_backedge { "!cg_off && " } else { "" };
-    Some(format!(
-        "{off}cgst[0] && cgst[1] && !({})",
-        words.join(" | ")
-    ))
-}
 
 /// Lay the dispatcher's top-level units out over one or more functions and
 /// return the C for all of them.
@@ -6266,9 +7451,7 @@ fn split_entry_function(entry_preamble: &str, units: &[String]) -> String {
         && std::env::var("VERYL_AOT_C_ENTRY_SPLIT").as_deref() != Ok("0");
     if !split {
         let mut out = format!("{ENTRY_ATTR}\nvoid veryl_aot_eval{SIG} {{\n{entry_preamble}");
-        for u in units {
-            out.push_str(u);
-        }
+        out.push_str(&df_local_marks(&units.concat()));
         out.push_str("}\n");
         return out;
     }
@@ -6286,7 +7469,8 @@ fn split_entry_function(entry_preamble: &str, units: &[String]) -> String {
     let mut out = String::with_capacity(total + parts.len() * 256);
     for (k, part) in parts.iter().enumerate() {
         out.push_str(&format!(
-            "static __attribute__((noinline)) void veryl_aot_eval_p{k}{SIG} {{\n{part}}}\n\n"
+            "static __attribute__((noinline)) void veryl_aot_eval_p{k}{SIG} {{\n{}}}\n\n",
+            df_local_marks(part)
         ));
     }
     out.push_str(&format!(
@@ -6297,1007 +7481,6 @@ fn split_entry_function(entry_preamble: &str, units: &[String]) -> String {
     }
     out.push_str("}\n");
     out
-}
-
-/// Full C source for a comb statement sequence.  Signature matches the
-/// Cranelift FuncPtr ABI: `void veryl_aot_eval(uint8_t *ff, uint8_t
-/// *comb, uint64_t *log, intptr_t ff_delta)`.  Comb-target writes store
-/// directly; FF-target writes push WriteLogEntries like the event path.
-pub fn emit_function(stmts: &[ProtoStatement]) -> Option<String> {
-    reset_wide_tmp();
-    // A comb list can carry FF-target assigns (the comb-to-ff hoist), and each
-    // emits an UNCHECKED write-log push: the push code is unchecked because an
-    // entry prologue is supposed to have reserved the room.  Count them the way
-    // the event path does, so the prologue below can.
-    EVENT_NARROW_PUSHES.with(|c| c.set(0));
-    EVENT_WIDE_PUSHES.with(|c| c.set(0));
-    // Splitting the monolithic body into ~chunk_size-stmt static functions
-    // gives gcc -O3 smaller register-allocation and stack-frame scopes per
-    // chunk and bounds spill locality (the unsplit body regresses L1d
-    // locality).  chunk_size=0 disables splitting (single-function emit).
-    // Override via VERYL_AOT_C_CHUNK_SIZE.
-    //
-    // 128: smaller chunks shrink each function's live set and spill
-    // traffic; below ~50 the call/boundary overhead starts to erode the gain.
-    let chunk_size: usize = std::env::var("VERYL_AOT_C_CHUNK_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(128);
-
-    let mut body = String::new();
-    body.push_str(
-        "// AOT-C generated; do not edit.\n\
-         #include <stdint.h>\n\
-         typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
-         typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
-         typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
-         typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n",
-    );
-    // `split_translation_units` repeats this header in every unit, so both
-    // symbols are weak: the linker keeps one definition and `-fPIC` default
-    // visibility routes every unit's reference to it.
-    body.push_str(
-        "typedef void (*veryl_sysfn_t)(const unsigned char*, unsigned long, const unsigned long long*, const unsigned int*, unsigned long, unsigned);\n\
-         __attribute__((weak, visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb = 0;\n\
-         __attribute__((weak, visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
-    );
-    body.push_str(WIDEOPS_C_DECLS);
-    body.push_str(WIDEOPS_C_INLINE);
-    body.push('\n');
-
-    // Const-cone split (default ON, VERYL_AOT_C_CONST_SKIP=0 opts out):
-    // partition constant-input statements to the front BEFORE field-group
-    // planning so the gather's atom ranges are computed on the final order.
-    // The gather may still move statements across the prefix boundary
-    // (a sink pairs a const def with its non-const reader); its moves are
-    // dependency-checked and never earlier, so the prefix stays executable
-    // in order — the re-count below just shrinks it to the run that is
-    // still contiguously const, and a boundary-split sink pair reverts to
-    // buffer traffic (the localize sets are recomputed per final chunk).
-    let const_part: Option<(Vec<ProtoStatement>, usize, Vec<bool>)> = if const_skip_armed() {
-        let unsafe_comb = CONST_UNSAFE_COMB.with(|b| b.borrow().clone());
-        const_cone_partition(stmts, &unsafe_comb)
-    } else {
-        None
-    };
-    if std::env::var("VERYL_AOT_C_CONST_DIAG").as_deref() == Ok("1") {
-        eprintln!(
-            "[const_skip] armed={} stmts={} n_const={}",
-            const_skip_armed(),
-            stmts.len(),
-            const_part.as_ref().map_or(0, |(_, n, _)| *n),
-        );
-    }
-    let mut n_const = const_part.as_ref().map_or(0, |(_, n, _)| *n);
-    let stmts: &[ProtoStatement] = const_part.as_ref().map_or(stmts, |(s, _, _)| s.as_slice());
-
-    // Cone-gate segments and the const split compose: the split is a STABLE
-    // partition, so a segment's non-const members stay contiguous in the
-    // tail and its ranges just shift by the const counts.  A const statement
-    // extracted OUT of a segment is sound to leave ungated — its run-once
-    // output never changes, so neither the skip (which preserves it) nor the
-    // replay (which rewrites the same value) can disturb it.  The field
-    // gather below still cannot run: it permutes arbitrarily.
-    let mut cone_segments: Vec<crate::ir::opt::cone_gate::ConeSegment> =
-        CONE_SEGMENTS.with(|s| s.borrow().clone());
-    let cone_groups: Vec<crate::ir::opt::cone_gate::ConeGroup> =
-        CONE_GROUPS.with(|g| g.borrow().clone());
-    // Where each segment of the caller's list ends up below (a segment the
-    // split emptied is dropped), so the groups' member indices follow.
-    let mut seg_kept: Vec<Option<usize>> = (0..cone_segments.len()).map(Some).collect();
-    if let Some((_, _, is_const)) = &const_part
-        && !cone_segments.is_empty()
-    {
-        let mut cb = vec![0u32; is_const.len() + 1];
-        for (i, &c) in is_const.iter().enumerate() {
-            cb[i + 1] = cb[i] + c as u32;
-        }
-        let n_const_total = cb[is_const.len()] as usize;
-        for s in &mut cone_segments {
-            let lo_c = cb[s.stmt_lo.min(is_const.len())] as usize;
-            let hi_c = cb[s.stmt_hi.min(is_const.len())] as usize;
-            s.stmt_lo = n_const_total + s.stmt_lo - lo_c;
-            s.stmt_hi = n_const_total + s.stmt_hi - hi_c;
-        }
-        let mut kept = 0usize;
-        for (i, s) in cone_segments.iter().enumerate() {
-            seg_kept[i] = (s.stmt_lo < s.stmt_hi).then(|| {
-                kept += 1;
-                kept - 1
-            });
-        }
-        cone_segments.retain(|s| s.stmt_lo < s.stmt_hi);
-    }
-
-    // Field-group roles and gathering: see plan_field_groups.  With cone
-    // segments, the gather runs PER REGION (each segment and each gap
-    // independently) so no statement crosses a segment edge: the region
-    // permutations keep every segment's [stmt_lo, stmt_hi) intact, and the
-    // roles merge by their position-independent (window, mask) keys — a key
-    // two regions disagree on is dropped back to plain emission.
-    let _field_roles = FieldRolesGuard;
-    let plan = if cone_segments.is_empty() {
-        plan_field_groups(stmts)
-    } else {
-        let mut bounds: Vec<usize> = cone_segments
-            .iter()
-            .flat_map(|s| [s.stmt_lo, s.stmt_hi])
-            .filter(|&b| b <= stmts.len())
-            .collect();
-        bounds.push(0);
-        bounds.push(stmts.len());
-        bounds.sort_unstable();
-        bounds.dedup();
-        let mut roles: HashMap<(isize, u64), FieldRole> = HashMap::default();
-        let mut conflicted: HashSet<(isize, u64)> = HashSet::default();
-        let mut order: Vec<usize> = Vec::with_capacity(stmts.len());
-        let mut atoms: Vec<(usize, usize)> = Vec::new();
-        for w in bounds.windows(2) {
-            let (lo, hi) = (w[0], w[1]);
-            if lo >= hi {
-                continue;
-            }
-            let p = plan_field_groups(&stmts[lo..hi]);
-            for (k, v) in p.roles {
-                match roles.get(&k) {
-                    Some(&prev) if prev != v => {
-                        conflicted.insert(k);
-                    }
-                    _ => {
-                        roles.insert(k, v);
-                    }
-                }
-            }
-            atoms.extend(p.atoms.iter().map(|&(s, l)| (order.len() + s, l)));
-            order.extend(p.order.iter().map(|&i| lo + i));
-        }
-        for k in &conflicted {
-            roles.remove(k);
-        }
-        FieldPlan {
-            roles,
-            order,
-            atoms,
-        }
-    };
-    FIELD_ROLES.with(|r| *r.borrow_mut() = plan.roles.clone());
-    let gathered: Option<Vec<ProtoStatement>> =
-        (!plan.atoms.is_empty()).then(|| plan.order.iter().map(|&i| stmts[i].clone()).collect());
-    if gathered.is_some() && n_const > 0 {
-        // The gather may move statements across the prefix boundary in
-        // either direction (a sink pairs a const def with its later
-        // non-const reader).  Rather than reorder anything further, shrink
-        // the prefix to the statements still contiguously const at the
-        // front of the FINAL order — a pure re-count, so it is always
-        // sound; statements pushed past an intruder just stay in the main
-        // entry (a missed opportunity, not an error).
-        let boundary = n_const;
-        let mut k = 0usize;
-        while k < plan.order.len() && plan.order[k] < boundary {
-            k += 1;
-        }
-        n_const = k;
-    }
-    let stmts: &[ProtoStatement] = gathered.as_deref().unwrap_or(stmts);
-
-    // Emit each chunk's stmts now so we can fail fast on unsupported.
-    //
-    // The chunk budget counts approximate CODE WEIGHT, not statements:
-    // statement-level fusion concentrates many former statements' work into
-    // one Assign, and a count-based split packs several of those into one
-    // function whose register pressure defeats gcc.  A plain statement
-    // costs 1, so the knob's meaning is unchanged for unfused code.
-    fn expr_nodes(e: &ProtoExpression) -> usize {
-        match e {
-            ProtoExpression::Variable { .. } | ProtoExpression::Value { .. } => 1,
-            ProtoExpression::Unary { x, .. } => 1 + expr_nodes(x),
-            ProtoExpression::Binary { x, y, .. } => 1 + expr_nodes(x) + expr_nodes(y),
-            ProtoExpression::Concatenation { elements, .. } => {
-                1 + elements
-                    .iter()
-                    .map(|(e, ..)| 1 + expr_nodes(e))
-                    .sum::<usize>()
-            }
-            ProtoExpression::Ternary {
-                cond,
-                true_expr,
-                false_expr,
-                ..
-            } => 1 + expr_nodes(cond) + expr_nodes(true_expr) + expr_nodes(false_expr),
-            ProtoExpression::DynamicVariable { index_expr, .. } => 2 + expr_nodes(index_expr),
-            _ => 4,
-        }
-    }
-    fn stmt_cost(s: &ProtoStatement) -> usize {
-        match s {
-            ProtoStatement::Assign(a) => 1 + expr_nodes(&a.expr) / 8,
-            _ => 1,
-        }
-    }
-    // Cone-gate segment edges force chunk boundaries so the dispatcher can
-    // guard a segment as a whole number of chunk calls.
-    let seg_bounds: Vec<usize> = {
-        let mut v: Vec<usize> = cone_segments
-            .iter()
-            .flat_map(|s| [s.stmt_lo, s.stmt_hi])
-            .filter(|&b| b > 0 && b < stmts.len())
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let clamp_to_seg = |start: usize, end: usize| -> usize {
-        let i = seg_bounds.partition_point(|&b| b <= start);
-        match seg_bounds.get(i) {
-            Some(&b) if b < end => b,
-            _ => end,
-        }
-    };
-    let chunks: Vec<&[ProtoStatement]> =
-        if (chunk_size == 0 || stmts.len() <= chunk_size) && seg_bounds.is_empty() {
-            if n_const > 0 && n_const < stmts.len() {
-                vec![&stmts[..n_const], &stmts[n_const..]]
-            } else {
-                vec![stmts]
-            }
-        } else {
-            // Never cut inside a gathered group — splitting one puts the
-            // accumulating stores in different functions and gcc can no longer
-            // keep the window in a register.
-            let mut chunks = Vec::new();
-            let (mut start, mut ai) = (0usize, 0usize);
-            while start < stmts.len() {
-                let mut end = start;
-                if chunk_size == 0 {
-                    end = stmts.len();
-                } else {
-                    let mut cost = 0usize;
-                    while end < stmts.len() && cost < chunk_size {
-                        cost += stmt_cost(&stmts[end]);
-                        end += 1;
-                    }
-                }
-                while ai < plan.atoms.len() && plan.atoms[ai].0 + plan.atoms[ai].1 <= end {
-                    ai += 1;
-                }
-                if ai < plan.atoms.len() && plan.atoms[ai].0 < end {
-                    end = if plan.atoms[ai].0 > start {
-                        plan.atoms[ai].0
-                    } else {
-                        plan.atoms[ai].0 + plan.atoms[ai].1
-                    };
-                }
-                // Force a boundary at the const prefix so the const chunks can
-                // be routed to the run-once entry.  A field-group atom is never
-                // split here (the co-writer rule makes its members all-const or
-                // all-demoted together); a sink atom straddling the boundary is
-                // split, which only costs the pair its locality (the localize
-                // sets are recomputed per final chunk).
-                if start < n_const && end > n_const {
-                    end = n_const;
-                }
-                let end = clamp_to_seg(start, end);
-                chunks.push(&stmts[start..end]);
-                start = end;
-            }
-            chunks
-        };
-    let const_chunks = {
-        let mut acc = 0usize;
-        let mut k = 0usize;
-        for c in &chunks {
-            if acc + c.len() <= n_const {
-                acc += c.len();
-                k += 1;
-            } else {
-                break;
-            }
-        }
-        k
-    };
-    if std::env::var("VERYL_AOT_C_CONST_DIAG").as_deref() == Ok("1") {
-        eprintln!(
-            "[const_skip] post-gather n_const={n_const} const_chunks={const_chunks} chunks={}",
-            chunks.len(),
-        );
-    }
-    if std::env::var("VERYL_AOT_C_SINK_DIAG").as_deref() == Ok("1") {
-        sink_census(stmts, &chunks);
-    }
-    // Chunk-local intermediate localization (VERYL_AOT_C_LOCALIZE): per chunk,
-    // the comb offsets that are written by one clean top-level scalar Assign in
-    // that chunk and read only there (and not blocklisted) become C locals
-    // instead of comb_values round-trips.  Empty sets when the knob is off.
-    LAST_LOCALIZED_BYTES.with(|b| b.borrow_mut().clear());
-    // The cone-gate state regions live in comb_values but only the AOT side
-    // writes them — the validate dual-run must skip them like localized bytes.
-    if !cone_segments.is_empty() {
-        LAST_LOCALIZED_BYTES.with(|b| {
-            let mut v = b.borrow_mut();
-            for s in &cone_segments {
-                let be: usize = s.backedge.iter().map(|&(a, x)| (x - a) as usize).sum();
-                let pb: usize = s.compare_pre.iter().map(|&(a, x)| (x - a) as usize).sum();
-                let cb: usize = s.compare.iter().map(|&(_, a, x)| (x - a) as usize).sum();
-                let rb: usize = s.replay.iter().map(|&(a, x)| (x - a) as usize).sum();
-                let len = (8 + be + pb + cb + rb).next_multiple_of(8);
-                v.push((s.state_off as isize, len));
-            }
-            for g in &cone_groups {
-                let cb: usize = g.compare.iter().map(|&(_, a, x)| (x - a) as usize).sum();
-                let len = (GROUP_STATE_HEADER_BYTES + cb).next_multiple_of(8);
-                v.push((g.state_off as isize, len));
-            }
-        });
-    }
-    let localize_sets: Vec<HashSet<isize>> = if localize_armed() {
-        let bl = LOCALIZE_BLOCKLIST.with(|b| b.borrow().clone());
-        let rg = LOCALIZE_RANGES.with(|r| r.borrow().clone());
-        let (sets, widths) = compute_localize_sets(&chunks, &bl, &rg);
-        // Record the localized byte ranges so the validate dual-run can skip
-        // them (these comb_values bytes are intentionally left stale).
-        LAST_LOCALIZED_BYTES.with(|b| {
-            let mut v = b.borrow_mut();
-            for set in &sets {
-                for &off in set {
-                    v.push((off, *widths.get(&off).unwrap_or(&8)));
-                }
-            }
-        });
-        sets
-    } else {
-        vec![HashSet::default(); chunks.len()]
-    };
-    clear_current_local();
-    let mut chunk_bodies: Vec<String> = Vec::with_capacity(chunks.len());
-    for (i, chunk) in chunks.iter().enumerate() {
-        CURRENT_LOCAL.with(|c| *c.borrow_mut() = localize_sets[i].clone());
-        let mut cb = String::new();
-        if !localize_sets[i].is_empty() {
-            // Declare the localized signals (sorted → deterministic source so
-            // the AOT-C cache hash is stable).
-            let mut offs: Vec<isize> = localize_sets[i].iter().copied().collect();
-            offs.sort_unstable();
-            for off in offs {
-                cb.push_str(&format!("    uint64_t {} = 0;\n", local_name(off)));
-            }
-        }
-        for stmt in *chunk {
-            let s = emit_stmt(stmt)?;
-            cb.push_str("    ");
-            cb.push_str(&s);
-            cb.push('\n');
-        }
-        chunk_bodies.push(cb);
-    }
-    clear_current_local();
-
-    // Static SLP policy: scalar-dominated sources lose to gcc's SLP
-    // vectorizer — it bundles same-shape statements on SCATTERED words, so
-    // the vector is assembled with movd/pinsrd gathers that cost more than
-    // the scalar ops they replace (fewer cycles but MORE instructions: the
-    // gather's port pressure is the loss, so instruction counts mis-rank
-    // this axis).  Wide-data designs vectorize real adjacent words and
-    // keep winning.  The density of vw_* calls over emitted statements
-    // separates the two cleanly — calibrated on reference designs:
-    // scalar CPU cores measure 0.00–0.05 (SLP loses), wide-datapath
-    // designs 0.18–0.28 (SLP wins), so 0.1 sits between with ~2x margin
-    // each side.  VERYL_AOT_C_COMB_SLP=1 pins SLP on everywhere, =0
-    // forces it off.
-    // One emitted statement per line (see the chunk loop above), so line
-    // count is the statement count; counting ';' would inflate the
-    // denominator on multi-';' statement expressions (the overflow guard
-    // alone carries five) and shift the ratio scale the threshold was
-    // calibrated on.
-    let (vw_calls, stmt_count) = chunk_bodies.iter().fold((0usize, 0usize), |(v, s), cb| {
-        (v + cb.matches("vw_").count(), s + cb.lines().count())
-    });
-    let comb_noslp = match std::env::var("VERYL_AOT_C_COMB_SLP").as_deref() {
-        Ok("1") => false,
-        Ok("0") => true,
-        _ => (vw_calls as f64) < 0.1 * (stmt_count as f64),
-    };
-    if std::env::var("VERYL_AOT_C_SLP_DIAG").as_deref() == Ok("1") {
-        eprintln!(
-            "[aot-c slp] vw_calls={vw_calls} stmts={stmt_count} ratio={:.4} noslp={comb_noslp}",
-            (vw_calls as f64) / (stmt_count.max(1) as f64)
-        );
-    }
-
-    // Every entry this module exports reserves the whole body's worst case:
-    // each is a way in to code whose pushes are unchecked, and a run-once
-    // entry only ever over-reserves.  `> u32::MAX` pushes cannot be reserved
-    // in one call, so bail to Cranelift (which checks per push) rather than
-    // under-reserve -- the event path makes the same choice.
-    let reserve_prologue = {
-        let narrow = u32::try_from(EVENT_NARROW_PUSHES.with(|c| c.get())).ok()?;
-        let wide = u32::try_from(EVENT_WIDE_PUSHES.with(|c| c.get())).ok()?;
-        emit_reserve_prologue(narrow, wide)
-    };
-
-    if chunks.len() == 1 && const_chunks == 0 && cone_segments.is_empty() {
-        body.push_str(
-            "__attribute__((visibility(\"default\")))\n\
-             void veryl_aot_eval(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {\n\
-             \x20   (void)write_log;\n",
-        );
-        body.push_str(&reserve_prologue);
-        body.push_str(&chunk_bodies[0]);
-        body.push_str("}\n");
-    } else {
-        // Each chunk → noinline static function so gcc isolates its
-        // regalloc/spill domain.  -flto can still inline if it judges
-        // the cost worthwhile.
-        for (i, cb) in chunk_bodies.iter().enumerate() {
-            body.push_str(&format!(
-                "static __attribute__((noinline)) \
-                 void veryl_aot_chunk_{i}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log) {{\n\
-                 \x20   (void)write_log;\n",
-            ));
-            body.push_str(cb);
-            body.push_str("}\n\n");
-        }
-        body.push_str(ENTRY_SECTION_MARKER);
-        body.push('\n');
-        // Const-prefix chunks go to a separate run-once entry: their inputs
-        // never change, so the runtime (Ir::const_cone_done) calls this once per
-        // simulator instance and the main entry skips them every settle.
-        if const_chunks > 0 {
-            body.push_str(
-                "__attribute__((visibility(\"default\")))\n\
-                 void veryl_aot_eval_const(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {\n",
-            );
-            body.push_str(&reserve_prologue);
-            for i in 0..const_chunks {
-                body.push_str(&format!(
-                    "    veryl_aot_chunk_{i}(ff_values, comb_values, write_log);\n",
-                ));
-            }
-            body.push_str("}\n");
-        }
-        // Cone-gate guards: map each segment to its chunk-call range (chunk
-        // boundaries were forced at segment edges above) and emit its compare
-        // helper.  A segment whose edges did not land on chunk boundaries is
-        // left unguarded — safe, just unskippable.
-        let chunk_starts: Vec<usize> = {
-            let mut v = Vec::with_capacity(chunks.len() + 1);
-            let mut p = 0usize;
-            for c in &chunks {
-                v.push(p);
-                p += c.len();
-            }
-            v.push(p);
-            v
-        };
-        let cg_dbg = std::env::var("VERYL_CONE_GATE_DIAG").as_deref() == Ok("1");
-        // `VERYL_CONE_TRIGGER_CHECK=1`: where the mask claims clean on an
-        // armed guard, compare anyway and report the first disagreement.
-        let trig_check = std::env::var("VERYL_CONE_TRIGGER_CHECK").as_deref() == Ok("1");
-        let trigger_off = CONE_TRIGGER_OFF.with(|t| t.get()) as usize;
-        let mut guard_of_seg: Vec<Option<usize>> = vec![None; cone_segments.len()];
-        let guards: Vec<(usize, usize, &crate::ir::opt::cone_gate::ConeSegment)> = cone_segments
-            .iter()
-            .enumerate()
-            .filter_map(|(si, s)| {
-                let k1 = chunk_starts.iter().position(|&q| q == s.stmt_lo)?;
-                let k2 = chunk_starts.iter().position(|&q| q == s.stmt_hi)?;
-                (k1 < k2 && k1 >= const_chunks).then(|| {
-                    guard_of_seg[si] = Some(guard_of_seg.iter().flatten().count());
-                    (k1, k2, s)
-                })
-            })
-            .collect();
-        // A group over the surviving guards: one check per settle ahead of
-        // its first member, and a clean verdict lets every member skip its
-        // own compare.  Groups arrive shallowest first, so a guard's innermost
-        // group claims it last.
-        struct EmitGroup {
-            first: usize,
-            state_off: u32,
-            parent: Option<usize>,
-            compare: Vec<(bool, u32, u32)>,
-            off_decay: u32,
-        }
-        let mut egroups: Vec<EmitGroup> = Vec::new();
-        let mut group_kept: Vec<Option<usize>> = Vec::with_capacity(cone_groups.len());
-        let mut group_of_guard: Vec<Option<usize>> = vec![None; guards.len()];
-        for g in &cone_groups {
-            let members: Vec<usize> = g
-                .segments
-                .iter()
-                .filter_map(|&si| seg_kept.get(si as usize).copied().flatten())
-                .filter_map(|si| guard_of_seg.get(si).copied().flatten())
-                .collect();
-            if members.len() < 2 {
-                group_kept.push(None);
-                continue;
-            }
-            let mut parent = g.parent;
-            while let Some(pi) = parent {
-                if group_kept[pi as usize].is_some() {
-                    break;
-                }
-                parent = cone_groups[pi as usize].parent;
-            }
-            let idx = egroups.len();
-            group_kept.push(Some(idx));
-            for &m in &members {
-                group_of_guard[m] = Some(idx);
-            }
-            egroups.push(EmitGroup {
-                first: members.iter().copied().min().unwrap_or(0),
-                state_off: g.state_off,
-                parent: parent.and_then(|pi| group_kept[pi as usize]),
-                compare: g.compare.clone(),
-                off_decay: g.off_decay,
-            });
-        }
-        // Small compare ranges dominate by count, and __memcmp's call +
-        // dispatch overhead there outweighs the scan; past the cutoff
-        // libc's vector loop wins, so large ranges keep the call.
-        const CG_INLINE_CMP_MAX: usize = 256;
-        fn emit_cmp_range(f: &mut String, p: String, q: String, l: usize, on_diff: &str) {
-            if l == 0 {
-                return;
-            }
-            if l > CG_INLINE_CMP_MAX {
-                f.push_str(&format!(
-                    "    if (__builtin_memcmp({p}, {q}, {l})) {on_diff}\n"
-                ));
-                return;
-            }
-            f.push_str("    { uint64_t cg_d = 0;");
-            if l >= 8 {
-                f.push_str(&format!(
-                    " for (unsigned cg_i = 0; cg_i + 8 <= {l}u; cg_i += 8) {{ \
-                     uint64_t cg_x, cg_y; __builtin_memcpy(&cg_x, ({p}) + cg_i, 8); \
-                     __builtin_memcpy(&cg_y, ({q}) + cg_i, 8); cg_d |= cg_x ^ cg_y; }}"
-                ));
-            }
-            let r = l % 8;
-            if r > 0 {
-                f.push_str(&format!(
-                    " {{ uint64_t cg_x = 0, cg_y = 0; \
-                     __builtin_memcpy(&cg_x, ({p}) + {off}u, {r}); \
-                     __builtin_memcpy(&cg_y, ({q}) + {off}u, {r}); cg_d |= cg_x ^ cg_y; }}",
-                    off = l - r,
-                ));
-            }
-            f.push_str(&format!(" if (cg_d) {on_diff} }}\n"));
-        }
-        for (gi, &(_, _, s)) in guards.iter().enumerate() {
-            let mut f = format!(
-                "static int cg_cmp_{gi}(const uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values) {{\n"
-            );
-            let be: usize = s.backedge.iter().map(|&(a, b)| (b - a) as usize).sum();
-            let pb: usize = s.compare_pre.iter().map(|&(a, b)| (b - a) as usize).sum();
-            let head = s.state_off as usize + GUARD_STATE_HEADER_BYTES;
-            let pre_shadow_abs = head + be;
-            let shadow_abs = head + be + pb;
-            let mut acc = 0usize;
-            for &(a, b) in &s.compare_pre {
-                let l = (b - a) as usize;
-                emit_cmp_range(
-                    &mut f,
-                    format!("comb_values + {a:#x}"),
-                    format!("comb_values + {sh:#x}", sh = pre_shadow_abs + acc),
-                    l,
-                    "return 0;",
-                );
-                acc += l;
-            }
-            let mut acc = 0usize;
-            for (ri, &(is_ff, a, b)) in s.compare.iter().enumerate() {
-                let l = (b - a) as usize;
-                let buf = if is_ff { "ff_values" } else { "comb_values" };
-                let stash = if cg_dbg {
-                    format!(
-                        "{{ comb_values[{st}] = {ri_b}; return 0; }}",
-                        st = s.state_off as usize + 3,
-                        ri_b = (ri % 255) + 1,
-                    )
-                } else {
-                    "return 0;".to_string()
-                };
-                emit_cmp_range(
-                    &mut f,
-                    format!("{buf} + {a:#x}"),
-                    format!("comb_values + {sh:#x}", sh = shadow_abs + acc),
-                    l,
-                    &stash,
-                );
-                acc += l;
-            }
-            f.push_str("    return 1;\n}\n\n");
-            body.push_str(&f);
-            if trig_check {
-                let mut f = format!(
-                    "static int cg_cmpx_{gi}(const uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values) {{\n"
-                );
-                let mut acc = 0usize;
-                for &(is_ff, a, b) in &s.compare {
-                    let l = (b - a) as usize;
-                    let buf = if is_ff { "ff_values" } else { "comb_values" };
-                    // Internal scratch the segment rewrites before reading is
-                    // not an input; compare around it.
-                    let mut pieces: Vec<(u32, u32)> = vec![(a, b)];
-                    if !is_ff {
-                        for &(ia, ib) in &s.internal {
-                            pieces = pieces
-                                .into_iter()
-                                .flat_map(|(x, y)| {
-                                    let mut out = Vec::new();
-                                    if ib <= x || ia >= y {
-                                        out.push((x, y));
-                                    } else {
-                                        if ia > x {
-                                            out.push((x, ia));
-                                        }
-                                        if ib < y {
-                                            out.push((ib, y));
-                                        }
-                                    }
-                                    out
-                                })
-                                .collect();
-                        }
-                    }
-                    for (x, y) in pieces {
-                        emit_cmp_range(
-                            &mut f,
-                            format!("{buf} + {x:#x}"),
-                            format!(
-                                "comb_values + {sh:#x}",
-                                sh = shadow_abs + acc + (x - a) as usize
-                            ),
-                            (y - x) as usize,
-                            "return 0;",
-                        );
-                    }
-                    acc += l;
-                }
-                f.push_str("    return 1;\n}\n\n");
-                body.push_str(&f);
-            }
-        }
-        for (g, eg) in egroups.iter().enumerate() {
-            let mut f = format!(
-                "static int cg_gcmp_{g}(const uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values) {{\n"
-            );
-            let shadow_abs = eg.state_off as usize + GROUP_STATE_HEADER_BYTES;
-            let mut acc = 0usize;
-            for &(is_ff, a, b) in &eg.compare {
-                let l = (b - a) as usize;
-                let buf = if is_ff { "ff_values" } else { "comb_values" };
-                emit_cmp_range(
-                    &mut f,
-                    format!("{buf} + {a:#x}"),
-                    format!("comb_values + {sh:#x}", sh = shadow_abs + acc),
-                    l,
-                    "return 0;",
-                );
-                acc += l;
-            }
-            f.push_str("    return 1;\n}\n\n");
-            body.push_str(&f);
-        }
-        // The dispatcher is built as a list of independent top-level units —
-        // one guarded cone segment or one bare chunk call each — so
-        // `split_entry_function` can lay them out across several functions.
-        let mut entry_units: Vec<String> = Vec::new();
-        // Emit-time debug (VERYL_CONE_GATE_DIAG=1 at emit): per-segment
-        // skip/run counters printed every 16K evals.  File-scope statics, so
-        // the units referencing them can still be laid out across parts.
-        let mut cg_decl = String::new();
-        let mut cg_print = String::new();
-        if cg_dbg && !guards.is_empty() {
-            // Maps the `[cg]` counter columns to the segments.
-            for (gi, &(_, _, s)) in guards.iter().enumerate() {
-                eprintln!(
-                    "[cg-map] gi={gi} stmts=[{}..{}) cb={} {}",
-                    s.stmt_lo,
-                    s.stmt_hi,
-                    s.compare
-                        .iter()
-                        .map(|&(_, a, b)| (b - a) as usize)
-                        .sum::<usize>()
-                        + s.compare_pre
-                            .iter()
-                            .map(|&(a, b)| (b - a) as usize)
-                            .sum::<usize>(),
-                    s.cone
-                );
-            }
-            cg_decl = format!(
-                "static unsigned long long cg_tk[{n}], cg_sk[{n}], cg_rn[{n}]; static unsigned long long cg_calls;\n\
-                 static unsigned long long cg_gsk[{ng}], cg_grn[{ng}], cg_gs[{n}];\n\
-                 static const unsigned cg_stoff[{n}] = {{{offs}}};\n\n",
-                n = guards.len(),
-                ng = egroups.len().max(1),
-                offs = guards
-                    .iter()
-                    .map(|&(_, _, s)| format!("{:#x}", s.state_off))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-            cg_print = format!(
-                "    if ((++cg_calls & 0x3fff) == 0) {{\n\
-                 \x20     __builtin_printf(\"[cg] evals=%llu\", cg_calls);\n\
-                 \x20     for (int z = 0; z < {n}; z++) __builtin_printf(\" %llu/%llu/%llu:c%u:f%u:o%u:g%llu\", cg_tk[z], cg_sk[z], cg_rn[z], (unsigned)comb_values[cg_stoff[z] + 1], (unsigned)comb_values[cg_stoff[z] + 3], (unsigned)comb_values[cg_stoff[z] + 2], cg_gs[z]);\n\
-                 \x20     for (int z = 0; z < {ng}; z++) __builtin_printf(\" G%llu/%llu\", cg_gsk[z], cg_grn[z]);\n\
-                 \x20     __builtin_printf(\"\\n\");\n\
-                 \x20   }}\n",
-                n = guards.len(),
-                ng = egroups.len().max(1),
-            );
-        }
-        body.push_str(&cg_decl);
-        let mut gi = 0usize;
-        let mut i = const_chunks;
-        while i < chunks.len() {
-            let mut unit = String::new();
-            if gi < guards.len() && guards[gi].0 == i {
-                let (k1, k2, s) = guards[gi];
-                for (g, eg) in egroups.iter().enumerate().filter(|(_, eg)| eg.first == gi) {
-                    let gst = eg.state_off as usize;
-                    let inherit = match eg.parent {
-                        Some(p) => format!("comb_values[{:#x}]", egroups[p].state_off as usize + 1),
-                        None => "0".to_string(),
-                    };
-                    // Clean: the boundary held, or the enclosing group's did.
-                    // Dirty: the shadow is taken now, as the members will see
-                    // the inputs; a later change dirties the next check.
-                    unit.push_str(&format!(
-                        "    {{ uint8_t *cgg = comb_values + {gst:#x};\n\
-                         \x20     int cg_gclean = {inherit};\n\
-                         \x20     if (!cg_gclean && !cgg[2]) {{\n\
-                         \x20       if (cgg[0] && cg_gcmp_{g}(ff_values, comb_values)) {{\n\
-                         \x20         cg_gclean = 1;\n\
-                         \x20         {{ uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgg + 4, 4);\n\
-                         \x20           cg_stk = cg_stk > {decay}u ? cg_stk - {decay}u : 0;\n\
-                         \x20           __builtin_memcpy(cgg + 4, &cg_stk, 4); }}\n",
-                        decay = eg.off_decay,
-                    ));
-                    if cg_dbg {
-                        unit.push_str(&format!("          cg_gsk[{g}]++;\n"));
-                    }
-                    unit.push_str(&format!(
-                        "        }} else {{\n\
-                         \x20         {{ uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgg + 4, 4);\n\
-                         \x20           if (++cg_stk >= {auto_off}u) cgg[2] = 1;\n\
-                         \x20           __builtin_memcpy(cgg + 4, &cg_stk, 4); }}\n",
-                        auto_off = crate::ir::opt::cone_gate::AUTO_OFF_STREAK,
-                    ));
-                    let shadow_abs = gst + GROUP_STATE_HEADER_BYTES;
-                    let mut acc = 0usize;
-                    for &(is_ff, a, b) in &eg.compare {
-                        let l = (b - a) as usize;
-                        let buf = if is_ff { "ff_values" } else { "comb_values" };
-                        unit.push_str(&format!(
-                            "          __builtin_memcpy(comb_values + {dst:#x}, {buf} + {a:#x}, {l});\n",
-                            dst = shadow_abs + acc,
-                        ));
-                        acc += l;
-                    }
-                    if cg_dbg {
-                        unit.push_str(&format!("          cg_grn[{g}]++;\n"));
-                    }
-                    unit.push_str(
-                        "          cgg[0] = 1;\n\
-                         \x20       }\n\
-                         \x20     }\n\
-                         \x20     cgg[1] = (uint8_t)cg_gclean;\n\
-                         \x20   }\n",
-                    );
-                }
-                // A member skipped by its group's verdict decays its streak as
-                // a clean compare would: otherwise only dirty settles reach its
-                // own compare, the streak climbs to auto-off, and auto-off
-                // bypasses the group's verdict as well.
-                let group_clean = match group_of_guard[gi] {
-                    Some(g) => format!(
-                        "if (comb_values[{off:#x}]) {{ cg_run = 0; {dbg}\
-                         {{ uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgst + 4, 4);\n\
-                         \x20         cg_stk = cg_stk > {decay}u ? cg_stk - {decay}u : 0;\n\
-                         \x20         __builtin_memcpy(cgst + 4, &cg_stk, 4); }} }} else ",
-                        off = egroups[g].state_off as usize + 1,
-                        dbg = if cg_dbg {
-                            format!("cg_gs[{gi}]++; ")
-                        } else {
-                            String::new()
-                        },
-                        decay = s.off_decay,
-                    ),
-                    None => String::new(),
-                };
-                let st = s.state_off as usize;
-                let be: usize = s.backedge.iter().map(|&(a, b)| (b - a) as usize).sum();
-                let pb: usize = s.compare_pre.iter().map(|&(a, b)| (b - a) as usize).sum();
-                let cb: usize = s.compare.iter().map(|&(_, a, b)| (b - a) as usize).sum();
-                let prerun_abs = st + GUARD_STATE_HEADER_BYTES;
-                let pre_shadow_abs = prerun_abs + be;
-                let shadow_abs = prerun_abs + be + pb;
-                let replay_abs = prerun_abs + be + pb + cb;
-                // Trigger pre-test.  A replaying segment takes the full compare
-                // instead: its skip also needs the replayed span unmoved, and
-                // there is no `compare_pre`-only comparator here.
-                let pretest = if s.replay.is_empty() {
-                    trigger_pretest_cond(&s.trigger, trigger_off, !s.backedge.is_empty())
-                } else {
-                    None
-                };
-                let trigger_clean = match pretest {
-                    None => String::new(),
-                    Some(cond) => {
-                        let check = if trig_check {
-                            format!(
-                                "if (!cg_off && cgst[1] && !cg_cmpx_{gi}(ff_values, comb_values)) {{ \
-                                 static int t_said; if (!t_said) {{ t_said = 1; \
-                                 __builtin_printf(\"[cone_gate] TRIGGER WRONG SKIP guard {gi}\\n\"); }} }} "
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let dbg = if cg_dbg {
-                            format!("cg_tk[{gi}]++; ")
-                        } else {
-                            String::new()
-                        };
-                        format!("if ({cond}) {{ {check}{dbg}cg_run = 0; }} else ")
-                    }
-                };
-                // An off segment never consults its shadows, so the whole
-                // maintenance path is skipped -- mirroring the Rust
-                // `before_run`/`refresh` early returns.  `cgst[0]` is still
-                // set: the trigger pre-test serves off segments too.
-                unit.push_str(&format!(
-                    "    {{ uint8_t *cgst = comb_values + {st:#x};\n\
-                     \x20     int cg_run = 1;\n\
-                     \x20     int cg_off = cgst[2];\n\
-                     \x20     {trigger_clean}if (!cg_off && cgst[0] && cgst[1]) {{\n\
-                     \x20       {group_clean}if (cg_cmp_{gi}(ff_values, comb_values)) {{\n\
-                     \x20         cg_run = 0;\n\
-                     \x20         {{ uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgst + 4, 4);\n\
-                     \x20           cg_stk = cg_stk > {decay}u ? cg_stk - {decay}u : 0;\n\
-                     \x20           __builtin_memcpy(cgst + 4, &cg_stk, 4); }}\n\
-                     \x20       }} else {{\n\
-                     \x20         uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgst + 4, 4);\n\
-                     \x20         if (++cg_stk >= {auto_off}u) cgst[2] = 1;\n\
-                     \x20         __builtin_memcpy(cgst + 4, &cg_stk, 4);\n\
-                     \x20       }}\n\
-                     \x20     }}\n\
-                     \x20     if (!cg_run) {{\n",
-                    decay = s.off_decay,
-                    auto_off = crate::ir::opt::cone_gate::AUTO_OFF_STREAK,
-                ));
-                if cg_dbg {
-                    unit.push_str(&format!("        cg_sk[{gi}]++;\n"));
-                }
-                let mut acc = 0usize;
-                for &(a, b) in &s.replay {
-                    let l = (b - a) as usize;
-                    unit.push_str(&format!(
-                        "        __builtin_memcpy(comb_values + {a:#x}, comb_values + {src:#x}, {l});\n",
-                        src = replay_abs + acc,
-                    ));
-                    acc += l;
-                }
-                unit.push_str(
-                    "      }\n\
-                     \x20     if (cg_run) {\n\
-                     \x20       if (!cg_off) {\n",
-                );
-                let mut acc = 0usize;
-                for &(a, b) in &s.backedge {
-                    let l = (b - a) as usize;
-                    unit.push_str(&format!(
-                        "        __builtin_memcpy(comb_values + {dst:#x}, comb_values + {a:#x}, {l});\n",
-                        dst = prerun_abs + acc,
-                    ));
-                    acc += l;
-                }
-                let mut acc = 0usize;
-                for &(a, b) in &s.compare_pre {
-                    let l = (b - a) as usize;
-                    unit.push_str(&format!(
-                        "        __builtin_memcpy(comb_values + {dst:#x}, comb_values + {a:#x}, {l});\n",
-                        dst = pre_shadow_abs + acc,
-                    ));
-                    acc += l;
-                }
-                unit.push_str("        }\n");
-                for k in k1..k2 {
-                    unit.push_str(&format!(
-                        "        veryl_aot_chunk_{k}(ff_values, comb_values, write_log);\n",
-                    ));
-                }
-                unit.push_str("        if (!cg_off) {\n        { int cg_conv = 1;\n");
-                let mut acc = 0usize;
-                for (ri, &(a, b)) in s.backedge.iter().enumerate() {
-                    let l = (b - a) as usize;
-                    if cg_dbg {
-                        unit.push_str(&format!(
-                            "          if (cg_conv && __builtin_memcmp(comb_values + {pre:#x}, comb_values + {a:#x}, {l})) {{ cg_conv = 0; cgst[3] = {ri_b}; \
-                             if ((cg_calls & 0x3fff) == 1) __builtin_printf(\"[cgconv] seg_state={st:#x} range={ri} off={a:#x} pre=%016llx post=%016llx\\n\", *(unsigned long long*)(comb_values + {pre:#x}), *(unsigned long long*)(comb_values + {a:#x})); }}\n",
-                            pre = prerun_abs + acc,
-                            ri_b = (ri % 255) + 1,
-                            st = s.state_off,
-                            ri = ri,
-                        ));
-                    } else {
-                        unit.push_str(&format!(
-                            "          cg_conv = cg_conv && !__builtin_memcmp(comb_values + {pre:#x}, comb_values + {a:#x}, {l});\n",
-                            pre = prerun_abs + acc,
-                        ));
-                    }
-                    acc += l;
-                }
-                unit.push_str("          cgst[1] = (uint8_t)cg_conv; }\n");
-                let mut acc = 0usize;
-                for &(is_ff, a, b) in &s.compare {
-                    let l = (b - a) as usize;
-                    let buf = if is_ff { "ff_values" } else { "comb_values" };
-                    unit.push_str(&format!(
-                        "        __builtin_memcpy(comb_values + {dst:#x}, {buf} + {a:#x}, {l});\n",
-                        dst = shadow_abs + acc,
-                    ));
-                    acc += l;
-                }
-                let mut acc = 0usize;
-                for &(a, b) in &s.replay {
-                    let l = (b - a) as usize;
-                    unit.push_str(&format!(
-                        "        __builtin_memcpy(comb_values + {dst:#x}, comb_values + {a:#x}, {l});\n",
-                        dst = replay_abs + acc,
-                    ));
-                    acc += l;
-                }
-                unit.push_str("        }\n");
-                if cg_dbg {
-                    unit.push_str(&format!("        cg_rn[{gi}]++;\n"));
-                }
-                unit.push_str("        cgst[0] = 1;\n      }\n    }\n");
-                gi += 1;
-                i = k2;
-            } else {
-                unit.push_str(&format!(
-                    "    veryl_aot_chunk_{i}(ff_values, comb_values, write_log);\n",
-                ));
-                i += 1;
-            }
-            entry_units.push(unit);
-        }
-        // VERYL_CONE_GATE_REARM overrides the epoch for calibration; 0
-        // disables it.
-        let rearm_mask: u64 = std::env::var("VERYL_CONE_GATE_REARM")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map_or(crate::ir::opt::cone_gate::REARM_EVALS - 1, |v| {
-                if v == 0 {
-                    u64::MAX // disabled
-                } else {
-                    v.next_power_of_two() - 1
-                }
-            });
-        let state_offs: Vec<u32> = guards
-            .iter()
-            .map(|&(_, _, s)| s.state_off)
-            .chain(egroups.iter().map(|eg| eg.state_off))
-            .collect();
-        let rearm = cone_gate_rearm_preamble(&state_offs, rearm_mask);
-        let entry_preamble = format!("{reserve_prologue}{rearm}{cg_print}");
-        body.push_str(&split_entry_function(&entry_preamble, &entry_units));
-    }
-    if comb_noslp {
-        // The marker line is the cheapest way to carry the verdict to
-        // compile_source (which only sees the source text); it also lands
-        // in the cache key, so flipping the policy re-keys the .so.
-        body = body.replacen(
-            "// AOT-C generated; do not edit.",
-            "// AOT-C generated (noslp); do not edit.",
-            1,
-        );
-    }
-    Some(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -7721,15 +7904,382 @@ pub fn emit_stmt(stmt: &ProtoStatement) -> Option<String> {
     Some(out)
 }
 
+/// Comb ranges a dataflow settle reads, with the `(word, mask)` of the cells
+/// reading each; set while emitting events so their comb stores mark them.
+pub type DataflowMarks = std::sync::Arc<crate::ir::opt::dataflow::MarkTable>;
+
+thread_local! {
+    static DF_EVENT_MARKS: RefCell<Option<DataflowMarks>> = const { RefCell::new(None) };
+    static DF_WRAPPING: Cell<bool> = const { Cell::new(false) };
+    /// Numbers the `_dfs` snapshots; reset per event emit, as the `.so` cache
+    /// keys on the source text.
+    static DF_WRAP_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Set while emitting dataflow cells, which run a hierarchy template
+    /// class through `veryl_hier_cb` rather than inlining it.
+    static DF_HIER_CALLS: Cell<bool> = const { Cell::new(false) };
+    /// Mark ranges the wrapped stores of the current event cover.
+    static DF_COVERED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    /// FF counterpart of `DF_EVENT_MARKS`, marked at the log push.
+    static DF_FF_MARKS: RefCell<Option<DataflowMarks>> = const { RefCell::new(None) };
+    /// Fingerprints of `DF_EVENT_MARKS` and `DF_FF_MARKS`, taken when they are
+    /// set: the tables span the whole module, so hashing them per event would
+    /// cost the module's event count times their size.
+    static DF_MARKS_FINGERPRINT: Cell<[u128; 2]> = const { Cell::new([0; 2]) };
+    /// A push the current event makes could reach a dataflow reader without
+    /// marking it: a runtime offset with no known span, or a width the change
+    /// test cannot load.
+    static DF_FF_UNCOVERED: Cell<bool> = const { Cell::new(false) };
+    /// Why pushes were left unmarked, for `VERYL_DATAFLOW_DIAG`: runtime
+    /// offset without a span, width not 1/2/4/8.
+    static DF_FF_UNCOVERED_WHY: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
+}
+
+fn df_ff_uncovered(why: usize) {
+    DF_FF_UNCOVERED.with(|c| c.set(true));
+    DF_FF_UNCOVERED_WHY.with(|c| {
+        let mut v = c.get();
+        v[why] += 1;
+        c.set(v);
+    });
+}
+
+pub fn set_dataflow_ff_marks(marks: Option<DataflowMarks>) {
+    set_marks_fingerprint(1, marks.as_deref());
+    DF_FF_MARKS.with(|m| *m.borrow_mut() = marks);
+}
+
+fn set_marks_fingerprint(slot: usize, marks: Option<&crate::ir::opt::dataflow::MarkTable>) {
+    use std::hash::Hash;
+    let fp = marks.map_or(0, |marks| {
+        let mut h = crate::backend::registry::Fp128::new();
+        marks.hash(&mut h);
+        h.finish_128()
+    });
+    DF_MARKS_FINGERPRINT.with(|x| {
+        let mut v = x.get();
+        v[slot] = fp;
+        x.set(v);
+    });
+}
+
+/// Where an FF push's change test reads and which readers it marks: a
+/// constant offset marks the readers of `[off, off + nb)`, a runtime one the
+/// readers of all of `span`.  `None` when nothing needs marking; a push that
+/// cannot be bounded notes the event as uncovered.
+fn df_ff_push_target(
+    offset: &LogOffset,
+    nb: usize,
+    span: Option<(u32, u32)>,
+) -> Option<(String, MarkWords, MarkKind)> {
+    if !event_mode() {
+        return None;
+    }
+    let marks = DF_FF_MARKS.with(|m| m.borrow().clone())?;
+    let (off, end, slot) = match (offset, span) {
+        (LogOffset::At(off), _) => (*off, off + nb as u32, format!("{off:#x}")),
+        // The logged offset counts from the buffer, the slot from this
+        // body's FF pointer, which a shared body has moved by `_ffr`.
+        (LogOffset::Runtime(e), Some((lo, hi))) if shared_event() => {
+            (lo, hi, format!("((intptr_t)({e}) - _ffr)"))
+        }
+        (LogOffset::Runtime(e), Some((lo, hi))) => (lo, hi, format!("(intptr_t)({e})")),
+        (LogOffset::Runtime(_), None) => {
+            df_ff_uncovered(0);
+            return None;
+        }
+    };
+    let words = ff_mark_words(&marks, off, end);
+    let kind = MarkKind::Ff { lo: off, hi: end };
+    // A shared body marks a push some instance has readers for.
+    let read = if shared_event() {
+        peers_read(kind)
+    } else {
+        !words.is_empty()
+    };
+    if !read {
+        return None;
+    }
+    Some((slot, words, kind))
+}
+
+/// The readers' `(word, mask)` of FF bytes `[off, end)`.
+fn ff_mark_words(marks: &DataflowMarks, off: u32, end: u32) -> Vec<(u32, u64)> {
+    let first = marks.partition_point(|t| t.1 <= off);
+    let mut words: Vec<(u32, u64)> = Vec::new();
+    for (_, _, c) in marks[first..].iter().take_while(|t| t.0 < end) {
+        for &(w, m) in c {
+            match words.iter_mut().find(|x| x.0 == w) {
+                Some(x) => x.1 |= m,
+                None => words.push((w, m)),
+            }
+        }
+    }
+    words
+}
+
+/// The `(word, mask)` pairs a write sets in the dirty buffer.
+type MarkWords = Vec<(u32, u64)>;
+
+/// Where a shared template body marks: FF bytes a log push writes, or comb
+/// bytes a store writes.
+#[derive(Clone, Copy)]
+enum MarkKind {
+    Ff { lo: u32, hi: u32 },
+    Comb { lo: u32, hi: u32 },
+}
+
+struct MarkSite {
+    kind: MarkKind,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaves every dataflow mark out of the event code, for tests that need
+    /// an event which misses its marks.
+    pub(crate) static DROP_DF_MARKS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn df_mark_set(words: &[(u32, u64)], kind: MarkKind) -> String {
+    #[cfg(test)]
+    if DROP_DF_MARKS.with(|d| d.get()) {
+        return String::new();
+    }
+    if shared_event() {
+        let j = SHARED_MARKS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.push(MarkSite { kind });
+            s.len() - 1
+        });
+        let _ = words;
+        // The instance's table holds site `j`'s entries from `_md[j]` up to
+        // `_md[j + 1]`: their number differs between instances.
+        return format!(
+            "if (ff_delta) {{ for (const veryl_mk_t *_e = _mt + _md[{j}], *_z = _mt + _md[{j} + 1]; _e != _z; ++_e) ((uint64_t *)ff_delta)[_e->w] |= _e->m; }} "
+        );
+    }
+    words
+        .iter()
+        .map(|&(w, m)| format!("_dfm_{w} |= {m:#x}ULL; "))
+        .collect()
+}
+
+/// Code marking the dataflow readers of an FF push when the pushed payload
+/// differs from the current value, run before the push.
+fn df_ff_push_mark(
+    offset: &LogOffset,
+    payload: &str,
+    nb: usize,
+    span: Option<(u32, u32)>,
+) -> String {
+    debug_assert!(
+        matches!(nb, 1 | 2 | 4 | 8),
+        "a narrow FF push of {nb} bytes"
+    );
+    // Slots are packed, so the current value is read unaligned.
+    let (ty, ld) = match nb {
+        1 => ("uint8_t", "uint8_t"),
+        2 => ("uint16_t", "veryl_u16_ua"),
+        4 => ("uint32_t", "veryl_u32_ua"),
+        8 => ("uint64_t", "veryl_u64_ua"),
+        _ => {
+            if df_ff_push_target(offset, nb, span).is_some() {
+                df_ff_uncovered(1);
+            }
+            return String::new();
+        }
+    };
+    let Some((slot, words, kind)) = df_ff_push_target(offset, nb, span) else {
+        return String::new();
+    };
+    format!(
+        "if (*(const {ld} *)(ff_values + {slot}) != ({ty})({payload})) {{ {}}} ",
+        df_mark_set(&words, kind)
+    )
+}
+
+/// `df_ff_push_mark` for a wide push of the `nb` bytes at `src_ptr`.
+fn df_ff_wide_push_mark(
+    base_off: &LogOffset,
+    src_ptr: &str,
+    nb: usize,
+    span: Option<(u32, u32)>,
+) -> String {
+    let Some((slot, words, kind)) = df_ff_push_target(base_off, nb, span) else {
+        return String::new();
+    };
+    format!(
+        "if (__builtin_memcmp(ff_values + {slot}, {src_ptr}, {nb}) != 0) {{ {}}} ",
+        df_mark_set(&words, kind)
+    )
+}
+
+pub fn set_dataflow_event_marks(marks: Option<DataflowMarks>) {
+    set_marks_fingerprint(0, marks.as_deref());
+    DF_EVENT_MARKS.with(|m| *m.borrow_mut() = marks);
+}
+
+fn df_marks() -> Option<DataflowMarks> {
+    if !event_mode() {
+        return None;
+    }
+    DF_EVENT_MARKS.with(|m| m.borrow().clone())
+}
+
+/// Above this many watched bytes a store marks without comparing: a
+/// dynamic-index write to a big array touches one element of it.
+const DF_COMPARE_MAX_BYTES: u32 = 64;
+
+/// What an event store into comb storage some cell reads must watch: the
+/// compared byte span `[a, a + len)` and the `(word, mask)` marks of its
+/// readers.
+struct DfWatch {
+    a: u32,
+    len: u32,
+    words: Vec<(u32, u64)>,
+    kind: MarkKind,
+}
+
+impl DfWatch {
+    /// Compared up to the cap; past it the marks are set unconditionally.
+    fn compared(&self) -> bool {
+        self.len <= DF_COMPARE_MAX_BYTES
+    }
+
+    fn set(&self) -> String {
+        df_mark_set(&self.words, self.kind)
+    }
+
+    /// Snapshot declaration `k`, before the first store.
+    fn head(&self, k: u64) -> String {
+        format!(
+            "uint8_t _dfs{k}[{len}]; __builtin_memcpy(_dfs{k}, comb_values + {a:#x}, {len}); ",
+            len = self.len,
+            a = self.a
+        )
+    }
+
+    /// Compare against snapshot `k` and mark, after the last store.
+    fn tail(&self, k: u64) -> String {
+        let (a, len) = (self.a, self.len);
+        format!(
+            "if (ff_delta && __builtin_memcmp(_dfs{k}, comb_values + {a:#x}, {len}) != 0) {{ {}}}",
+            self.set()
+        )
+    }
+}
+
+/// Records the covered ranges as a side effect.
+fn df_watch(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<DfWatch> {
+    let (lo, hi) = crate::ir::opt::dataflow::store_span(stmt)?;
+    let first = marks.partition_point(|t| t.1 <= lo);
+    let hit: Vec<&crate::ir::opt::dataflow::MarkSpan> =
+        marks[first..].iter().take_while(|t| t.0 < hi).collect();
+    let read = if shared_event() {
+        peers_read(MarkKind::Comb { lo, hi })
+    } else {
+        !hit.is_empty()
+    };
+    if !read {
+        return None;
+    }
+    if !shared_event() {
+        DF_COVERED.with(|c| c.borrow_mut().extend(hit.iter().map(|t| (t.0, t.1))));
+    }
+    let mut words: Vec<(u32, u64)> = Vec::new();
+    for (_, _, c) in &hit {
+        for &(w, m) in c {
+            match words.iter_mut().find(|x| x.0 == w) {
+                Some(x) => x.1 |= m,
+                None => words.push((w, m)),
+            }
+        }
+    }
+    let (a, b) = if shared_event() {
+        peers_comb_span(lo, hi)?
+    } else {
+        (hit[0].0, hit[hit.len() - 1].1)
+    };
+    Some(DfWatch {
+        a,
+        len: b - a,
+        words,
+        kind: MarkKind::Comb { lo, hi },
+    })
+}
+
+fn df_wrap_seq() -> u64 {
+    DF_WRAP_SEQ.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    })
+}
+
+/// `stmt` with no watch of its own, for a store a block-level watch covers.
+fn emit_stmt_unwatched(stmt: &ProtoStatement) -> Option<String> {
+    DF_WRAPPING.with(|w| w.set(true));
+    let inner = emit_stmt(stmt);
+    DF_WRAPPING.with(|w| w.set(false));
+    inner
+}
+
+/// An event store into comb storage some cell reads: snapshot the target,
+/// store, and mark the readers when the bytes moved.  `ff_delta` carries the
+/// dirty words; zero (no dataflow settle running) skips the marking.
+fn df_wrap_store(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<Option<String>> {
+    let watch = df_watch(stmt, marks)?;
+    DF_WRAPPING.with(|w| w.set(true));
+    let inner = emit_stmt_inner(stmt);
+    DF_WRAPPING.with(|w| w.set(false));
+    let Some(inner) = inner else {
+        return Some(None);
+    };
+    if !watch.compared() {
+        return Some(Some(format!("{{ {inner} {}}}", watch.set())));
+    }
+    let k = df_wrap_seq();
+    Some(Some(format!(
+        "{{ {}{inner}          {} }}",
+        watch.head(k),
+        watch.tail(k)
+    )))
+}
+
 fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
+    if !DF_WRAPPING.with(|w| w.get())
+        && let Some(marks) = df_marks()
+        && let Some(wrapped) = df_wrap_store(stmt, &marks)
+    {
+        return wrapped;
+    }
     if matches!(stmt, ProtoStatement::If(_) | ProtoStatement::Case(_))
+        && df_marks().is_none()
         && decode_table_enabled()
         && let Some(s) = emit_decode_table(stmt)
     {
         return Some(s);
     }
+    emit_stmt_shape(stmt).or_else(|| match stmt {
+        // A runtime bit position the shape-specific stores above decline
+        // still takes the generic windowed store.
+        ProtoStatement::Assign(a) if a.dynamic_select.is_some() => selection::assign(a),
+        ProtoStatement::AssignDynamic(a)
+            if a.dynamic_select.is_some()
+                && !(a.rhs_select.is_none()
+                    && a.expr.store_sign_extend_from(a.dst_width).is_some()) =>
+        {
+            selection::assign_dynamic(a)
+        }
+        _ => None,
+    })
+}
+
+fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
     match stmt {
         ProtoStatement::Assign(a) => {
+            if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
+                return selection::assign(a);
+            }
             // A rhs_select on a plain variable is a bit-select on that variable
             // (value.select(hi, lo)); fold it into the variable's own select so
             // the wide-var select paths (emit_expr / emit_wide_expr) handle a
@@ -7811,7 +8361,8 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
                     // `a.select` is DEAD on this shape: `eval_step` takes the
                     // dynamic_select arm and never reads it (the two are
                     // `if`/`else if`), so the window alone places the field.
-                    // Declining on it took the whole comb list to Cranelift.
+                    // Declining on it would send the whole dataflow comb to
+                    // Cranelift.
                     // `rhs_select` does shape the value and is applied below;
                     // a sign-extending store still declines.
                     if se_from.is_some() {
@@ -8264,7 +8815,7 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
                     (1u64 << dyn_sel.window) - 1
                 };
                 // A window on the clamped last element can run past
-                // `dst_width`; clip the field mask as `clip_window_to_width`
+                // `dst_width`; clip the field mask as `clip_select_to_width`
                 // does.
                 let dwmask = width_mask(a.dst_width);
                 let (g0, g1) =
@@ -8385,7 +8936,7 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
                 // Localized comb intermediate: assign the (width-masked, zero-
                 // extended) value to the C local instead of storing to the
                 // comb buffer.  Only ≤64-bit select-less scalars reach here
-                // (compute_localize_sets' candidate filter), so native_bits is
+                // (the candidate filter in `local_sets_of`), so native_bits is
                 // 32 or 64 and a uint64_t local holds the value exactly.
                 let native_bits = nb * 8;
                 let val = if a.dst_width < native_bits && a.dst_width > 0 && !rhs_clean {
@@ -8487,6 +9038,9 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
             Some(format!("{{ {} }}", inner))
         }
         ProtoStatement::AssignDynamic(a) => {
+            if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
+                return selection::assign_dynamic(a);
+            }
             // Narrow signed bare RHS sign-extends at the store; bail to the
             // Cranelift/interpreter path (see the Assign arm above).
             if a.rhs_select.is_none() && a.expr.store_sign_extend_from(a.dst_width).is_some() {
@@ -8654,6 +9208,17 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
                 store = store,
             ))
         }
+        ProtoStatement::CompiledBlock(cb)
+            if cb.hier.is_some() && DF_HIER_CALLS.with(|c| c.get()) =>
+        {
+            // The class reads and writes the buffers behind the `restrict`
+            // pointers, so nothing may be cached in registers across it.
+            let h = cb.hier.as_ref().unwrap();
+            Some(format!(
+                "__asm__ volatile(\"\" ::: \"memory\"); veryl_hier_cb({}u); __asm__ volatile(\"\" ::: \"memory\");",
+                h.run
+            ))
+        }
         ProtoStatement::CompiledBlock(cb) => {
             // Inline the pre-chunk statements instead of calling `cb.func`, so
             // gcc keeps values in registers across the chunk boundary.
@@ -8673,12 +9238,11 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
         ProtoStatement::For(for_stmt) => emit_for(for_stmt),
         ProtoStatement::Break => Some("break;".to_string()),
         ProtoStatement::SystemFunctionCall(call) => {
-            // $display/$write call into the Rust formatter so one rare
-            // trace statement no longer drops the whole event — or comb —
-            // onto Cranelift.  A comb print runs once per settle pass, and
-            // cone gating never skips a side-effecting cone
-            // (`has_side_effects`).  $finish/$assert/$readmemh
-            // affect sim state / need richer handling and stay on Cranelift.
+            // $display/$write call into the Rust formatter.  A comb print
+            // runs at every settle: the dataflow plan keeps a side-effecting
+            // cell always dirty (`has_side_effects`).  $finish, $assert and
+            // $readmemh are declined: an event containing one stays on
+            // Cranelift, a comb containing one gets no dataflow settle.
             match call {
                 ProtoSystemFunctionCall::Display { format_str, args } => {
                     emit_event_print(format_str, args, true)
@@ -8697,6 +9261,9 @@ fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
         }
         &ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+        }
+        &ProtoStatement::HierEvents(_) => {
+            unreachable!("template events are expanded by expand_hier_events")
         }
     }
 }
@@ -8738,7 +9305,7 @@ fn writes_offset(body: &[ProtoStatement], vo: &VarOffset) -> bool {
         }
         ProtoStatement::For(x) => x.var_offset == *vo || writes_offset(&x.body, vo),
         ProtoStatement::SequentialBlock(b) => writes_offset(b, vo),
-        ProtoStatement::CompiledBlock(x) => writes_offset(&x.original_stmts, vo),
+        ProtoStatement::CompiledBlock(x) => writes_offset(&x.originals(), vo),
         _ => false,
     })
 }
@@ -8747,41 +9314,69 @@ fn writes_offset(body: &[ProtoStatement], vo: &VarOffset) -> bool {
 /// with constant or dynamic (≤64-bit) bounds and a loop var ≤ 64 bits;
 /// mirrors the Cranelift JIT gate (`ProtoForStatement::can_build_binary`).
 /// Stepped ranges (arbitrary-op advance) stay on the interpreter.
+/// Leaves the `for` body [`FOR_DEPTH`] counts, on every return path.
+struct ForDepthGuard;
+
+impl Drop for ForDepthGuard {
+    fn drop(&mut self) {
+        FOR_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
 fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
     if for_stmt.var_width == 0 || for_stmt.var_width > 64 {
         return None;
     }
-    // A loop bound as a C expression.  Const folds to a literal; Dynamic
-    // (≤64-bit) emits its scalar expression.  `add_one` applies the inclusive
-    // end bump (mirrors the interpreter / const path's `e += 1`).
-    let bound_c = |b: &ProtoForBound, add_one: bool| -> Option<String> {
+    let ext = |c: String, width: usize, signed: bool| -> String {
+        if width == 0 || width >= 64 {
+            format!("((int64_t)({c}))")
+        } else if signed {
+            let sh = 64 - width;
+            format!("(((int64_t)(((uint64_t)({c})) << {sh})) >> {sh})")
+        } else {
+            format!(
+                "((int64_t)(((uint64_t)({c})) & {:#x}ULL))",
+                (1u64 << width) - 1
+            )
+        }
+    };
+    let bound_c = |b: &ProtoForBound| -> Option<String> {
         match b {
-            ProtoForBound::Const(v) => {
-                let v = if add_one { v.checked_add(1)? } else { *v };
-                Some(format!("{v}ULL"))
-            }
+            ProtoForBound::Const(v, _) => Some(format!("((int64_t){v}LL)")),
             ProtoForBound::Dynamic(e) => {
                 if e.width() > 64 {
                     return None;
                 }
-                let c = emit_expr(e)?;
-                if add_one {
-                    Some(format!("(({c}) + 1ULL)"))
-                } else {
-                    Some(format!("({c})"))
-                }
+                let (width, signed) = b.shape();
+                Some(ext(emit_expr(e)?, width, signed))
             }
         }
     };
+    // The continue condition, the negation of `for_bound_reached`.
+    let var_width = for_stmt.var_width;
+    let var_signed = for_stmt.var_signed;
+    let in_range = |bound: &str, b: &ProtoForBound, op: &str| -> String {
+        let (bound_width, bound_signed) = b.shape();
+        if var_signed && bound_signed {
+            format!("_it {op} {bound}")
+        } else {
+            format!(
+                "((uint64_t){}) {op} ((uint64_t){})",
+                ext("_it".to_string(), var_width, false),
+                ext(bound.to_string(), bound_width, false)
+            )
+        }
+    };
+    let wrap = |c: &str| ext(c.to_string(), var_width, var_signed);
     // Const trip count (loop iterations), or None when a bound is dynamic.
     let const_trips =
         |start: &ProtoForBound, end: &ProtoForBound, inclusive: bool, step: u64| -> Option<u64> {
             let s = match start {
-                ProtoForBound::Const(v) => *v,
+                ProtoForBound::Const(v, _) => *v,
                 _ => return None,
             };
             let e0 = match end {
-                ProtoForBound::Const(v) => *v,
+                ProtoForBound::Const(v, _) => *v,
                 _ => return None,
             };
             let e = if inclusive { e0.checked_add(1)? } else { e0 };
@@ -8790,10 +9385,9 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
 
     // Loop-control fragments referencing hoisted bound temps `_lo`/`_hi`,
     // evaluated once (as the interpreter/Cranelift read the bounds a single
-    // time before looping).  `int64_t` for Reverse so the signed `>= _lo`
-    // guard terminates on underflow past `_lo`, matching the emitted SV
-    // `for (int i = hi - 1; i >= lo; i -= step)`.
-    let (var_ty, lo, hi, init, cond, incr, trips) = match &for_stmt.range {
+    // time before looping), mirroring the emitted SV `for (int i = lo; i <
+    // hi; i++)` and `for (int i = hi - 1; i >= lo; i -= step)`.
+    let (lo, hi, init, cond, incr, trips) = match &for_stmt.range {
         ProtoForRange::Forward {
             start,
             end,
@@ -8804,12 +9398,11 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
                 return None;
             }
             (
-                "uint64_t",
-                bound_c(start, false)?,
-                bound_c(end, *inclusive)?,
-                "uint64_t _it = _lo".to_string(),
-                "_it < _hi".to_string(),
-                format!("_it += {step}ULL"),
+                bound_c(start)?,
+                bound_c(end)?,
+                format!("int64_t _it = {}", wrap("_lo")),
+                in_range("_hi", end, if *inclusive { "<=" } else { "<" }),
+                format!("_it = {}", wrap(&format!("_it + {step}LL"))),
                 const_trips(start, end, *inclusive, *step),
             )
         }
@@ -8822,13 +9415,13 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
             if *step == 0 {
                 return None;
             }
+            let first = if *inclusive { "_hi" } else { "_hi - 1" };
             (
-                "int64_t",
-                bound_c(start, false)?,
-                bound_c(end, *inclusive)?,
-                "int64_t _it = _hi - 1".to_string(),
-                "_it >= _lo".to_string(),
-                format!("_it -= {step}ULL"),
+                bound_c(start)?,
+                bound_c(end)?,
+                format!("int64_t _it = {}", wrap(first)),
+                in_range("_lo", start, ">="),
+                format!("_it = {}", wrap(&format!("_it - {step}LL"))),
                 const_trips(start, end, *inclusive, *step),
             )
         }
@@ -8868,6 +9461,8 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
         });
     }
     let mut body = String::new();
+    FOR_DEPTH.with(|d| d.set(d.get() + 1));
+    let _for_depth = ForDepthGuard;
     for s in &for_stmt.body {
         let emitted = emit_stmt(s);
         if emitted.is_none() && substitute {
@@ -8896,7 +9491,7 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
     }
 
     Some(format!(
-        "{{ {var_ty} _lo = {lo}, _hi = {hi}; \
+        "{{ int64_t _lo = {lo}, _hi = {hi}; \
          for ({init}; {cond}; {incr}) {{ \
             *(({cty}*)({buf} + {off:#x})) = ({cty}){itv}; \
             {body} \
@@ -8907,12 +9502,212 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
 /// Flat statement sequence → one C-source body.  A single failure
 /// propagates `None`.
 fn emit_block(stmts: &[ProtoStatement]) -> Option<String> {
-    let mut s = String::new();
-    for st in stmts {
-        s.push_str(&emit_stmt(st)?);
-        s.push(' ');
+    if let Some(marks) = df_marks() {
+        return emit_block_watched(stmts, &marks);
     }
-    Some(s)
+    let mut pieces = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        pieces.push((emit_stmt(st)?, true));
+    }
+    Some(outline_block(pieces))
+}
+
+/// Whether `stmt` can leave the enclosing loop body, skipping what follows it.
+fn may_break(stmt: &ProtoStatement) -> bool {
+    match stmt {
+        ProtoStatement::Break => true,
+        ProtoStatement::If(x) => {
+            x.true_side.iter().any(may_break) || x.false_side.iter().any(may_break)
+        }
+        ProtoStatement::Case(x) => {
+            x.arms.iter().any(|a| a.body.iter().any(may_break)) || x.default.iter().any(may_break)
+        }
+        ProtoStatement::SequentialBlock(body) => body.iter().any(may_break),
+        ProtoStatement::CompiledBlock(cb) => cb.originals().iter().any(may_break),
+        _ => false,
+    }
+}
+
+/// `emit_block` for an event that marks dataflow readers.  Stores in this one
+/// block to the same watched span share one watch: snapshot before the first,
+/// compare after the last.  A statement that may break ends the run of stores
+/// sharing a watch, so every path that runs any of them runs both ends; this
+/// only drops work, and a value that comes back to where it started marks
+/// nothing, as the settle would also see no change.
+fn emit_block_watched(stmts: &[ProtoStatement], marks: &DataflowMarks) -> Option<String> {
+    let watches: Vec<Option<DfWatch>> = stmts.iter().map(|st| df_watch(st, marks)).collect();
+    let mut run = 0u32;
+    let runs: Vec<u32> = stmts
+        .iter()
+        .map(|st| {
+            let r = run;
+            run += may_break(st) as u32;
+            r
+        })
+        .collect();
+    let key = |i: usize, w: &DfWatch| (runs[i], w.a, w.len);
+    let mut count: HashMap<(u32, u32, u32), usize> = HashMap::default();
+    for (i, w) in watches.iter().enumerate() {
+        if let Some(w) = w {
+            *count.entry(key(i, w)).or_default() += 1;
+        }
+    }
+    let mut seen: HashMap<(u32, u32, u32), (usize, u64)> = HashMap::default();
+    let mut pieces = Vec::with_capacity(stmts.len());
+    // Snapshots declared and not yet compared: a part cannot end while one is
+    // live, as its declaration and its compare must share a C function.
+    let mut open = 0usize;
+    for (i, (st, w)) in stmts.iter().zip(&watches).enumerate() {
+        let Some(w) = w.as_ref().filter(|w| count[&key(i, w)] > 1) else {
+            pieces.push((emit_stmt(st)?, open == 0));
+            continue;
+        };
+        let entry = seen.entry(key(i, w)).or_insert_with(|| (0, df_wrap_seq()));
+        entry.0 += 1;
+        let (n, k) = *entry;
+        let mut s = String::new();
+        if n == 1 && w.compared() {
+            s.push_str(&w.head(k));
+            open += 1;
+        }
+        s.push_str(&emit_stmt_unwatched(st)?);
+        s.push(' ');
+        if n == count[&key(i, w)] {
+            if w.compared() {
+                s.push_str(&w.tail(k));
+                open -= 1;
+            } else {
+                s.push_str(&w.set());
+            }
+        }
+        pieces.push((s, open == 0));
+    }
+    Some(outline_block(pieces))
+}
+
+/// A one-hot to binary encoder, `|({W{x[k]}} & k)` over the bits of `x`, as a
+/// loop over the set bits: spelled out, a few dozen of them in one function
+/// exhaust gcc's memory.
+fn emit_onehot_encode(expr: &ProtoExpression) -> Option<String> {
+    // `{W{x[k]}}`, unsigned.
+    fn repeat_bit(e: &ProtoExpression) -> Option<(VarOffset, usize, usize, usize)> {
+        let ProtoExpression::Concatenation {
+            elements,
+            expr_context,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        let [(sub, repeat, _)] = elements.as_slice() else {
+            return None;
+        };
+        let ProtoExpression::Variable {
+            var_offset,
+            select: Some((hi, lo)),
+            dynamic_select: None,
+            var_full_width,
+            ..
+        } = sub.as_ref()
+        else {
+            return None;
+        };
+        (!expr_context.signed && hi == lo && *var_full_width <= 64).then_some((
+            *var_offset,
+            *var_full_width,
+            *lo,
+            *repeat,
+        ))
+    }
+    // `Some(None)` is a zero leaf, which contributes no bit.
+    fn leaf(l: &ProtoExpression, var: &mut Option<(VarOffset, usize)>) -> Option<Option<usize>> {
+        if let ProtoExpression::Value {
+            value: Value::U64(v),
+            ..
+        } = l
+            && v.payload == 0
+            && v.mask_xz == 0
+        {
+            return Some(None);
+        }
+        let (rep, c) = match l {
+            ProtoExpression::Binary {
+                x,
+                op: Op::BitAnd,
+                y,
+                ..
+            } => {
+                let (r, v) = match (x.as_ref(), y.as_ref()) {
+                    (r, ProtoExpression::Value { value, .. })
+                    | (ProtoExpression::Value { value, .. }, r) => (r, value),
+                    _ => return None,
+                };
+                let Value::U64(v) = v else { return None };
+                if v.mask_xz != 0 {
+                    return None;
+                }
+                (repeat_bit(r)?, Some(v.payload))
+            }
+            _ => (repeat_bit(l)?, None),
+        };
+        let (off, full, k, w) = rep;
+        if w == 0 || w >= 64 || var.is_some_and(|v| v != (off, full)) {
+            return None;
+        }
+        *var = Some((off, full));
+        let wmask = (1u64 << w) - 1;
+        (c.unwrap_or(wmask) & wmask == k as u64).then_some(Some(k))
+    }
+    let ProtoExpression::Binary { expr_context, .. } = expr else {
+        return None;
+    };
+    if expr_context.width > 64 {
+        return None;
+    }
+    // Gives up at the first leaf that does not fit, so a long chain of another
+    // shape costs one pass.
+    let mut var: Option<(VarOffset, usize)> = None;
+    let mut bits = 0u64;
+    let mut leaves = 0usize;
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            ProtoExpression::Binary {
+                x,
+                op: Op::BitOr,
+                y,
+                ..
+            } => {
+                stack.push(y);
+                stack.push(x);
+            }
+            _ => {
+                leaves += 1;
+                if let Some(k) = leaf(e, &mut var)? {
+                    bits |= 1u64 << k;
+                }
+            }
+        }
+    }
+    if leaves < 8 {
+        return None;
+    }
+    let (off, full) = var?;
+    let x = emit_expr(&ProtoExpression::Variable {
+        var_offset: off,
+        select: None,
+        dynamic_select: None,
+        width: full,
+        var_full_width: full,
+        expr_context: ExpressionContext {
+            width: full,
+            signed: false,
+        },
+    })?;
+    Some(format!(
+        "({{ uint64_t _ohv = ((uint64_t)({x})) & 0x{bits:x}ULL, _ohr = 0; \
+         while (_ohv) {{ _ohr |= (uint64_t)__builtin_ctzll(_ohv); _ohv &= _ohv - 1; }} _ohr; }})"
+    ))
 }
 
 /// `VERYL_AOT_C_BITMERGE=0` opts bit-test merging out.
@@ -9271,8 +10066,28 @@ pub fn emit_expr_root(expr: &ProtoExpression) -> Option<String> {
 }
 
 fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> {
+    if selection::handles(expr) {
+        let mut pre = String::new();
+        let value = selection::read(expr, &mut pre)?;
+        if value.width > 128 {
+            return None;
+        }
+        let ty = if value.width > 64 {
+            "__uint128_t"
+        } else {
+            "uint64_t"
+        };
+        return Some(format!(
+            "({{ {pre} {ty} _selected = 0; __builtin_memcpy(&_selected, {}, {}u); _selected; }})",
+            value.addr,
+            native_bytes(value.width)
+        ));
+    }
+
     match expr {
-        ProtoExpression::HierVariable(_) => None,
+        ProtoExpression::HierVariable(_)
+        | ProtoExpression::StringBytes { .. }
+        | ProtoExpression::StringConcat { .. } => None,
         ProtoExpression::Value {
             value,
             width,
@@ -9519,6 +10334,53 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 Some(load)
             }
         }
+        ProtoExpression::Resize {
+            x,
+            width,
+            sign_extend,
+            ..
+        } => {
+            if *width > 128 {
+                return None;
+            }
+            if x.builds_wide_pointer() {
+                let mut pre = String::new();
+                let r = emit_wide_resize(x, *width, *sign_extend, &mut pre)?;
+                let ty = if *width > 64 {
+                    "veryl_u128_ua"
+                } else {
+                    "veryl_u64_ua"
+                };
+                return Some(format!("({{ {pre}*(({ty}*)({addr})); }})", addr = r.addr));
+            }
+            let xs = emit_expr(x)?;
+            let src_width = x.materialized_width();
+            let (uty, ity, bits) = if *width > 64 {
+                ("__uint128_t", "__int128_t", 128)
+            } else {
+                ("uint64_t", "int64_t", 64)
+            };
+            let value = if *sign_extend && src_width > 0 && src_width < *width {
+                let shift = bits - src_width;
+                format!("(({uty})((({ity})((({uty})({xs})) << {shift})) >> {shift}))")
+            } else {
+                format!("(({uty})({xs}))")
+            };
+            let mask_width = if *sign_extend {
+                *width
+            } else {
+                (*width).min(src_width)
+            };
+            Some(if *width > 64 {
+                if mask_width == 128 {
+                    value
+                } else {
+                    mask_u128(&value, mask_width)
+                }
+            } else {
+                format!("(({value}) & {mask:#x}ULL)", mask = width_mask(mask_width))
+            })
+        }
         ProtoExpression::Unary {
             op,
             x,
@@ -9527,65 +10389,35 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
         } => {
             // Wide (>128-bit) operand: the only scalar-producing wide unary is
             // a reduction (BitAnd/BitOr/BitXor/…/LogicNot → 1-bit).  A wide
-            // non-reduction (BitNot/Sub) yields a wide value that can't be a C
+            // non-reduction (Add/BitNot/Sub) yields a wide value that can't be a C
             // scalar here, so emit_wide_reduce_unary returns None → the module
             // bails to Cranelift (which handles it).
             if x.width() > 128 {
                 return emit_wide_reduce_unary(*op, x);
             }
             let xs = emit_expr(x)?;
-            // A narrow signed operand loaded as uint64_t is zero-extended, so
-            // `-`/`~` leave wrong high bits (e.g. `- 8'shf6` = -(-10) is
-            // 0x000a, not 0xff0a).  Sign-extend when signed (like the Binary
-            // arm); store-time masking trims to the declared width.
-            let xw = x.width();
-            let xv = if expr_context.signed && xw > 0 && xw < 64 {
-                let shift = 64 - xw;
-                format!(
-                    "(((int64_t)((uint64_t)({}) << {})) >> {})",
-                    xs, shift, shift
-                )
-            } else {
-                format!("((int64_t)((uint64_t)({})))", xs)
-            };
+            let xw = x.materialized_width();
             match op {
                 // LogicNot yields 0/1 regardless of signedness.
-                Op::LogicNot => Some(format!("(!({}))", xs)),
-                Op::BitNot | Op::Sub => {
-                    if xw > 64 {
-                        // 65..128-bit operand: compute in __uint128_t — the
-                        // (uint64_t) rebuild below would drop bits 64..127.
-                        let inner = if matches!(op, Op::BitNot) {
-                            format!("(~((__uint128_t)({xs})))")
-                        } else {
-                            format!("((__uint128_t)0 - ((__uint128_t)({xs})))")
-                        };
-                        let w = expr_context.width;
-                        if needs_clean && w > 0 && w < 128 {
-                            return Some(mask_u128(&inner, w));
-                        }
-                        return Some(inner);
+                Op::LogicNot => Some(format!("(!({xs}))")),
+                Op::Add | Op::BitNot | Op::Sub => {
+                    let w = expr_context.width;
+                    if w > 128 {
+                        return None;
                     }
-                    let inner = if matches!(op, Op::BitNot) {
-                        format!("(~({}))", xv)
-                    } else {
-                        format!("(-({}))", xv)
+                    let xv = extend_scalar_operand(&xs, xw, w, expr_context.signed);
+                    let inner = match op {
+                        Op::Add => xv,
+                        Op::BitNot => format!("(~({xv}))"),
+                        Op::Sub => format!("(0 - ({xv}))"),
+                        _ => unreachable!(),
                     };
-                    // `~x`/`-x` leave dirty bits at/above the width; Cranelift and
-                    // the interpreter mask to width, so an inlined consumer reading
-                    // the high bits (Eq/Ne, unsigned compare, shift) must too.
-                    if needs_clean && expr_context.width > 0 && expr_context.width < 64 {
-                        let mask = (1u64 << expr_context.width) - 1;
-                        Some(format!("(({}) & 0x{:x}ULL)", inner, mask))
-                    } else if needs_clean && expr_context.width > 64 && expr_context.width < 128 {
-                        // 65..128-bit context over a ≤64-bit operand: the int64
-                        // result sign-extends through the __uint128_t promotion
-                        // (the ones in [xw..width) for ~/-), then the mask trims
-                        // [width..128).
-                        Some(mask_u128(
-                            &format!("((__uint128_t)(__int128_t)({inner}))"),
-                            expr_context.width,
-                        ))
+                    // Inlined consumers must not observe padding above the
+                    // expression width, including sign bits added above it.
+                    if needs_clean && w > 0 && w < 64 {
+                        Some(format!("(({inner}) & {mask:#x}ULL)", mask = width_mask(w)))
+                    } else if needs_clean && w > 64 && w < 128 {
+                        Some(mask_u128(&inner, w))
                     } else {
                         Some(inner)
                     }
@@ -9670,6 +10502,11 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             expr_context,
             ..
         } => {
+            if matches!(op, Op::BitOr)
+                && let Some(s) = emit_onehot_encode(expr)
+            {
+                return Some(s);
+            }
             // Bit-test merging: see emit_bit_test_merge.
             if matches!(op, Op::BitAnd | Op::BitOr | Op::BitXor)
                 && expr_context.width == 1
@@ -9694,7 +10531,9 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             // the right semantics.  Without this, a narrow signed
             // value loaded as uint64_t compares (or divides) as
             // unsigned and negative numbers look like very-large positives.
-            let is_signed_cmp = expr_context.signed
+            let signed =
+                expr_context.binary_operand_signed(*op, x.expr_context(), y.expr_context());
+            let is_signed_cmp = signed
                 && matches!(
                     op,
                     Op::Less
@@ -9706,14 +10545,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                         | Op::EqWildcard
                         | Op::NeWildcard
                 );
-            // Op::Div / Op::Rem use the AND of operand signedness, as the
-            // Cranelift backend does.  expr_context.signed alone is not
-            // sufficient because merge() with an unsigned sibling can
-            // strip the bit even when both operands ARE signed.
-            // We approximate by trusting expr_context.signed for the
-            // outer expression — div/rem are expr_context.signed
-            // exactly when both operands are signed.
-            let is_signed_divrem = expr_context.signed && matches!(op, Op::Div | Op::Rem);
+            let is_signed_divrem = signed && matches!(op, Op::Div | Op::Rem);
             // Operands need pre-masking only where this op reads their high
             // bits. Add/Sub/Mul (low bits suffice; the result mask cleans the
             // rest) and signed compare/div/rem (operands sign-extended below)
@@ -9735,346 +10567,326 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             };
             let xs = emit_expr_inner(x, operand_needs_clean)?;
             let ys = emit_expr_inner(y, operand_needs_clean)?;
-            // `x & C` where the constant covers every bit x can carry (the
-            // shape a canonicalization wrapper leaves behind): the AND is a
-            // bit-exact no-op, so emit x alone.  The result is clean because
-            // x is, so any `needs_clean` request is still honored.
-            if clean_elide()
-                && matches!(op, Op::BitAnd)
-                && !expr_context.signed
-                && let ProtoExpression::Value {
-                    value: Value::U64(v),
-                    ..
-                } = &**y
-                && v.mask_xz == 0
-                && x.width() > 0
-                && x.width() <= 64
-                && (v.payload & width_mask(x.width())) == width_mask(x.width())
-                && expr_emits_clean(x)
-            {
-                return Some(xs);
-            }
-            // VERYL_AOT_C_BOOLFOLD: narrow LogicAnd/LogicOr as a branchless
-            // bitwise reduce of the `!=0` predicates — force-evaluates the
-            // short-circuited right arm to drop the data-dependent branch.
-            // Logic ops are 0/1, so no width mask.
-            let bf = boolfold_mode();
-            if bf > 0
-                && matches!(op, Op::LogicAnd | Op::LogicOr)
-                && (bf == 2 || is_cheap_boolfold_arm(y, 3))
-            {
-                let bit = if matches!(op, Op::LogicAnd) { "&" } else { "|" };
-                return Some(format!("((uint64_t)((({xs}) != 0) {bit} (({ys}) != 0)))"));
-            }
-            if is_signed_cmp || is_signed_divrem {
-                let x_w = x.width();
-                let y_w = y.width();
-                if x_w == 0 || y_w == 0 || x_w > 128 || y_w > 128 {
-                    // wide / zero-width signed compare.
-                    return None;
-                }
-                // A 65..128-bit operand is a `__uint128_t` scalar; sign-extend
-                // and compare there.  Div / Rem keep the 64-bit form — their
-                // zero / INT_MIN guards below are written against int64_t.
-                let cmp_bits = if x_w > 64 || y_w > 64 { 128 } else { 64 };
-                if cmp_bits == 128 && is_signed_divrem {
-                    return None;
-                }
-                let c_op = match op {
-                    Op::Less => "<",
-                    Op::Greater => ">",
-                    Op::LessEq => "<=",
-                    Op::GreaterEq => ">=",
-                    Op::Eq | Op::EqWildcard => "==",
-                    Op::Ne | Op::NeWildcard => "!=",
-                    Op::Div => "/",
-                    Op::Rem => "%",
-                    _ => unreachable!(),
-                };
-                let sext = |s: &str, w: usize| -> String {
-                    let (ity, uty) = if cmp_bits == 128 {
-                        ("__int128", "__uint128_t")
-                    } else {
-                        ("int64_t", "uint64_t")
-                    };
-                    if w == cmp_bits {
-                        format!("(({ity})(({uty})({s})))")
-                    } else {
-                        let shift = cmp_bits - w;
-                        format!("((({ity})(({uty})({s}) << {shift})) >> {shift})")
-                    }
-                };
-                let inner = format!("(({}) {} ({}))", sext(&xs, x_w), c_op, sext(&ys, y_w),);
-                // For Div / Rem we additionally guard against y == 0
-                // (and x == INT64_MIN with y == -1) to mirror the
-                // analyzer's checked-div fallback (as the Cranelift backend
-                // does).  Wrap the divide in a statement expression so the
-                // result drops to 0 on those edge cases; otherwise gcc's
-                // -O3 div traps SIGFPE.
-                if is_signed_divrem {
-                    return Some(format!(
-                        "({{ int64_t _y = {y}; int64_t _x = {x}; \
-                            (_y == 0) ? (int64_t)0 : \
-                            ((_y == -1 && _x == INT64_MIN) ? \
-                                {fallback} : (_x {op} _y)); }})",
-                        x = sext(&xs, x_w),
-                        y = sext(&ys, y_w),
-                        op = c_op,
-                        fallback = if matches!(op, Op::Rem) { "0" } else { "_x" },
-                    ));
-                }
-                return Some(inner);
-            }
-            // Pow (x ** y): binary exponentiation in native integer arithmetic
-            // (modular via wraparound), then mask to width.  The native
-            // mod-2^64/2^128 then a final mask to `width` is exact because
-            // 2^width | 2^{64,128}.  Mirrors the Cranelift Op::Pow loop; wide
-            // (>128) Pow stays on Cranelift/interpreter.
-            if matches!(op, Op::Pow) {
-                let w = expr_context.width;
-                if w == 0 || w > 128 {
-                    return None;
-                }
-                let id = next_wide_tmp();
-                let (cty_p, one) = if w <= 64 {
-                    ("uint64_t", "(uint64_t)1")
-                } else {
-                    ("__uint128_t", "(__uint128_t)1")
-                };
-                // Mask constant of `w` low bits, typed to match cty_p.
-                let mask_c = if w >= 128 {
-                    "(~(__uint128_t)0)".to_string()
-                } else if w > 64 {
-                    let m: u128 = (1u128 << w) - 1;
-                    format!(
-                        "(((__uint128_t)0x{hi:x}ULL << 64) | (__uint128_t)0x{lo:x}ULL)",
-                        hi = (m >> 64) as u64,
-                        lo = m as u64
-                    )
-                } else if w == 64 {
-                    "(~(uint64_t)0)".to_string()
-                } else {
-                    format!("(uint64_t)0x{m:x}ULL", m = (1u64 << w) - 1)
-                };
-                // IEEE 1800 11.4.3.1: a negative signed exponent yields 0 (|base|
-                // > 1) / 1 (base==1) / ±1 (base==-1); the unsigned loop would
-                // treat it as a huge count.  Applied only for a signed exponent
-                // of width 1..=64, mirroring the Cranelift Op::Pow table.
-                let y_w = y.width();
-                let neg_fixup = if y.expr_context().signed && y_w > 0 && y_w <= 64 {
-                    let base_is_m1 = if expr_context.signed {
-                        format!("_pb{id} == {mask_c}")
-                    } else {
-                        format!("_pb{id} == {one}")
-                    };
-                    // `base == 1` is the outermost select (as in the Cranelift
-                    // reference): base 1 to any power is 1, overriding the
-                    // `base_is_m1` arm, which for an unsigned base aliases to
-                    // `== 1` and would otherwise yield all-ones for an odd
-                    // exponent.
-                    format!(
-                        "_pb{id} = _pb{id} & {mask_c}; \
-                         int _neg{id} = (int)((_pe0{id} >> {sh}) & 1); \
-                         int _odd{id} = (int)(_pe0{id} & 1); \
-                         {cty_p} _tab{id} = (_pb{id} == {one}) ? {one} \
-                                        : (({base_is_m1}) ? (_odd{id} ? {mask_c} : {one}) : ({cty_p})0); \
-                         _pr{id} = _neg{id} ? _tab{id} : _pr{id}; ",
-                        sh = y_w - 1,
-                    )
-                } else {
-                    String::new()
-                };
-                // A signed base is sign-extended to the op width before the
-                // multiply (Verilog widens operands to the result signedness);
-                // the u64/u128 wraparound + final mask then gives the right
-                // low bits.  The exponent stays raw (the loop reads its bits;
-                // a negative one is caught by neg_fixup).
-                let x_w = x.width();
-                let base = if expr_context.signed && x_w > 0 && w <= 64 && x_w < 64 {
-                    let sh = 64 - x_w;
-                    format!("((uint64_t)(((int64_t)((uint64_t)({xs}) << {sh})) >> {sh}))")
-                } else if expr_context.signed && x_w > 0 && w > 64 && x_w < 128 {
-                    let sh = 128 - x_w;
-                    format!("((__uint128_t)(((__int128_t)((__uint128_t)({xs}) << {sh})) >> {sh}))")
-                } else {
-                    xs.clone()
-                };
-                let body = format!(
-                    "({{ {cty_p} _pb{id}=({cty_p})({base}); {cty_p} _pe0{id}=({cty_p})({ys}); \
-                        {cty_p} _we{id}=_pe0{id}; {cty_p} _wb{id}=_pb{id}; {cty_p} _pr{id}={one}; \
-                        while(_we{id}){{ if(_we{id}&1) _pr{id}*=_wb{id}; _wb{id}*=_wb{id}; _we{id}>>=1; }} \
-                        {neg_fixup}_pr{id}; }})"
+            // The guards repeat the count or divisor, and a narrow left shift's
+            // value; inline repeats compound per nesting level.
+            let scalar = x.width() <= 128 && y.width() <= 128;
+            let bind_y = scalar
+                && matches!(
+                    op,
+                    Op::LogicShiftL
+                        | Op::LogicShiftR
+                        | Op::ArithShiftL
+                        | Op::ArithShiftR
+                        | Op::Div
+                        | Op::Rem
                 );
-                return Some(if w < 64 {
-                    format!("(({body}) & 0x{m:x}ULL)", m = (1u64 << w) - 1)
-                } else if w > 64 && w < 128 {
-                    mask_u128(&body, w)
-                } else {
-                    body
-                });
-            }
-            // Most ops map directly.  ArithShiftR uses signed cast.
-            let direct = match op {
-                Op::Add => Some("+"),
-                Op::Sub => Some("-"),
-                Op::Mul => Some("*"),
-                Op::Div => Some("/"),
-                Op::Rem => Some("%"),
-                Op::Eq => Some("=="),
-                Op::Ne => Some("!="),
-                // EqWildcard / NeWildcard reduce to Eq / Ne in 2-state
-                // mode (in 2-state `mask_xz` is always 0
-                // and the analyzer's eval becomes a plain payload diff,
-                // see analyzer/op.rs::eval_value_binary Op::EqWildcard).
-                // 4-state semantics would need an X-bit-aware emit; out
-                // of scope until a 4-state target is added.
-                Op::EqWildcard => Some("=="),
-                Op::NeWildcard => Some("!="),
-                Op::Less => Some("<"),
-                Op::Greater => Some(">"),
-                Op::LessEq => Some("<="),
-                Op::GreaterEq => Some(">="),
-                Op::LogicAnd => Some("&&"),
-                Op::LogicOr => Some("||"),
-                Op::BitAnd => Some("&"),
-                Op::BitOr => Some("|"),
-                Op::BitXor => Some("^"),
-                Op::LogicShiftL | Op::ArithShiftL => Some("<<"),
-                Op::LogicShiftR => Some(">>"),
-                _ => None,
-            };
-            if let Some(c_op) = direct {
-                // A >64-bit result computed in 64-bit C truncates. C promotes a
-                // uint64_t Add/Sub/Mul operand to __uint128_t when the other is
-                // already 128-bit, so only both-narrow truncate; a left shift
-                // follows its left operand alone. Bail those (and signed wide,
-                // which the block below can't sign-extend to 128) to Cranelift.
-                // 65..128-bit unsigned shift-LEFT with a narrow (≤64-bit) left
-                // operand: `(uint64_t)xs << ys` truncates to 64 bits, so promote
-                // xs to __uint128_t first. Placed before the `wide_truncates`
-                // bail below, which would otherwise send this to the interpreter.
-                if expr_context.width > 64
-                    && expr_context.width <= 128
-                    && matches!(op, Op::LogicShiftL | Op::ArithShiftL)
-                    && x.width() <= 64
+            let bind_x = scalar && matches!(op, Op::LogicShiftL | Op::ArithShiftL);
+            let body = |xs: String, ys: String| -> Option<String> {
+                // `x & C` where the constant covers every bit x can carry (the
+                // shape a canonicalization wrapper leaves behind): the AND is a
+                // bit-exact no-op, so emit x alone.  The result is clean because
+                // x is, so any `needs_clean` request is still honored.
+                if clean_elide()
+                    && matches!(op, Op::BitAnd)
                     && !expr_context.signed
-                {
-                    let w = expr_context.width;
-                    let xm = if x.width() >= 64 {
-                        format!("((__uint128_t)((uint64_t)({xs})))")
-                    } else {
-                        format!(
-                            "((__uint128_t)(((uint64_t)({xs})) & 0x{:x}ULL))",
-                            width_mask(x.width())
-                        )
-                    };
-                    let shifted = format!(
-                        "((((__uint128_t)({ys})) >= {w}) ? (__uint128_t)0 : (({xm}) << ({ys})))"
-                    );
-                    return Some(if w < 128 {
-                        mask_u128(&shifted, w)
-                    } else {
-                        shifted
-                    });
-                }
-                // 65..128-bit Add/Sub/Mul with both operands ≤64 bits: C
-                // computes the both-narrow case in uint64_t and truncates, so
-                // promote both operands to __uint128_t first.  A 64x64
-                // product fits 128 bits exactly, and add/sub wrap in 128 then
-                // mask to w — the modulo-2^w SystemVerilog result.  Signed
-                // variants sign-extend each operand from its own width into
-                // __int128 (the low w bits of the infinite-precision result
-                // are identical), e.g. a 33x33→66 multiplier.
-                if expr_context.width > 64
-                    && expr_context.width <= 128
-                    && matches!(op, Op::Add | Op::Sub | Op::Mul)
+                    && let ProtoExpression::Value {
+                        value: Value::U64(v),
+                        ..
+                    } = &**y
+                    && v.mask_xz == 0
+                    && x.width() > 0
                     && x.width() <= 64
-                    && y.width() <= 64
+                    && (v.payload & width_mask(x.width())) == width_mask(x.width())
+                    && expr_emits_clean(x)
                 {
-                    let w = expr_context.width;
-                    let promote = |s: &str, sw: usize| -> String {
-                        if expr_context.signed {
-                            if sw >= 64 {
-                                format!("((__int128_t)((int64_t)((uint64_t)({s}))))")
-                            } else {
-                                let sh = 64 - sw;
-                                format!(
-                                    "((__int128_t)(((int64_t)(((uint64_t)({s})) << {sh})) >> {sh}))"
-                                )
-                            }
-                        } else if sw >= 64 {
-                            format!("((__uint128_t)((uint64_t)({s})))")
+                    return Some(xs);
+                }
+                // VERYL_AOT_C_BOOLFOLD: narrow LogicAnd/LogicOr as a branchless
+                // bitwise reduce of the `!=0` predicates — force-evaluates the
+                // short-circuited right arm to drop the data-dependent branch.
+                // Logic ops are 0/1, so no width mask.
+                let bf = boolfold_mode();
+                if bf > 0
+                    && matches!(op, Op::LogicAnd | Op::LogicOr)
+                    && (bf == 2 || is_cheap_boolfold_arm(y, 3))
+                {
+                    let bit = if matches!(op, Op::LogicAnd) { "&" } else { "|" };
+                    return Some(format!("((uint64_t)((({xs}) != 0) {bit} (({ys}) != 0)))"));
+                }
+                if is_signed_cmp || is_signed_divrem {
+                    let x_w = x.width();
+                    let y_w = y.width();
+                    if x_w == 0 || y_w == 0 || x_w > 128 || y_w > 128 {
+                        // wide / zero-width signed compare.
+                        return None;
+                    }
+                    // A 65..128-bit operand is a `__uint128_t` scalar; sign-extend
+                    // and compare there.  Div / Rem keep the 64-bit form — their
+                    // zero / INT_MIN guards below are written against int64_t.
+                    let cmp_bits = if x_w > 64 || y_w > 64 { 128 } else { 64 };
+                    if cmp_bits == 128 && is_signed_divrem {
+                        return None;
+                    }
+                    let c_op = match op {
+                        Op::Less => "<",
+                        Op::Greater => ">",
+                        Op::LessEq => "<=",
+                        Op::GreaterEq => ">=",
+                        Op::Eq | Op::EqWildcard => "==",
+                        Op::Ne | Op::NeWildcard => "!=",
+                        Op::Div => "/",
+                        Op::Rem => "%",
+                        _ => unreachable!(),
+                    };
+                    let sext = |s: &str, w: usize| -> String {
+                        let (ity, uty) = if cmp_bits == 128 {
+                            ("__int128", "__uint128_t")
                         } else {
-                            format!(
-                                "((__uint128_t)(((uint64_t)({s})) & 0x{:x}ULL))",
-                                width_mask(sw)
-                            )
+                            ("int64_t", "uint64_t")
+                        };
+                        if w == cmp_bits {
+                            format!("(({ity})(({uty})({s})))")
+                        } else {
+                            let shift = cmp_bits - w;
+                            format!("((({ity})(({uty})({s}) << {shift})) >> {shift})")
                         }
                     };
-                    let xm = promote(&xs, x.width());
-                    let ym = promote(&ys, y.width());
-                    let body = format!("((__uint128_t)(({xm}) {c_op} ({ym})))");
-                    return Some(if w < 128 { mask_u128(&body, w) } else { body });
+                    let inner = format!("(({}) {} ({}))", sext(&xs, x_w), c_op, sext(&ys, y_w),);
+                    // For Div / Rem we additionally guard against y == 0
+                    // (and x == INT64_MIN with y == -1) to mirror the
+                    // analyzer's checked-div fallback (as the Cranelift backend
+                    // does).  Wrap the divide in a statement expression so the
+                    // result drops to 0 on those edge cases; otherwise gcc's
+                    // -O3 div traps SIGFPE.
+                    if is_signed_divrem {
+                        return Some(format!(
+                            "({{ int64_t _y = {y}; int64_t _x = {x}; \
+                                (_y == 0) ? (int64_t)0 : \
+                                ((_y == -1 && _x == INT64_MIN) ? \
+                                    {fallback} : (_x {op} _y)); }})",
+                            x = sext(&xs, x_w),
+                            y = sext(&ys, y_w),
+                            op = c_op,
+                            fallback = if matches!(op, Op::Rem) { "0" } else { "_x" },
+                        ));
+                    }
+                    return Some(inner);
                 }
-                // Add/Sub/Mul are modular, so signedness is invisible once
-                // both operands reach `width`.  Only an operand narrower than
-                // the result needs its sign bits filled in.
-                if expr_context.signed
-                    && expr_context.width > 64
-                    && expr_context.width <= 128
-                    && matches!(op, Op::Add | Op::Sub | Op::Mul)
-                {
+                // Pow (x ** y): binary exponentiation in native integer arithmetic
+                // (modular via wraparound), then mask to width.  The native
+                // mod-2^64/2^128 then a final mask to `width` is exact because
+                // 2^width | 2^{64,128}.  Mirrors the Cranelift Op::Pow loop; wide
+                // (>128) Pow stays on Cranelift/interpreter.
+                if matches!(op, Op::Pow) {
                     let w = expr_context.width;
-                    let sext = |s: &str, sw: usize| -> String {
-                        if sw == 0 || sw >= w {
-                            format!("((__uint128_t)({s}))")
+                    if w == 0 || w > 128 {
+                        return None;
+                    }
+                    let id = next_wide_tmp();
+                    let (cty_p, one) = if w <= 64 {
+                        ("uint64_t", "(uint64_t)1")
+                    } else {
+                        ("__uint128_t", "(__uint128_t)1")
+                    };
+                    // Mask constant of `w` low bits, typed to match cty_p.
+                    let mask_c = if w >= 128 {
+                        "(~(__uint128_t)0)".to_string()
+                    } else if w > 64 {
+                        let m: u128 = (1u128 << w) - 1;
+                        format!(
+                            "(((__uint128_t)0x{hi:x}ULL << 64) | (__uint128_t)0x{lo:x}ULL)",
+                            hi = (m >> 64) as u64,
+                            lo = m as u64
+                        )
+                    } else if w == 64 {
+                        "(~(uint64_t)0)".to_string()
+                    } else {
+                        format!("(uint64_t)0x{m:x}ULL", m = (1u64 << w) - 1)
+                    };
+                    // IEEE 1800 11.4.3.1: a negative signed exponent yields 0 (|base|
+                    // > 1) / 1 (base==1) / ±1 (base==-1); the unsigned loop would
+                    // treat it as a huge count.  Applied only for a signed exponent
+                    // of width 1..=64, mirroring the Cranelift Op::Pow table.
+                    let y_w = y.width();
+                    let neg_fixup = if y.expr_context().signed && y_w > 0 && y_w <= 64 {
+                        let base_is_m1 = if expr_context.signed {
+                            format!("_pb{id} == {mask_c}")
                         } else {
-                            let sh = 128 - sw;
-                            format!(
-                                "((__uint128_t)(((__int128_t)(((__uint128_t)({s})) << {sh})) >> {sh}))"
-                            )
-                        }
+                            format!("_pb{id} == {one}")
+                        };
+                        // `base == 1` is the outermost select (as in the Cranelift
+                        // reference): base 1 to any power is 1, overriding the
+                        // `base_is_m1` arm, which for an unsigned base aliases to
+                        // `== 1` and would otherwise yield all-ones for an odd
+                        // exponent.
+                        format!(
+                            "_pb{id} = _pb{id} & {mask_c}; \
+                             int _neg{id} = (int)((_pe0{id} >> {sh}) & 1); \
+                             int _odd{id} = (int)(_pe0{id} & 1); \
+                             {cty_p} _tab{id} = (_pb{id} == {one}) ? {one} \
+                                            : (({base_is_m1}) ? (_odd{id} ? {mask_c} : {one}) : ({cty_p})0); \
+                             _pr{id} = _neg{id} ? _tab{id} : _pr{id}; ",
+                            sh = y_w - 1,
+                        )
+                    } else {
+                        String::new()
+                    };
+                    // A signed base is sign-extended to the op width before the
+                    // multiply (Verilog widens operands to the result signedness);
+                    // the u64/u128 wraparound + final mask then gives the right
+                    // low bits.  The exponent stays raw (the loop reads its bits;
+                    // a negative one is caught by neg_fixup).
+                    let x_w = x.width();
+                    let base = if expr_context.signed && x_w > 0 && w <= 64 && x_w < 64 {
+                        let sh = 64 - x_w;
+                        format!("((uint64_t)(((int64_t)((uint64_t)({xs}) << {sh})) >> {sh}))")
+                    } else if expr_context.signed && x_w > 0 && w > 64 && x_w < 128 {
+                        let sh = 128 - x_w;
+                        format!(
+                            "((__uint128_t)(((__int128_t)((__uint128_t)({xs}) << {sh})) >> {sh}))"
+                        )
+                    } else {
+                        xs.clone()
                     };
                     let body = format!(
-                        "((__uint128_t)(({xe}) {c_op} ({ye})))",
-                        xe = sext(&xs, x.width()),
-                        ye = sext(&ys, y.width()),
+                        "({{ {cty_p} _pb{id}=({cty_p})({base}); {cty_p} _pe0{id}=({cty_p})({ys}); \
+                            {cty_p} _we{id}=_pe0{id}; {cty_p} _wb{id}=_pb{id}; {cty_p} _pr{id}={one}; \
+                            while(_we{id}){{ if(_we{id}&1) _pr{id}*=_wb{id}; _wb{id}*=_wb{id}; _we{id}>>=1; }} \
+                            {neg_fixup}_pr{id}; }})"
                     );
-                    return Some(if w < 128 { mask_u128(&body, w) } else { body });
+                    return Some(if w < 64 {
+                        format!("(({body}) & 0x{m:x}ULL)", m = (1u64 << w) - 1)
+                    } else if w > 64 && w < 128 {
+                        mask_u128(&body, w)
+                    } else {
+                        body
+                    });
                 }
-                let wide_truncates = match op {
-                    Op::LogicShiftL | Op::ArithShiftL => x.width() <= 64,
-                    _ => false,
+                // Most ops map directly.  ArithShiftR uses signed cast.
+                let direct = match op {
+                    Op::Add => Some("+"),
+                    Op::Sub => Some("-"),
+                    Op::Mul => Some("*"),
+                    Op::Div => Some("/"),
+                    Op::Rem => Some("%"),
+                    Op::Eq => Some("=="),
+                    Op::Ne => Some("!="),
+                    // EqWildcard / NeWildcard reduce to Eq / Ne in 2-state
+                    // mode (in 2-state `mask_xz` is always 0
+                    // and the analyzer's eval becomes a plain payload diff,
+                    // see analyzer/op.rs::eval_value_binary Op::EqWildcard).
+                    // 4-state semantics would need an X-bit-aware emit; out
+                    // of scope until a 4-state target is added.
+                    Op::EqWildcard => Some("=="),
+                    Op::NeWildcard => Some("!="),
+                    Op::Less => Some("<"),
+                    Op::Greater => Some(">"),
+                    Op::LessEq => Some("<="),
+                    Op::GreaterEq => Some(">="),
+                    Op::LogicAnd => Some("&&"),
+                    Op::LogicOr => Some("||"),
+                    Op::BitAnd => Some("&"),
+                    Op::BitOr => Some("|"),
+                    Op::BitXor => Some("^"),
+                    Op::LogicShiftL | Op::ArithShiftL => Some("<<"),
+                    Op::LogicShiftR => Some(">>"),
+                    _ => None,
                 };
-                // Bitwise ops (And/Or/Xor) are sign-agnostic — the result bits
-                // don't depend on operand signedness — so a signed 65..128-bit
-                // result is fine in __uint128_t; only arithmetic/shift ops that
-                // would need a 128-bit sign-extension bail on signedness.
-                let signed_wide_bail =
-                    expr_context.signed && !matches!(op, Op::BitAnd | Op::BitOr | Op::BitXor);
-                if expr_context.width > 64 && (wide_truncates || signed_wide_bail) {
-                    return None;
-                }
-                // For 65..128-bit shifts the C operator uses a mod-128 count on
-                // __uint128_t, so a runtime count >= width wrongly returns the
-                // operand instead of 0. Guard with a ternary matching the
-                // interpreter / SystemVerilog "count >= width => 0" semantics.
-                if expr_context.width > 64
-                    && expr_context.width <= 128
-                    && matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR)
-                {
-                    let w = expr_context.width;
-                    return Some(format!(
-                        "(((__uint128_t)({ys})) >= {w} ? (__uint128_t)0 : (({xs}) {c_op} ({ys})))"
-                    ));
-                }
-                // Operand-derived overflow predicate, computable in parallel
-                // with the op. When it proves no carry past `width` the mask is
-                // a no-op. Built here (not in `wmask`) so the closure doesn't
-                // borrow `xs`/`ys`. Unsigned only (signed operands are
-                // sign-extended, so a high bit no longer means large).
-                let overflow_cond: Option<String> =
-                    if expr_context.signed || expr_context.width == 0 || expr_context.width >= 64 {
+                if let Some(c_op) = direct {
+                    // 65..128-bit shift-LEFT with a narrow (≤64-bit) left operand:
+                    // `(uint64_t)xs << ys` truncates to 64 bits, so promote xs to
+                    // __uint128_t first, sign-extending it in a signed context (an
+                    // unsized literal such as the `1` of `1 << n` is signed). Placed
+                    // before the `wide_truncates` bail below, which would otherwise
+                    // send this to the interpreter.
+                    if expr_context.width > 64
+                        && expr_context.width <= 128
+                        && matches!(op, Op::LogicShiftL | Op::ArithShiftL)
+                        && x.width() > 0
+                        && x.width() <= 64
+                    {
+                        let w = expr_context.width;
+                        let xm = if expr_context.signed {
+                            let sh = 64 - x.width();
+                            format!(
+                                "((__uint128_t)(__int128)(((int64_t)(((uint64_t)({xs})) << {sh})) >> {sh}))"
+                            )
+                        } else if x.width() >= 64 {
+                            format!("((__uint128_t)((uint64_t)({xs})))")
+                        } else {
+                            format!(
+                                "((__uint128_t)(((uint64_t)({xs})) & 0x{:x}ULL))",
+                                width_mask(x.width())
+                            )
+                        };
+                        let shifted = format!(
+                            "((((__uint128_t)({ys})) >= {w}) ? (__uint128_t)0 : (({xm}) << ({ys})))"
+                        );
+                        return Some(if w < 128 {
+                            mask_u128(&shifted, w)
+                        } else {
+                            shifted
+                        });
+                    }
+                    // Arithmetic and bitwise operators both require operand
+                    // extension. Promote before operating so neither a narrow C
+                    // type nor a cast's retained width truncates the result.
+                    if expr_context.width > 64
+                        && expr_context.width <= 128
+                        && matches!(
+                            op,
+                            Op::Add | Op::Sub | Op::Mul | Op::BitAnd | Op::BitOr | Op::BitXor
+                        )
+                    {
+                        let w = expr_context.width;
+                        let xm = extend_scalar_operand(
+                            &xs,
+                            x.materialized_width(),
+                            w,
+                            expr_context.signed,
+                        );
+                        let ym = extend_scalar_operand(
+                            &ys,
+                            y.materialized_width(),
+                            w,
+                            expr_context.signed,
+                        );
+                        let body = format!("(({xm}) {c_op} ({ym}))");
+                        return Some(if needs_clean && w < 128 {
+                            mask_u128(&body, w)
+                        } else {
+                            body
+                        });
+                    }
+                    let wide_truncates = match op {
+                        Op::LogicShiftL | Op::ArithShiftL => x.width() <= 64,
+                        _ => false,
+                    };
+                    if expr_context.width > 64 && (wide_truncates || expr_context.signed) {
+                        return None;
+                    }
+                    // For 65..128-bit shifts the C operator uses a mod-128 count on
+                    // __uint128_t, so a runtime count >= width wrongly returns the
+                    // operand instead of 0. Guard with a ternary matching the
+                    // interpreter / SystemVerilog "count >= width => 0" semantics.
+                    if expr_context.width > 64
+                        && expr_context.width <= 128
+                        && matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR)
+                    {
+                        let w = expr_context.width;
+                        return Some(format!(
+                            "(((__uint128_t)({ys})) >= {w} ? (__uint128_t)0 : (({xs}) {c_op} ({ys})))"
+                        ));
+                    }
+                    // Operand-derived overflow predicate, computable in parallel
+                    // with the op. When it proves no carry past `width` the mask is
+                    // a no-op. Built here (not in `wmask`) so the closure doesn't
+                    // borrow `xs`/`ys`. Unsigned only (signed operands are
+                    // sign-extended, so a high bit no longer means large).
+                    let overflow_cond: Option<String> = if expr_context.signed
+                        || expr_context.width == 0
+                        || expr_context.width >= 64
+                    {
                         None
                     } else {
                         // Shift by W-1 (not `& (1<<(W-1))`) so any operand bit at or
@@ -10100,244 +10912,295 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             _ => None,
                         }
                     };
-                // Width-growing results can set bits ≥ width — harmless once
-                // stored (the store re-masks) but they corrupt an inlined
-                // comparison, so mask to width. With an operand-derived
-                // predicate, gate the mask behind a rarely-taken branch to keep
-                // it off the critical path; the `volatile` asm stops gcc from
-                // if-converting it back to an unconditional `& mask`.
-                let wmask = |s: String| -> String {
-                    let growing = matches!(
-                        op,
-                        Op::Add | Op::Sub | Op::Mul | Op::LogicShiftL | Op::ArithShiftL
-                    );
-                    if needs_clean && expr_context.width < 64 && growing {
-                        let mask = (1u64 << expr_context.width) - 1;
-                        match &overflow_cond {
-                            Some(cond) => format!(
-                                "({{ uint64_t _t = ({s}); \
-                                 if (__builtin_expect(({cond}) != 0, 0)) {{ _t &= 0x{mask:x}ULL; \
-                                 __asm__ volatile(\"\" : \"+r\"(_t)); }} _t; }})"
-                            ),
-                            None => format!("(({s}) & 0x{mask:x}ULL)"),
-                        }
-                    } else if needs_clean
-                        && expr_context.width > 64
-                        && expr_context.width < 128
-                        && growing
-                    {
-                        // The op is computed in __uint128_t, so e.g. a 100-bit
-                        // add keeps a real carry at bit 100 that corrupts an
-                        // inlined comparison.
-                        mask_u128(&s, expr_context.width)
-                    } else {
-                        s
-                    }
-                };
-                // Verilog binary ops widen operands to result width before
-                // applying.  When signed, narrow operands must be sign-
-                // extended to expr_context.width so e.g. signed `8'shf2 +
-                // 8'shf2` in a 16-bit context produces 0xffe4, not 0x01e4.
-                // Mirrors `expand_sign` in expression.rs.  Shifts:
-                // y is the shift count and must NOT be sign-extended (its
-                // narrow MSB is value, not sign); shift_left already keeps
-                // bits faithfully so we only widen x.
-                if expr_context.signed && expr_context.width > 0 && expr_context.width <= 64 {
-                    let x_w = x.width();
-                    let y_w = y.width();
-                    let target = expr_context.width;
-                    let sext = |s: &str, w: usize| -> String {
-                        if w == 0 || w >= target {
-                            s.to_string()
+                    // Width-growing results can set bits ≥ width — harmless once
+                    // stored (the store re-masks) but they corrupt an inlined
+                    // comparison, so mask to width. With an operand-derived
+                    // predicate, gate the mask behind a rarely-taken branch to keep
+                    // it off the critical path; the `volatile` asm stops gcc from
+                    // if-converting it back to an unconditional `& mask`.
+                    let wmask = |s: String| -> String {
+                        let growing = matches!(
+                            op,
+                            Op::Add | Op::Sub | Op::Mul | Op::LogicShiftL | Op::ArithShiftL
+                        );
+                        if needs_clean && expr_context.width < 64 && growing {
+                            let mask = (1u64 << expr_context.width) - 1;
+                            match &overflow_cond {
+                                Some(cond) => format!(
+                                    "({{ uint64_t _t = ({s}); \
+                                     if (__builtin_expect(({cond}) != 0, 0)) {{ _t &= 0x{mask:x}ULL; \
+                                     __asm__ volatile(\"\" : \"+r\"(_t)); }} _t; }})"
+                                ),
+                                None => format!("(({s}) & 0x{mask:x}ULL)"),
+                            }
+                        } else if needs_clean
+                            && expr_context.width > 64
+                            && expr_context.width < 128
+                            && growing
+                        {
+                            // The op is computed in __uint128_t, so e.g. a 100-bit
+                            // add keeps a real carry at bit 100 that corrupts an
+                            // inlined comparison.
+                            mask_u128(&s, expr_context.width)
                         } else {
-                            let shift = 64 - w;
-                            format!("(((int64_t)((uint64_t)({}) << {})) >> {})", s, shift, shift,)
+                            s
                         }
                     };
-                    let is_shift = matches!(
-                        op,
-                        Op::LogicShiftL | Op::LogicShiftR | Op::ArithShiftL | Op::ArithShiftR
-                    );
-                    let xe = sext(&xs, x_w);
-                    let ye = if is_shift { ys } else { sext(&ys, y_w) };
-                    // Verilog `>>` is logical even on a signed operand (only
-                    // `>>>` is arithmetic).  Sign-extend to the context width,
-                    // mask to it, then shift unsigned — sign-extending to 64
-                    // and using C `>>` on an int64 shifts in sign bits (e.g.
-                    // `8'shf1 >> 2` in 16-bit is 0x3ffc, not 0xfffc).
-                    if matches!(op, Op::LogicShiftR) {
-                        let tmask = if target >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << target) - 1
+                    // Verilog binary ops widen operands to result width before
+                    // applying.  When signed, narrow operands must be sign-
+                    // extended to expr_context.width so e.g. signed `8'shf2 +
+                    // 8'shf2` in a 16-bit context produces 0xffe4, not 0x01e4.
+                    // Mirrors `expand_sign` in expression.rs.  Shifts:
+                    // y is the shift count and must NOT be sign-extended (its
+                    // narrow MSB is value, not sign); shift_left already keeps
+                    // bits faithfully so we only widen x.
+                    if expr_context.signed && expr_context.width > 0 && expr_context.width <= 64 {
+                        let x_w = x.width();
+                        let y_w = y.width();
+                        let target = expr_context.width;
+                        let sext = |s: &str, w: usize| -> String {
+                            if w == 0 || w >= target {
+                                s.to_string()
+                            } else {
+                                let shift = 64 - w;
+                                format!(
+                                    "(((int64_t)((uint64_t)({}) << {})) >> {})",
+                                    s, shift, shift,
+                                )
+                            }
                         };
-                        return Some(format!(
-                            "((((__uint128_t)({})) >= 64 ? 0 : ((uint64_t)(({}) & 0x{:x}ULL)) >> ({})))",
-                            ye, xe, tmask, ye,
-                        ));
-                    }
-                    if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {
-                        // C shifts are UB for counts >= 64 (x86 wraps mod 64);
-                        // SystemVerilog yields 0.
-                        return Some(wmask(format!(
-                            "(((__uint128_t)({ye})) >= 64 ? 0 : (({xe}) {c_op} ({ye})))"
-                        )));
-                    }
-                    return Some(wmask(format!("(({}) {} ({}))", xe, c_op, ye)));
-                }
-                if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {
-                    return Some(wmask(format!(
-                        "(((__uint128_t)({ys})) >= 64 ? 0 : (({xs}) {c_op} ({ys})))"
-                    )));
-                }
-                // C integer division by zero is UB (traps under -O3); yield 0
-                // to match the interpreter and the Cranelift lowering.
-                if matches!(op, Op::Div | Op::Rem) {
-                    return Some(format!("(({ys}) == 0 ? 0 : (({xs}) {c_op} ({ys})))"));
-                }
-                return Some(wmask(format!("(({}) {} ({}))", xs, c_op, ys)));
-            }
-            match op {
-                Op::ArithShiftR => {
-                    // Sign-extend the narrow operand from its declared width
-                    // before the arithmetic shift — otherwise the high bits are
-                    // zero and `>>` produces 0, not the sign-extended value
-                    // (mirrors expression.rs shift_mask_xz).
-                    let x_w = x.width();
-                    if x_w == 0 {
-                        return None; // zero-width signed shift
-                    }
-                    // Wide (>128-bit) operand with a scalar (≤128-bit) result:
-                    // materialize the operand wide, vw_ashr/vw_lshr by the count
-                    // (which handles count >= width), then read back the low
-                    // result bits.  The whole thing is a GCC statement
-                    // expression so the scratch decls stay inline.
-                    if x_w > 128 {
-                        let w = expr_context.width;
-                        if w == 0 || w > 128 {
-                            return None;
-                        }
-                        let src_nb = native_bytes(x_w);
-                        let src_nw = wide_words(src_nb);
-                        let mut pre = String::new();
-                        let xr = emit_wide_operand(x, src_nb, &mut pre)?;
-                        let count = emit_expr(y)?;
-                        let shift_fn = if expr_context.signed {
-                            "vw_ashr"
-                        } else {
-                            "vw_lshr"
-                        };
-                        let id = next_wide_tmp();
-                        let read_raw = if w <= 64 {
-                            format!("((veryl_u64_ua*)_r{id})[0]")
-                        } else {
-                            format!(
-                                "(((__uint128_t)((veryl_u64_ua*)_r{id})[0]) \
-                                 | ((__uint128_t)((veryl_u64_ua*)_r{id})[1] << 64))"
-                            )
-                        };
-                        // Mask the low bits above `width` cleared by the shift's
-                        // sign fill (vw_ashr fills to x_w, not `width`).
-                        let read = if w < 64 {
-                            format!("(({read_raw}) & 0x{m:x}ULL)", m = (1u64 << w) - 1)
-                        } else if w > 64 && w < 128 {
-                            mask_u128(&read_raw, w)
-                        } else {
-                            read_raw
-                        };
-                        let shift_arg = if expr_context.signed {
-                            format!("{pk}u", pk = wpack(src_nb, x_w))
-                        } else {
-                            format!("{src_nb}u")
-                        };
-                        return Some(format!(
-                            "({{ {pre} uint64_t _r{id}[{src_nw}]; \
-                                {shift_fn}((uint8_t*)_r{id}, {src}, (uint64_t)({count}), {shift_arg}); \
-                                {read}; }})",
-                            src = xr.addr,
-                        ));
-                    }
-                    if x_w > 64 {
-                        // 65..128-bit operand in __uint128_t.  Count >= width
-                        // yields all-sign (signed) / 0 (unsigned); C `>>` is UB
-                        // past 127, so clamp.
-                        if !expr_context.signed {
-                            // `>>>` on an unsigned operand is a logical shift.
+                        let is_shift = matches!(
+                            op,
+                            Op::LogicShiftL | Op::LogicShiftR | Op::ArithShiftL | Op::ArithShiftR
+                        );
+                        let xe = sext(&xs, x_w);
+                        let ye = if is_shift { ys } else { sext(&ys, y_w) };
+                        // Verilog `>>` is logical even on a signed operand (only
+                        // `>>>` is arithmetic).  Sign-extend to the context width,
+                        // mask to it, then shift unsigned — sign-extending to 64
+                        // and using C `>>` on an int64 shifts in sign bits (e.g.
+                        // `8'shf1 >> 2` in 16-bit is 0x3ffc, not 0xfffc).
+                        if matches!(op, Op::LogicShiftR) {
+                            let tmask = if target >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << target) - 1
+                            };
                             return Some(format!(
-                                "(((__uint128_t)({ys})) >= {x_w} ? (__uint128_t)0 : (((__uint128_t)({xs})) >> ((uint64_t)({ys}))))"
+                                "((((__uint128_t)({})) >= 64 ? 0 : ((uint64_t)(({}) & 0x{:x}ULL)) >> ({})))",
+                                ye, xe, tmask, ye,
                             ));
                         }
-                        // Signed: sign-extend from x_w to 128 (shift the sign bit
-                        // to bit 127, arithmetic-shift back), then arithmetic-
-                        // shift right, clamping the count to x_w-1.
-                        let lshift = 128 - x_w;
-                        let sx = if lshift == 0 {
-                            format!("((__int128_t)((__uint128_t)({xs})))")
+                        if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {
+                            // C shifts are UB for counts >= 64 (x86 wraps mod 64);
+                            // SystemVerilog yields 0.
+                            return Some(wmask(format!(
+                                "(((__uint128_t)({ye})) >= 64 ? 0 : (({xe}) {c_op} ({ye})))"
+                            )));
+                        }
+                        return Some(wmask(format!("(({}) {} ({}))", xe, c_op, ye)));
+                    }
+                    if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {
+                        return Some(wmask(format!(
+                            "(((__uint128_t)({ys})) >= 64 ? 0 : (({xs}) {c_op} ({ys})))"
+                        )));
+                    }
+                    // C integer division by zero is UB (traps under -O3); yield 0
+                    // to match the interpreter and the Cranelift lowering.
+                    if matches!(op, Op::Div | Op::Rem) {
+                        return Some(format!("(({ys}) == 0 ? 0 : (({xs}) {c_op} ({ys})))"));
+                    }
+                    // Emitting an operand twice doubles a nested add/sub tree per level.
+                    if overflow_cond.is_some()
+                        && matches!(op, Op::Add | Op::Sub)
+                        && needs_clean
+                        && x.width() <= 64
+                        && y.width() <= 64
+                    {
+                        let mask = (1u64 << expr_context.width) - 1;
+                        let sh = expr_context.width - 1;
+                        let cond = if matches!(op, Op::Add) {
+                            format!("((_ox | _oy) >> {sh})")
                         } else {
-                            format!(
-                                "(((__int128_t)(((__uint128_t)({xs})) << {lshift})) >> {lshift})"
-                            )
+                            format!("(((_ox | _oy) >> {sh}) != 0 || _ox < _oy)")
                         };
                         return Some(format!(
-                            "((__uint128_t)(({sx}) >> (((__uint128_t)({ys})) >= {x_w} ? {clamp} : ((uint64_t)({ys})))))",
-                            clamp = x_w - 1,
+                            "({{ uint64_t _ox = ({xs}); uint64_t _oy = ({ys}); \
+                             uint64_t _t = ((_ox) {c_op} (_oy)); \
+                             if (__builtin_expect(({cond}) != 0, 0)) {{ _t &= 0x{mask:x}ULL; \
+                             __asm__ volatile(\"\" : \"+r\"(_t)); }} _t; }})"
                         ));
                     }
-                    if !expr_context.signed {
-                        // `>>>` on an *unsigned* operand is a logical
-                        // (zero-fill) shift — only a signed operand gets
-                        // sign-extended.  e.g. `8'hf1 >>> 2` is 0x003c,
-                        // not 0xfffc.
-                        Some(format!(
-                            "(((__uint128_t)({ys})) >= 64 ? 0 : ((uint64_t)({xs}) >> ({ys})))",
-                            xs = xs,
-                            ys = ys,
-                        ))
-                    } else if x_w == 64 {
-                        // Clamp the count to 63: `>>>` by >= width fills
-                        // with the sign bit, which a 63-shift produces.
-                        Some(format!(
-                            "((uint64_t)((int64_t)((uint64_t)({xs})) >> (((__uint128_t)({ys})) >= 64 ? 63 : ({ys}))))",
-                            xs = xs,
-                            ys = ys,
-                        ))
-                    } else {
-                        let shift = 64 - x_w;
-                        Some(format!(
-                            "((uint64_t)((((int64_t)((uint64_t)({xs}) << {sh})) >> {sh}) >> (((__uint128_t)({ys})) >= 64 ? 63 : ({ys}))))",
-                            xs = xs,
-                            ys = ys,
-                            sh = shift,
-                        ))
-                    }
+                    return Some(wmask(format!("(({}) {} ({}))", xs, c_op, ys)));
                 }
-                // `~` sets every bit above the width; mask when a consumer
-                // reads the high bits (mirrors the unary BitNot emission).
-                Op::BitXnor | Op::BitNand | Op::BitNor => {
-                    let inner = match op {
-                        Op::BitXnor => format!("(~(({xs}) ^ ({ys})))"),
-                        Op::BitNand => format!("(~(({xs}) & ({ys})))"),
-                        Op::BitNor => format!("(~(({xs}) | ({ys})))"),
-                        _ => unreachable!(),
-                    };
-                    let w = expr_context.width;
-                    if needs_clean && w > 0 && w < 64 {
-                        Some(format!("(({inner}) & 0x{:x}ULL)", (1u64 << w) - 1))
-                    } else if needs_clean && w > 64 && w < 128 {
-                        Some(mask_u128(&inner, w))
-                    } else {
-                        Some(inner)
+                match op {
+                    Op::ArithShiftR => {
+                        // Sign-extend the narrow operand from its declared width
+                        // before the arithmetic shift — otherwise the high bits are
+                        // zero and `>>` produces 0, not the sign-extended value
+                        // (mirrors expression.rs shift_mask_xz).
+                        let x_w = x.width();
+                        if x_w == 0 {
+                            return None; // zero-width signed shift
+                        }
+                        // Wide (>128-bit) operand with a scalar (≤128-bit) result:
+                        // materialize the operand wide, vw_ashr/vw_lshr by the count
+                        // (which handles count >= width), then read back the low
+                        // result bits.  The whole thing is a GCC statement
+                        // expression so the scratch decls stay inline.
+                        if x_w > 128 {
+                            let w = expr_context.width;
+                            if w == 0 || w > 128 {
+                                return None;
+                            }
+                            let src_nb = native_bytes(x_w);
+                            let src_nw = wide_words(src_nb);
+                            let mut pre = String::new();
+                            let xr = emit_wide_operand(x, src_nb, &mut pre)?;
+                            let count = emit_expr(y)?;
+                            let shift_fn = if expr_context.signed {
+                                "vw_ashr"
+                            } else {
+                                "vw_lshr"
+                            };
+                            let id = next_wide_tmp();
+                            let read_raw = if w <= 64 {
+                                format!("((veryl_u64_ua*)_r{id})[0]")
+                            } else {
+                                format!(
+                                    "(((__uint128_t)((veryl_u64_ua*)_r{id})[0]) \
+                                     | ((__uint128_t)((veryl_u64_ua*)_r{id})[1] << 64))"
+                                )
+                            };
+                            // Mask the low bits above `width` cleared by the shift's
+                            // sign fill (vw_ashr fills to x_w, not `width`).
+                            let read = if w < 64 {
+                                format!("(({read_raw}) & 0x{m:x}ULL)", m = (1u64 << w) - 1)
+                            } else if w > 64 && w < 128 {
+                                mask_u128(&read_raw, w)
+                            } else {
+                                read_raw
+                            };
+                            let shift_arg = if expr_context.signed {
+                                format!("{pk}u", pk = wpack(src_nb, x_w))
+                            } else {
+                                format!("{src_nb}u")
+                            };
+                            return Some(format!(
+                                "({{ {pre} uint64_t _r{id}[{src_nw}]; \
+                                    {shift_fn}((uint8_t*)_r{id}, {src}, (uint64_t)({count}), {shift_arg}); \
+                                    {read}; }})",
+                                src = xr.addr,
+                            ));
+                        }
+                        if x_w > 64 {
+                            // 65..128-bit operand in __uint128_t.  Count >= width
+                            // yields all-sign (signed) / 0 (unsigned); C `>>` is UB
+                            // past 127, so clamp.
+                            if !expr_context.signed {
+                                // `>>>` on an unsigned operand is a logical shift.
+                                return Some(format!(
+                                    "(((__uint128_t)({ys})) >= {x_w} ? (__uint128_t)0 : (((__uint128_t)({xs})) >> ((uint64_t)({ys}))))"
+                                ));
+                            }
+                            // Signed: sign-extend from x_w to 128 (shift the sign bit
+                            // to bit 127, arithmetic-shift back), then arithmetic-
+                            // shift right, clamping the count to x_w-1.
+                            let lshift = 128 - x_w;
+                            let sx = if lshift == 0 {
+                                format!("((__int128_t)((__uint128_t)({xs})))")
+                            } else {
+                                format!(
+                                    "(((__int128_t)(((__uint128_t)({xs})) << {lshift})) >> {lshift})"
+                                )
+                            };
+                            return Some(format!(
+                                "((__uint128_t)(({sx}) >> (((__uint128_t)({ys})) >= {x_w} ? {clamp} : ((uint64_t)({ys})))))",
+                                clamp = x_w - 1,
+                            ));
+                        }
+                        if !expr_context.signed {
+                            // `>>>` on an *unsigned* operand is a logical
+                            // (zero-fill) shift — only a signed operand gets
+                            // sign-extended.  e.g. `8'hf1 >>> 2` is 0x003c,
+                            // not 0xfffc.
+                            Some(format!(
+                                "(((__uint128_t)({ys})) >= 64 ? 0 : ((uint64_t)({xs}) >> ({ys})))",
+                                xs = xs,
+                                ys = ys,
+                            ))
+                        } else if x_w == 64 {
+                            // Clamp the count to 63: `>>>` by >= width fills
+                            // with the sign bit, which a 63-shift produces.
+                            Some(format!(
+                                "((uint64_t)((int64_t)((uint64_t)({xs})) >> (((__uint128_t)({ys})) >= 64 ? 63 : ({ys}))))",
+                                xs = xs,
+                                ys = ys,
+                            ))
+                        } else {
+                            let shift = 64 - x_w;
+                            Some(format!(
+                                "((uint64_t)((((int64_t)((uint64_t)({xs}) << {sh})) >> {sh}) >> (((__uint128_t)({ys})) >= 64 ? 63 : ({ys}))))",
+                                xs = xs,
+                                ys = ys,
+                                sh = shift,
+                            ))
+                        }
                     }
+                    // `~` sets every bit above the width; mask when a consumer
+                    // reads the high bits (mirrors the unary BitNot emission).
+                    Op::BitXnor | Op::BitNand | Op::BitNor => {
+                        let w = expr_context.width;
+                        if w > 128 {
+                            return None;
+                        }
+                        let xs = extend_scalar_operand(
+                            &xs,
+                            x.materialized_width(),
+                            w,
+                            expr_context.signed,
+                        );
+                        let ys = extend_scalar_operand(
+                            &ys,
+                            y.materialized_width(),
+                            w,
+                            expr_context.signed,
+                        );
+                        let inner = match op {
+                            Op::BitXnor => format!("(~(({xs}) ^ ({ys})))"),
+                            Op::BitNand => format!("(~(({xs}) & ({ys})))"),
+                            Op::BitNor => format!("(~(({xs}) | ({ys})))"),
+                            _ => unreachable!(),
+                        };
+                        if needs_clean && w > 0 && w < 64 {
+                            Some(format!("(({inner}) & 0x{:x}ULL)", (1u64 << w) - 1))
+                        } else if needs_clean && w > 64 && w < 128 {
+                            Some(mask_u128(&inner, w))
+                        } else {
+                            Some(inner)
+                        }
+                    }
+                    // `As` is the type-cast op; the analyzer uses it to mark
+                    // a Binary{x, As, y_type} where y_type is a Type expression
+                    // (not a value).  At eval time the value passes through
+                    // unchanged (the analyzer's `Op::As` eval returns `x.clone()`); the
+                    // surrounding assignment / outer expression handles any
+                    // width truncation via the C target's type, so we emit
+                    // the operand directly.
+                    Op::As => Some(xs),
+                    _ => None, // Pow / EqWildcard / NeWildcard / etc.
                 }
-                // `As` is the type-cast op; the analyzer uses it to mark
-                // a Binary{x, As, y_type} where y_type is a Type expression
-                // (not a value).  At eval time the value passes through
-                // unchanged (the analyzer's `Op::As` eval returns `x.clone()`); the
-                // surrounding assignment / outer expression handles any
-                // width truncation via the C target's type, so we emit
-                // the operand directly.
-                Op::As => Some(xs),
-                _ => None, // Pow / EqWildcard / NeWildcard / etc.
+            };
+            if bind_y {
+                let (bx, x_decl) = if bind_x {
+                    ("_bx".to_string(), format!("__auto_type _bx = ({xs}); "))
+                } else {
+                    (xs, String::new())
+                };
+                let r = body(bx, "_by".to_string())?;
+                Some(format!("({{ {x_decl}__auto_type _by = ({ys}); {r}; }})"))
+            } else {
+                body(xs, ys)
             }
         }
         ProtoExpression::Ternary {
@@ -10998,6 +11861,9 @@ fn emit_var_load(var_offset: &VarOffset, width: usize) -> Option<String> {
     if let Some(nm) = for_index_read(var_offset, width) {
         return Some(format!("(({rt}){nm})", rt = result_ty));
     }
+    if let Some(nm) = input_read(var_offset) {
+        return Some(format!("(({rt})*((const {cty}*)({nm})))", rt = result_ty));
+    }
     Some(format!(
         "(({rt})*((const {ct}*)({b} + {o:#x})))",
         rt = result_ty,
@@ -11086,9 +11952,9 @@ fn emit_value(value: &Value, width: usize) -> Option<String> {
 fn native_c_type(nb: usize) -> Option<&'static str> {
     match nb {
         1 => Some("uint8_t"),
-        2 => Some("uint16_t"),
-        4 => Some("uint32_t"),
-        8 => Some("uint64_t"),
+        2 => Some("veryl_u16_ua"),
+        4 => Some("veryl_u32_ua"),
+        8 => Some("veryl_u64_ua"),
         // 65-128 bit values use the GCC/clang __uint128_t extension (16-byte
         // storage, uint64 operands promote implicitly).  The pointer-cast type
         // must be the 1-byte-aligned alias `veryl_u128_ua` (C prologue): a
@@ -11110,43 +11976,1296 @@ fn expr_c_type(width: usize) -> Option<&'static str> {
     }
 }
 
+/// Above this many statements a dataflow comb gets no whole-settle entry,
+/// which would repeat every statement and double the source the C compiler
+/// has to build.
+const DATAFLOW_COARSE_MAX_STMTS: usize = 20_000;
+
+/// The comb offsets each unit may keep in locals, with their widths: written
+/// in the unit and read nowhere else.
+fn local_sets_of(units: &[&[&ProtoStatement]]) -> Vec<HashSet<(isize, usize)>> {
+    let mut sets: Vec<HashSet<(isize, usize)>> = vec![HashSet::default(); units.len()];
+    if !localize_armed() {
+        return sets;
+    }
+    let bl = LOCALIZE_BLOCKLIST.with(|b| b.borrow().clone());
+    let rg = LOCALIZE_RANGES.with(|r| RangeIndex::new(&r.borrow()));
+    let mut a = LocalAnalysis::default();
+    for (i, unit) in units.iter().enumerate() {
+        for s in unit.iter() {
+            a.walk_stmt(s, i, true);
+        }
+    }
+    for (off, wc) in &a.write_chunk {
+        let Some(i) = wc else { continue };
+        let w = *a.width.get(off).unwrap_or(&8);
+        if a.bad.contains(off)
+            || a.read_before_write.contains(off)
+            || bl.contains(off)
+            || rg.hit(*off, w)
+        {
+            continue;
+        }
+        match a.read_chunk.get(off) {
+            Some(Some(k)) if k == i => {}
+            None => {}
+            _ => continue,
+        }
+        sets[*i].insert((*off, w));
+    }
+    sets
+}
+
+/// Compares the watched range `[a, a + len)` with its shadow copy and sets
+/// `marks` when they differ. For a short range whose readers are all in the
+/// current dirty word, merge the mask into the register returned by the cell.
+/// When a reader is in another word, skip the dirty-array read/modify/write
+/// and the shadow refresh if the output is unchanged.
+fn emit_watched_range(
+    c: &mut String,
+    shadow_at: u32,
+    a: u32,
+    len: u32,
+    marks: &[(u32, u64)],
+    own: u32,
+) {
+    let compare = format!("__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0");
+    let copy = format!("__builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});");
+    let branchless = len <= 16 && matches!(marks, [(w, _)] if *w == own);
+    if branchless {
+        c.push_str(&format!(
+            "    {{ uint64_t _ch = -(uint64_t)({compare});\n      {copy}\n"
+        ));
+    } else {
+        c.push_str(&format!("    if ({compare}) {{\n      {copy}\n"));
+    }
+    let mask = if branchless { " & _ch" } else { "" };
+    for &(w, m) in marks {
+        if w == own {
+            c.push_str(&format!("      _own |= {m:#x}ULL{mask};\n"));
+        } else {
+            c.push_str(&format!("      dirty[{w}] |= {m:#x}ULL{mask};\n"));
+        }
+    }
+    c.push_str("    }\n");
+}
+
+/// C source for a dataflow settle (see `ir::opt::dataflow`).  The entry has
+/// the `FuncPtr` ABI with `ff_delta` carrying the dirty bitset: it runs the
+/// set cells in index order, clearing each bit first, and a cell whose
+/// boundary outputs moved sets its consumers' bits, which always lie after
+/// it.  Statements keep their buffer traffic except the variables a part
+/// alone writes and reads, which become locals (see `local_sets_of`).
+pub fn emit_dataflow_function(
+    stmts: &[ProtoStatement],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+) -> Option<String> {
+    DF_HIER_CALLS.with(|c| c.set(true));
+    let src = emit_dataflow_cells(stmts, plan);
+    DF_HIER_CALLS.with(|c| c.set(false));
+    src
+}
+
+fn emit_dataflow_cells(
+    stmts: &[ProtoStatement],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+) -> Option<String> {
+    reset_wide_tmp();
+    EVENT_NARROW_PUSHES.with(|c| c.set(0));
+    EVENT_WIDE_PUSHES.with(|c| c.set(0));
+    let cells: Vec<Vec<&ProtoStatement>> = plan
+        .cells
+        .iter()
+        .map(|c| c.iter().map(|&i| &stmts[i as usize]).collect())
+        .collect();
+    // The unit of skipping is the cell, but a large cell is emitted as parts
+    // of at most this many statements, each a function with its own locals:
+    // one function holding thousands of locals spills most of them.
+    const PART_LEN: usize = 128;
+    // `(cell, statements)` per part, in cell order.
+    let parts: Vec<(usize, &[&ProtoStatement])> = cells
+        .iter()
+        .enumerate()
+        .flat_map(|(k, c)| {
+            if c.is_empty() {
+                vec![(k, &c[..])]
+            } else {
+                c.chunks(PART_LEN).map(|p| (k, p)).collect()
+            }
+        })
+        .collect();
+    // A small comb also gets a whole-settle entry that runs every statement
+    // with no per-cell test, compare or mark, for the runtime to pick when
+    // most cells run anyway.  Its parts cut the cells' concatenated order.
+    let n_stmts: usize = cells.iter().map(|c| c.len()).sum();
+    let coarse = n_stmts <= DATAFLOW_COARSE_MAX_STMTS;
+    if !coarse && crate::ir::opt::dataflow::diag() {
+        eprintln!(
+            "[dataflow] no whole-settle entry: {n_stmts} statements exceed {DATAFLOW_COARSE_MAX_STMTS}"
+        );
+    }
+    let all: Vec<&ProtoStatement> = if coarse {
+        cells.iter().flatten().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let coarse_parts: Vec<&[&ProtoStatement]> = all.chunks(PART_LEN).collect();
+    let local_sets = local_sets_of(&parts.iter().map(|p| p.1).collect::<Vec<_>>());
+    // A whole-settle part keeps in locals only what a cell's part does too:
+    // a byte crossing cells must reach the buffer, because a settle that
+    // dirties nothing but the side-effect cells runs the per-cell entry,
+    // whose readers load it from there.
+    let fine_local: HashSet<(isize, usize)> = local_sets.iter().flatten().copied().collect();
+    let coarse_sets: Vec<HashSet<(isize, usize)>> = local_sets_of(&coarse_parts)
+        .into_iter()
+        .map(|s| s.intersection(&fine_local).copied().collect())
+        .collect();
+    LAST_LOCALIZED_BYTES.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.extend(local_sets.iter().flatten().copied());
+    });
+    let local_sets: Vec<HashSet<isize>> = local_sets
+        .into_iter()
+        .map(|s| s.into_iter().map(|x| x.0).collect())
+        .collect();
+    let coarse_sets: Vec<HashSet<isize>> = coarse_sets
+        .into_iter()
+        .map(|s| s.into_iter().map(|x| x.0).collect())
+        .collect();
+    let n_cells = cells.len();
+    // A part's code with its locals, indented for a function body.
+    let unit_body = |stmts: &[&ProtoStatement], local: &HashSet<isize>| -> Option<String> {
+        let mut c = String::new();
+        CURRENT_LOCAL.with(|l| *l.borrow_mut() = local.clone());
+        let mut offs: Vec<isize> = local.iter().copied().collect();
+        offs.sort_unstable();
+        for off in offs {
+            c.push_str(&format!("    uint64_t {} = 0;\n", local_name(off)));
+        }
+        for st in stmts {
+            c.push_str("    ");
+            c.push_str(&emit_stmt(st)?);
+            c.push('\n');
+        }
+        clear_current_local();
+        Some(c)
+    };
+    let part_body = |p: usize| unit_body(parts[p].1, &local_sets[p]);
+    // Parts of split cells become functions of their own, numbered after
+    // the cells and defined before them, after the whole-settle parts.
+    let mut part_fns = String::new();
+    let coarse_base = n_cells + parts.len();
+    for (q, unit) in coarse_parts.iter().enumerate() {
+        part_fns.push_str(&format!(
+            "{CHUNK_FN_MARKER}{}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty) {{\n    (void)dirty;\n{}}}\n\n",
+            coarse_base + q,
+            unit_body(unit, &coarse_sets[q])?
+        ));
+    }
+    let mut cell_parts: Vec<Vec<usize>> = vec![Vec::new(); n_cells];
+    for (p, &(k, _)) in parts.iter().enumerate() {
+        cell_parts[k].push(p);
+    }
+    let mut body = String::new();
+    body.push_str(
+        "// AOT-C generated; do not edit.\n\
+         #include <stdint.h>\n\
+         typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
+         typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
+         typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
+         typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n\
+         typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+         __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb;\n\
+         __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
+    );
+    let hier_calls = stmts
+        .iter()
+        .any(|s| matches!(s, ProtoStatement::CompiledBlock(cb) if cb.hier.is_some()));
+    if hier_calls {
+        body.push_str(HIER_CB_C);
+    }
+    body.push_str(WIDEOPS_C_DECLS);
+    body.push_str(WIDEOPS_C_INLINE);
+    body.push_str(selection::INLINE);
+    body.push('\n');
+    let batches = if hier_calls {
+        hier_call_batches(&cells, plan)
+    } else {
+        HashMap::default()
+    };
+    // Each cell's code, indented for a function body.
+    let mut cell_code: Vec<String> = Vec::with_capacity(cells.len());
+    let shadow_base = plan.words();
+    let mut shadow_at = 0u32;
+    for (k, own_parts) in cell_parts.iter().enumerate() {
+        let mut c = String::new();
+        let own = k / 64;
+        // A cell returns the marks it sets in its own word, so the
+        // dispatcher keeps that word in a register instead of storing it
+        // before each call and reloading it after.
+        let mark = |w: u32, m: u64| -> String {
+            if w as usize == own {
+                format!("_own |= {m:#x}ULL;")
+            } else {
+                format!("dirty[{w}] |= {m:#x}ULL;")
+            }
+        };
+        c.push_str("    uint64_t _own = 0;\n");
+        if let Some(members) = batches.get(&k) {
+            // The dispatcher spills the scanned word before a batch's first
+            // cell, so every member's dirty bit is in memory: only the
+            // members that will run join.
+            let n = members.len();
+            let mut b = format!(
+                "    {{ unsigned _br[{n}]; unsigned _bn = 0;\n      _br[_bn++] = {}u;\n",
+                members[0].4
+            );
+            for &(cell, _, _, _, run) in &members[1..] {
+                b.push_str(&format!(
+                    "      if ((dirty[{}] >> {}) & 1) _br[_bn++] = {run}u;\n",
+                    cell / 64,
+                    cell % 64
+                ));
+            }
+            b.push_str("      if (_bn > 1) { __asm__ volatile(\"\" ::: \"memory\"); veryl_hier_batch_cb(_bn, _br); __asm__ volatile(\"\" ::: \"memory\"); } }\n");
+            c.push_str(&b);
+        }
+        let watch = &plan.boundary[k];
+        let always = plan.mark_always[k];
+        let compare = !watch.is_empty() && !always;
+        if let [p] = own_parts[..] {
+            c.push_str(&part_body(p)?);
+        } else {
+            for &p in own_parts {
+                let f = n_cells + p;
+                part_fns.push_str(&format!(
+                    "{CHUNK_FN_MARKER}{f}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty) {{\n    (void)dirty;\n{}}}\n\n",
+                    part_body(p)?
+                ));
+                c.push_str(&format!(
+                    "    veryl_aot_chunk_{f}(ff_values, comb_values, dirty);\n"
+                ));
+            }
+        }
+        if compare {
+            // Each boundary range keeps its value as of this cell's last run
+            // in the shadow, past the dirty words, so the bytes are not copied
+            // before every run.  An event store to them in between marks this
+            // cell's readers itself, and they run after this cell in the same
+            // settle; leaving the whole-settle entry reruns every cell.
+            c.push_str(&format!(
+                "    uint8_t *_sh = (uint8_t *)(dirty + {shadow_base});\n"
+            ));
+            for (r, &(a, b)) in watch.iter().enumerate() {
+                let len = b - a;
+                let marks = plan
+                    .range_consumers
+                    .get(k)
+                    .and_then(|v| v.get(r))
+                    .unwrap_or(&plan.consumers[k]);
+                emit_watched_range(&mut c, shadow_at, a, len, marks, own as u32);
+                shadow_at += len;
+            }
+        } else if always {
+            for &(w, m) in &plan.consumers[k] {
+                c.push_str(&format!("    {}\n", mark(w, m)));
+            }
+        }
+        c.push_str("    return _own;\n");
+        cell_code.push(c);
+    }
+    body.push_str(&part_fns);
+    for (k, code) in cell_code.iter().enumerate() {
+        body.push_str(&format!(
+            "{CELL_FN_MARKER}{k}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty) {{\n{code}}}\n\n"
+        ));
+    }
+    // A comb statement that logs an FF write needs a reserve prologue the
+    // dataflow entry does not emit.
+    if EVENT_NARROW_PUSHES.with(|c| c.get()) + EVENT_WIDE_PUSHES.with(|c| c.get()) > 0 {
+        return None;
+    }
+    // Static SLP policy: scalar-dominated sources lose to gcc's SLP
+    // vectorizer, which bundles same-shape statements on SCATTERED words and
+    // assembles the vector with gathers that cost more than the scalar ops
+    // they replace.  Wide-data designs vectorize adjacent words and keep
+    // winning.  The density of vw_* calls per line separates the two: scalar
+    // CPU cores sit well below 0.1, wide-datapath designs well above it.
+    // VERYL_AOT_C_COMB_SLP=1 pins SLP on, =0 forces it off.
+    let (vw_calls, stmt_lines) = (body.matches("vw_").count(), body.lines().count());
+    let noslp = match std::env::var("VERYL_AOT_C_COMB_SLP").as_deref() {
+        Ok("1") => false,
+        Ok("0") => true,
+        _ => (vw_calls as f64) < 0.1 * (stmt_lines as f64),
+    };
+    if noslp {
+        body = body.replacen(
+            "// AOT-C generated; do not edit.",
+            "// AOT-C generated (noslp); do not edit.",
+            1,
+        );
+    }
+    let n = cells.len();
+    let nw = plan.words();
+    body.push_str(ENTRY_SECTION_MARKER);
+    body.push('\n');
+    body.push_str(
+        "typedef uint64_t (*veryl_cell_t)(uint8_t *__restrict__, uint8_t *__restrict__, uint64_t *__restrict__);\n",
+    );
+    body.push_str(&format!(
+        "static const veryl_cell_t veryl_cells[{n}] = {{\n"
+    ));
+    for k in 0..n {
+        body.push_str(&format!("    veryl_aot_chunk_{k},\n"));
+    }
+    body.push_str("};\n");
+    // A cell marks only cells after it: its own word through the return
+    // value, later words in memory, read when the scan reaches them.
+    let spill = if batches.is_empty() {
+        String::new()
+    } else {
+        let mut leaders = vec![0u64; nw];
+        for &k in batches.keys() {
+            leaders[k / 64] |= 1 << (k % 64);
+        }
+        body.push_str(&format!(
+            "static const uint64_t veryl_batch_leaders[{nw}] = {{{}}};\n",
+            leaders
+                .iter()
+                .map(|m| format!("{m:#x}ULL"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        "\x20           if ((veryl_batch_leaders[w] >> (k & 63u)) & 1) { dirty[w] = b; b = veryl_cells[k](ff_values, comb_values, dirty); b |= dirty[w]; dirty[w] = 0; continue; }\n".to_string()
+    };
+    let entry = |name: &str, count: &str| {
+        format!(
+            "{ENTRY_ATTR}\n\
+             void {name}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+             \x20   (void)write_log;\n\
+             \x20   uint64_t *dirty = (uint64_t *)ff_delta;\n\
+             \x20   for (unsigned w = 0; w < {nw}u; w++) {{\n\
+             \x20       uint64_t b = dirty[w];\n\
+             \x20       if (!b) continue;\n\
+             \x20       dirty[w] = 0;\n\
+             \x20       do {{\n\
+             \x20           unsigned k = w * 64u + (unsigned)__builtin_ctzll(b);\n\
+             {count}\
+             \x20           b &= b - 1;\n\
+             {spill}\
+             \x20           b |= veryl_cells[k](ff_values, comb_values, dirty);\n\
+             \x20       }} while (b);\n\
+             \x20   }}\n\
+             }}\n"
+        )
+    };
+    body.push_str(&entry("veryl_aot_eval", ""));
+    if !coarse {
+        return Some(body);
+    }
+    // A counting copy for the runtime to weigh against the whole-settle
+    // entry; only probes take it, as counting costs every call.
+    debug_assert_eq!(plan.cell_weight.len(), n);
+    body.push_str(&format!(
+        "static const uint32_t veryl_cell_stmts[{n}] = {{{}}};\n",
+        plan.cell_weight
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    body.push_str(&entry(
+        "veryl_aot_eval_counted",
+        "\x20           write_log[0] += veryl_cell_stmts[k];\n\
+         \x20           write_log[1]++;\n",
+    ));
+    body.push_str(&format!(
+        "{ENTRY_ATTR}\n\
+         void veryl_aot_eval_coarse(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+         \x20   (void)write_log;\n\
+         \x20   uint64_t *dirty = (uint64_t *)ff_delta;\n"
+    ));
+    for q in 0..coarse_parts.len() {
+        body.push_str(&format!(
+            "    veryl_aot_chunk_{}(ff_values, comb_values, dirty);\n",
+            coarse_base + q
+        ));
+    }
+    body.push_str("}\n");
+    Some(body)
+}
+
+/// Cells holding one class call each, batched by their first cell: a later
+/// call of the same class joins when no cell from the first one on marks it
+/// and no other class of its instance runs in between, so it can run before
+/// the first one's cell compares its outputs.
+fn hier_call_batches(
+    cells: &[Vec<&ProtoStatement>],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+) -> HashMap<usize, Vec<BatchCall>> {
+    let call = |k: usize| match cells[k][..] {
+        [ProtoStatement::CompiledBlock(cb)] => cb
+            .hier
+            .as_ref()
+            .filter(|h| !h.cells.effects)
+            .map(|h| (k, h.class, cb.comb_delta_bytes, h.cells.fingerprint, h.run)),
+        _ => None,
+    };
+    let calls: Vec<BatchCall> = (0..cells.len()).filter_map(call).collect();
+    let is_call: HashSet<usize> = calls.iter().map(|c| c.0).collect();
+    let mut markers: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (c, list) in plan.consumers.iter().enumerate() {
+        for &(w, m) in list {
+            let mut bits = m;
+            while bits != 0 {
+                let to = w as usize * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if is_call.contains(&to) {
+                    markers.entry(to).or_default().push(c);
+                }
+            }
+        }
+    }
+    let mut by_class: HashMap<u32, Vec<BatchCall>> = HashMap::default();
+    for &c in &calls {
+        by_class.entry(c.1).or_default().push(c);
+    }
+    let mut out: HashMap<usize, Vec<BatchCall>> = HashMap::default();
+    for list in by_class.into_values() {
+        let mut members = vec![list[0]];
+        for &member in &list[1..] {
+            let (leader, k) = (members[0].0, member.0);
+            // The instance's other classes pass values inside the template,
+            // which the parent's marks do not show.
+            let marked = markers
+                .get(&k)
+                .is_some_and(|m| m.iter().any(|&c| leader <= c && c < k))
+                || calls
+                    .iter()
+                    .any(|&(c, _, d, t, _)| leader <= c && c < k && (d, t) == (member.2, member.3));
+            if marked {
+                if members.len() > 1 {
+                    out.insert(leader, std::mem::take(&mut members));
+                }
+                members = vec![member];
+            } else {
+                members.push(member);
+            }
+        }
+        if members.len() > 1 {
+            out.insert(members[0].0, members);
+        }
+    }
+    out
+}
+
+/// A class call batched with others: its cell, class, comb delta, template
+/// fingerprint and run number.
+type BatchCall = (usize, u32, isize, u64, u32);
+
+/// One cell of a hierarchy template, in template coordinates.
+pub struct TemplateCell<'a> {
+    pub stmts: Vec<&'a ProtoStatement>,
+    /// Comb ranges other cells read, `(start, end)`.
+    pub boundary: Vec<(u32, u32)>,
+    /// Per boundary range, the dirty bits set when it changed, as
+    /// `(word, mask)`.
+    pub on_change: Vec<Vec<(u32, u64)>>,
+    /// Dirty bits set on every run.
+    pub on_run: Vec<(u32, u64)>,
+}
+
+/// C source for the cells of a hierarchy template, run per instance at the
+/// instance's comb base.  The entry has the `FuncPtr` ABI with the write-log
+/// argument carrying `class << 1 | force` and `ff_delta` the instance's dirty
+/// words: it runs the class's set cells (all of them when `force`) in index
+/// order, each clearing its bit first, together with the `always` cells.  A
+/// cell keeps its boundary as of its last run in the shadow from dirty word
+/// `shadow_word` on, in cell order, and marks on a difference.  `None` when a
+/// statement does not emit or a cell logs an FF write.
+pub fn emit_hier_template(
+    cells: &[TemplateCell],
+    class_range: &[(u32, u32)],
+    always_bits: &[u64],
+    shadow_word: usize,
+) -> Option<String> {
+    reset_wide_tmp();
+    EVENT_NARROW_PUSHES.with(|c| c.set(0));
+    EVENT_WIDE_PUSHES.with(|c| c.set(0));
+    const PART_LEN: usize = 128;
+    let unit_body = |stmts: &[&ProtoStatement]| -> Option<String> {
+        let mut c = String::new();
+        for st in stmts {
+            c.push_str("    ");
+            c.push_str(&emit_stmt(st)?);
+            c.push('\n');
+        }
+        Some(c)
+    };
+    let n = cells.len();
+    let mut body = String::from(
+        "// AOT-C generated; do not edit.\n\
+         #include <stdint.h>\n\
+         typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
+         typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
+         typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
+         typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n\
+         typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+         __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb;\n\
+         __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
+    );
+    body.push_str(WIDEOPS_C_DECLS);
+    body.push_str(WIDEOPS_C_INLINE);
+    body.push_str(selection::INLINE);
+    body.push('\n');
+    let mut part_fns = String::new();
+    let mut cell_fns = String::new();
+    let mut next_part = n;
+    let reads: Vec<_> = cells.iter().map(bit_readers::BitReads::of).collect();
+    let mut shadow_at = 0u32;
+    for (k, cell) in cells.iter().enumerate() {
+        let own = (k / 64) as u32;
+        let mark = |w: u32, m: u64| -> String {
+            if w == own {
+                format!("_own |= {m:#x}ULL;")
+            } else {
+                format!("dirty[{w}] |= {m:#x}ULL;")
+            }
+        };
+        let mut c = String::from("    uint64_t _own = 0;\n");
+        if cell.stmts.len() <= PART_LEN {
+            c.push_str(&unit_body(&cell.stmts)?);
+        } else {
+            for part in cell.stmts.chunks(PART_LEN) {
+                part_fns.push_str(&format!(
+                    "{CHUNK_FN_MARKER}{next_part}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty) {{\n    (void)dirty;\n{}}}\n\n",
+                    unit_body(part)?
+                ));
+                c.push_str(&format!(
+                    "    veryl_aot_chunk_{next_part}(ff_values, comb_values, dirty);\n"
+                ));
+                next_part += 1;
+            }
+        }
+        if !cell.boundary.is_empty() {
+            c.push_str(&format!(
+                "    uint8_t *_sh = (uint8_t *)(dirty + {shadow_word});\n"
+            ));
+            for (r, &(a, b)) in cell.boundary.iter().enumerate() {
+                let len = b - a;
+                bit_readers::emit_watched_range(
+                    &mut c,
+                    &reads,
+                    shadow_at,
+                    a,
+                    len,
+                    &cell.on_change[r],
+                    own,
+                );
+                shadow_at += len;
+            }
+        }
+        for &(w, m) in &cell.on_run {
+            c.push_str(&format!("    {}\n", mark(w, m)));
+        }
+        c.push_str("    return _own;\n");
+        cell_fns.push_str(&format!(
+            "{CELL_FN_MARKER}{k}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty) {{\n{c}}}\n\n"
+        ));
+    }
+    if EVENT_NARROW_PUSHES.with(|c| c.get()) + EVENT_WIDE_PUSHES.with(|c| c.get()) > 0 {
+        return None;
+    }
+    body.push_str(&part_fns);
+    body.push_str(&cell_fns);
+    if body.matches("vw_").count() * 10 < body.lines().count() {
+        body = body.replacen(
+            "// AOT-C generated; do not edit.",
+            "// AOT-C generated (noslp); do not edit.",
+            1,
+        );
+    }
+    body.push_str(ENTRY_SECTION_MARKER);
+    body.push('\n');
+    body.push_str(
+        "typedef uint64_t (*veryl_cell_t)(uint8_t *__restrict__, uint8_t *__restrict__, uint64_t *__restrict__);\n",
+    );
+    body.push_str(&format!(
+        "static const veryl_cell_t veryl_cells[{}] = {{\n",
+        n.max(1)
+    ));
+    for k in 0..n {
+        body.push_str(&format!("    veryl_aot_chunk_{k},\n"));
+    }
+    if n == 0 {
+        body.push_str("    0,\n");
+    }
+    body.push_str("};\n");
+    // Cells return their own word's marks and store marks for other words.
+    // When all local edges point forward, an executed bit stays clear even
+    // if the class is forced. Otherwise keep earlier marks for the next run.
+    let forward = cells.iter().enumerate().all(|(k, cell)| {
+        cell.on_run
+            .iter()
+            .chain(cell.on_change.iter().flatten())
+            .all(|&(w, mask)| w as usize != k / 64 || mask.trailing_zeros() as usize > k % 64)
+    });
+    let advance = if forward {
+        ""
+    } else {
+        "        ahead &= ~(b | (b - 1));\n"
+    };
+    body.push_str(&format!(
+        "static void veryl_run_word(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty, unsigned w, uint64_t ahead, uint64_t always) {{\n\
+         \x20   uint64_t word = dirty[w] | always;\n\
+         \x20   uint64_t p = word & ahead;\n\
+         \x20   if (!p) return;\n\
+         \x20   do {{\n\
+         \x20       uint64_t b = p & (0 - p);\n\
+         {advance}\
+         \x20       word = (word & ~b) | veryl_cells[w * 64u + (unsigned)__builtin_ctzll(p)](ff_values, comb_values, dirty);\n\
+         \x20       p = word & ahead;\n\
+         \x20   }} while (p);\n\
+         \x20   dirty[w] = word;\n\
+         }}\n"
+    ));
+    if n != 0 {
+        let masks = (0..n.div_ceil(64))
+            .map(|w| format!("{:#x}ULL", always_bits.get(w).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            "typedef struct {{ uint8_t *ff, *comb; uint64_t *dirty; }} veryl_instance_t;\n\
+             {ENTRY_ATTR}\n\
+             void veryl_aot_template_batch(const veryl_instance_t *inst, uintptr_t n, unsigned lo, unsigned hi, unsigned force) {{\n\
+                 static const uint64_t always[] = {{{masks}}};\n\
+                 for (unsigned w = lo / 64u; w < (hi + 63ull) / 64u; ++w) {{\n\
+                     uint64_t mask = ~0ULL;\n\
+                     if (w == lo / 64u) mask <<= lo % 64u;\n\
+                     if (w == hi / 64u) mask &= (1ULL << (hi % 64u)) - 1;\n\
+                     uint64_t fixed = force ? mask : always[w] & mask;\n\
+                     for (uintptr_t i = 0; i < n; ++i) {{\n\
+                         veryl_run_word(inst[i].ff, inst[i].comb, inst[i].dirty, w, mask, fixed);\n\
+                     }}\n\
+                 }}\n\
+             }}\n"
+        ));
+    }
+    let mut cases = String::new();
+    for (c, &(lo, hi)) in class_range.iter().enumerate() {
+        if lo == hi {
+            continue;
+        }
+        cases.push_str(&format!("    case {c}u:\n"));
+        for w in lo as usize / 64..=(hi as usize - 1) / 64 {
+            let first = (w * 64).max(lo as usize) - w * 64;
+            let last = ((w + 1) * 64).min(hi as usize) - w * 64;
+            let in_class = (u64::MAX >> (64 - (last - first))) << first;
+            let always = always_bits.get(w).copied().unwrap_or(0) & in_class;
+            cases.push_str(&format!(
+                "        veryl_run_word(ff_values, comb_values, dirty, {w}u, {in_class:#x}ULL, force ? {in_class:#x}ULL : {always:#x}ULL);\n"
+            ));
+        }
+        cases.push_str("        break;\n");
+    }
+    body.push_str(&format!(
+        "{ENTRY_ATTR}\n\
+         void veryl_aot_eval(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+         \x20   uint64_t *dirty = (uint64_t *)ff_delta;\n\
+         \x20   uintptr_t mode = (uintptr_t)write_log;\n\
+         \x20   unsigned force = (unsigned)(mode & 1u);\n\
+         \x20   (void)force;\n\
+         \x20   switch ((unsigned)(mode >> 1)) {{\n{cases}\
+         \x20   default:\n\
+         \x20       break;\n\
+         \x20   }}\n\
+         }}\n"
+    ));
+    Some(body)
+}
+
+/// Emit and compile the cells of a hierarchy template (see
+/// `emit_hier_template`).
+pub fn prepare_hier_template(
+    cells: &[TemplateCell],
+    class_range: &[(u32, u32)],
+    always_bits: &[u64],
+    shadow_word: usize,
+    async_mode: bool,
+) -> Option<AotCell> {
+    let src = emit_hier_template(cells, class_range, always_bits, shadow_word)?;
+    let async_mode = async_mode && !is_compiled(&src);
+    Some(compile_or_spawn(src, async_mode))
+}
+
+/// Emit and compile a dataflow settle, or load the `.so` a previous run
+/// indexed for the same inputs: `None` when the emitter declines.
+pub fn prepare_dataflow(
+    stmts: &[ProtoStatement],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+    async_mode: bool,
+) -> Option<AotCell> {
+    LAST_LOCALIZED_BYTES.with(|b| b.borrow_mut().clear());
+    let input = dataflow_input_key(stmts, plan);
+    match load_indexed_dataflow(input) {
+        Some(IndexedDataflow::Compiled(module, localized)) => {
+            LAST_LOCALIZED_BYTES.with(|b| *b.borrow_mut() = localized);
+            let cell = Arc::new(OnceLock::new());
+            let _ = cell.set(module);
+            return Some(cell);
+        }
+        Some(IndexedDataflow::Declined) => return None,
+        None => {}
+    }
+    let Some(src) = emit_dataflow_function(stmts, plan) else {
+        index_declined("dataflow", input);
+        return None;
+    };
+    #[cfg(test)]
+    DATAFLOW_EMITS.with(|n| n.set(n.get() + 1));
+    LAST_LOCALIZED_BYTES.with(|b| index_dataflow(input, &src, &b.borrow()));
+    // A cached `.so` loads at once, so the Cranelift cells are never needed.
+    let async_mode = async_mode && !is_compiled(&src);
+    Some(compile_or_spawn(src, async_mode))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DATAFLOW_EMITS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The dataflow sources this thread emitted since the last call.
+#[cfg(test)]
+pub(crate) fn take_dataflow_emits() -> usize {
+    DATAFLOW_EMITS.with(|n| n.replace(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::ChunkArtifact;
     use crate::ir::{
         ExpressionContext, ProtoAssignStatement, ProtoDynamicBitSelect, ProtoIfStatement,
-        ProtoSystemFunctionCall,
     };
     use std::time::Instant;
     use veryl_analyzer::value::ValueU64;
     use veryl_parser::token_range::TokenRange;
 
+    #[test]
+    fn event_symbols_are_renamed_by_slot_and_only_at_a_name_start() {
+        let body = "veryl_aot_eval_p0(); veryl_aot_eval(x); veryl_aot_ol3(); veryl_evg_2_1(); \
+                    myveryl_aot_eval(); veryl_wideops.add; veryl_sysfn_cb; veryl_evg_unchanged(f)";
+        assert_eq!(
+            rename_event_symbols(body, 7),
+            "veryl_aot_b7_eval_p0(); veryl_aot_b7_eval(x); veryl_aot_b7_ol3(); veryl_evg_b7_2_1(); \
+             myveryl_aot_eval(); veryl_wideops.add; veryl_sysfn_cb; veryl_evg_unchanged(f)"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_gated_events_defines_every_gate_function_it_calls() {
+        let gated = |dst: isize| {
+            let a = ProtoAssignStatement {
+                dst: VarOffset::Ff(dst),
+                dst_width: 32,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: const_expr(0x1234, 32),
+                dst_ff_current_offset: dst - 4,
+                comb_direct: false,
+                token: dummy_token(),
+            };
+            let gate = EventGate {
+                lo: 0,
+                hi: 1,
+                state_off: 0x90,
+                compare: vec![(false, 0x40, 0x44)],
+                out_comb: Vec::new(),
+                cone: String::new(),
+            };
+            emit_event_function(&[ProtoStatement::Assign(a)], true, &[gate]).expect("must emit")
+        };
+        let (a, b) = (gated(0x44), gated(0x84));
+        let (ha, ba) = split_event_source(&a).expect("splits");
+        let (hb, bb) = split_event_source(&b).expect("splits");
+        assert_eq!(ha, hb, "gated events share a header");
+        let src = batch_source(ha, [ba, bb].into_iter());
+        let mut called = HashSet::default();
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find("veryl_evg_") {
+            let name: String = rest[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            rest = &rest[i + name.len()..];
+            if rest.starts_with('(') {
+                called.insert(name);
+            }
+        }
+        assert!(called.len() > 2, "{called:?}");
+        for name in called {
+            assert!(
+                src.lines()
+                    .any(|l| l.starts_with("static") && l.contains(&format!(" {name}("))),
+                "{name} is called but not defined"
+            );
+        }
+    }
+
+    #[test]
+    fn range_index_matches_a_linear_scan() {
+        let ranges = [
+            (100, 4, 8),
+            (0, 16, 1),
+            (40, 3, 0),
+            (64, 0, 4),
+            (90, 5, 2),
+            (200, 10, 1),
+            (96, 2, 16),
+        ];
+        let index = RangeIndex::new(&ranges);
+        for off in -8..260 {
+            for w in 0..10 {
+                let linear = ranges.iter().any(|&r| range_hit(r, off, w));
+                assert_eq!(index.hit(off, w), linear, "off {off} w {w}");
+            }
+        }
+    }
+
     fn dummy_token() -> TokenRange {
         TokenRange::default()
     }
 
+    /// `stmts` as one `veryl_aot_eval` in the `FuncPtr` ABI, reserving the
+    /// write-log room their pushes need: the smallest loadable unit, for tests
+    /// of statement emission.
+    fn emit_test_function(stmts: &[ProtoStatement]) -> Option<String> {
+        reset_wide_tmp();
+        EVENT_NARROW_PUSHES.with(|c| c.set(0));
+        EVENT_WIDE_PUSHES.with(|c| c.set(0));
+        let mut body = String::new();
+        for s in stmts {
+            body.push_str("    ");
+            body.push_str(&emit_stmt(s)?);
+            body.push('\n');
+        }
+        let narrow = u32::try_from(EVENT_NARROW_PUSHES.with(|c| c.get())).ok()?;
+        let wide = u32::try_from(EVENT_WIDE_PUSHES.with(|c| c.get())).ok()?;
+        let mut src = String::from(
+            "// AOT-C generated; do not edit.\n\
+             #include <stdint.h>\n\
+             typedef __uint128_t veryl_u128_ua __attribute__((__aligned__(1)));\n\
+             typedef uint64_t veryl_u64_ua __attribute__((__aligned__(1)));\n\
+             typedef uint32_t veryl_u32_ua __attribute__((__aligned__(1)));\n\
+             typedef uint16_t veryl_u16_ua __attribute__((__aligned__(1)));\n\
+             typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+             __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb;\n\
+             __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
+        );
+        src.push_str(WIDEOPS_C_DECLS);
+        src.push_str(WIDEOPS_C_INLINE);
+        src.push_str(selection::INLINE);
+        src.push_str(&format!(
+            "\n{ENTRY_ATTR}\nvoid veryl_aot_eval{ENTRY_SIG} {{\n    (void)write_log;\n{}{body}}}\n",
+            emit_reserve_prologue(narrow, wide)
+        ));
+        Some(src)
+    }
+
     #[test]
-    fn cone_gate_rearm_clears_the_whole_guard_header() {
-        // A re-armed guard must run once before it may skip again; its shadow
-        // and replay bytes went stale while it was off.
-        let c =
-            cone_gate_rearm_preamble(&[0x40, 0x1c0], crate::ir::opt::cone_gate::REARM_EVALS - 1);
-        assert!(
-            c.contains(&format!(
-                "__builtin_memset(st, 0, {GUARD_STATE_HEADER_BYTES})"
-            )),
-            "re-arm must zero primed/converged/off/streak, not just off: {c}"
-        );
-        assert!(
-            c.contains("0x40, 0x1c0"),
-            "every guard's state offset is retried: {c}"
-        );
-        // Nothing to retry, or the epoch disabled, emits no preamble.
-        assert!(
-            cone_gate_rearm_preamble(&[], crate::ir::opt::cone_gate::REARM_EVALS - 1).is_empty()
-        );
-        assert!(cone_gate_rearm_preamble(&[0x40], u64::MAX).is_empty());
+    fn adjusted_selections_compile_and_preserve_aliasing() {
+        if !cc_available() {
+            return;
+        }
+        for (width, window, rows) in [(64, 8, false), (129, 65, false), (8192, 8, true)] {
+            let ds = ProtoDynamicBitSelect {
+                low_adjust: 7,
+                row_elements: rows.then_some(4096),
+                index_expr: Box::new(var_expr(VarOffset::Comb(2048), 64)),
+                elem_width: 1,
+                window,
+                num_elements: if rows { 2 * 8192 } else { width },
+            };
+            let write = ProtoStatement::Assign(ProtoAssignStatement {
+                dst: VarOffset::Comb(0),
+                dst_width: width,
+                select: None,
+                dynamic_select: Some(ds.clone()),
+                rhs_select: None,
+                expr: var_expr(VarOffset::Comb(0), width),
+                dst_ff_current_offset: 0,
+                comb_direct: false,
+                token: dummy_token(),
+            });
+            let read = ProtoExpression::Variable {
+                var_offset: VarOffset::Comb(0),
+                select: None,
+                dynamic_select: Some(ds),
+                width: window,
+                var_full_width: width,
+                expr_context: ctx(window, false),
+            };
+            let output = ProtoStatement::Assign(ProtoAssignStatement {
+                dst: VarOffset::Comb(2064),
+                dst_width: window,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: read,
+                dst_ff_current_offset: 0,
+                comb_direct: false,
+                token: dummy_token(),
+            });
+            assert!(write.can_build_binary() && output.can_build_binary());
+            let statements = vec![write, output];
+            let (jit, _code) = crate::backend::cranelift::runtime::build_binary_marked(
+                &crate::ir::Config::default(),
+                statements.clone(),
+                false,
+                None,
+            )
+            .expect("adjusted field must stay in JIT");
+            let src = emit_test_function(&statements).expect("adjusted field must stay in C");
+            let tmp = std::env::temp_dir().join(format!(
+                "veryl_adjusted_{}_{}",
+                std::process::id(),
+                width
+            ));
+            let module = compile_for_test(&tmp, &src, "adjusted C");
+            for func in module.iter().map(|m| m.func).chain([jit]) {
+                let mut ff = [0; 8];
+                let mut comb = vec![0u8; 2112];
+                let nb = native_bytes(width);
+                for (i, byte) in comb[..nb].iter_mut().enumerate() {
+                    *byte = (i as u8).wrapping_mul(73).wrapping_add(11);
+                }
+                for index in [0usize, 3, 8, 71, if rows { 8192 + 9 } else { width + 6 }] {
+                    let old = comb.clone();
+                    comb[2048..2056].copy_from_slice(&(index as u64).to_le_bytes());
+                    let mut expected = old[..nb].to_vec();
+                    let (row, local, elements) = if rows {
+                        (index / 8192, index % 8192, 4096)
+                    } else {
+                        (0, index, width)
+                    };
+                    let start = local as i128 - 7;
+                    for bit in 0..window {
+                        let dst = start + bit as i128;
+                        if dst >= 0 && dst < elements as i128 {
+                            let dst = row * elements + dst as usize;
+                            let value = (old[bit / 8] >> (bit % 8)) & 1;
+                            expected[dst / 8] =
+                                (expected[dst / 8] & !(1 << (dst % 8))) | (value << (dst % 8));
+                        }
+                    }
+                    let mut log = crate::ir::write_log::WriteLogBuffer::default();
+                    unsafe {
+                        (func)(
+                            ff.as_mut_ptr(),
+                            comb.as_mut_ptr(),
+                            &mut log as *mut _ as *mut u8,
+                            0,
+                        );
+                    }
+                    assert_eq!(&comb[..nb], expected, "width={width} index={index}");
+                    for bit in 0..window {
+                        let src = start + bit as i128;
+                        let expected = if src >= 0 && src < elements as i128 {
+                            let src = row * elements + src as usize;
+                            (comb[src / 8] >> (src % 8)) & 1
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            (comb[2064 + bit / 8] >> (bit % 8)) & 1,
+                            expected,
+                            "read width={width} index={index} bit={bit}"
+                        );
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn adjusted_ff_selections_stay_compiled_and_commit_after_the_edge() {
+        if !cc_available() {
+            return;
+        }
+        for width in [8, 64, 129] {
+            for packed in [false, true] {
+                for dynamic in [false, true] {
+                    let nb = native_bytes(width);
+                    let next = if packed { 0 } else { 2 * nb };
+                    let ds = ProtoDynamicBitSelect {
+                        low_adjust: 7,
+                        row_elements: None,
+                        index_expr: Box::new(var_expr(VarOffset::Comb(0), 64)),
+                        elem_width: 1,
+                        window: 8,
+                        num_elements: width,
+                    };
+                    let stmt = if dynamic {
+                        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+                            dst_base: VarOffset::Ff(next as isize),
+                            dst_stride: nb as isize,
+                            dst_num_elements: 2,
+                            dst_index_expr: const_expr(1, 1),
+                            dst_width: width,
+                            select: None,
+                            dynamic_select: Some(ds),
+                            rhs_select: None,
+                            expr: const_expr(0xa5, 8),
+                            dst_ff_current_base_offset: 0,
+                            comb_direct: false,
+                        })
+                    } else {
+                        ProtoStatement::Assign(ProtoAssignStatement {
+                            dst: VarOffset::Ff(next as isize),
+                            dst_width: width,
+                            select: None,
+                            dynamic_select: Some(ds),
+                            rhs_select: None,
+                            expr: const_expr(0xa5, 8),
+                            dst_ff_current_offset: 0,
+                            comb_direct: false,
+                            token: dummy_token(),
+                        })
+                    };
+                    assert!(stmt.can_build_binary());
+                    let (jit, _code) = crate::backend::cranelift::runtime::build_binary_marked(
+                        &crate::ir::Config::default(),
+                        vec![stmt.clone()],
+                        false,
+                        None,
+                    )
+                    .expect("adjusted FF must stay in JIT");
+                    let src = emit_test_function(&[stmt]).expect("adjusted FF must stay in C");
+                    let tmp = std::env::temp_dir().join(format!(
+                        "veryl_adjusted_ff_{}_{width}_{packed}_{dynamic}",
+                        std::process::id()
+                    ));
+                    let module = compile_for_test(&tmp, &src, "adjusted FF C");
+                    for func in module.iter().map(|m| m.func).chain([jit]) {
+                        for index in [0usize, 15.min(width - 1), width + 6, width + 7] {
+                            let mut ff = vec![0; 4 * nb];
+                            for element in 0..4 {
+                                for bit in 0..width {
+                                    if bit % 3 != 0 {
+                                        ff[element * nb + bit / 8] |= 1 << (bit % 8);
+                                    }
+                                }
+                            }
+                            let current = if dynamic { nb } else { 0 };
+                            let old = ff[current..current + nb].to_vec();
+                            let mut expected = old.clone();
+                            for bit in 0..8 {
+                                let dst = index as i128 - 7 + bit as i128;
+                                if dst >= 0 && dst < width as i128 {
+                                    let dst = dst as usize;
+                                    expected[dst / 8] = (expected[dst / 8] & !(1 << (dst % 8)))
+                                        | (((0xa5 >> bit) & 1) << (dst % 8));
+                                }
+                            }
+                            let mut comb = index.to_le_bytes();
+                            let mut log = crate::ir::write_log::WriteLogBuffer::default();
+                            unsafe {
+                                (func)(
+                                    ff.as_mut_ptr(),
+                                    comb.as_mut_ptr(),
+                                    &mut log as *mut _ as *mut u8,
+                                    0,
+                                );
+                            }
+                            assert_eq!(
+                                &ff[current..current + nb],
+                                old,
+                                "premature FF write width={width} packed={packed} dynamic={dynamic}"
+                            );
+                            crate::ir::write_log::ff_commit_from_log(&mut ff, &log);
+                            assert_eq!(
+                                &ff[current..current + nb],
+                                expected,
+                                "width={width} packed={packed} dynamic={dynamic} index={index}"
+                            );
+                        }
+                    }
+                    let _ = fs::remove_dir_all(tmp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjusted_ff_selections_preserve_mixed_write_order() {
+        if !cc_available() {
+            return;
+        }
+        for width in [65, 100, 128, 129, 200] {
+            let nb = native_bytes(width);
+            for dynamic in [false, true] {
+                let selected = if dynamic {
+                    ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+                        dst_base: VarOffset::Ff((2 * nb) as isize),
+                        dst_stride: nb as isize,
+                        dst_num_elements: 2,
+                        dst_index_expr: const_expr(1, 1),
+                        dst_width: width,
+                        select: None,
+                        dynamic_select: Some(ProtoDynamicBitSelect {
+                            low_adjust: 7,
+                            row_elements: None,
+                            index_expr: Box::new(var_expr(VarOffset::Comb(0), 64)),
+                            elem_width: 1,
+                            window: 8,
+                            num_elements: width,
+                        }),
+                        rhs_select: None,
+                        expr: const_expr(0, 8),
+                        dst_ff_current_base_offset: 0,
+                        comb_direct: false,
+                    })
+                } else {
+                    ProtoStatement::Assign(ProtoAssignStatement {
+                        dst: VarOffset::Ff((2 * nb) as isize),
+                        dst_width: width,
+                        select: None,
+                        dynamic_select: Some(ProtoDynamicBitSelect {
+                            low_adjust: 7,
+                            row_elements: None,
+                            index_expr: Box::new(var_expr(VarOffset::Comb(0), 64)),
+                            elem_width: 1,
+                            window: 8,
+                            num_elements: width,
+                        }),
+                        rhs_select: None,
+                        expr: const_expr(0, 8),
+                        dst_ff_current_offset: 0,
+                        comb_direct: false,
+                        token: dummy_token(),
+                    })
+                };
+                let mut whole = selected.clone();
+                match &mut whole {
+                    ProtoStatement::Assign(a) => {
+                        a.dynamic_select = None;
+                        a.expr = var_expr(VarOffset::Comb(32), width);
+                    }
+                    ProtoStatement::AssignDynamic(a) => {
+                        a.dynamic_select = None;
+                        a.expr = var_expr(VarOffset::Comb(32), width);
+                    }
+                    _ => unreachable!(),
+                }
+                for reverse in [false, true] {
+                    let stmts = if reverse {
+                        vec![selected.clone(), whole.clone()]
+                    } else {
+                        vec![whole.clone(), selected.clone()]
+                    };
+                    let src = emit_event_function(&stmts, false, &[]).expect("C event must emit");
+                    let tmp = std::env::temp_dir().join(format!(
+                        "veryl_adjusted_order_{}_{width}_{dynamic}_{reverse}",
+                        std::process::id()
+                    ));
+                    let module = compile_for_test(&tmp, &src, "adjusted C event");
+                    let (jit, _code) = crate::backend::cranelift::runtime::build_binary_marked(
+                        &crate::ir::Config::default(),
+                        stmts,
+                        false,
+                        None,
+                    )
+                    .expect("JIT event must compile");
+                    for func in module.iter().map(|m| m.func).chain([jit]) {
+                        let mut ff = vec![0; 4 * nb];
+                        let mut comb = vec![0; 32 + nb];
+                        comb[..8].copy_from_slice(&7u64.to_le_bytes());
+                        for bit in 0..width {
+                            comb[32 + bit / 8] |= 1 << (bit % 8);
+                        }
+                        let mut log = crate::ir::write_log::WriteLogBuffer::default();
+                        unsafe {
+                            func(
+                                ff.as_mut_ptr(),
+                                comb.as_mut_ptr(),
+                                &mut log as *mut _ as *mut u8,
+                                0,
+                            );
+                        }
+                        assert!(ff[..2 * nb].iter().all(|&b| b == 0));
+                        crate::ir::write_log::ff_commit_from_log(&mut ff, &log);
+                        let current = if dynamic { nb } else { 0 };
+                        let mut expected = comb[32..].to_vec();
+                        if !reverse {
+                            expected[0] = 0;
+                        }
+                        assert_eq!(
+                            &ff[current..current + nb],
+                            expected,
+                            "width={width} dynamic={dynamic} reverse={reverse}"
+                        );
+                        let other = if dynamic { 0 } else { nb };
+                        assert!(ff[other..other + nb].iter().all(|&b| b == 0));
+                        if nb <= 16 {
+                            assert_eq!(log.wide_count(), 0);
+                        } else {
+                            assert_eq!(log.narrow_count(), 0);
+                        }
+                    }
+                    let _ = fs::remove_dir_all(tmp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjusted_selection_store_clips_a_wide_rhs() {
+        if !cc_available() {
+            return;
+        }
+        let stmt = ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Comb(0),
+            dst_width: 64,
+            select: None,
+            dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 7,
+                row_elements: None,
+                index_expr: Box::new(var_expr(VarOffset::Comb(16), 64)),
+                elem_width: 1,
+                window: 8,
+                num_elements: 64,
+            }),
+            rhs_select: None,
+            expr: var_expr(VarOffset::Comb(32), 128),
+            dst_ff_current_offset: 0,
+            comb_direct: false,
+            token: dummy_token(),
+        });
+        let src = emit_test_function(&[stmt]).expect("C store must emit");
+        let tmp = std::env::temp_dir().join(format!("veryl_adjusted_rhs_{}", std::process::id()));
+        let Some(module) = compile_for_test(&tmp, &src, "adjusted C store") else {
+            let _ = fs::remove_dir_all(tmp);
+            return;
+        };
+        for index in 0..8u64 {
+            let mut comb = [0; 48];
+            comb[16..24].copy_from_slice(&index.to_le_bytes());
+            comb[32..].fill(0xff);
+            unsafe {
+                (module.func)(
+                    std::ptr::null_mut(),
+                    comb.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+            let got = u64::from_le_bytes(comb[..8].try_into().unwrap());
+            assert_eq!(got, (1 << (index + 1)) - 1);
+        }
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -11254,16 +13373,47 @@ mod tests {
     }
 
     #[test]
-    fn comb_fallback_reason_names_uncovered_stmt() {
-        // A $finish has no comb/cc emit (it affects sim state), so emit_stmt
-        // rejects it and the comb network bails to Cranelift.  The
-        // VERYL_AOT_C_DIAG reason helper should name the offending stmt kind
-        // rather than the generic "nothing isolated" message.
-        let stmts = vec![ProtoStatement::SystemFunctionCall(
-            ProtoSystemFunctionCall::Finish,
-        )];
-        assert!(emit_function(&stmts).is_none()); // confirms the comb bails
-        assert_eq!(comb_fallback_reason(&stmts), "SysFn");
+    fn boolfold_preserves_scalar_cast_comparisons() {
+        if boolfold_mode() != 1 {
+            return;
+        }
+        for (src_width, width, folded) in [
+            (8, 3, true),
+            (8, 64, true),
+            (64, 8, true),
+            (65, 8, false),
+            (8, 65, false),
+        ] {
+            for op in [Op::LogicAnd, Op::LogicOr] {
+                let cast = ProtoExpression::Resize {
+                    x: Box::new(var_expr(VarOffset::Comb(8), src_width)),
+                    width,
+                    sign_extend: false,
+                    expr_context: ctx(width, false),
+                };
+                let cmp = ProtoExpression::Binary {
+                    x: Box::new(cast),
+                    op: Op::Eq,
+                    y: Box::new(const_expr(1, width)),
+                    width: 1,
+                    expr_context: ctx(1, false),
+                };
+                let expr = ProtoExpression::Binary {
+                    x: Box::new(var_expr(VarOffset::Comb(0), 1)),
+                    op,
+                    y: Box::new(cmp),
+                    width: 1,
+                    expr_context: ctx(1, false),
+                };
+                let emitted = emit_expr(&expr).unwrap();
+                let short_circuit = if op == Op::LogicAnd { "&&" } else { "||" };
+                assert_eq!(
+                    emitted.contains(short_circuit),
+                    !folded,
+                    "{src_width} as {width}, {op:?}: {emitted}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -11301,8 +13451,8 @@ mod tests {
     #[test]
     fn emit_var_comb_u32() {
         assert_eq!(
-            emit_var_load(&VarOffset::Comb(0x100), 16).as_deref(),
-            Some("((uint64_t)*((const uint32_t*)(comb_values + 0x100)))"),
+            emit_var_load(&VarOffset::Comb(0x100), 32).as_deref(),
+            Some("((uint64_t)*((const veryl_u32_ua*)(comb_values + 0x100)))"),
         );
     }
 
@@ -11310,7 +13460,7 @@ mod tests {
     fn emit_var_ff_u64() {
         assert_eq!(
             emit_var_load(&VarOffset::Ff(0x40), 64).as_deref(),
-            Some("((uint64_t)*((const uint64_t*)(ff_values + 0x40)))"),
+            Some("((uint64_t)*((const veryl_u64_ua*)(ff_values + 0x40)))"),
         );
     }
 
@@ -11357,6 +13507,8 @@ mod tests {
             dst_width: 40,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(var_expr(VarOffset::Comb(0x8), 8)),
                 elem_width: 4,
                 window: 4,
@@ -11439,8 +13591,253 @@ mod tests {
         let s = emit_stmt(&ProtoStatement::Assign(a)).unwrap();
         // Comb store: direct offset, no shadow shift.
         assert!(s.contains("comb_values + 0x20"));
-        assert!(s.contains("uint32_t"));
+        assert!(s.contains("veryl_u32_ua"));
         assert!(s.contains("0xdeadbeefULL"));
+    }
+
+    #[test]
+    fn a_dataflow_settle_of_equal_inputs_loads_without_emitting() {
+        // The second prepare finds the first one's `.so` by its inputs and
+        // restores the bytes the first emission localized.
+        if !crate::tests::aot_c_loads() {
+            return;
+        }
+        let assign = |dst: isize, expr: ProtoExpression| {
+            ProtoStatement::Assign(ProtoAssignStatement {
+                dst: VarOffset::Comb(dst),
+                dst_width: 32,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr,
+                dst_ff_current_offset: 0,
+                comb_direct: false,
+                token: dummy_token(),
+            })
+        };
+        let prepare = |k: u64| {
+            let stmts = vec![
+                assign(0x10, const_expr(k, 32)),
+                assign(0x20, var_expr(VarOffset::Comb(0x10), 32)),
+            ];
+            let plan = crate::ir::opt::dataflow::DataflowPlan {
+                cells: vec![vec![0, 1]],
+                cell_weight: vec![2],
+                boundary: vec![Vec::new()],
+                consumers: vec![Vec::new()],
+                mark_always: vec![false],
+                ..Default::default()
+            };
+            set_localize_blocklist(HashSet::default(), Vec::new());
+            DATAFLOW_EMITS.with(|n| n.set(0));
+            let cell = prepare_dataflow(&stmts, &plan, false);
+            clear_localize_blocklist();
+            assert!(cell.expect("must emit").get().is_some());
+            (
+                DATAFLOW_EMITS.with(|n| n.get()),
+                take_last_localized_bytes(),
+            )
+        };
+        let k = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            & 0xffff_ffff;
+        set_test_aot_index(true);
+        let first = prepare(k);
+        let second = prepare(k);
+        let other = prepare(k ^ 1);
+        set_test_aot_index(false);
+        assert_eq!(first.0, 1);
+        assert!(!first.1.is_empty(), "the test needs a localized byte");
+        assert_eq!(second, (0, first.1.clone()));
+        assert_eq!(other.0, 1);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn hierarchy_marks_only_readers_of_changed_output_bits() {
+        if !cc_available() {
+            return;
+        }
+        let field = |hi, lo| ProtoExpression::Variable {
+            var_offset: VarOffset::Comb(3),
+            select: Some((hi, lo)),
+            dynamic_select: None,
+            width: hi - lo + 1,
+            var_full_width: 16,
+            expr_context: ctx(hi - lo + 1, false),
+        };
+        let mut stmts: Vec<_> = (0..65).map(|_| cassign(8, 8, const_expr(0, 8))).collect();
+        stmts[0] = cassign(3, 16, var_expr(VarOffset::Comb(0), 16));
+        stmts[1] = cassign(9, 8, field(8, 7));
+        stmts[2] = cassign(10, 16, var_expr(VarOffset::Comb(3), 16));
+        stmts[64] = cassign(12, 8, field(12, 12));
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: vec![],
+                on_change: vec![],
+                on_run: vec![],
+            })
+            .collect();
+        cells[0].boundary = vec![(3, 5)];
+        cells[0].on_change = vec![vec![(0, 6), (1, 1)]];
+        let src = emit_hier_template(&cells, &[(0, 1), (1, 65)], &[], 2).unwrap();
+        assert!(src.contains("diff & 0x180ULL"));
+        let Some(module) =
+            compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_bit_readers")
+        else {
+            return;
+        };
+        let mut comb = [0u8; 16];
+        let mut dirty = [0u64; 3];
+        let inst = TemplateInstance {
+            ff: std::ptr::null(),
+            comb: comb.as_mut_ptr(),
+            dirty: dirty.as_mut_ptr(),
+        };
+        let batch = module.template_batch.unwrap();
+        for (v, first, second) in [
+            (1u16, 4, 0),
+            (0x81, 6, 0),
+            (0x181, 6, 0),
+            (0x1181, 4, 1),
+            (0x1181, 0, 0),
+        ] {
+            comb[..2].copy_from_slice(&v.to_le_bytes());
+            dirty[..2].copy_from_slice(&[1, 0]);
+            unsafe { batch(&inst, 1, 0, 1, 0) };
+            assert_eq!(dirty, [first, second, u64::from(v)]);
+        }
+    }
+
+    #[test]
+    fn a_template_batch_preserves_each_instances_dirty_bits_and_class_range() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..66).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        cells[1].on_run.push((1, 1));
+        cells[64].on_run.push((0, 2));
+        let src = emit_hier_template(&cells, &[(1, 65)], &[4, 0], 2).unwrap();
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_batch")
+        else {
+            return;
+        };
+        let batch = module.template_batch.expect("missing template batch entry");
+        let mut comb = [[0u8; 66]; 2];
+        let mut bits = [[3u64, 2], [0, 2]];
+        let instances: Vec<_> = comb
+            .iter_mut()
+            .zip(&mut bits)
+            .map(|(c, d)| TemplateInstance {
+                ff: std::ptr::null(),
+                comb: c.as_mut_ptr(),
+                dirty: d.as_mut_ptr(),
+            })
+            .collect();
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 0) };
+        assert_eq!(&comb[0][..3], &[0, 1, 1]);
+        assert_eq!(&comb[1][..3], &[0, 0, 1]);
+        assert_eq!(comb[0][64], 1);
+        assert_eq!(comb[1][64], 0);
+        assert_eq!(bits, [[3, 2], [0, 2]]);
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 1) };
+        for c in comb {
+            assert_eq!(c[0], 0);
+            assert!(c[1..65].iter().all(|&b| b == 1));
+            assert_eq!(c[65], 0);
+        }
+        assert_eq!(bits, [[3, 2], [2, 2]]);
+    }
+
+    #[test]
+    fn a_template_word_runs_forward_marks_and_keeps_deferred_marks() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..6).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        // The class spans cells 1..5. Cell 1 marks cell 3 inside the class
+        // and cell 5 outside it. Optionally cell 3 marks the earlier cell 2.
+        cells[1].on_run.push((0, (1 << 3) | (1 << 5)));
+        for backward in [false, true] {
+            if backward {
+                cells[3].on_run.push((0, 1 << 2));
+            }
+            let src = emit_hier_template(&cells, &[(1, 5)], &[1 << 1], 1).unwrap();
+            let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_word")
+            else {
+                return;
+            };
+            let mut comb = [0u8; 6];
+            let mut dirty = 1u64;
+            let instance = TemplateInstance {
+                ff: std::ptr::null(),
+                comb: comb.as_mut_ptr(),
+                dirty: &mut dirty,
+            };
+            let batch = module.template_batch.unwrap();
+            unsafe { batch(&instance, 1, 1, 5, 0) };
+            assert_eq!(comb, [0, 1, 0, 1, 0, 0]);
+            assert_eq!(dirty, 1 | (1 << 5) | (u64::from(backward) << 2));
+        }
+    }
+
+    #[test]
+    fn a_dataflow_comb_over_the_cap_gets_no_whole_settle_entry() {
+        let stmts: Vec<ProtoStatement> = (0..40_000)
+            .map(|i| {
+                ProtoStatement::Assign(ProtoAssignStatement {
+                    dst: VarOffset::Comb(i * 8),
+                    dst_width: 32,
+                    select: None,
+                    dynamic_select: None,
+                    rhs_select: None,
+                    expr: const_expr(i as u64, 32),
+                    dst_ff_current_offset: 0,
+                    comb_direct: false,
+                    token: dummy_token(),
+                })
+            })
+            .collect();
+        let cells: Vec<Vec<u32>> = (0..stmts.len() as u32)
+            .collect::<Vec<_>>()
+            .chunks(64)
+            .map(|c| c.to_vec())
+            .collect();
+        let n = cells.len();
+        let plan = crate::ir::opt::dataflow::DataflowPlan {
+            cell_weight: cells.iter().map(|c| c.len() as u32).collect(),
+            cells,
+            boundary: vec![Vec::new(); n],
+            consumers: vec![Vec::new(); n],
+            mark_always: vec![false; n],
+            ..Default::default()
+        };
+        let src = emit_dataflow_function(&stmts, &plan).unwrap();
+        assert!(!src.contains("veryl_aot_eval_coarse"));
+        assert!(!src.contains("veryl_aot_eval_counted"));
+        assert_eq!(src.matches("0x9c3fULL").count(), 1);
     }
 
     #[test]
@@ -11598,7 +13995,8 @@ mod tests {
     }
 
     /// Run an emitted event function over a hand-built `WriteLogBuffer` and
-    /// return the wide entries it pushed, as `(offset, payload_bytes)`.
+    /// return the entries it pushed, wide then narrow, as
+    /// `(offset, payload_bytes)`.
     fn run_wide_ff_event(src: &str, what: &str, ff: &mut [u8]) -> Option<Vec<(u32, Vec<u8>)>> {
         let mut comb = vec![0u8; 256];
         run_wide_ff_event_in(src, what, ff, &mut comb)
@@ -11664,9 +14062,46 @@ mod tests {
                 let p = WRITE_LOG_WIDE_ENTRY_OFFSET_PAYLOAD as usize;
                 (off, e[p..p + nb].to_vec())
             })
-            .collect();
+            .collect::<Vec<_>>();
         let _ = fs::remove_dir_all(&tmp);
-        Some(out)
+        Some(
+            out.into_iter()
+                .chain(narrow_log_entries(&log, &narrow))
+                .collect(),
+        )
+    }
+
+    /// The narrow entries `run_wide_ff_event_in` left in `log`, as
+    /// `(offset, payload bytes)`.
+    fn narrow_log_entries(log: &[u8], narrow: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        use crate::ir::write_log::{
+            WRITE_LOG_ENTRY_OFFSET_OFFSET, WRITE_LOG_ENTRY_OFFSET_PAYLOAD,
+            WRITE_LOG_ENTRY_OFFSET_WIDTH_CLASS, WRITE_LOG_ENTRY_SIZE,
+            WRITE_LOG_NARROW_OFFSET_COUNT,
+        };
+        let field = |b: &[u8], at: i32, n: usize| b[at as usize..at as usize + n].to_vec();
+        let count = u32::from_le_bytes(
+            field(log, WRITE_LOG_NARROW_OFFSET_COUNT, 4)
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let esz = WRITE_LOG_ENTRY_SIZE as usize;
+        (0..count)
+            .map(|i| {
+                let e = &narrow[i * esz..(i + 1) * esz];
+                let off = u32::from_le_bytes(
+                    field(e, WRITE_LOG_ENTRY_OFFSET_OFFSET, 4)
+                        .try_into()
+                        .unwrap(),
+                );
+                let wc = u16::from_le_bytes(
+                    field(e, WRITE_LOG_ENTRY_OFFSET_WIDTH_CLASS, 2)
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                (off, field(e, WRITE_LOG_ENTRY_OFFSET_PAYLOAD, wc))
+            })
+            .collect()
     }
 
     #[test]
@@ -11750,52 +14185,8 @@ mod tests {
             token: dummy_token(),
         });
         assert!(
-            emit_function(&[assign]).is_some(),
+            emit_test_function(&[assign]).is_some(),
             "a slot wider than the result must stay AOT-covered"
-        );
-    }
-
-    #[test]
-    fn comb_entry_reserves_the_room_its_own_pushes_need() {
-        // A comb list can carry an FF-target assign, and that emits a write-log
-        // push. The push is UNCHECKED: it assumes an entry prologue already
-        // reserved the room. The comb entry emitted no prologue at all, so the
-        // pushes ran past the pool and corrupted the heap.
-        let ff = ProtoAssignStatement {
-            dst: VarOffset::Ff(0),
-            dst_width: 64,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: const_expr(0x1234, 64),
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        };
-        let src = emit_function(&[ProtoStatement::Assign(ff)]).expect("an FF store must emit");
-        assert!(
-            src.contains(")(_lb, 1u, 0u)"),
-            "the comb entry must reserve for the one narrow push its body makes: {src}"
-        );
-
-        // The control: a comb-only body pushes nothing, so it must carry NO
-        // reserve. Without this the assertion above would also pass on a
-        // prologue emitted unconditionally, which would hide a miscount.
-        let comb = ProtoAssignStatement {
-            dst: VarOffset::Comb(0),
-            dst_width: 64,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: const_expr(0x1234, 64),
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        };
-        let src = emit_function(&[ProtoStatement::Assign(comb)]).expect("a comb store must emit");
-        assert!(
-            !src.contains(")(_lb, "),
-            "a body with no push must not reserve: {src}"
         );
     }
 
@@ -11820,7 +14211,8 @@ mod tests {
         };
         let s = emit_stmt(&ProtoStatement::Assign(a.clone())).expect("wide field store must emit");
         assert!(s.contains("ff_values + 0x0"), "must read the register: {s}");
-        let src = emit_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
+        let src =
+            emit_test_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
 
         // Pre-load the register with a pattern the merge must preserve outside
         // [34:0] — including the rest of the word the field sits in.  A
@@ -11855,6 +14247,20 @@ mod tests {
         );
     }
 
+    /// A 16-byte element reassembled from its two narrow words.
+    fn element_from_words(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut words: Vec<_> = entries.to_vec();
+        words.sort_by_key(|(off, _)| *off);
+        assert_eq!(
+            words
+                .iter()
+                .map(|(off, p)| (*off, p.len()))
+                .collect::<Vec<_>>(),
+            [(0, 8), (8, 8)]
+        );
+        words.into_iter().flat_map(|(_, p)| p).collect()
+    }
+
     #[test]
     fn emit_event_ff_wide_dynamic_bit_merges_at_the_runtime_index() {
         // `ff72[idx] <= bit`: a one-bit field at a runtime offset inside a
@@ -11869,6 +14275,8 @@ mod tests {
             dst_width: 72,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(const_expr(70, 8)),
                 elem_width: 1,
                 window: 1,
@@ -11880,15 +14288,13 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         };
-        let src = emit_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
+        let src =
+            emit_test_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
         let mut ff = vec![0u8; 32];
         let Some(entries) = run_wide_ff_event(&src, "wff_dyn", &mut ff) else {
             return;
         };
-        assert_eq!(entries.len(), 1);
-        let (off, payload) = &entries[0];
-        assert_eq!(*off, 0);
-        assert_eq!(payload.len(), 16, "72 bits sits in the 128-bit size class");
+        let payload = element_from_words(&entries);
         let hi = u64::from_le_bytes(payload[8..16].try_into().unwrap());
         assert_eq!(hi, 1u64 << (70 - 64), "bit 70 set, nothing else");
         assert_eq!(
@@ -11912,6 +14318,8 @@ mod tests {
             dst_width: 72,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(const_expr(71, 8)),
                 elem_width: 1,
                 window: 8,
@@ -11923,13 +14331,13 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         };
-        let src = emit_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
+        let src =
+            emit_test_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
         let mut ff = vec![0u8; 32];
         let Some(entries) = run_wide_ff_event(&src, "wff_spill", &mut ff) else {
             return;
         };
-        assert_eq!(entries.len(), 1);
-        let hi = u64::from_le_bytes(entries[0].1[8..16].try_into().unwrap());
+        let hi = u64::from_le_bytes(element_from_words(&entries)[8..16].try_into().unwrap());
         assert_eq!(
             hi,
             1u64 << (71 - 64),
@@ -11979,9 +14387,226 @@ mod tests {
         );
     }
 
+    /// `c[i] = c[i - 1] + 1` over comb words `1..=n`, each a separate store.
+    fn comb_chain(n: usize) -> Vec<ProtoStatement> {
+        (1..=n)
+            .map(|i| {
+                ProtoStatement::Assign(ProtoAssignStatement {
+                    dst: VarOffset::Comb(8 * i as isize),
+                    dst_width: 64,
+                    select: None,
+                    dynamic_select: None,
+                    rhs_select: None,
+                    expr: ProtoExpression::Binary {
+                        x: Box::new(var_expr(VarOffset::Comb(8 * (i as isize - 1)), 64)),
+                        op: Op::Add,
+                        y: Box::new(const_expr(1, 64)),
+                        width: 64,
+                        expr_context: ctx(64, false),
+                    },
+                    dst_ff_current_offset: 0,
+                    comb_direct: false,
+                    token: dummy_token(),
+                })
+            })
+            .collect()
+    }
+
+    fn if_on(cond_off: isize, body: Vec<ProtoStatement>) -> ProtoStatement {
+        ProtoStatement::If(ProtoIfStatement {
+            cond: Some(var_expr(VarOffset::Comb(cond_off), 1)),
+            true_side: body,
+            false_side: vec![],
+        })
+    }
+
+    #[test]
+    fn a_big_event_if_runs_as_outlined_parts_in_source_order() {
+        // A chain crossing every part boundary must still see each store
+        // before the next.
+        const N: usize = 12000;
+        let cond = 8 * (N as isize + 1);
+        let src = emit_event_function(&[if_on(cond, comb_chain(N))], false, &[])
+            .expect("must emit as a function");
+        assert!(
+            src.contains("void veryl_aot_ol1("),
+            "the block must split into parts"
+        );
+        assert!(
+            src.find("void veryl_aot_ol0(") < src.find("void veryl_aot_eval("),
+            "parts are defined ahead of the entry",
+        );
+        if !cc_available() {
+            return;
+        }
+        for taken in [true, false] {
+            let mut comb = vec![0u8; 8 * (N + 2)];
+            comb[..8].copy_from_slice(&7u64.to_le_bytes());
+            comb[cond as usize] = taken as u8;
+            let mut ff = vec![0u8; 32];
+            if run_wide_ff_event_in(&src, "outline_chain", &mut ff, &mut comb).is_none() {
+                return;
+            }
+            let last = u64::from_le_bytes(comb[8 * N..8 * N + 8].try_into().unwrap());
+            assert_eq!(last, if taken { 7 + N as u64 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_big_block_in_a_loop_body_stays_inline() {
+        // A block under an emitted `for` may break out of it or read its C
+        // index, neither of which survives a move into another function.
+        let body = vec![if_on(8 * 13000, comb_chain(12000))];
+        let for_stmt = ProtoForStatement {
+            var_offset: VarOffset::Comb(8 * 13001),
+            var_width: 32,
+            var_native_bytes: 4,
+            var_signed: false,
+            token: TokenRange::default(),
+            range: ProtoForRange::Forward {
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(2, true),
+                inclusive: false,
+                step: 1,
+            },
+            body,
+        };
+        let src = emit_event_function(&[ProtoStatement::For(for_stmt)], false, &[])
+            .expect("must emit as a function");
+        assert!(
+            !src.contains("veryl_aot_ol"),
+            "nothing under a loop is outlined"
+        );
+    }
+
+    #[test]
+    fn an_event_input_key_ignores_the_loop_token() {
+        // Reanalysis gives a loop new source tokens, which the emitter never
+        // reads, so equal loops must keep one key.
+        let event = |id: usize| {
+            let mut token = TokenRange::default();
+            token.beg.id = veryl_parser::resource_table::TokenId(id);
+            let for_stmt = ProtoForStatement {
+                var_offset: VarOffset::Comb(0x40),
+                var_width: 32,
+                var_native_bytes: 4,
+                var_signed: false,
+                token,
+                range: ProtoForRange::Forward {
+                    start: ProtoForBound::Const(0, true),
+                    end: ProtoForBound::Const(2, true),
+                    inclusive: false,
+                    step: 1,
+                },
+                body: comb_chain(4),
+            };
+            let stmts = [ProtoStatement::For(for_stmt)];
+            (
+                event_input_key(&stmts, false, &[]),
+                emit_event_function(&stmts, false, &[]),
+            )
+        };
+        let (key_a, src_a) = event(1);
+        let (key_b, src_b) = event(2);
+        assert_eq!(src_a, src_b);
+        assert!(key_a.is_some());
+        assert_eq!(key_a, key_b);
+    }
+
+    #[test]
+    fn an_event_input_key_follows_the_dataflow_marks() {
+        let marks = |w: u32| Some(Arc::new(vec![(w, w + 8, vec![(0, 0x4)])]));
+        let key = || event_input_key(&[], false, &[]);
+        let none = key();
+        set_dataflow_event_marks(marks(0x40));
+        let event_a = key();
+        assert_eq!(event_a, key());
+        set_dataflow_event_marks(marks(0x48));
+        let event_b = key();
+        set_dataflow_event_marks(None);
+        set_dataflow_ff_marks(marks(0x40));
+        let ff_a = key();
+        set_dataflow_ff_marks(None);
+        assert_eq!(none, key());
+        let keys = [none, event_a, event_b, ff_a];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_watched_store_run_keeps_its_snapshot_and_compare_in_one_part() {
+        // Two stores to one marked span share a snapshot taken before the
+        // first and compared after the last.
+        const N: usize = 12000;
+        let cond = 8 * (N as isize + 1);
+        let watched = 8 * (N as isize + 2);
+        let store = |v: u64| {
+            ProtoStatement::Assign(ProtoAssignStatement {
+                dst: VarOffset::Comb(watched),
+                dst_width: 64,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: const_expr(v, 64),
+                dst_ff_current_offset: 0,
+                comb_direct: false,
+                token: dummy_token(),
+            })
+        };
+        let mut body = vec![store(1)];
+        body.extend(comb_chain(N));
+        body.push(store(5));
+        let w = watched as u32;
+        set_dataflow_event_marks(Some(Arc::new(vec![(w, w + 8, vec![(0, 0x4)])])));
+        let src = emit_event_function(&[if_on(cond, body)], false, &[]);
+        set_dataflow_event_marks(None);
+        let src = src.expect("must emit as a function");
+        assert!(src.contains("veryl_aot_ol0"), "the block is still outlined");
+        let part_of = |pat: &str| {
+            let at = src.find(pat).expect("emitted");
+            src[..at].rfind("void veryl_aot_ol")
+        };
+        assert_eq!(
+            part_of("uint8_t _dfs"),
+            part_of("__builtin_memcmp(_dfs"),
+            "snapshot and compare share a part",
+        );
+        if !cc_available() {
+            return;
+        }
+        let mut comb = vec![0u8; 8 * (N + 3)];
+        comb[cond as usize] = 1;
+        let mut ff = vec![0u8; 32];
+        let tmp =
+            std::env::temp_dir().join(format!("veryl_aot_outline_watch_{}", std::process::id()));
+        let Some(module) = compile_for_test(&tmp, &src, "outline_watch") else {
+            return;
+        };
+        let mut log = vec![0u8; 256];
+        let mut delta = [0u64; 1];
+        unsafe {
+            (module.func)(
+                ff.as_mut_ptr(),
+                comb.as_mut_ptr(),
+                log.as_mut_ptr(),
+                delta.as_mut_ptr() as isize,
+            );
+        }
+        let v = u64::from_le_bytes(
+            comb[watched as usize..watched as usize + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(v, 5);
+        assert_eq!(delta[0], 0x4, "the changed span is marked");
+    }
+
     #[test]
     fn emit_event_ff_wide_dynamic_index_past_the_width_writes_nothing() {
-        // `clip_window_to_width` drops the write entirely rather than clamping,
+        // `clip_select_to_width` drops the write entirely rather than clamping,
         // so nothing may reach the log -- re-logging would clobber an earlier
         // field write.
         if !cc_available() {
@@ -11993,6 +14618,8 @@ mod tests {
             dst_width: 72,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(const_expr(16, 8)), // 16 * 8 = 128 >= 72
                 elem_width: 8,
                 window: 8,
@@ -12004,7 +14631,8 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         };
-        let src = emit_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
+        let src =
+            emit_test_function(&[ProtoStatement::Assign(a)]).expect("must emit as a function");
         let mut ff = vec![0u8; 32];
         let Some(entries) = run_wide_ff_event(&src, "wff_oor", &mut ff) else {
             return;
@@ -12146,10 +14774,7 @@ mod tests {
     }
 
     fn cc_available() -> bool {
-        Command::new(std::env::var("VERYL_AOT_CC").unwrap_or_else(|_| "cc".to_string()))
-            .arg("--version")
-            .output()
-            .is_ok()
+        crate::backend::aot_c::cc_available()
     }
 
     fn read_u128(comb: &[u8], off: usize) -> u128 {
@@ -12175,7 +14800,7 @@ mod tests {
             token: dummy_token(),
         });
         assert!(
-            emit_function(&[assign]).is_some(),
+            emit_test_function(&[assign]).is_some(),
             "a 100-bit signed RHS into a 200-bit dst must stay AOT-covered"
         );
     }
@@ -12187,7 +14812,7 @@ mod tests {
         what: &str,
         src_bits: u128,
     ) -> Option<[u8; 32]> {
-        let src = emit_function(&[assign]).expect("the store must stay AOT-covered");
+        let src = emit_test_function(&[assign]).expect("the store must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_{what}_{}", std::process::id()));
         let module = compile_for_test(&tmp, &src, what)?;
         let mut ff = vec![0u8; 32];
@@ -12322,7 +14947,8 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign]).expect("a zero-repeat element must stay AOT-covered");
+        let src =
+            emit_test_function(&[assign]).expect("a zero-repeat element must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_zrep_{}", std::process::id()));
         let Some(module) = compile_for_test(
             &tmp,
@@ -12429,7 +15055,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign]).expect("signed 66-bit add must stay AOT-covered");
+        let src = emit_test_function(&[assign]).expect("signed 66-bit add must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_swadd_{}", std::process::id()));
         let Some(module) = compile_for_test(
             &tmp,
@@ -12485,7 +15111,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign]).expect("signed 66-bit add must stay AOT-covered");
+        let src = emit_test_function(&[assign]).expect("signed 66-bit add must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_swadds_{}", std::process::id()));
         let Some(module) = compile_for_test(
             &tmp,
@@ -12515,6 +15141,295 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn popcount_assign(leaves: usize) -> ProtoStatement {
+        fn tree(lo: usize, n: usize) -> ProtoExpression {
+            if n == 1 {
+                return var_expr(VarOffset::Comb(lo as isize), 1);
+            }
+            let w = n.trailing_zeros() as usize + 1;
+            let half = |lo| ProtoExpression::Resize {
+                x: Box::new(tree(lo, n / 2)),
+                width: w,
+                sign_extend: false,
+                expr_context: ctx(w, false),
+            };
+            ProtoExpression::Binary {
+                x: Box::new(half(lo)),
+                op: Op::Add,
+                y: Box::new(half(lo + n / 2)),
+                width: w,
+                expr_context: ctx(w, false),
+            }
+        }
+        comb_assign(
+            leaves as isize,
+            leaves.trailing_zeros() as usize + 1,
+            None,
+            tree(0, leaves),
+        )
+    }
+
+    fn nested_binary(
+        op: Op,
+        width: usize,
+        signed: bool,
+        nest_y: bool,
+        depth: usize,
+    ) -> ProtoExpression {
+        let leaf = |k: usize| {
+            if signed {
+                var_expr_signed(VarOffset::Comb(8 * k as isize), width)
+            } else {
+                var_expr(VarOffset::Comb(8 * k as isize), width)
+            }
+        };
+        let mut e = leaf(0);
+        for k in 1..=depth {
+            let (x, y) = if nest_y { (leaf(k), e) } else { (e, leaf(k)) };
+            e = ProtoExpression::Binary {
+                x: Box::new(x),
+                op,
+                y: Box::new(y),
+                width,
+                expr_context: ctx(width, signed),
+            };
+        }
+        e
+    }
+
+    #[test]
+    fn nested_shift_and_division_emit_linear_source() {
+        let ops = [
+            Op::LogicShiftL,
+            Op::LogicShiftR,
+            Op::ArithShiftL,
+            Op::ArithShiftR,
+            Op::Div,
+            Op::Rem,
+        ];
+        for op in ops {
+            for width in [8, 63, 64, 100, 128] {
+                for signed in [false, true] {
+                    for nest_y in [false, true] {
+                        let len = |depth| {
+                            emit_stmt(&comb_assign(
+                                0x1000,
+                                width,
+                                None,
+                                nested_binary(op, width, signed, nest_y, depth),
+                            ))
+                            .map(|s| s.len())
+                        };
+                        let (Some(a), Some(b)) = (len(8), len(9)) else {
+                            continue;
+                        };
+                        assert!(
+                            b * 2 < a * 3,
+                            "{op:?} w={width} signed={signed} nest_y={nest_y}: {a} -> {b} B"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_shift_and_division_execute_correctly() {
+        if !cc_available() {
+            eprintln!("nested_shift_and_division_execute_correctly: cc unavailable, skipping");
+            return;
+        }
+        // Nesting makes a bound operand itself a guarded shift or division.
+        let ops = [
+            Op::LogicShiftL,
+            Op::LogicShiftR,
+            Op::ArithShiftR,
+            Op::Div,
+            Op::Rem,
+        ];
+        let mut stmts = Vec::new();
+        for (i, &op) in ops.iter().enumerate() {
+            for (j, nest_y) in [false, true].into_iter().enumerate() {
+                let dst = 0x100 + 2 * i as isize + j as isize;
+                stmts.push(comb_assign(
+                    dst,
+                    8,
+                    None,
+                    nested_binary(op, 8, false, nest_y, 2),
+                ));
+            }
+        }
+        let src = emit_test_function(&stmts).expect("shifts and divisions must emit");
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_shdiv_{}", std::process::id()));
+        let Some(module) =
+            compile_for_test(&tmp, &src, "nested_shift_and_division_execute_correctly")
+        else {
+            return;
+        };
+        let reference = |op: Op, a: u8, b: u8| -> u8 {
+            match op {
+                Op::LogicShiftL => a.checked_shl(b as u32).unwrap_or(0),
+                Op::LogicShiftR | Op::ArithShiftR => a.checked_shr(b as u32).unwrap_or(0),
+                Op::Div => a.checked_div(b).unwrap_or(0),
+                Op::Rem => a.checked_rem(b).unwrap_or(0),
+                _ => unreachable!(),
+            }
+        };
+        let edges = [0u8, 1, 2, 3, 7, 8, 9, 0x80, 0xff];
+        let mut ff = vec![0u8; 16];
+        let mut log = vec![0u64; 16];
+        for &a in &edges {
+            for &b in &edges {
+                for &c in &edges {
+                    let mut comb = vec![0u8; 0x200];
+                    comb[0] = a;
+                    comb[8] = b;
+                    comb[16] = c;
+                    unsafe {
+                        (module.func)(
+                            ff.as_mut_ptr(),
+                            comb.as_mut_ptr(),
+                            log.as_mut_ptr() as *mut u8,
+                            0,
+                        );
+                    }
+                    for (i, &op) in ops.iter().enumerate() {
+                        let left = reference(op, reference(op, a, b), c);
+                        let right = reference(op, c, reference(op, b, a));
+                        let got = [comb[0x100 + 2 * i], comb[0x101 + 2 * i]];
+                        assert_eq!(got, [left, right], "{op:?} a={a:#x} b={b:#x} c={c:#x}");
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nested_masked_adds_emit_linear_source() {
+        // Superlinear growth puts a deep tree over the per-statement ceiling.
+        let len = |leaves| {
+            emit_test_function(&[popcount_assign(leaves)])
+                .expect("popcount must emit")
+                .len()
+        };
+        let (half, full) = (len(512), len(1024));
+        assert!(full < half * 5 / 2, "{half} B -> {full} B");
+        if !cc_available() {
+            eprintln!("nested_masked_adds_emit_linear_source: cc unavailable, skipping");
+            return;
+        }
+        const LEAVES: usize = 1024;
+        let src = emit_test_function(&[popcount_assign(LEAVES)]).expect("popcount must emit");
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_popcnt_{}", std::process::id()));
+        let Some(module) = compile_for_test(&tmp, &src, "nested_masked_adds_emit_linear_source")
+        else {
+            return;
+        };
+        let mut ff = vec![0u8; 16];
+        let mut log = vec![0u64; 16];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for fill in [Some(0u8), Some(1), None] {
+            let mut comb = vec![0u8; LEAVES + 8];
+            for b in comb.iter_mut().take(LEAVES) {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = fill.unwrap_or((seed >> 63) as u8);
+            }
+            let expect: u64 = comb[..LEAVES].iter().map(|&b| b as u64).sum();
+            unsafe {
+                (module.func)(
+                    ff.as_mut_ptr(),
+                    comb.as_mut_ptr(),
+                    log.as_mut_ptr() as *mut u8,
+                    0,
+                );
+            }
+            let got = u16::from_le_bytes([comb[LEAVES], comb[LEAVES + 1]]) as u64;
+            assert_eq!(got, expect);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn masked_add_sub_feeding_a_compare_clean_carry_and_borrow() {
+        // An unsigned compare reads every bit, so a missed mask is observable.
+        if !cc_available() {
+            eprintln!(
+                "masked_add_sub_feeding_a_compare_clean_carry_and_borrow: cc unavailable, skipping"
+            );
+            return;
+        }
+        let v = |off: isize| Box::new(var_expr(VarOffset::Comb(off), 8));
+        let bin = |x: Box<ProtoExpression>, op: Op, y: Box<ProtoExpression>| {
+            Box::new(ProtoExpression::Binary {
+                x,
+                op,
+                y,
+                width: 8,
+                expr_context: ctx(8, false),
+            })
+        };
+        let eq = |x: Box<ProtoExpression>, d: isize| ProtoExpression::Binary {
+            x,
+            op: Op::Eq,
+            y: v(d),
+            width: 1,
+            expr_context: ctx(1, false),
+        };
+        let stmts = [
+            comb_assign(0x10, 1, None, eq(bin(v(0), Op::Add, v(1)), 0x08)),
+            comb_assign(
+                0x11,
+                1,
+                None,
+                eq(bin(bin(v(0), Op::Add, v(1)), Op::Sub, v(2)), 0x09),
+            ),
+            comb_assign(
+                0x12,
+                1,
+                None,
+                eq(bin(bin(v(0), Op::Sub, v(2)), Op::Add, v(1)), 0x0a),
+            ),
+        ];
+        let src = emit_test_function(&stmts).expect("compares over add/sub must emit");
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_addsub_{}", std::process::id()));
+        let Some(module) = compile_for_test(
+            &tmp,
+            &src,
+            "masked_add_sub_feeding_a_compare_clean_carry_and_borrow",
+        ) else {
+            return;
+        };
+        let edges = [0u8, 1, 0x3f, 0x7f, 0x80, 0x81, 0xfe, 0xff];
+        let mut ff = vec![0u8; 16];
+        let mut log = vec![0u64; 16];
+        for &a in &edges {
+            for &b in &edges {
+                for &c in &edges {
+                    let mut comb = vec![0u8; 0x20];
+                    comb[0] = a;
+                    comb[1] = b;
+                    comb[2] = c;
+                    comb[0x08] = a.wrapping_add(b);
+                    comb[0x09] = a.wrapping_add(b).wrapping_sub(c);
+                    comb[0x0a] = a.wrapping_sub(c).wrapping_add(b);
+                    unsafe {
+                        (module.func)(
+                            ff.as_mut_ptr(),
+                            comb.as_mut_ptr(),
+                            log.as_mut_ptr() as *mut u8,
+                            0,
+                        );
+                    }
+                    assert_eq!(comb[0x10..0x13], [1, 1, 1], "a={a:#x} b={b:#x} c={c:#x}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn emit_narrow_operand_mul_widens_to_128() {
         // A 33x33->66 multiplier: a 65..128-bit result from <=64-bit
@@ -12541,7 +15456,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign]).expect("66-bit product must stay AOT-covered");
+        let src = emit_test_function(&[assign]).expect("66-bit product must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_wmul_{}", std::process::id()));
         let Some(module) = compile_for_test(&tmp, &src, "emit_narrow_operand_mul_widens_to_128")
         else {
@@ -12585,7 +15500,8 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign]).expect("signed 66-bit product must stay AOT-covered");
+        let src =
+            emit_test_function(&[assign]).expect("signed 66-bit product must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_wmuls_{}", std::process::id()));
         let Some(module) = compile_for_test(&tmp, &src, "emit_narrow_operand_mul_signed") else {
             return;
@@ -12635,7 +15551,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign])
+        let src = emit_test_function(&[assign])
             .expect("sign-repeat concat with a 66-bit element must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_wcat_{}", std::process::id()));
         let Some(module) =
@@ -12670,6 +15586,50 @@ mod tests {
             );
         }
         assert_eq!(read_u128(&comb, 32), v66);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_lock_owner_from_another_pid_namespace_ages_out() {
+        // Only a record procfs can vouch for decides; anything else falls
+        // back to the age rule.
+        if pid_namespace().is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_lockns_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let lock = tmp.join("veryl_aot_cafe.lock");
+        let me = std::process::id();
+        let ns = pid_namespace().unwrap();
+        let start = proc_start_time(me).unwrap();
+
+        fs::write(&lock, owner_record(me)).unwrap();
+        assert_eq!(owner_alive(&lock), Some(true));
+        // A reused pid: same namespace, different start time.
+        fs::write(&lock, format!("{me} {ns} {start}0")).unwrap();
+        assert_eq!(owner_alive(&lock), Some(false));
+        // Another namespace, or a bare pid with no namespace at all.
+        fs::write(&lock, format!("{me} pid:[1] {start}")).unwrap();
+        assert_eq!(owner_alive(&lock), None);
+        fs::write(&lock, format!("{me}\n")).unwrap();
+        assert_eq!(owner_alive(&lock), None);
+
+        // The detached compile writes its record from the shell.
+        fs::remove_file(&lock).unwrap();
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "( set -C; {LOCK_RECORD_SH} > \"$0\" ) && cat \"$0\" && cut -d' ' -f22 /proc/$$/stat"
+            ))
+            .arg(&lock)
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let mut lines = out.lines();
+        let rec: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+        assert_eq!(rec[1], ns);
+        assert_eq!(rec[2], lines.next().unwrap());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -12709,7 +15669,7 @@ mod tests {
         {
             // `kill -0 0` addresses our own process group, so name a pid that
             // cannot exist rather than 0.
-            fs::write(&lock, format!("{}\n", u32::MAX)).unwrap();
+            fs::write(&lock, format!("{}\n", owner_record(u32::MAX))).unwrap();
             assert_eq!(owner_alive(&lock), Some(false));
             let retaken = acquire_compile_lock(&tmp, "deadbeef", &so);
             assert!(matches!(retaken, CompileTicket::Owned(_)));
@@ -12815,7 +15775,7 @@ mod tests {
                 token: dummy_token(),
             })
         };
-        let src = emit_function(&[
+        let src = emit_test_function(&[
             mk(0x100, Some((23, 0)), Some((174, 151))),
             mk(0x140, None, None),
             mk(0x160, None, Some((174, 151))),
@@ -12893,7 +15853,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign])
+        let src = emit_test_function(&[assign])
             .expect("rhs_select on a wide-pointer RHS must stay AOT-covered");
         assert!(
             src.contains("vw_lshr"),
@@ -12993,7 +15953,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src_txt = emit_function(&[stmt]).expect("must stay AOT-covered");
+        let src_txt = emit_test_function(&[stmt]).expect("must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_dynmid_{}", std::process::id()));
         let Some(module) = compile_for_test(&tmp, &src_txt, "wide_concat_dyn_middle") else {
             return;
@@ -13057,7 +16017,7 @@ mod tests {
                 token: dummy_token(),
             })
         };
-        let src = emit_function(&[
+        let src = emit_test_function(&[
             mk(48, 26, None),          // plain narrow store
             mk(56, 64, Some((30, 5))), // field into a dst bit-select RMW
         ])
@@ -13141,7 +16101,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         });
-        let src = emit_function(&[assign])
+        let src = emit_test_function(&[assign])
             .expect("narrow dst fed by a wide-pointer RHS must stay AOT-covered");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_ndw_{}", std::process::id()));
         let Some(module) = compile_for_test(&tmp, &src, "emit_narrow_dst_from_wide_pointer_rhs")
@@ -13190,6 +16150,8 @@ mod tests {
                 var_offset: VarOffset::Comb(base),
                 select: None,
                 dynamic_select: Some(ProtoDynamicBitSelect {
+                    low_adjust: 0,
+                    row_elements: None,
                     index_expr: Box::new(var_expr(VarOffset::Comb(idx_off), 32)),
                     elem_width: ew,
                     window: ew,
@@ -13215,7 +16177,7 @@ mod tests {
         };
         // pair160 at comb[0..24] (idx at 96), triple288 at comb[24..64]
         // (idx at 100); dst80 at comb[112..128], dst96 at comb[128..144].
-        let src = emit_function(&[
+        let src = emit_test_function(&[
             mk_assign(112, 80, mk_read(0, 160, 80, 2, 96)),
             mk_assign(128, 96, mk_read(24, 288, 96, 3, 100)),
             // vfw ≤ 128 with a full-64-bit window (u128 shift path).
@@ -13326,6 +16288,8 @@ mod tests {
             var_offset: VarOffset::Comb(0),
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(var_expr(VarOffset::Comb(72), 32)),
                 elem_width: 192,
                 window: 192,
@@ -13359,7 +16323,7 @@ mod tests {
         };
         // src576 at comb[0..72], index at comb[72..76], the results at
         // comb[80..104], [104..128], [128..152], [152..176] and [176..208].
-        let src = emit_function(&[
+        let src = emit_test_function(&[
             mk_assign(80, 192, sel_read(330, 139)),
             mk_assign(104, 160, sel_read(559, 400)),
             mk_assign(128, 192, dyn_read),
@@ -13490,6 +16454,8 @@ mod tests {
             var_offset: VarOffset::Comb(0x80),
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 4,
                 window: 4,
@@ -13517,6 +16483,8 @@ mod tests {
             var_offset: VarOffset::Comb(0),
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 4,
                 window: 4,
@@ -13542,6 +16510,8 @@ mod tests {
             var_offset: VarOffset::Comb(0),
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 8,
                 window: 8,
@@ -13578,7 +16548,7 @@ mod tests {
         // Clamp to num_elements - 1 == 3.  Comparison is on _idx_raw.
         assert!(s.contains("_idx_raw < 3 ?"));
         assert!(s.contains("comb_values + 0x100"));
-        assert!(s.contains("uint32_t"));
+        assert!(s.contains("veryl_u32_ua"));
         // Stride and clamped idx feed the address computation.
         assert!(s.contains("(intptr_t)4 * (intptr_t)_idx"));
     }
@@ -13595,6 +16565,8 @@ mod tests {
             num_elements: 8,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(const_expr(5, 8)),
                 elem_width: 1,
                 window: 1,
@@ -13624,6 +16596,8 @@ mod tests {
             num_elements: 4,
             select: None,
             dynamic_select: Some(ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(const_expr(0, 8)),
                 elem_width: 1,
                 window: 1,
@@ -13863,410 +16837,6 @@ mod tests {
         assert!(s.contains("_v << 56"), "{s}");
     }
 
-    /// A top-level single-bit store of `comb[off][bit]`.
-    fn bit_store(off: isize, bit: usize) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
-            dst: VarOffset::Comb(off),
-            dst_width: 128,
-            select: Some((bit, bit)),
-            dynamic_select: None,
-            rhs_select: None,
-            expr: const_expr(1, 1),
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        })
-    }
-
-    /// A statement that reads `[hi:lo]` of the variable at `off`.
-    fn read_of(off: isize, hi: usize, lo: usize) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
-            dst: VarOffset::Comb(0x900),
-            dst_width: 32,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: ProtoExpression::Variable {
-                var_offset: VarOffset::Comb(off),
-                select: Some((hi, lo)),
-                dynamic_select: None,
-                width: hi - lo + 1,
-                var_full_width: 128,
-                expr_context: ctx(hi - lo + 1, false),
-            },
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        })
-    }
-
-    #[test]
-    fn field_group_plans_a_fully_covered_byte() {
-        // Eight disjoint single-bit stores define byte 1 of the slot outright.
-        let stmts: Vec<_> = (8..16).map(|b| bit_store(0x40, b)).collect();
-        let roles = plan_field_groups(&stmts).roles;
-        assert_eq!(roles.len(), 8, "{roles:?}");
-        assert_eq!(roles.get(&(0x41, 1 << 0)), Some(&FieldRole::Init));
-        for b in 1..8u64 {
-            assert_eq!(
-                roles.get(&(0x41, 1 << b)),
-                Some(&FieldRole::OrIn),
-                "bit {b}"
-            );
-        }
-    }
-
-    #[test]
-    fn field_group_gathers_its_members_before_the_last_one() {
-        // Two unrelated statements sit between the bit stores; the plan sinks
-        // the stores past them so the window is built in one run, and keeps
-        // everything else in its original order.
-        let mut stmts: Vec<ProtoStatement> = Vec::new();
-        for b in 8..12 {
-            stmts.push(bit_store(0x40, b));
-        }
-        stmts.push(read_of(0x200, 7, 0)); // index 4
-        stmts.push(read_of(0x300, 7, 0)); // index 5
-        for b in 12..16 {
-            stmts.push(bit_store(0x40, b));
-        }
-        let plan = plan_field_groups(&stmts);
-        assert_eq!(plan.roles.len(), 8);
-        assert_eq!(plan.order, vec![4, 5, 0, 1, 2, 3, 6, 7, 8, 9]);
-        assert_eq!(plan.atoms, vec![(2, 8)], "the run must be pinned");
-    }
-
-    /// A full-width scalar comb store — localization's candidate shape, and
-    /// so the sink's.
-    fn scalar_def(off: isize, reads: isize) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
-            dst: VarOffset::Comb(off),
-            dst_width: 32,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: ProtoExpression::Variable {
-                var_offset: VarOffset::Comb(reads),
-                select: None,
-                dynamic_select: None,
-                width: 32,
-                var_full_width: 32,
-                expr_context: ctx(32, false),
-            },
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        })
-    }
-
-    /// Arms the blocklist gate the sink shares with localization.
-    fn armed<T>(f: impl FnOnce() -> T) -> T {
-        set_localize_blocklist(HashSet::default(), Vec::new());
-        let out = f();
-        clear_localize_blocklist();
-        out
-    }
-
-    #[test]
-    fn sink_moves_a_single_reader_def_next_to_its_reader() {
-        // 0x100 is written once and read once; the def joins its reader so
-        // chunk-local localization can turn it into a C local.
-        let stmts = vec![
-            scalar_def(0x100, 0x900), // 0: the def
-            scalar_def(0x200, 0x910), // 1
-            scalar_def(0x300, 0x920), // 2
-            scalar_def(0x400, 0x100), // 3: the only reader
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert_eq!(plan.order, vec![1, 2, 0, 3]);
-        assert_eq!(plan.atoms, vec![(2, 2)], "def and reader pinned together");
-    }
-
-    #[test]
-    fn sink_declines_a_def_with_two_readers() {
-        // Substituting a two-reader def would duplicate its work, and
-        // localization would not take it either.
-        let stmts = vec![
-            scalar_def(0x100, 0x900),
-            scalar_def(0x400, 0x100),
-            scalar_def(0x500, 0x100),
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert!(plan.atoms.is_empty(), "{:?}", plan.order);
-    }
-
-    #[test]
-    fn sink_declines_when_an_input_is_rewritten_on_the_way() {
-        // Moving the def past the statement that overwrites 0x900 would make
-        // it read the new value.
-        let stmts = vec![
-            scalar_def(0x100, 0x900), // 0: reads 0x900
-            scalar_def(0x900, 0x910), // 1: rewrites 0x900
-            scalar_def(0x400, 0x100), // 2: the reader
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert!(plan.atoms.is_empty(), "{:?}", plan.order);
-    }
-
-    #[test]
-    fn sink_checks_the_input_against_the_final_position_of_a_moving_reader() {
-        // 0x100's reader is itself sunk to 0x400's, so 0x100 travels past the
-        // rewrite of 0x900 that sits between them.
-        let stmts = vec![
-            scalar_def(0x100, 0x900), // 0: reads 0x900
-            scalar_def(0x200, 0x100), // 1: reads 0x100, sinks to 3
-            scalar_def(0x900, 0x910), // 2: rewrites 0x900
-            scalar_def(0x400, 0x200), // 3: reads 0x200
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert_eq!(plan.order, vec![0, 2, 1, 3], "0's sink dropped, 1's kept");
-        assert_eq!(plan.atoms, vec![(2, 2)]);
-    }
-
-    #[test]
-    fn sink_chain_deeper_than_any_recursion_cap_keeps_every_statement() {
-        // 70 links: every def's only reader is the next def, so the whole
-        // chain arrives as one run — and none of it may go missing.
-        let n = 70usize;
-        let stmts: Vec<ProtoStatement> = (0..n)
-            .map(|j| scalar_def(0x100 + j as isize * 4, 0x900 + j as isize * 4))
-            .collect();
-        let stmts: Vec<ProtoStatement> = (0..n)
-            .map(|j| {
-                if j == 0 {
-                    stmts[0].clone()
-                } else {
-                    scalar_def(0x100 + j as isize * 4, 0x100 + (j - 1) as isize * 4)
-                }
-            })
-            .collect();
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert_eq!(plan.order, (0..n).collect::<Vec<_>>());
-        assert_eq!(plan.atoms, vec![(0, n)]);
-    }
-
-    #[test]
-    fn sink_declines_a_reader_above_the_def() {
-        // The reader sees the previous settle's value; hoisting the def over
-        // it would change that.
-        let stmts = vec![
-            scalar_def(0x400, 0x100), // 0: reads 0x100 (previous settle)
-            scalar_def(0x100, 0x900), // 1: the def
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert_eq!(plan.order, vec![0, 1]);
-        assert!(plan.atoms.is_empty());
-    }
-
-    #[test]
-    fn sink_localizes_and_executes_correctly() {
-        // The def sinks to its reader, localization takes it, and the reader
-        // still computes from the def's value.
-        if !cc_available() {
-            eprintln!("sink_localizes_and_executes_correctly: cc unavailable, skipping");
-            return;
-        }
-        let stmts = vec![
-            scalar_def(0x100, 0x900), // the def
-            scalar_def(0x200, 0x910), // unrelated
-            scalar_def(0x400, 0x100), // the only reader
-        ];
-        // 0x200/0x400 are blocklisted so they stay materialized and the
-        // effect is observable in comb memory; 0x100 localizes away.
-        set_localize_blocklist(HashSet::from_iter([0x200isize, 0x400isize]), Vec::new());
-        let src = emit_function(&stmts);
-        clear_localize_blocklist();
-        let src = src.expect("sinkable comb must stay AOT-covered");
-        assert!(
-            src.contains(&local_name(0x100)),
-            "the sunk def must localize:\n{src}"
-        );
-        assert!(
-            !src.contains(&local_name(0x400)),
-            "0x400 must stay in memory"
-        );
-        let tmp = std::env::temp_dir().join(format!("veryl_aot_sink_{}", std::process::id()));
-        let Some(module) = compile_for_test(&tmp, &src, "sink_localizes_and_executes") else {
-            return;
-        };
-        let mut ff = vec![0u8; 16];
-        let mut comb = vec![0u8; 0x1000];
-        comb[0x900..0x904].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-        comb[0x910..0x914].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        let mut log = vec![0u64; 16];
-        unsafe {
-            (module.func)(
-                ff.as_mut_ptr(),
-                comb.as_mut_ptr(),
-                log.as_mut_ptr() as *mut u8,
-                0,
-            );
-        }
-        let rd = |o: usize| u32::from_le_bytes(comb[o..o + 4].try_into().unwrap());
-        assert_eq!(rd(0x400), 0xDEAD_BEEF, "reader sees the def's value");
-        assert_eq!(rd(0x200), 0x1234_5678, "unrelated def unaffected");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn sink_chains_land_as_one_run() {
-        // a -> b -> c: all three end up adjacent so every link localizes.
-        let stmts = vec![
-            scalar_def(0x100, 0x900), // 0
-            scalar_def(0x200, 0x100), // 1: reads 0
-            scalar_def(0x800, 0x910), // 2: unrelated
-            scalar_def(0x300, 0x200), // 3: reads 1
-        ];
-        let plan = armed(|| plan_field_groups(&stmts));
-        assert_eq!(plan.order, vec![2, 0, 1, 3]);
-        assert_eq!(plan.atoms, vec![(1, 3)]);
-    }
-
-    #[test]
-    fn field_group_past_the_span_limit_keeps_its_roles_but_is_not_gathered() {
-        // Dropping the merge is sound however far apart the stores sit; only
-        // moving them is capped, so a group over the limit still gets roles
-        // and stays where it is.
-        let filler = 4000; // beyond any plausible VERYL_AOT_C_GATHER_SPAN
-        let mut stmts: Vec<ProtoStatement> = vec![bit_store(0x40, 8)];
-        stmts.extend((0..filler).map(|i| read_of(0x200 + i as isize * 8, 7, 0)));
-        stmts.extend((9..16).map(|b| bit_store(0x40, b)));
-        let plan = plan_field_groups(&stmts);
-        assert_eq!(plan.roles.len(), 8, "roles survive the cap");
-        assert!(plan.atoms.is_empty(), "nothing pinned");
-        assert!(
-            plan.order.iter().copied().eq(0..stmts.len()),
-            "order unchanged"
-        );
-    }
-
-    #[test]
-    fn field_group_drops_a_window_a_member_reads() {
-        // v[10] = v[9]: the read of bit 9 lands in the group's own window,
-        // and its producer stores later — Init would zero what the
-        // interpreter reads as the previous settle's value.
-        let self_read = ProtoStatement::Assign(ProtoAssignStatement {
-            dst: VarOffset::Comb(0x40),
-            dst_width: 128,
-            select: Some((10, 10)),
-            dynamic_select: None,
-            rhs_select: None,
-            expr: ProtoExpression::Variable {
-                var_offset: VarOffset::Comb(0x40),
-                select: Some((9, 9)),
-                dynamic_select: None,
-                width: 1,
-                var_full_width: 128,
-                expr_context: ctx(1, false),
-            },
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: dummy_token(),
-        });
-        let mut stmts = vec![bit_store(0x40, 8), self_read];
-        stmts.extend([9usize, 11, 12, 13, 14, 15].map(|b| bit_store(0x40, b)));
-        assert!(plan_field_groups(&stmts).roles.is_empty());
-    }
-
-    #[test]
-    fn field_group_init_orin_stores_execute_correctly() {
-        // A full byte built by eight grouped single-bit stores: the emitted
-        // Init/OrIn run must overwrite the previous settle's byte with the
-        // assembled bits and leave the neighbours alone.
-        if !cc_available() {
-            eprintln!("field_group_init_orin_stores_execute_correctly: cc unavailable, skipping");
-            return;
-        }
-        let stmts: Vec<ProtoStatement> = (8..16usize)
-            .map(|b| {
-                ProtoStatement::Assign(ProtoAssignStatement {
-                    dst: VarOffset::Comb(0x40),
-                    dst_width: 128,
-                    select: Some((b, b)),
-                    dynamic_select: None,
-                    rhs_select: None,
-                    expr: const_expr(((b % 2) == 0) as u64, 1),
-                    dst_ff_current_offset: 0,
-                    comb_direct: false,
-                    token: dummy_token(),
-                })
-            })
-            .collect();
-        let src = emit_function(&stmts).expect("grouped bit stores must stay AOT-covered");
-        assert!(src.contains("|="), "roles were not armed:\n{src}");
-        let tmp = std::env::temp_dir().join(format!("veryl_aot_initorin_{}", std::process::id()));
-        let Some(module) = compile_for_test(&tmp, &src, "field_group_init_orin_stores_execute")
-        else {
-            return;
-        };
-        let mut ff = vec![0u8; 16];
-        let mut comb = vec![0u8; 96];
-        comb[0x40] = 0x5A; // neighbour bytes must survive
-        comb[0x41] = 0xAA; // previous settle's value, fully redefined
-        comb[0x42] = 0xC3;
-        let mut log = vec![0u64; 16];
-        unsafe {
-            (module.func)(
-                ff.as_mut_ptr(),
-                comb.as_mut_ptr(),
-                log.as_mut_ptr() as *mut u8,
-                0,
-            );
-        }
-        // bit b of the byte gets (b % 2 == 0): bits 8,10,12,14 → 0b0101_0101.
-        assert_eq!(comb[0x41], 0x55, "assembled byte");
-        assert_eq!(comb[0x40], 0x5A, "byte below the window");
-        assert_eq!(comb[0x42], 0xC3, "byte above the window");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn field_group_needs_every_bit_of_the_window() {
-        // Seven of the byte's eight bits: the eighth keeps its old value, so
-        // the merge cannot be dropped.
-        let stmts: Vec<_> = (8..15).map(|b| bit_store(0x40, b)).collect();
-        assert!(plan_field_groups(&stmts).roles.is_empty());
-    }
-
-    #[test]
-    fn field_group_stops_at_a_read_of_the_window() {
-        // A reader between the first and last store would see the window
-        // half-built where today it sees the previous settle's value.
-        let mut stmts: Vec<_> = (8..12).map(|b| bit_store(0x40, b)).collect();
-        stmts.push(read_of(0x40, 15, 8));
-        stmts.extend((12..16).map(|b| bit_store(0x40, b)));
-        assert!(plan_field_groups(&stmts).roles.is_empty());
-
-        // The same read after the last store is fine — the window is fully
-        // defined by then either way.
-        let mut after: Vec<_> = (8..16).map(|b| bit_store(0x40, b)).collect();
-        after.push(read_of(0x40, 15, 8));
-        assert_eq!(plan_field_groups(&after).roles.len(), 8);
-    }
-
-    #[test]
-    fn field_group_ignores_a_read_of_a_neighbouring_byte() {
-        // [7:0] lives in byte 0; the group owns byte 1.
-        let mut stmts: Vec<_> = (8..12).map(|b| bit_store(0x40, b)).collect();
-        stmts.push(read_of(0x40, 7, 0));
-        stmts.extend((12..16).map(|b| bit_store(0x40, b)));
-        assert_eq!(plan_field_groups(&stmts).roles.len(), 8);
-    }
-
-    #[test]
-    fn field_group_drops_a_window_whose_field_is_stored_twice() {
-        // Roles are keyed by field, so a second store of the same bit — here
-        // inside a conditional — would pick up the first one's role.
-        let mut stmts: Vec<_> = (8..16).map(|b| bit_store(0x40, b)).collect();
-        stmts.push(ProtoStatement::If(ProtoIfStatement {
-            cond: Some(const_expr(1, 1)),
-            true_side: vec![bit_store(0x40, 9)],
-            false_side: vec![],
-        }));
-        let roles = plan_field_groups(&stmts).roles;
-        assert!(!roles.contains_key(&(0x41, 1 << 1)), "{roles:?}");
-    }
-
     #[test]
     fn narrow_field_windows_contain_the_field_and_stay_in_the_container() {
         for lo in 0..128usize {
@@ -14319,7 +16889,7 @@ mod tests {
         assert!(s.contains("_idx_raw"));
         assert!(s.contains("_idx_raw < 3 ?"));
         assert!(s.contains("comb_values + 0x100"));
-        assert!(s.contains("uint32_t"));
+        assert!(s.contains("veryl_u32_ua"));
         assert!(s.contains("0xdeadbeefULL"));
     }
 
@@ -14381,6 +16951,8 @@ mod tests {
             ff_canonical_offsets: vec![],
             stmt_deps: std::sync::Arc::new(vec![]),
             original_stmts: std::sync::Arc::new(vec![inner_a, inner_b]),
+            shared: false,
+            hier: None,
         };
         let s = emit_stmt(&ProtoStatement::CompiledBlock(cb)).unwrap();
         assert!(s.starts_with("{ "));
@@ -14417,6 +16989,8 @@ mod tests {
             ff_canonical_offsets: vec![],
             stmt_deps: std::sync::Arc::new(vec![]),
             original_stmts: std::sync::Arc::new(vec![inner]),
+            shared: false,
+            hier: None,
         };
         let s = emit_stmt(&ProtoStatement::CompiledBlock(cb)).unwrap();
         assert!(s.contains("comb_values + 0x110")); // actual offset, verbatim
@@ -14452,7 +17026,7 @@ mod tests {
             expr_context: ctx(128, true),
         };
         let stmts = vec![comb_assign(0x2000, 128, None, tern)];
-        let src = emit_function(&stmts).expect("128-bit both-signed ternary must emit");
+        let src = emit_test_function(&stmts).expect("128-bit both-signed ternary must emit");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_tern128_{}", std::process::id()));
         if let Some(module) = compile_for_test(&tmp, &src, "tern128") {
             let mut ff = vec![0u8; 16];
@@ -14526,7 +17100,7 @@ mod tests {
             expr_context: ctx(128, false),
         };
         let stmts = vec![comb_assign(0x2000, 128, None, tern)];
-        let src = emit_function(&stmts)
+        let src = emit_test_function(&stmts)
             .expect("a wide-only ternary branch must not decline the statement");
         let tmp = std::env::temp_dir().join(format!("veryl_aot_tvw_{}", std::process::id()));
         if let Some(module) = compile_for_test(&tmp, &src, "tern_via_wide") {
@@ -14585,7 +17159,7 @@ mod tests {
             expr_context: ctx(64, true),
         };
         let stmts = vec![comb_assign(0x2000, 64, None, tern)];
-        assert!(emit_function(&stmts).is_none());
+        assert!(emit_test_function(&stmts).is_none());
     }
 
     // --- Clean-bits mask elision (expr_emits_clean) ---
@@ -14727,18 +17301,18 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Forward {
-                start: ProtoForBound::Const(0),
-                end: ProtoForBound::Const(8),
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(8, true),
                 inclusive: false,
                 step: 1,
             },
             body: vec![body_assign],
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
-        assert!(s.contains("_lo = 0ULL, _hi = 8ULL"));
-        assert!(s.contains("uint64_t _it0 = _lo"));
-        assert!(s.contains("_it0 < _hi"));
-        assert!(s.contains("_it0 += 1ULL"));
+        assert!(s.contains("_lo = ((int64_t)0LL), _hi = ((int64_t)8LL)"));
+        assert!(s.contains("int64_t _it0 = ((int64_t)(((uint64_t)(_lo)) & 0xffffffffULL))"));
+        assert!(s.contains(") < ((uint64_t)((int64_t)(_hi)))"));
+        assert!(s.contains("(_it0 + 1LL)"));
         assert!(s.contains("comb_values + 0x0"));
         assert!(s.contains("0xaULL"));
     }
@@ -14755,8 +17329,8 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Forward {
-                start: ProtoForBound::Const(0),
-                end: ProtoForBound::Const(8),
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(8, true),
                 inclusive: false,
                 step: 1,
             },
@@ -14769,7 +17343,7 @@ mod tests {
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
         assert!(
-            !s.contains("(const uint32_t*)(comb_values + 0x40)"),
+            !s.contains("(const uint8_t*)(comb_values + 0x40)"),
             "still loads the index from storage: {s}"
         );
         assert!(s.contains("_it0"), "lost the loop variable: {s}");
@@ -14786,8 +17360,8 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Forward {
-                start: ProtoForBound::Const(0),
-                end: ProtoForBound::Const(8),
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(8, true),
                 inclusive: false,
                 step: 1,
             },
@@ -14798,7 +17372,7 @@ mod tests {
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
         assert!(
-            s.contains("(const uint32_t*)(comb_values + 0x40)"),
+            s.contains("(const uint8_t*)(comb_values + 0x40)"),
             "substituted an index the body overwrites: {s}"
         );
     }
@@ -14812,15 +17386,16 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Forward {
-                start: ProtoForBound::Const(0),
-                end: ProtoForBound::Const(7),
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(7, true),
                 inclusive: true, // 0..=7 → 8 iters
                 step: 1,
             },
             body: vec![],
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
-        assert!(s.contains("_hi = 8ULL"));
+        assert!(s.contains("_hi = ((int64_t)7LL)"));
+        assert!(s.contains(") <= ((uint64_t)((int64_t)(_hi)))"));
     }
 
     #[test]
@@ -14834,7 +17409,7 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Forward {
-                start: ProtoForBound::Const(0),
+                start: ProtoForBound::Const(0, true),
                 end: ProtoForBound::Dynamic(const_expr(8, 32)),
                 inclusive: false,
                 step: 1,
@@ -14842,10 +17417,10 @@ mod tests {
             body: vec![],
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
-        assert!(s.contains("_lo = 0ULL"));
-        assert!(s.contains("uint64_t _it0 = _lo"));
-        assert!(s.contains("_it0 < _hi"));
-        assert!(s.contains("_it0 += 1ULL"));
+        assert!(s.contains("_lo = ((int64_t)0LL)"));
+        assert!(s.contains("int64_t _it0 = "));
+        assert!(s.contains(") < ((uint64_t)((int64_t)(((uint64_t)(_hi)) & 0xffffffffULL)))"));
+        assert!(s.contains("(_it0 + 1LL)"));
     }
 
     #[test]
@@ -14858,17 +17433,17 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Reverse {
-                start: ProtoForBound::Const(0),
-                end: ProtoForBound::Const(8),
+                start: ProtoForBound::Const(0, true),
+                end: ProtoForBound::Const(8, true),
                 inclusive: false,
                 step: 1,
             },
             body: vec![],
         };
         let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
-        assert!(s.contains("int64_t _it0 = _hi - 1"));
-        assert!(s.contains("_it0 >= _lo"));
-        assert!(s.contains("_it0 -= 1ULL"));
+        assert!(s.contains("int64_t _it0 = ((int64_t)(((uint64_t)(_hi - 1)) & 0xffffffffULL))"));
+        assert!(s.contains(") >= ((uint64_t)((int64_t)(_lo)))"));
+        assert!(s.contains("(_it0 - 1LL)"));
     }
 
     #[test]
@@ -14880,8 +17455,8 @@ mod tests {
             var_signed: false,
             token: TokenRange::default(),
             range: ProtoForRange::Stepped {
-                start: ProtoForBound::Const(1),
-                end: ProtoForBound::Const(64),
+                start: ProtoForBound::Const(1, true),
+                end: ProtoForBound::Const(64, true),
                 inclusive: false,
                 step: 2,
                 op: veryl_analyzer::ir::Op::Mul,
@@ -14897,73 +17472,6 @@ mod tests {
     }
 
     #[test]
-    fn a_member_skipped_by_its_group_decays_its_streak() {
-        use crate::ir::opt::cone_gate::{ConeGroup, ConeSegment};
-        let assign = |dst: isize, src: isize| {
-            ProtoStatement::Assign(ProtoAssignStatement {
-                dst: VarOffset::Comb(dst),
-                dst_width: 32,
-                select: None,
-                dynamic_select: None,
-                rhs_select: None,
-                expr: ProtoExpression::Variable {
-                    var_offset: VarOffset::Comb(src),
-                    select: None,
-                    dynamic_select: None,
-                    width: 32,
-                    var_full_width: 32,
-                    expr_context: ExpressionContext {
-                        width: 32,
-                        signed: false,
-                    },
-                },
-                dst_ff_current_offset: 0,
-                comb_direct: false,
-                token: dummy_token(),
-            })
-        };
-        let seg = |k: usize, src: u32, state_off: u32| ConeSegment {
-            block_lo: k,
-            block_hi: k + 1,
-            stmt_lo: k,
-            stmt_hi: k + 1,
-            state_off,
-            compare: vec![(false, src, src + 4)],
-            backedge: vec![],
-            compare_pre: vec![],
-            replay: vec![],
-            off_decay: 7,
-            trigger: vec![],
-            internal: vec![],
-            cone: String::new(),
-        };
-        set_cone_segments(
-            vec![seg(0, 0x00, 0x100), seg(1, 0x10, 0x140)],
-            vec![ConeGroup {
-                node: 0,
-                segments: vec![0, 1],
-                compare: vec![(false, 0x00, 0x04)],
-                off_decay: 1,
-                parent: None,
-                state_off: 0x180,
-                cone: String::new(),
-            }],
-            0,
-        );
-        let src = emit_function(&[assign(0x10, 0x00), assign(0x20, 0x10)]);
-        clear_cone_segments();
-        let src = src.expect("must emit");
-        assert!(
-            src.contains("cg_run = 0; { uint32_t cg_stk; __builtin_memcpy(&cg_stk, cgst + 4, 4);"),
-            "{src}"
-        );
-        assert!(
-            src.contains("cg_stk = cg_stk > 7u ? cg_stk - 7u : 0;"),
-            "{src}"
-        );
-    }
-
-    #[test]
     fn emit_function_simple_assign() {
         let a = ProtoAssignStatement {
             dst: VarOffset::Comb(0x10),
@@ -14976,15 +17484,28 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         };
-        let src = emit_function(&[ProtoStatement::Assign(a)]).unwrap();
+        let src = emit_test_function(&[ProtoStatement::Assign(a)]).unwrap();
         assert!(src.contains("#include <stdint.h>"));
         assert!(src.contains("veryl_aot_eval"));
         assert!(src.contains("comb_values + 0x10"));
     }
 
-    /// Compile `src` end-to-end; return `None` when the built `.so`
-    /// can't load on this host (e.g. cross-arch `cc` on Windows-on-ARM).
-    /// Genuine compile failures still panic.
+    /// Writes from a child process so this process never holds a writable
+    /// descriptor: a fork by another test thread would copy it, and exec of
+    /// the file fails with ETXTBSY until that child execs or exits.
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#)
+            .arg("sh")
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to write {}", path.display());
+    }
+
     #[test]
     #[cfg(unix)]
     fn compile_script_hands_every_flag_to_the_compiler() {
@@ -14996,17 +17517,14 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let seen = tmp.join("seen.txt");
         let fake_cc = tmp.join("record_cc.sh");
-        fs::write(
+        write_executable(
             &fake_cc,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
                  while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n: > \"$out\"\n",
                 seen.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tmp_c = tmp.join("t.c");
         let tmp_so = tmp.join("t.so");
@@ -15026,7 +17544,7 @@ mod tests {
                     cc: &fake_cc.to_string_lossy(),
                     tmp_so: &tmp_so,
                     tmp_c: &tmp_c,
-                    published_c: &c_path,
+                    published_c: Some(&c_path),
                     published_so: &so_path,
                     lock: Some(&lock),
                     log: &log,
@@ -15047,6 +17565,72 @@ mod tests {
         assert!(c_path.exists(), "the source must publish beside it");
         assert!(!log.exists(), "a successful compile leaves no log behind");
         assert!(!lock.exists(), "the script must release the lock");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn compile_scripts_drop_the_source_unless_kept() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_drop_c_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_cc = tmp.join("touch_cc.sh");
+        write_executable(
+            &fake_cc,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n: > \"$out\"\n",
+        );
+        let cc = fake_cc.to_string_lossy();
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+
+        for split in [false, true] {
+            let tmp_c = tmp.join("t.c");
+            let tmp_so = tmp.join("t.so");
+            let so_path = tmp.join("p.so");
+            let log = tmp.join("p.log");
+            fs::write(&tmp_c, b"").unwrap();
+            let units: Vec<PathBuf> = if split {
+                (0..2).map(|i| tmp.join(format!("t.u{i}.c"))).collect()
+            } else {
+                Vec::new()
+            };
+            for u in &units {
+                fs::write(u, b"").unwrap();
+            }
+            let paths = CompileScriptPaths {
+                cc: &cc,
+                tmp_so: &tmp_so,
+                tmp_c: &tmp_c,
+                published_c: None,
+                published_so: &so_path,
+                lock: None,
+                log: &log,
+            };
+            let (script, args) = if split {
+                (
+                    SPLIT_COMPILE_SCRIPT,
+                    split_script_args(&paths, &flags, &units),
+                )
+            } else {
+                (COMPILE_SCRIPT, compile_script_args(&paths, &flags))
+            };
+            let status = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "split={split}: the script must succeed");
+            assert!(so_path.exists(), "split={split}: the artifact must publish");
+            assert!(!tmp_c.exists(), "split={split}: the source must be dropped");
+            let left: Vec<_> = fs::read_dir(&tmp)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".c") || n.ends_with(".o"))
+                .collect();
+            assert!(left.is_empty(), "split={split}: left behind {left:?}");
+            fs::remove_file(&so_path).unwrap();
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -15074,14 +17658,11 @@ mod tests {
         // does — on our pipes that is a SIGPIPE, and the compile would die
         // before writing anything.
         let slow_cc = tmp.join("slow_cc.sh");
-        fs::write(
+        write_executable(
             &slow_cc,
             "#!/bin/sh\nsleep 2\necho 'warning: probe diagnostic' >&2\n\
              while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n: > \"$out\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&slow_cc, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("aot_cache_publish_survives_process_exit")
@@ -15109,6 +17690,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// Compile `src` end-to-end; return `None` when the built `.so`
+    /// can't load on this host (e.g. cross-arch `cc` on Windows-on-ARM).
+    /// Genuine compile failures still panic.
     fn compile_for_test(cache_dir: &Path, src: &str, what: &str) -> Option<EmittedModule> {
         match compile_source_in(cache_dir, src) {
             Ok(m) => Some(m),
@@ -15122,7 +17706,7 @@ mod tests {
 
     #[test]
     fn wide_helpers_act_on_a_sub_word_byte_count() {
-        // `native_bytes` returns 4 for widths <= 32, so `nb = 4` really does
+        // `native_bytes` is below 8 for widths <= 32, so `nb = 4` really does
         // reach these helpers.  A truncating `nb / 8` made them no-ops there,
         // leaving the destination at whatever it held — uninitialized stack
         // for a scratch declared without `= {0}`.
@@ -15144,6 +17728,7 @@ mod tests {
         );
         src.push_str(WIDEOPS_C_DECLS);
         src.push_str(WIDEOPS_C_INLINE);
+        src.push_str(selection::INLINE);
         src.push_str(
             "\n__attribute__((visibility(\"default\")))\n\
              void veryl_aot_eval(uint8_t *ff_values, uint8_t *comb_values, uint64_t *write_log, intptr_t ff_delta) {\n\
@@ -15227,7 +17812,7 @@ mod tests {
             comb_direct: false,
             token: dummy_token(),
         };
-        let src = emit_function(&[ProtoStatement::Assign(assign)]).unwrap();
+        let src = emit_test_function(&[ProtoStatement::Assign(assign)]).unwrap();
 
         // Per-test cache dir passed explicitly (no VERYL_AOT_CACHE_DIR env
         // mutation): the env var is process-global, so set/remove from a
@@ -15316,12 +17901,23 @@ mod tests {
         let log = dir.join("veryl_aot_dead.123.0.log");
         let stale = dir.join("veryl_aot_dead.123.0.c");
         let stale_so = dir.join("veryl_aot_dead.123.0.so");
+        let stale_unit = dir.join("veryl_aot_dead.123.0.u1.c");
+        let stale_obj = dir.join("veryl_aot_dead.123.0.u1.c.o");
+        let stale_lock = dir.join("veryl_aot_dead.lock");
         let fresh = dir.join("veryl_aot_beef.456.1.c");
-        for f in [&published, &published_so, &log, &stale, &stale_so, &fresh] {
+        let fresh_lock = dir.join("veryl_aot_beef.lock");
+        let stale_files = [&stale, &stale_so, &stale_unit, &stale_obj, &stale_lock];
+        for f in [&published, &published_so, &log, &fresh, &fresh_lock]
+            .into_iter()
+            .chain(stale_files)
+        {
             fs::write(f, "x").unwrap();
         }
         let now = std::time::SystemTime::now();
-        for f in [&published, &published_so, &log, &stale, &stale_so] {
+        for f in [&published, &published_so, &log]
+            .into_iter()
+            .chain(stale_files)
+        {
             fs::File::options()
                 .write(true)
                 .open(f)
@@ -15339,7 +17935,103 @@ mod tests {
             "a failed compile's log is the only record of why"
         );
         assert!(fresh.exists(), "a compile that may still be running");
-        assert!(!stale.exists() && !stale_so.exists());
+        assert!(fresh_lock.exists(), "a lock a compile may still hold");
+        for f in stale_files {
+            assert!(!f.exists(), "{} must be swept", f.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_drops_only_unused_published_artifacts() {
+        let dir = std::env::temp_dir().join(format!("veryl_gc_unused_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let unused: Vec<PathBuf> = [
+            "veryl_aot_dead.so",
+            "veryl_aot_dead.c",
+            "veryl_aot_event_00ff.idx",
+            "veryl_aot_dead.123.0.log",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let kept: Vec<PathBuf> = [
+            "veryl_aot_dead.123.0.c",
+            "veryl_aot_dead.123.0.u0.c",
+            "veryl_aot_dead.lock",
+            GC_STAMP,
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let used = dir.join("veryl_aot_live.so");
+        let now = std::time::SystemTime::now();
+        for f in unused.iter().chain(&kept) {
+            fs::write(f, "x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(30 * 24 * 3600))
+                .unwrap();
+        }
+        fs::write(&used, "x").unwrap();
+
+        sweep_unused_artifacts(&dir, now - Duration::from_secs(7 * 24 * 3600));
+
+        for f in &unused {
+            assert!(!f.exists(), "{} went unused and must go", f.display());
+        }
+        for f in &kept {
+            assert!(f.exists(), "{} is not a published artifact", f.display());
+        }
+        assert!(used.exists(), "an entry used within the retention stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_scan_runs_once_per_interval_and_survives_a_dead_scanner() {
+        let dir = std::env::temp_dir().join(format!("veryl_gc_stamp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let age_stamp = |by: Duration| {
+            let stamp = dir.join(GC_STAMP);
+            let t = fs::metadata(&stamp).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(t - by)
+                .unwrap();
+        };
+
+        assert!(claim_gc_scan(&dir), "a directory never scanned is due");
+        assert!(!claim_gc_scan(&dir), "a running scan holds others off");
+        age_stamp(GC_LEASE);
+        assert!(
+            claim_gc_scan(&dir),
+            "a scan that never finished is taken over"
+        );
+        finish_gc_scan(&dir);
+        age_stamp(GC_LEASE);
+        assert!(
+            !claim_gc_scan(&dir),
+            "a finished scan holds the next one off"
+        );
+        age_stamp(GC_INTERVAL);
+        assert!(
+            claim_gc_scan(&dir),
+            "the next scan is due after the interval"
+        );
+        fs::File::options()
+            .write(true)
+            .open(dir.join(GC_STAMP))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + GC_INTERVAL)
+            .unwrap();
+        assert!(claim_gc_scan(&dir), "a stamp from a clock gone back is due");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15399,6 +18091,9 @@ mod tests {
              typedef struct { int unused; } veryl_wideops_t;\n\
              __attribute__((visibility(\"default\"))) veryl_wideops_t veryl_wideops;\n\
              __attribute__((visibility(\"default\"))) void veryl_set_wideops(const void* t) { veryl_wideops = *(const veryl_wideops_t*)t; }\n\
+             typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+             __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb;\n\
+             __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n\
              static inline uint32_t vw_tag(uint32_t i) { return i + 1; }\n",
         );
         for i in 0..count {
@@ -15422,6 +18117,142 @@ mod tests {
         }
         s.push_str("}\n");
         s
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_defines_the_exported_globals_in_the_entry_unit_only() {
+        let units = split_translation_units(&chunked_stub_source(12), 4).unwrap();
+        for (k, unit) in units.iter().enumerate() {
+            for (def, set) in [(WIDEOPS_DEF, WIDEOPS_SET), (SYSFN_DEF, SYSFN_SET)] {
+                let extern_decl = format!("extern {def}");
+                let defs = unit
+                    .lines()
+                    .filter(|l| l.contains(def) && *l != extern_decl);
+                assert_eq!(defs.count(), usize::from(k == 0), "unit {k}: {def}");
+                assert_eq!(unit.contains(set), k == 0, "unit {k}: {set}");
+                assert_eq!(unit.contains(&extern_decl), k != 0, "unit {k}: {def}");
+            }
+        }
+    }
+
+    /// An event's shape: an initialized callback global, outlined blocks and
+    /// parts in the four-argument ABI, and a `static` helper between them.
+    fn event_stub_source(parts: usize) -> String {
+        let mut s = String::from(
+            "// AOT-C event; do not edit.\n\
+             #include <stdint.h>\n\
+             typedef void (*veryl_sysfn_t)(const unsigned char*, uintptr_t, const unsigned long long*, const unsigned int*, uintptr_t, unsigned);\n\
+             __attribute__((visibility(\"default\"))) veryl_sysfn_t veryl_sysfn_cb = 0;\n\
+             __attribute__((visibility(\"default\"))) void veryl_set_sysfn_cb(void *p) { veryl_sysfn_cb = (veryl_sysfn_t)p; }\n",
+        );
+        for i in 0..parts {
+            s.push_str(&format!(
+                "static __attribute__((noinline)) void veryl_aot_ol{i}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+                 (void)ff_values; (void)write_log; (void)ff_delta;\n\
+                 *(uint32_t*)(comb_values + {}) = {i} + 1;\n\
+                 }}\n",
+                i * 4
+            ));
+            if i == 0 {
+                s.push_str(
+                    "static int veryl_stub_helper(const uint8_t *comb_values, unsigned i) {\n\
+                     return *(const uint32_t*)(comb_values + i * 4) != 0;\n\
+                     }\n",
+                );
+                s.push_str(&format!(
+                    "static void veryl_evg_stub(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+                     if (*(const uint32_t*)comb_values) {{ veryl_aot_ol{}(ff_values, comb_values, write_log, ff_delta); }}\n\
+                     }}\n",
+                    parts - 1
+                ));
+            }
+        }
+        for i in 0..parts {
+            s.push_str(&format!(
+                "static __attribute__((noinline)) void veryl_aot_eval_p{i}(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {{\n\
+                 veryl_aot_ol{i}(ff_values, comb_values, write_log, ff_delta);\n\
+                 veryl_evg_stub(ff_values, comb_values, write_log, ff_delta);\n\
+                 *(uint32_t*)(comb_values + {}) = veryl_stub_helper(comb_values, {i});\n\
+                 }}\n",
+                (parts + i) * 4
+            ));
+        }
+        s.push_str(
+            "__attribute__((visibility(\"default\")))\n\
+             void veryl_aot_eval(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {\n",
+        );
+        for i in 0..parts {
+            s.push_str(&format!(
+                "veryl_aot_eval_p{i}(ff_values, comb_values, write_log, ff_delta);\n"
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    #[test]
+    fn split_places_each_gated_group_in_one_unit() {
+        let mut src = event_stub_source(6);
+        let gate = "static __attribute__((noinline)) void veryl_evg_7_0(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {\n\
+                    (void)ff_values; (void)comb_values; (void)write_log; (void)ff_delta;\n\
+                    }\n";
+        let at = src
+            .find("static __attribute__((noinline)) void veryl_aot_eval_p0")
+            .unwrap();
+        src.insert_str(at, gate);
+        let units = split_translation_units(&src, 3).unwrap();
+        let defined = units
+            .iter()
+            .filter(|u| u.contains("void veryl_evg_7_0(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta) {"))
+            .count();
+        assert_eq!(defined, 1);
+    }
+
+    #[test]
+    fn split_declares_the_chunks_before_the_hoisted_helpers_call_them() {
+        const PARTS: usize = 6;
+        let units = split_translation_units(&event_stub_source(PARTS), 3).unwrap();
+        let call = format!("veryl_aot_ol{}(", PARTS - 1);
+        for (k, unit) in units.iter().enumerate() {
+            let first = unit.lines().find(|l| l.contains(&call)).unwrap();
+            assert!(first.starts_with(CHUNK_DECL_ATTR), "unit {k}: {first}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_units_of_an_event_compile_to_the_same_behaviour() {
+        if !crate::backend::aot_c::cc_available() {
+            return;
+        }
+        const PARTS: usize = 6;
+        let src = event_stub_source(PARTS);
+        assert!(
+            split_translation_units(&src, 3).is_some(),
+            "the event stub must have the shape the split recognises"
+        );
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_split_ev_{}", std::process::id()));
+        TEST_TU_SPLIT.with(|c| c.set(Some(3)));
+        let module = compile_for_test(&tmp, &src, "split_units_of_an_event");
+        TEST_TU_SPLIT.with(|c| c.set(None));
+        let Some(module) = module else { return };
+        let mut ff = vec![0u8; 16];
+        let mut comb = vec![0u8; PARTS * 8];
+        let mut log = vec![0u64; 16];
+        unsafe {
+            (module.func)(
+                ff.as_mut_ptr(),
+                comb.as_mut_ptr(),
+                log.as_mut_ptr() as *mut u8,
+                0,
+            );
+        }
+        for i in 0..PARTS {
+            let word = |k: usize| u32::from_le_bytes(comb[k * 4..k * 4 + 4].try_into().unwrap());
+            assert_eq!(word(i), i as u32 + 1, "outlined block {i} did not run");
+            assert_eq!(word(PARTS + i), 1, "part {i} did not reach the helper");
+        }
     }
 
     #[test]
@@ -15504,10 +18335,10 @@ mod tests {
         // the unit holding it must not also hold the tail of the chunk list.
         let holder = units
             .iter()
-            .position(|u| u.contains("veryl_aot_chunk_1(void)"))
+            .position(|u| u.contains("veryl_aot_chunk_1(void) {"))
             .expect("the giant chunk must land somewhere");
         assert!(
-            !units[holder].contains("veryl_aot_chunk_11(void)"),
+            !units[holder].contains("veryl_aot_chunk_11(void) {"),
             "the byte split must move later chunks out of the giant chunk's unit"
         );
     }
@@ -15528,9 +18359,9 @@ mod tests {
         }
         src.push_str(ENTRY_SECTION_MARKER);
         src.push('\n');
-        src.push_str("static int cg_cmp_0(void) { return 1; }\n");
+        src.push_str("static int entry_helper_0(void) { return 1; }\n");
         src.push_str(&format!(
-            "{ENTRY_ATTR}\nvoid veryl_aot_eval(void) {{ (void)cg_cmp_0(); }}\n"
+            "{ENTRY_ATTR}\nvoid veryl_aot_eval(void) {{ (void)entry_helper_0(); }}\n"
         ));
 
         let units = split_translation_units(&src, 4).expect("stub must have the chunked shape");
@@ -15539,35 +18370,17 @@ mod tests {
             .find(|u| u.contains("void veryl_aot_eval(void)"))
             .expect("some unit defines the entry");
         assert!(
-            entry.contains("static int cg_cmp_0(void)"),
+            entry.contains("static int entry_helper_0(void)"),
             "the entry's own helper must travel with it"
         );
         assert_eq!(
             units
                 .iter()
-                .filter(|u| u.contains("static int cg_cmp_0(void)"))
+                .filter(|u| u.contains("static int entry_helper_0(void)"))
                 .count(),
             1,
             "and only with it"
         );
-    }
-
-    #[test]
-    fn trigger_pretest_requires_convergence() {
-        let c = trigger_pretest_cond(&[0b1000], 0x40, false).unwrap();
-        assert!(c.contains("cgst[0] && cgst[1] && "), "{c}");
-        assert!(!c.contains("cg_off"), "{c}");
-        // The convergence byte of an off guard with a backedge is stale.
-        let c = trigger_pretest_cond(&[0b1000], 0x40, true).unwrap();
-        assert!(c.starts_with("!cg_off && cgst[0] && cgst[1] && "), "{c}");
-    }
-
-    #[test]
-    fn an_all_zero_trigger_mask_gets_no_pretest() {
-        assert!(trigger_pretest_cond(&[0, 0], 0x40, false).is_none());
-        let c = trigger_pretest_cond(&[0, 0b1], 0x40, false).unwrap();
-        assert!(c.contains("[1] & 0x1ULL"), "{c}");
-        assert!(!c.contains("))[0]"), "{c}");
     }
 
     // Below the threshold the dispatcher stays one function; above it the
@@ -15641,7 +18454,7 @@ mod tests {
         );
     }
 
-    // --- Chunk-local localization (compute_localize_sets) ---
+    // --- Chunk-local localization (local_sets_of) ---
     // A wrongly-localized comb offset is a silent miscompile, so each
     // disqualification path gets a direct unit test rather than relying only on
     // the slow, opt-in validate dual-run.
@@ -15670,8 +18483,14 @@ mod tests {
         blocklist: &[isize],
         ranges: &[(isize, usize, isize)],
     ) -> Vec<HashSet<isize>> {
-        let bl: HashSet<isize> = blocklist.iter().copied().collect();
-        compute_localize_sets(chunks, &bl, ranges).0
+        set_localize_blocklist(blocklist.iter().copied().collect(), ranges.to_vec());
+        let units: Vec<Vec<&ProtoStatement>> = chunks.iter().map(|c| c.iter().collect()).collect();
+        let refs: Vec<&[&ProtoStatement]> = units.iter().map(Vec::as_slice).collect();
+        let sets = local_sets_of(&refs);
+        clear_localize_blocklist();
+        sets.into_iter()
+            .map(|s| s.into_iter().map(|(off, _)| off).collect())
+            .collect()
     }
 
     #[test]
@@ -16064,7 +18883,7 @@ mod tests {
         assert!(emit_bit_test_merge(&e).is_none());
     }
 
-    // ── const-cone partition ────────────────────────────────────────────
+    // ---- Comb statement helpers ----
 
     fn cassign(dst: isize, w: usize, expr: ProtoExpression) -> ProtoStatement {
         ProtoStatement::Assign(ProtoAssignStatement {
@@ -16080,207 +18899,6 @@ mod tests {
         })
     }
 
-    fn cdyn_write(base: isize, stride: isize, num: usize) -> ProtoStatement {
-        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-            dst_base: VarOffset::Comb(base),
-            dst_stride: stride,
-            dst_num_elements: num,
-            dst_index_expr: var_expr(VarOffset::Ff(0x40), 8),
-            dst_width: 32,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: const_expr(0, 32),
-            dst_ff_current_base_offset: 0,
-            comb_direct: false,
-        })
-    }
-
-    #[test]
-    fn const_partition_moves_literal_cones_to_the_front() {
-        // stmt0 non-const (FF read), stmt1 const literal, stmt2 const
-        // reader of stmt1: the const pair moves to the front, in order.
-        let stmts = vec![
-            cassign(0x10, 32, var_expr(VarOffset::Ff(0), 32)),
-            cassign(0x0, 32, const_expr(7, 32)),
-            cassign(0x8, 32, var_expr(VarOffset::Comb(0x0), 32)),
-        ];
-        let (out, n, _) = const_cone_partition(&stmts, &HashSet::default()).unwrap();
-        assert_eq!(n, 2);
-        assert!(matches!(&out[0], ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x0)));
-        assert!(matches!(&out[1], ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x8)));
-        assert!(matches!(&out[2], ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x10)));
-    }
-
-    #[test]
-    fn const_partition_respects_event_written_offsets() {
-        // The same cone with the def's offset in `unsafe_comb`: the WRITER
-        // must be demoted (rerunning it every settle is what clobbers the
-        // event's value) and the reader with it.
-        let stmts = vec![
-            cassign(0x0, 32, const_expr(7, 32)),
-            cassign(0x8, 32, var_expr(VarOffset::Comb(0x0), 32)),
-        ];
-        assert_eq!(
-            const_cone_partition(&stmts, &HashSet::default()).map(|(_, n, _)| n),
-            Some(2)
-        );
-        let unsafe_comb = HashSet::from_iter([0x0isize]);
-        assert!(const_cone_partition(&stmts, &unsafe_comb).is_none());
-    }
-
-    #[test]
-    fn const_partition_demotes_a_reader_ahead_of_its_writer() {
-        // Back-edge: the reader precedes its writer in (topo-sorted) order,
-        // so it reads last settle's value — the READER is never const.  The
-        // literal writer itself stays const: the SCC converges over
-        // `required_comb_passes` to the same fixpoint either way.
-        let stmts = vec![
-            cassign(0x8, 32, var_expr(VarOffset::Comb(0x0), 32)),
-            cassign(0x0, 32, const_expr(7, 32)),
-        ];
-        let (out, n, _) = const_cone_partition(&stmts, &HashSet::default()).unwrap();
-        assert_eq!(n, 1);
-        assert!(matches!(&out[0], ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x0)));
-    }
-
-    #[test]
-    fn const_partition_demotes_a_self_rmw() {
-        let stmts = vec![cassign(0x0, 32, var_expr(VarOffset::Comb(0x0), 32))];
-        assert!(const_cone_partition(&stmts, &HashSet::default()).is_none());
-    }
-
-    #[test]
-    fn const_partition_taints_a_dynamic_write_range() {
-        // A dynamic write covers [0x0, 0x20): the const write of 0x8 (an
-        // interior element) is demoted; a write of 0x20 (one past the
-        // range) survives.
-        let in_range = vec![cdyn_write(0x0, 0x8, 4), cassign(0x8, 32, const_expr(7, 32))];
-        assert!(const_cone_partition(&in_range, &HashSet::default()).is_none());
-        let past_range = vec![
-            cdyn_write(0x0, 0x8, 4),
-            cassign(0x20, 32, const_expr(7, 32)),
-        ];
-        assert_eq!(
-            const_cone_partition(&past_range, &HashSet::default()).map(|(_, n, _)| n),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn const_partition_demotes_a_const_co_writer_of_a_nonconst_statement() {
-        // The If reads an FF (never const) and conditionally writes 0x0;
-        // the unconditional const write of 0x0 must be demoted, or it
-        // freezes a value the If keeps overwriting.
-        let cond_write = ProtoStatement::If(ProtoIfStatement {
-            cond: Some(var_expr(VarOffset::Ff(0), 1)),
-            true_side: vec![cassign(0x0, 32, const_expr(1, 32))],
-            false_side: vec![],
-        });
-        let stmts = vec![cond_write, cassign(0x0, 32, const_expr(7, 32))];
-        assert!(const_cone_partition(&stmts, &HashSet::default()).is_none());
-    }
-
-    #[test]
-    fn const_partition_walks_compiled_block_originals() {
-        // The CB's compressed output list names base + last element only;
-        // its ORIGINAL statements dynamically write the whole range, so
-        // the const write of the MIDDLE element (0x8) must be demoted.
-        let cb = crate::ir::CompiledBlockStatement {
-            artifact: bogus_artifact(),
-            ff_delta_bytes: 0,
-            comb_delta_bytes: 0,
-            input_offsets: vec![],
-            output_offsets: vec![VarOffset::Comb(0x0), VarOffset::Comb(0x10)],
-            ff_canonical_offsets: vec![],
-            stmt_deps: std::sync::Arc::new(vec![]),
-            original_stmts: std::sync::Arc::new(vec![cdyn_write(0x0, 0x8, 3)]),
-        };
-        let stmts = vec![
-            ProtoStatement::CompiledBlock(cb),
-            cassign(0x8, 32, const_expr(7, 32)),
-        ];
-        assert!(const_cone_partition(&stmts, &HashSet::default()).is_none());
-    }
-
-    #[test]
-    fn const_partition_disarms_on_an_unboundable_statement() {
-        let stmts = vec![
-            cassign(0x0, 32, const_expr(7, 32)),
-            ProtoStatement::SystemFunctionCall(ProtoSystemFunctionCall::Readmemh {
-                filename: "x.hex".into(),
-                elements: vec![],
-                width: 32,
-                hier: None,
-            }),
-        ];
-        assert!(const_cone_partition(&stmts, &HashSet::default()).is_none());
-    }
-
-    #[test]
-    fn const_split_emits_a_run_once_entry() {
-        // Armed: the const literal goes to `veryl_aot_eval_const`
-        // (chunk 0) and the main entry runs only the non-const chunk.
-        // Unarmed: the export must be absent — pins that the feature
-        // cannot silently arm without `set_const_unsafe`.
-        let stmts = vec![
-            cassign(0x0, 32, const_expr(7, 32)),
-            cassign(0x10, 32, var_expr(VarOffset::Ff(0), 32)),
-        ];
-        let unarmed = emit_function(&stmts).unwrap();
-        assert!(!unarmed.contains("veryl_aot_eval_const"));
-        set_const_unsafe(HashSet::default());
-        let armed = emit_function(&stmts);
-        clear_const_unsafe();
-        let armed = armed.unwrap();
-        let const_entry = armed
-            .split("void veryl_aot_eval_const(")
-            .nth(1)
-            .expect("armed emit must export the const entry");
-        let (const_body, rest) = const_entry.split_once("void veryl_aot_eval(").unwrap();
-        assert!(const_body.contains("veryl_aot_chunk_0("));
-        assert!(!const_body.contains("veryl_aot_chunk_1("));
-        assert!(rest.contains("veryl_aot_chunk_1("));
-        assert!(!rest.contains("veryl_aot_chunk_0("));
-    }
-
-    #[test]
-    fn const_split_survives_a_field_group_gather() {
-        // A const literal ahead of a two-store field group: the gather
-        // reorders the group into one atom, the re-count keeps the const
-        // prefix, and the run-once entry still emits.
-        let stmts = vec![
-            cassign(0x0, 32, const_expr(7, 32)),
-            ProtoStatement::Assign(ProtoAssignStatement {
-                dst: VarOffset::Comb(0x10),
-                dst_width: 32,
-                select: Some((15, 0)),
-                dynamic_select: None,
-                rhs_select: None,
-                expr: var_expr(VarOffset::Ff(0), 16),
-                dst_ff_current_offset: 0,
-                comb_direct: false,
-                token: dummy_token(),
-            }),
-            cassign(0x20, 32, var_expr(VarOffset::Ff(8), 32)),
-            ProtoStatement::Assign(ProtoAssignStatement {
-                dst: VarOffset::Comb(0x10),
-                dst_width: 32,
-                select: Some((31, 16)),
-                dynamic_select: None,
-                rhs_select: None,
-                expr: var_expr(VarOffset::Ff(2), 16),
-                dst_ff_current_offset: 0,
-                comb_direct: false,
-                token: dummy_token(),
-            }),
-        ];
-        set_const_unsafe(HashSet::default());
-        let src = emit_function(&stmts);
-        clear_const_unsafe();
-        let src = src.unwrap();
-        assert!(src.contains("veryl_aot_eval_const"));
-    }
     // ---- Constant decode tables ----
 
     fn dt_case(
@@ -16318,9 +18936,9 @@ mod tests {
         let s = emit_stmt(&stmt).unwrap();
         assert!(!s.contains("if ("), "no comparisons should remain: {s}");
         // The element type follows the widest entry; the store follows the
-        // destination's native storage size (4 bytes for a 16-bit signal).
+        // destination's native storage size (2 bytes for a 16-bit signal).
         assert!(s.contains("static const uint16_t"), "{s}");
-        assert!(s.contains("*((uint32_t*)(comb_values + 0x80))"), "{s}");
+        assert!(s.contains("*((veryl_u16_ua*)(comb_values + 0x80))"), "{s}");
         // Slots 0..9 hold the arms; 10 is the "no arm matched" slot, and it
         // and every clamped value above it hold the default.
         let body = s.split('{').nth(2).unwrap().split('}').next().unwrap();
@@ -16431,8 +19049,8 @@ mod tests {
         let s = emit_stmt(&stmt).unwrap();
         assert!(!s.contains("if ("), "no comparisons should remain: {s}");
         assert!(s.contains("[22]"), "11 slots of 2: {s}");
-        assert!(s.contains("*((uint32_t*)(comb_values + 0x80))"), "{s}");
-        assert!(s.contains("*((uint32_t*)(comb_values + 0x90))"), "{s}");
+        assert!(s.contains("*((uint8_t*)(comb_values + 0x80))"), "{s}");
+        assert!(s.contains("*((uint8_t*)(comb_values + 0x90))"), "{s}");
         let body = s.split('{').nth(2).unwrap().split('}').next().unwrap();
         let cells: Vec<u64> = body
             .split(',')
@@ -16535,9 +19153,8 @@ mod tests {
 
     #[test]
     fn emit_event_clock_wide_write_skips_the_log_push_of_an_unchanged_value() {
-        // A clock-event wide write compares against its write slot and
-        // advances the log only when the value differs; a reset event, and a
-        // narrow write on any event, keep the unconditional push.
+        // Wide writes guard the count advance. A narrow packed write guards
+        // the entire entry and its reader marks with the same unaligned load.
         let wide = || ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -16550,13 +19167,13 @@ mod tests {
             token: dummy_token(),
         };
         let narrow = || ProtoAssignStatement {
-            dst: VarOffset::Ff(0x40),
+            dst: VarOffset::Ff(0x43),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
             expr: const_expr(0x1234, 32),
-            dst_ff_current_offset: 0x40,
+            dst_ff_current_offset: 0x43,
             comb_direct: false,
             token: dummy_token(),
         };
@@ -16565,8 +19182,78 @@ mod tests {
         };
         assert!(emit(wide(), true).contains("? 1u : 0u"));
         assert!(!emit(wide(), false).contains("? 1u : 0u"));
-        assert!(!emit(narrow(), true).contains("? 1u : 0u"));
-        assert!(emit(narrow(), true).contains("_lc + 1u"));
+        set_dataflow_ff_marks(Some(Arc::new(vec![(0x43, 0x47, vec![(0, 1)])])));
+        let src = emit(narrow(), true);
+        set_dataflow_ff_marks(None);
+        assert!(src.contains("const veryl_u32_ua*)(ff_values + 0x43)"));
+        assert_eq!(src.matches("ff_values + 0x43").count(), 1);
+        assert!(src.contains("_dfm_0 |= 0x1ULL"));
+        assert!(src.contains("_lc + 1u"));
+    }
+
+    #[test]
+    fn emit_event_wide_field_writes_mark_their_readers() {
+        // A field write logs from a constant offset inside its register; the
+        // push must still be placed so it marks the readers it reaches.
+        for (width, (hi, lo)) in [(100, (63, 32)), (200, (95, 64))] {
+            let a = ProtoAssignStatement {
+                dst: VarOffset::Ff(0x40),
+                dst_width: width,
+                select: Some((hi, lo)),
+                dynamic_select: None,
+                rhs_select: None,
+                expr: const_expr(0x1234, hi - lo + 1),
+                dst_ff_current_offset: 0x40,
+                comb_direct: false,
+                token: dummy_token(),
+            };
+            set_dataflow_ff_marks(Some(std::sync::Arc::new(vec![(0x40, 0x60, vec![(0, 1)])])));
+            DF_FF_UNCOVERED.with(|c| c.set(false));
+            let src = emit_event_function(&[ProtoStatement::Assign(a)], true, &[]);
+            let uncovered = DF_FF_UNCOVERED.with(|c| c.replace(false));
+            set_dataflow_ff_marks(None);
+            let src = src.expect("must emit");
+            assert!(!uncovered, "width {width}: the push was left unplaced");
+            assert!(src.contains("_dfm_0 |= 0x1ULL"), "width {width}: {src}");
+        }
+    }
+
+    #[test]
+    fn only_a_clock_event_can_skip_a_repeated_packed_ff_write() {
+        if !cc_available() {
+            return;
+        }
+        let stmt = ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Ff(3),
+            dst_width: 17,
+            select: Some((12, 8)),
+            dynamic_select: None,
+            rhs_select: None,
+            expr: const_expr(0x15, 5),
+            dst_ff_current_offset: 3,
+            comb_direct: false,
+            token: dummy_token(),
+        });
+        let mut ff = vec![0; 8];
+        ff[3] = 0xab;
+        let clock = emit_event_function(std::slice::from_ref(&stmt), true, &[]).unwrap();
+        let reset = emit_event_function(&[stmt], false, &[]).unwrap();
+        let changed = vec![(3, 0x15abu32.to_le_bytes().to_vec())];
+        let Some(entries) = run_wide_ff_event(&clock, "packed_change", &mut ff) else {
+            return;
+        };
+        assert_eq!(entries, changed);
+        assert_eq!(ff[4], 0);
+        ff[4] = 0x15;
+        assert!(
+            run_wide_ff_event(&clock, "packed_repeat", &mut ff)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            run_wide_ff_event(&reset, "packed_reset", &mut ff).unwrap(),
+            changed
+        );
     }
 
     #[test]
@@ -16606,9 +19293,6 @@ mod tests {
 
     #[test]
     fn emit_event_gate_skips_an_idle_subtree_and_reruns_on_a_changed_read() {
-        // One gated FF write.  The gate skips only when its idle flag was
-        // set by a fire that advanced no log and the compared read matches
-        // the shadow taken at the last run.
         if !cc_available() {
             eprintln!("emit_event_gate_skips_an_idle_subtree_and_reruns_on_a_changed_read: no cc");
             return;
@@ -16661,23 +19345,24 @@ mod tests {
             7,
             "the shadow follows the run"
         );
-        // An off gate runs whatever it reads; with its period over it
-        // re-arms, and the next idle fire snapshots so the one after skips.
+        assert_eq!(comb[0x90], 0, "a changed read is not idle");
+        // An off gate runs whatever it reads; re-armed, it needs a fresh
+        // snapshot and a matching fire before it skips.
         comb[0x92] = 1;
         ff[32] ^= 0xff;
         let e = run_wide_ff_event_in(&src, "evg_off", &mut ff, &mut comb).expect("compiles");
         assert_eq!(e.len(), 1, "an off gate reruns the fire");
         assert_eq!(comb[0x92], 0, "the period passed: re-armed");
         comb[0x41] = 9;
+        let e = run_wide_ff_event_in(&src, "evg_rearm_snap", &mut ff, &mut comb).expect("compiles");
+        assert!(e.is_empty(), "same write after re-arming");
+        assert_eq!(comb[0x90], 0, "a fresh snapshot matched nothing yet");
         let e = run_wide_ff_event_in(&src, "evg_rearm_idle", &mut ff, &mut comb).expect("compiles");
-        assert!(e.is_empty(), "same write after re-arming: idle");
-        assert_eq!(comb[0x90], 1);
+        assert!(e.is_empty());
+        assert_eq!(comb[0x90], 1, "matched the snapshot: idle");
         ff[32] ^= 0xff;
         let e = run_wide_ff_event_in(&src, "evg_rearm_skip", &mut ff, &mut comb).expect("compiles");
-        assert!(
-            e.is_empty(),
-            "the unchecked idle run snapshotted, so this skips: {e:?}"
-        );
+        assert!(e.is_empty(), "idle and matched again, so this skips: {e:?}");
     }
 
     #[test]
@@ -16778,6 +19463,14 @@ mod tests {
         comb[0x41] = 7;
         run_wide_ff_event_in(&src, "evgn_rerun", &mut ff, &mut comb).unwrap();
         assert_eq!(next(&ff), 0x1234, "a changed read reruns the fire");
-        assert_eq!(comb[0x90], 1, "the rerun repeated the current value");
+        assert_eq!(
+            comb[0x90], 0,
+            "a changed read keeps the gate busy for one more fire"
+        );
+        run_wide_ff_event_in(&src, "evgn_settle", &mut ff, &mut comb).unwrap();
+        assert_eq!(
+            comb[0x90], 1,
+            "the read held and the run repeated the value"
+        );
     }
 }

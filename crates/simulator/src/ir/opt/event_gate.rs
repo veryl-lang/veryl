@@ -3,28 +3,28 @@
 //! An `always_ff` fire reads the FF and comb values its statements name and
 //! writes its own FFs.  When every value it reads is what it was at its last
 //! fire, and that fire left every FF as it found it, the fire is a no-op and
-//! can be skipped.  The comb values inside a subtree are functions of the
-//! subtree's external inputs and of the FFs its comb reads, so a gate over a
-//! subtree compares only those: the comb boundary (reads of the subtree's
-//! comb statements that nothing inside produces), the FF reads not written by
-//! the gated statements themselves, and the gated statements' own reads that
-//! no comb statement of the subtree produces.  Whatever the derived-clock
-//! closure touches is compared regardless, since the settle filter lets it
-//! change under a skipped settle.  The other half is the write log: the
-//! entries a fire pushed are compared against the values they would commit,
-//! so a fire whose entries all repeat them wrote nothing new; direct comb
-//! writes, which the log does not record, are shadowed and compared instead.
+//! can be skipped.  Every fire follows a settle, so the comb values inside a
+//! subtree are functions of the subtree's external inputs and of the FFs its
+//! comb reads, and a gate over a subtree compares only those: the comb
+//! boundary (reads of the subtree's comb statements that nothing inside
+//! produces), the FF reads not written by the gated statements themselves,
+//! and the gated statements' own reads that no comb statement of the subtree
+//! produces.  The other half is the write log: the entries a fire pushed are
+//! compared against the values they would commit, so a fire whose entries all
+//! repeat them wrote nothing new; direct comb writes, which the log does not
+//! record, are shadowed and compared instead.
 //!
 //! Reads and writes are byte ranges taken from the expressions themselves
 //! (a variable's full width, an array's whole extent), so storage the
 //! variable tables do not describe (split fields, temps) is covered too.
 
-use super::cone_gate::{ConeGateInputs, Tour, has_side_effects};
+use super::owners::{OwnerInputs, Tour, has_side_effects};
 use crate::ir::ProtoExpression;
 use crate::ir::statement::ProtoStatement;
 use crate::ir::variable::{VarOffset, native_bytes};
 use crate::ir::write_log::WriteLogBuffer;
 use crate::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One gated range `[lo, hi)` of an event's top-level statements.
@@ -49,9 +49,14 @@ pub struct EventGate {
 /// (`RtEventGate`) and the C the AOT-C emitter writes: the two take turns on
 /// one gate's state, so they must read one layout.
 pub const GATE_STATE_HEADER_BYTES: usize = 16;
-/// The last fire's entries all repeated the current values and it changed no
-/// direct comb write.
+/// The last fire's reads matched the fire before it, its entries all
+/// repeated the current values and it changed no direct comb write.
 pub(crate) const GATE_IDLE: usize = 0;
+/// The shadows hold the last fire's reads.  A read stored after the settle
+/// (by a statement or event ahead of the gate in the same instant) is not
+/// what the subtree was evaluated with, so a skip needs two fires in a row
+/// to match.
+pub(crate) const GATE_HELD: usize = 1;
 /// The gate is off: its range runs unchecked until the period below passes.
 pub(crate) const GATE_OFF: usize = 2;
 /// The dirty streak while on, the fires since turning off while off.
@@ -77,7 +82,9 @@ fn check_cost<'a>(spans: impl Iterator<Item = (&'a u32, &'a u32)>) -> usize {
 impl EventGate {
     /// `compare` joined across gaps into the spans the emitter checks and
     /// shadows: the joining that makes a check cheapest, the bytes between
-    /// two ranges costing bandwidth and a span apart costing a call.
+    /// two ranges costing bandwidth and a span apart costing a call.  No join
+    /// grows a span past the watch cap, past which the emitter ungates the
+    /// whole range.
     pub fn compare_spans(&self) -> Vec<Span> {
         let mut best: Option<(usize, Vec<Span>)> = None;
         let mut gap: u32 = 8;
@@ -85,7 +92,13 @@ impl EventGate {
             let mut out: Vec<Span> = Vec::with_capacity(self.compare.len());
             for &(is_ff, a, b) in &self.compare {
                 match out.last_mut() {
-                    Some(p) if p.0 == is_ff && a <= p.2 + gap => p.2 = p.2.max(b),
+                    Some(p)
+                        if p.0 == is_ff
+                            && a <= p.2 + gap
+                            && (p.2.max(b) - p.1) as usize <= crate::simulator::WATCH_CAP_BYTES =>
+                    {
+                        p.2 = p.2.max(b)
+                    }
                     _ => out.push((is_ff, a, b)),
                 }
             }
@@ -142,7 +155,7 @@ pub(crate) fn check() -> bool {
 }
 
 /// `(is_ff, start, end)`: a byte range in one value buffer.
-type Range = (bool, usize, usize);
+pub(crate) type Range = (bool, usize, usize);
 /// The emitter's form of a range: `(is_ff, start, end)` in `u32`.
 type Span = (bool, u32, u32);
 /// Sorted, merged `(start, end)` byte ranges of one buffer.
@@ -167,7 +180,20 @@ fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
             }
         }
         ProtoExpression::Value { .. } => {}
-        ProtoExpression::Unary { x, .. } => expr_reads(x, out),
+        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => expr_reads(x, out),
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            expr_reads(x, out);
+            if let Some(d) = dynamic_select {
+                expr_reads(&d.index_expr, out);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                expr_reads(x, out);
+            }
+        }
         ProtoExpression::Binary { x, y, .. } => {
             expr_reads(x, out);
             expr_reads(y, out);
@@ -211,7 +237,7 @@ fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
 /// Every byte range a statement may read (`reads`) or write (`writes`).
 /// A dual-slot FF write names both slots, so a read of the current one
 /// counts as the writer's own.
-fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &mut Vec<Range>) {
+pub(crate) fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &mut Vec<Range>) {
     match s {
         ProtoStatement::Assign(a) => {
             expr_reads(&a.expr, reads);
@@ -276,16 +302,24 @@ fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &mut Vec<Rang
                 stmt_ranges(t, reads, writes);
             }
         }
-        ProtoStatement::CompiledBlock(cb) => {
-            for t in cb.original_stmts.iter() {
-                stmt_ranges(t, reads, writes);
+        ProtoStatement::CompiledBlock(cb) => match &cb.hier {
+            Some(h) => h.summary.ranges(cb, reads, writes),
+            None => {
+                for t in cb.original_stmts.iter() {
+                    stmt_ranges(t, reads, writes);
+                }
             }
-        }
+        },
         ProtoStatement::SystemFunctionCall(_)
         | ProtoStatement::TbMethodCall { .. }
         | ProtoStatement::Break => {}
         ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+        }
+        ProtoStatement::HierEvents(h) => {
+            for t in &h.expand() {
+                stmt_ranges(t, reads, writes);
+            }
         }
     }
 }
@@ -299,9 +333,14 @@ fn owner_span(owner: &[(usize, usize, u32)], x: usize) -> Option<(usize, usize, 
 /// Sorted ranges with overlaps joined.  Touching ranges stay apart: adjacent
 /// variables are the rule, and joining them would let one subtree's writes
 /// or products swallow its neighbour's.
-fn merge(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn merge<T: Copy + Ord>(mut v: Vec<(T, T)>) -> Vec<(T, T)> {
     v.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+    join_sorted(v)
+}
+
+fn join_sorted<T: Copy + Ord>(v: impl IntoIterator<Item = (T, T)>) -> Vec<(T, T)> {
+    let v = v.into_iter();
+    let mut out: Vec<(T, T)> = Vec::with_capacity(v.size_hint().0);
     for (s, e) in v {
         match out.last_mut() {
             Some(p) if s < p.1 => p.1 = p.1.max(e),
@@ -311,6 +350,32 @@ fn merge(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
+/// `merge` of the union of two sorted lists.  No range is empty, so joining
+/// yields the union's overlap-connected pieces however the lists split them.
+fn join_union(
+    a: impl Iterator<Item = (u32, u32)>,
+    b: impl Iterator<Item = (u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let (mut a, mut b) = (a.peekable(), b.peekable());
+    join_sorted(std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if y < x => b.next(),
+        (Some(_), _) => a.next(),
+        (None, _) => b.next(),
+    }))
+}
+
+/// Is `[s, e)` inside one range of a subtree's products?
+fn produces(produced: &[(u32, u32)], s: usize, e: usize) -> bool {
+    let (s, e) = narrow((s, e));
+    inside(produced, s, e)
+}
+
+/// A byte range in the `u32` offsets the emitter's spans and gate state use.
+fn narrow((s, e): (usize, usize)) -> (u32, u32) {
+    let e = u32::try_from(e).expect("event gate ranges lie within u32 offsets");
+    (s as u32, e)
+}
+
 /// Does `[s, e)` overlap any range of the sorted, merged `ranges`?
 fn overlaps(ranges: &[(usize, usize)], s: usize, e: usize) -> bool {
     let i = ranges.partition_point(|&(rs, _)| rs < e);
@@ -318,9 +383,70 @@ fn overlaps(ranges: &[(usize, usize)], s: usize, e: usize) -> bool {
 }
 
 /// Is `[s, e)` inside one range of the sorted, merged `ranges`?
-fn inside(ranges: &[(usize, usize)], s: usize, e: usize) -> bool {
+fn inside<T: Copy + Ord>(ranges: &[(T, T)], s: T, e: T) -> bool {
     let i = ranges.partition_point(|&(rs, _)| rs <= s);
     i > 0 && ranges[i - 1].1 >= e
+}
+
+/// Whether the bytes of the union of each sorted list, summed, cost more
+/// than `budget_ns` to compare: a lower bound on a gate's check, as joining
+/// only adds bytes.  Stops at the first range that crosses it.
+fn union_bytes_exceed(lists: [&mut dyn Iterator<Item = &(u32, u32)>; 2], budget_ns: usize) -> bool {
+    let mut bytes = 0usize;
+    for list in lists {
+        let mut end = 0u32;
+        for &(s, e) in list {
+            if e > end {
+                bytes += (e - s.max(end)) as usize;
+                end = e;
+                if bytes / BYTES_PER_NS > budget_ns {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Every comb read of an event's statements, by start, to find the reads
+/// meeting a range without scanning them all.
+struct ReadIndex {
+    /// `(start, end, statement)`.
+    reads: Vec<(usize, usize, usize)>,
+    /// Running maximum of `end`.
+    max_end: Vec<usize>,
+}
+
+impl ReadIndex {
+    fn new(reads: &[Vec<Range>]) -> Self {
+        let mut v: Vec<(usize, usize, usize)> = reads
+            .iter()
+            .enumerate()
+            .flat_map(|(i, r)| r.iter().filter(|x| !x.0).map(move |x| (x.1, x.2, i)))
+            .collect();
+        v.sort_unstable();
+        let mut m = 0usize;
+        let max_end = v
+            .iter()
+            .map(|r| {
+                m = m.max(r.1);
+                m
+            })
+            .collect();
+        Self { reads: v, max_end }
+    }
+
+    /// Whether a statement outside `[lo, hi)` reads comb overlapping `[s, e)`.
+    fn read_outside(&self, s: usize, e: usize, lo: usize, hi: usize) -> bool {
+        let upto = self.reads.partition_point(|r| r.0 < e);
+        (0..upto)
+            .rev()
+            .take_while(|&j| self.max_end[j] > s)
+            .any(|j| {
+                let (_, re, i) = self.reads[j];
+                re > s && (i < lo || i >= hi)
+            })
+    }
 }
 
 fn split(v: &[Range]) -> (Spans, Spans) {
@@ -339,42 +465,38 @@ struct CombInfo {
 
 /// What every event of a module shares.  Building it walks the whole comb
 /// list, which dwarfs any one event's statements, so a module builds it once
-/// and plans each event over it.
-pub struct CombContext<'a> {
-    inputs: &'a ConeGateInputs,
+/// and plans each event over it, and tests sharing the comb share it too.
+pub struct CombContext {
+    inputs: Arc<OwnerInputs>,
     /// Sorted by the owner's tour entry number, so a subtree is one slice.
     combs: Vec<CombInfo>,
     comb_touched_comb: Spans,
-    closure_ff: Spans,
-    closure_comb: Spans,
-    /// Kept across events: a subtree's products do not vary by event, and the
-    /// root, a candidate in every one, covers the whole comb list.
-    produced: HashMap<u32, Spans>,
+    /// Kept across events, as a subtree's products and reads do not vary by
+    /// event.  The reads are gathered only once a run of the subtree passes
+    /// the scratch check.
+    produced: HashMap<u32, Vec<(u32, u32)>>,
+    reads: HashMap<u32, SubtreeReads>,
+    /// Scratch for `plan`'s candidate walk, all false between calls.
+    candidate: Vec<bool>,
 }
 
-impl<'a> CombContext<'a> {
-    /// `comb_stmts` is the settled comb list, `closure_touched` every offset
-    /// the derived-clock closure reads or writes, `comb_touched` every offset
-    /// the comb touches.
+/// A subtree's comb reads a gate over the subtree may compare.  A comb read
+/// is compared unless the subtree produces it or the gated statements write
+/// it, and an FF read unless the gated statements write it; a gate filters
+/// them one by one, so they are only deduplicated.
+struct SubtreeReads {
+    comb_unless_written: Vec<(u32, u32)>,
+    ff_unless_written: Vec<(u32, u32)>,
+}
+
+impl CombContext {
+    /// `comb_stmts` is the settled comb list, `comb_touched` every offset the
+    /// comb touches.
     pub fn new(
-        inputs: &'a ConeGateInputs,
+        inputs: Arc<OwnerInputs>,
         comb_stmts: &[ProtoStatement],
-        closure_touched: &HashSet<VarOffset>,
         comb_touched: &HashSet<VarOffset>,
     ) -> Self {
-        let (closure_ff, closure_comb): (Spans, Spans) = {
-            let mut ff = Vec::new();
-            let mut comb = Vec::new();
-            for o in closure_touched {
-                let raw = o.raw();
-                if raw < 0 {
-                    continue;
-                }
-                let r = (raw as usize, raw as usize + 1);
-                if o.is_ff() { ff.push(r) } else { comb.push(r) }
-            }
-            (merge(ff), merge(comb))
-        };
         // Comb statements by owning node (the LCA of the output owners, as
         // the cone plan attributes them) with their byte ranges.  A statement
         // whose outputs no variable owns belongs to nobody: what it produces
@@ -411,13 +533,14 @@ impl<'a> CombContext<'a> {
                 .map(|o| (o.raw() as usize, o.raw() as usize + 1))
                 .collect(),
         );
+        let candidate = vec![false; inputs.node_parent.len()];
         CombContext {
             inputs,
             combs,
             comb_touched_comb,
-            closure_ff,
-            closure_comb,
             produced: HashMap::default(),
+            reads: HashMap::default(),
+            candidate,
         }
     }
 
@@ -435,17 +558,44 @@ impl<'a> CombContext<'a> {
     }
 }
 
+fn subtree_reads(inside_comb: &[CombInfo], produced: &[(u32, u32)]) -> SubtreeReads {
+    let dedup = |mut v: Vec<(u32, u32)>| {
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (mut comb_unless_written, mut ff_unless_written) = (Vec::new(), Vec::new());
+    for c in inside_comb {
+        for &(s, e) in &c.in_comb {
+            if !produces(produced, s, e) {
+                comb_unless_written.push(narrow((s, e)));
+            }
+        }
+        for &(s, e) in &c.in_ff {
+            ff_unless_written.push(narrow((s, e)));
+        }
+    }
+    SubtreeReads {
+        comb_unless_written: dedup(comb_unless_written),
+        ff_unless_written: dedup(ff_unless_written),
+    }
+}
+
 pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec<EventGate> {
+    debug_assert!(
+        ctx.candidate.iter().all(|&c| !c),
+        "the candidate scratch is left all false"
+    );
     let CombContext {
         inputs,
         combs,
         comb_touched_comb,
-        closure_ff,
-        closure_comb,
         produced: produced_by_node,
+        reads: reads_by_node,
+        candidate,
     } = ctx;
-    let inputs: &ConeGateInputs = inputs;
     let tour = inputs.tour();
+    let diag_on = diag();
     // Event statements: owning node (by the FFs written), reads, writes, and
     // whether a skip could lose an effect.  A statement writing only
     // event-scoped scratch belongs to whatever subtree surrounds it.
@@ -477,25 +627,27 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
         mass.push(s.statement_mass());
     }
 
+    let read_index = ReadIndex::new(&reads);
+
     // Candidate subtrees: every node owning event statements, outer nodes
     // first so the emitter nests the inner gates.  A node qualifies exactly
     // when it is an owner or an owner's ancestor.
-    let nnodes = inputs.node_parent.len();
-    let mut candidate = vec![false; nnodes];
+    let mut nodes: Vec<u32> = Vec::new();
     for &m in node.iter().flatten() {
         let mut x = m;
         while !candidate[x as usize] {
             candidate[x as usize] = true;
+            nodes.push(x);
             match inputs.parent(x) {
                 Some(p) => x = p,
                 None => break,
             }
         }
     }
-    let mut nodes: Vec<u32> = (0..nnodes as u32)
-        .filter(|&n| candidate[n as usize])
-        .collect();
-    nodes.sort_by_key(|&n| tour.depth(n));
+    for &n in &nodes {
+        candidate[n as usize] = false;
+    }
+    nodes.sort_unstable_by_key(|&n| (tour.depth(n), n));
 
     let mut gates: Vec<EventGate> = Vec::new();
     let mut counts = [0usize; 5];
@@ -541,10 +693,11 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
             merge(
                 inside_comb
                     .iter()
-                    .flat_map(|c| c.out_comb.iter().copied())
+                    .flat_map(|c| c.out_comb.iter().map(|&r| narrow(r)))
                     .collect(),
             )
         });
+        let mut gated: Vec<(usize, usize, usize, Spans, Spans)> = Vec::new();
         for (lo, hi, total_mass) in runs {
             let (written_ff, written_comb) = split(
                 &(lo..hi)
@@ -561,69 +714,83 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
                 .filter(|&&(s, e)| !overlaps(comb_touched_comb, s, e))
                 .copied()
                 .collect();
-            let scratch_flow = (0..stmts.len()).any(|i| {
-                let outside = i < lo || i >= hi;
-                reads[i].iter().any(|&(is_ff, s, e)| {
-                    !is_ff
-                        && if outside {
-                            overlaps(&scratch_written, s, e)
-                        } else {
-                            !inside(&written_comb, s, e)
-                                && !inside(produced, s, e)
-                                && !overlaps(comb_touched_comb, s, e)
-                                && owner_span(&inputs.comb_var, s).is_none()
-                        }
-                })
-            });
+            let scratch_flow = scratch_written
+                .iter()
+                .any(|&(s, e)| read_index.read_outside(s, e, lo, hi))
+                || (lo..hi).any(|i| {
+                    reads[i].iter().any(|&(is_ff, s, e)| {
+                        !is_ff
+                            && !inside(&written_comb, s, e)
+                            && !produces(produced, s, e)
+                            && !overlaps(comb_touched_comb, s, e)
+                            && owner_span(&inputs.comb_var, s).is_none()
+                    })
+                });
             if scratch_flow {
                 counts[3] += 1;
-                if diag() {
+                if diag_on {
                     eprintln!("[event_gate] {label} skip {path} [{lo}..{hi}) scratch flow");
                 }
                 continue;
             }
-            let mut cmp_ff: Vec<(usize, usize)> = Vec::new();
-            let mut cmp_comb: Vec<(usize, usize)> = Vec::new();
-            // Diagnostics: `(bytes, source, is_ff, start)` of every range taken.
-            let mut taken: Vec<(usize, &str, bool, usize)> = Vec::new();
-            for c in inside_comb {
-                for &(s, e) in &c.in_comb {
-                    // A direct comb write of the gated statements is shadowed
-                    // and compared after each run, so an idle gate holds it.
-                    if (!inside(produced, s, e) && !inside(&written_comb, s, e))
-                        || overlaps(closure_comb, s, e)
-                    {
-                        cmp_comb.push((s, e));
-                        taken.push((e - s, "comb-boundary", false, s));
-                    }
-                }
-                for &(s, e) in &c.in_ff {
-                    // An FF the gated statements write is at its committed
-                    // value while the gate is idle.
-                    if !inside(&written_ff, s, e) || overlaps(closure_ff, s, e) {
-                        cmp_ff.push((s, e));
-                        taken.push((e - s, "comb-ff", true, s));
-                    }
-                }
+            gated.push((lo, hi, total_mass, written_ff, written_comb));
+        }
+        if gated.is_empty() {
+            continue;
+        }
+        let sub = reads_by_node
+            .entry(n)
+            .or_insert_with(|| subtree_reads(inside_comb, produced));
+        for (lo, hi, total_mass, written_ff, written_comb) in gated {
+            // A direct comb write of the gated statements is shadowed and
+            // compared after each run, so an idle gate holds it; an FF they
+            // write is at its committed value while the gate is idle.
+            let boundary = sub
+                .comb_unless_written
+                .iter()
+                .filter(|&&(s, e)| !inside(&written_comb, s as usize, e as usize));
+            let comb_ff = sub
+                .ff_unless_written
+                .iter()
+                .filter(|&&(s, e)| !inside(&written_ff, s as usize, e as usize));
+            // Most candidates fail the cost test below on these bytes alone.
+            if !diag_on
+                && union_bytes_exceed(
+                    [&mut boundary.clone(), &mut comb_ff.clone()],
+                    total_mass * STMT_NS / 2,
+                )
+            {
+                counts[1] += 1;
+                continue;
             }
             // The gated statements' own reads that neither they nor the
             // subtree's comb produce.
+            let (mut event_ff, mut event_comb) = (Vec::new(), Vec::new());
             for r in &reads[lo..hi] {
                 for &(is_ff, s, e) in r {
                     if is_ff {
-                        if !inside(&written_ff, s, e) || overlaps(closure_ff, s, e) {
-                            cmp_ff.push((s, e));
-                            taken.push((e - s, "event-ff", true, s));
+                        if !inside(&written_ff, s, e) {
+                            event_ff.push(narrow((s, e)));
                         }
-                    } else if !inside(&written_comb, s, e)
-                        && (!inside(produced, s, e) || overlaps(closure_comb, s, e))
-                    {
-                        cmp_comb.push((s, e));
-                        taken.push((e - s, "event-comb", false, s));
+                    } else if !inside(&written_comb, s, e) && !produces(produced, s, e) {
+                        event_comb.push(narrow((s, e)));
                     }
                 }
             }
-            if diag() {
+            event_ff.sort_unstable();
+            event_comb.sort_unstable();
+            if diag_on {
+                // `(bytes, source, is_ff, start)` of every range taken.
+                let mut taken: Vec<(usize, &str, bool, usize)> = Vec::new();
+                let mut take = |src, is_ff, v: &mut dyn Iterator<Item = &(u32, u32)>| {
+                    for &(s, e) in v {
+                        taken.push(((e - s) as usize, src, is_ff, s as usize));
+                    }
+                };
+                take("comb-boundary", false, &mut boundary.clone());
+                take("comb-ff", true, &mut comb_ff.clone());
+                take("event-ff", true, &mut event_ff.iter());
+                take("event-comb", false, &mut event_comb.iter());
                 taken.sort_unstable();
                 taken.dedup();
                 for src in ["comb-boundary", "comb-ff", "event-ff", "event-comb"] {
@@ -653,16 +820,27 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
                 }
             }
             let mut compare: Vec<(bool, u32, u32)> = Vec::new();
-            for (is_ff, v) in [(true, merge(cmp_ff)), (false, merge(cmp_comb))] {
+            let ff = join_union(comb_ff.copied(), event_ff.into_iter());
+            let comb = join_union(boundary.copied(), event_comb.into_iter());
+            for (is_ff, v) in [(true, ff), (false, comb)] {
                 for (s, e) in v {
-                    compare.push((is_ff, s as u32, e as u32));
+                    compare.push((is_ff, s, e));
                 }
             }
-            // Direct comb writes the comb reads: shadowed, not logged.
+            // Direct comb writes the comb reads, or the gated statements read
+            // back on a later fire: shadowed, not logged.
+            let own_reads: Spans = merge(
+                reads[lo..hi]
+                    .iter()
+                    .flatten()
+                    .filter(|r| !r.0)
+                    .map(|r| (r.1, r.2))
+                    .collect(),
+            );
             let out_comb: Vec<(u32, u32)> = written_comb
                 .iter()
-                .filter(|&&(s, e)| overlaps(comb_touched_comb, s, e))
-                .map(|&(s, e)| (s as u32, e as u32))
+                .filter(|&&(s, e)| overlaps(comb_touched_comb, s, e) || overlaps(&own_reads, s, e))
+                .map(|&r| narrow(r))
                 .collect();
             let gate = EventGate {
                 lo,
@@ -677,7 +855,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
             let cost = gate.cost();
             if cost > total_mass * STMT_NS / 2 {
                 counts[1] += 1;
-                if diag() {
+                if diag_on {
                     eprintln!(
                         "[event_gate] {label} skip {path} [{lo}..{hi}) mass={total_mass} check {cost} ns"
                     );
@@ -701,7 +879,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
                 counts[2] += 1;
                 continue;
             }
-            if diag() {
+            if diag_on {
                 eprintln!(
                     "[event_gate] {label} gate {path} [{lo}..{hi}) mass={total_mass} check {cost} ns, {} spans, {} ranges",
                     gate.compare_spans().len(),
@@ -714,7 +892,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
     }
     // Outer ranges first; the emitter nests inner ones inside them.
     gates.sort_by_key(|g| (g.lo, std::cmp::Reverse(g.hi)));
-    if diag() {
+    if diag_on {
         eprintln!(
             "[event_gate] {label}: stmts={} gates={} small={} wide={} merged={} scratch={} overlap={}",
             stmts.len(),
@@ -776,9 +954,9 @@ pub enum GateEntry {
     Plain,
     /// Idle since the last fire and every read held.
     Skip,
-    /// The range runs and is judged from the log counts at entry; `checked`
-    /// when the reads were compared (and their shadows refreshed) on the way.
-    Run { n0: u32, w0: u32, checked: bool },
+    /// The range runs and is judged from the log counts at entry; `matched`
+    /// when every read held since the last fire.
+    Run { n0: u32, w0: u32, matched: bool },
 }
 
 impl RtEventGates {
@@ -886,50 +1064,44 @@ impl RtEventGate {
         (eg, unsafe { eg.add(GATE_STATE_HEADER_BYTES) })
     }
 
-    /// Off: the range runs plain until the re-arm period passes; the first
-    /// fire after re-arming runs and takes a fresh snapshot.  On: a checked
-    /// fire whose reads all matched skips, resetting the dirty streak;
-    /// otherwise the range runs, a dirty streak turning the gate off for
-    /// twice as long each time.
+    /// A dirty streak turns the gate off, for twice as long each time.
     ///
     /// # Safety
     /// `ff` and `comb` must be valid for the gate's spans and state.
     pub unsafe fn enter(&self, ff: *const u8, comb: *mut u8, log: &WriteLogBuffer) -> GateEntry {
         let (eg, shadow) = unsafe { self.state(comb) };
-        let mut run = true;
-        let mut checked = false;
+        let mut matched = true;
         unsafe {
             if *eg.add(GATE_OFF) != 0 {
                 let mut n = read_u32(eg.add(GATE_COUNT)) + 1;
                 if n >= read_u32(eg.add(GATE_PERIOD)) {
                     *eg.add(GATE_OFF) = 0;
                     *eg.add(GATE_IDLE) = 0;
+                    *eg.add(GATE_HELD) = 0;
                     n = 0;
                 }
                 write_u32(eg.add(GATE_COUNT), n);
                 return GateEntry::Plain;
             }
-            if *eg.add(GATE_IDLE) != 0 {
-                run = false;
-                checked = true;
-                let mut sh = shadow;
-                for &(is_ff, a, b) in &self.spans {
-                    let len = (b - a) as usize;
-                    let src = if is_ff {
-                        ff.add(a as usize)
-                    } else {
-                        comb.add(a as usize)
-                    };
-                    // A mismatching span refreshes its shadow on the spot: the
-                    // run that follows leaves the compared values as they are.
-                    if !bytes_eq(sh, src, len) {
-                        std::ptr::copy_nonoverlapping(src, sh, len);
-                        run = true;
-                    }
-                    sh = sh.add(len);
+            let held = *eg.add(GATE_HELD) != 0;
+            let mut sh = shadow;
+            for &(is_ff, a, b) in &self.spans {
+                let len = (b - a) as usize;
+                let src = if is_ff {
+                    ff.add(a as usize)
+                } else {
+                    comb.add(a as usize)
+                };
+                // A mismatching span refreshes its shadow on the spot: the
+                // run that follows leaves the compared values as they are.
+                if !held || !bytes_eq(sh, src, len) {
+                    std::ptr::copy_nonoverlapping(src, sh, len);
+                    matched = false;
                 }
+                sh = sh.add(len);
             }
-            if !run {
+            *eg.add(GATE_HELD) = 1;
+            if matched && *eg.add(GATE_IDLE) != 0 {
                 write_u32(eg.add(GATE_COUNT), 0);
                 write_u32(eg.add(GATE_PERIOD), 0);
                 return GateEntry::Skip;
@@ -952,13 +1124,11 @@ impl RtEventGate {
         GateEntry::Run {
             n0: log.narrow_count,
             w0: log.wide_count,
-            checked,
+            matched,
         }
     }
 
-    /// After a `Run`: idle when the run's entries all repeated their values
-    /// and no direct comb write changed; an idle run whose reads were not
-    /// compared on entry snapshots them now.
+    /// After a `Run`; see `GATE_IDLE`.
     ///
     /// # Safety
     /// As `enter`, and `ff` valid for the log's entries.
@@ -969,25 +1139,10 @@ impl RtEventGate {
         log: &WriteLogBuffer,
         n0: u32,
         w0: u32,
-        checked: bool,
+        matched: bool,
     ) {
-        let (eg, shadow) = unsafe { self.state(comb) };
-        let idle = unsafe { log_unchanged(ff, log, n0, w0) && self.out_comb_held(comb) };
-        if idle && !checked {
-            let mut sh = shadow;
-            for &(is_ff, a, b) in &self.spans {
-                let len = (b - a) as usize;
-                unsafe {
-                    let src = if is_ff {
-                        ff.add(a as usize)
-                    } else {
-                        comb.add(a as usize)
-                    };
-                    std::ptr::copy_nonoverlapping(src, sh, len);
-                    sh = sh.add(len);
-                }
-            }
-        }
+        let (eg, _) = unsafe { self.state(comb) };
+        let idle = matched && unsafe { log_unchanged(ff, log, n0, w0) && self.out_comb_held(comb) };
         unsafe { *eg.add(GATE_IDLE) = u8::from(idle) };
     }
 
@@ -1051,10 +1206,74 @@ impl RtEventGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::opt::cone_gate::FfOwner;
+    use crate::ir::opt::owners::FfOwner;
     use crate::ir::{ExpressionContext, ProtoAssignStatement};
     use veryl_analyzer::value::{Value, ValueU64};
     use veryl_parser::token_range::TokenRange;
+
+    /// Overlapping ranges count once toward the bound, and the bound holds
+    /// exactly when the union's bytes exceed the budget.
+    #[test]
+    fn union_bytes_bound_counts_overlaps_once() {
+        let comb = [(0u32, 40u32), (8, 48), (100, 140)];
+        let ff = [(0u32, 16u32)];
+        let union = 48 + 40 + 16;
+        for budget in [0, 10, union / BYTES_PER_NS - 1, union / BYTES_PER_NS, 100] {
+            assert_eq!(
+                union_bytes_exceed([&mut comb.iter(), &mut ff.iter()], budget),
+                union / BYTES_PER_NS > budget,
+                "budget {budget}"
+            );
+        }
+    }
+
+    /// The index finds a read outside the run exactly when a scan would.
+    #[test]
+    fn read_index_matches_a_scan() {
+        let reads: Vec<Vec<Range>> = vec![
+            vec![(false, 0, 8), (true, 0, 100)],
+            vec![(false, 20, 30)],
+            vec![],
+            vec![(false, 4, 64), (false, 70, 72)],
+            vec![(false, 90, 91)],
+        ];
+        let index = ReadIndex::new(&reads);
+        for (s, e) in [(0, 4), (8, 20), (25, 26), (64, 70), (71, 95), (100, 120)] {
+            for lo in 0..reads.len() {
+                for hi in lo..=reads.len() {
+                    let scan = reads.iter().enumerate().any(|(i, r)| {
+                        (i < lo || i >= hi) && r.iter().any(|x| !x.0 && x.1 < e && x.2 > s)
+                    });
+                    assert_eq!(
+                        index.read_outside(s, e, lo, hi),
+                        scan,
+                        "[{s},{e}) run {lo}..{hi}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Densely packed small ranges join cheapest into one span far past the
+    /// cap; the emitter would then drop the gate.
+    #[test]
+    fn joined_compare_spans_stay_within_the_watch_cap() {
+        let compare: Vec<(bool, u32, u32)> =
+            (0..400u32).map(|i| (false, i * 12, i * 12 + 4)).collect();
+        let gate = EventGate {
+            lo: 0,
+            hi: 1,
+            state_off: 0,
+            compare,
+            out_comb: Vec::new(),
+            cone: String::new(),
+        };
+        let spans = gate.compare_spans();
+        assert!(spans.len() > 1);
+        for (_, a, b) in spans {
+            assert!((b - a) as usize <= crate::simulator::WATCH_CAP_BYTES);
+        }
+    }
 
     /// A block of `n` constant writes to the 4-byte FF at `off`.
     fn ff_block(off: isize, n: usize) -> ProtoStatement {
@@ -1117,7 +1336,7 @@ mod tests {
     #[test]
     fn a_subtree_slice_names_what_an_ancestor_test_names() {
         // top { a { p, q }, b }, one comb variable per node.
-        let inputs = ConeGateInputs {
+        let inputs = OwnerInputs {
             node_parent: vec![u32::MAX, 0, 1, 1, 0],
             node_path: ["top", "top.a", "top.a.p", "top.a.q", "top.b"]
                 .iter()
@@ -1128,15 +1347,12 @@ mod tests {
             comb_var: vec![(0, 8, 0), (8, 16, 1), (16, 24, 2), (24, 32, 3), (32, 40, 4)],
             ff_node: Vec::new(),
             event_written_comb: vec![],
-            trigger_events: Vec::new(),
-            event_writes: Vec::new(),
-            master_clocks: Vec::new(),
             ff_next_alias: Vec::new(),
             tour: Default::default(),
         };
         // Deliberately not in tour order, so a missing sort shows up.
         let stmts: Vec<ProtoStatement> = [32, 16, 0, 24, 8].map(comb_write).into_iter().collect();
-        let ctx = CombContext::new(&inputs, &stmts, &HashSet::default(), &HashSet::default());
+        let ctx = CombContext::new(Arc::new(inputs.clone()), &stmts, &HashSet::default());
         assert_eq!(ctx.combs.len(), 5, "every statement has an owner");
         let tour = inputs.tour();
         for n in 0..inputs.node_parent.len() as u32 {
@@ -1173,7 +1389,7 @@ mod tests {
         // root 0 { 1, 2 }.  An event-scoped scratch write between the two
         // siblings' blocks belongs to neither run: taking it would make the
         // runs overlap, and the emitter can only nest gates.
-        let inputs = ConeGateInputs {
+        let inputs = OwnerInputs {
             node_parent: vec![u32::MAX, 0, 0],
             node_path: ["top", "top.a", "top.b"]
                 .iter()
@@ -1184,9 +1400,6 @@ mod tests {
             comb_var: Vec::new(),
             ff_node: vec![(0, 4, 1), (4, 8, 2)],
             event_written_comb: vec![],
-            trigger_events: Vec::new(),
-            event_writes: Vec::new(),
-            master_clocks: Vec::new(),
             ff_next_alias: Vec::new(),
             tour: Default::default(),
         };
@@ -1198,7 +1411,7 @@ mod tests {
             a.dst_ff_current_offset = -1;
         }
         let stmts = [ff_block(0, MIN_MASS), scratch, ff_block(4, MIN_MASS)];
-        let mut ctx = CombContext::new(&inputs, &[], &HashSet::default(), &HashSet::default());
+        let mut ctx = CombContext::new(Arc::new(inputs), &[], &HashSet::default());
         let gates = plan(&stmts, &mut ctx, "t");
         let mut ranges: Vec<(usize, usize, &str)> = gates
             .iter()
@@ -1209,5 +1422,157 @@ mod tests {
             ranges,
             vec![(0, 1, "top.a"), (0, 3, "top"), (2, 3, "top.b")]
         );
+    }
+
+    /// `dst = srcs[0] + srcs[1] + ...` over 4-byte variables.
+    fn sum(dst: VarOffset, srcs: &[VarOffset]) -> ProtoStatement {
+        let ctx = ExpressionContext {
+            width: 32,
+            signed: false,
+        };
+        let var = |o: VarOffset| ProtoExpression::Variable {
+            var_offset: o,
+            select: None,
+            dynamic_select: None,
+            width: 32,
+            var_full_width: 32,
+            expr_context: ctx,
+        };
+        let mut expr = var(srcs[0]);
+        for &o in &srcs[1..] {
+            expr = ProtoExpression::Binary {
+                x: Box::new(expr),
+                op: crate::ir::Op::Add,
+                y: Box::new(var(o)),
+                width: 32,
+                expr_context: ctx,
+            };
+        }
+        let ProtoStatement::Assign(mut a) = comb_write(0) else {
+            unreachable!()
+        };
+        a.dst = dst;
+        a.dst_ff_current_offset = if dst.is_ff() { dst.raw() } else { -1 };
+        a.expr = expr;
+        ProtoStatement::Assign(a)
+    }
+
+    fn bytes(o: VarOffset) -> impl Iterator<Item = VarOffset> {
+        (0..4).map(move |i| match o {
+            VarOffset::Ff(x) => VarOffset::Ff(x + i),
+            VarOffset::Comb(x) => VarOffset::Comb(x + i),
+        })
+    }
+
+    fn two_leaf_inputs() -> OwnerInputs {
+        // top { a, b }: `a` owns comb 0x100.. and FF 0..0x40, `b` FF 0x40..0x80.
+        OwnerInputs {
+            node_parent: vec![u32::MAX, 0, 0],
+            node_path: ["top", "top.a", "top.b"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            comb_owner: Vec::new(),
+            ff_owner: FfOwner::default(),
+            comb_var: vec![(0x100, 0x140, 1)],
+            ff_node: vec![(0, 0x40, 1), (0x40, 0x80, 2)],
+            event_written_comb: vec![],
+            ff_next_alias: Vec::new(),
+            tour: Default::default(),
+        }
+    }
+
+    /// `a`'s comb reads, one of each kind a gate treats differently, and an
+    /// event whose run writes some of them.
+    fn a_comb_and_event() -> (Vec<ProtoStatement>, Vec<ProtoStatement>) {
+        use VarOffset::{Comb, Ff};
+        let comb = vec![
+            // 0x200 and 0x300 boundary reads, FF 0x10 unwritten.
+            sum(Comb(0x100), &[Comb(0x200), Comb(0x300), Ff(0x10)]),
+            // 0x100 and 0x108 produced, 0x400 written by the run.
+            sum(Comb(0x104), &[Comb(0x100), Comb(0x108), Comb(0x400)]),
+            // FF 0 written by the run, FF 0x20 unwritten.
+            sum(Comb(0x108), &[Ff(0), Ff(0x20)]),
+        ];
+        let event = vec![
+            ff_block(0, MIN_MASS),
+            comb_write(0x400),
+            sum(Ff(0), &[Comb(0x500), Ff(0x30)]),
+        ];
+        (comb, event)
+    }
+
+    fn a_context(inputs: &OwnerInputs, comb: &[ProtoStatement]) -> CombContext {
+        use VarOffset::Comb;
+        let touched: HashSet<VarOffset> = [Comb(0x100), Comb(0x104), Comb(0x108), Comb(0x400)]
+            .into_iter()
+            .chain([Comb(0x500)])
+            .flat_map(bytes)
+            .collect();
+        CombContext::new(Arc::new(inputs.clone()), comb, &touched)
+    }
+
+    type GateKey = (usize, usize, Vec<(bool, u32, u32)>, Vec<(u32, u32)>, String);
+
+    fn key(gates: &[EventGate]) -> Vec<GateKey> {
+        gates
+            .iter()
+            .map(|g| {
+                (
+                    g.lo,
+                    g.hi,
+                    g.compare.clone(),
+                    g.out_comb.clone(),
+                    g.cone.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_gate_compares_what_its_run_cannot_hold() {
+        let inputs = two_leaf_inputs();
+        let (comb, event) = a_comb_and_event();
+        let mut ctx = a_context(&inputs, &comb);
+        let gates = plan(&event, &mut ctx, "t");
+        // `top` and `top.a` gate the same run at the same cost; the outer one
+        // is kept.
+        assert_eq!(gates.len(), 1);
+        let g = &gates[0];
+        assert_eq!((g.lo, g.hi, g.cone.as_str()), (0, 3, "top"));
+        assert_eq!(
+            g.compare,
+            vec![
+                (true, 0x10, 0x14),
+                (true, 0x20, 0x24),
+                (true, 0x30, 0x34),
+                (false, 0x200, 0x204),
+                (false, 0x300, 0x304),
+                (false, 0x500, 0x504),
+            ]
+        );
+        assert_eq!(g.out_comb, vec![(0x400, 0x404)]);
+        assert_eq!(g.cost(), 86);
+    }
+
+    #[test]
+    fn events_planned_on_one_context_match_fresh_contexts() {
+        let inputs = two_leaf_inputs();
+        let (comb, a) = a_comb_and_event();
+        // `b`'s candidates include `a`'s: a mark left over from planning `a`
+        // would drop them.
+        let b = vec![ff_block(0x40, MIN_MASS), ff_block(0, MIN_MASS)];
+        let fresh =
+            |event: &[ProtoStatement]| key(&plan(event, &mut a_context(&inputs, &comb), "t"));
+        let (want_a, want_b) = (fresh(&a), fresh(&b));
+        assert!(
+            want_b
+                .iter()
+                .any(|g| (g.0, g.1, g.4.as_str()) == (0, 2, "top"))
+        );
+        let mut ctx = a_context(&inputs, &comb);
+        for (event, want) in [(&a, &want_a), (&b, &want_b), (&a, &want_a)] {
+            assert_eq!(&key(&plan(event, &mut ctx, "t")), want);
+        }
     }
 }

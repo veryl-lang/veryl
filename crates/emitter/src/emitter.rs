@@ -18,9 +18,11 @@ use veryl_analyzer::ir::{self, IrResult};
 use veryl_analyzer::literal::{Literal, TypeLiteral};
 use veryl_analyzer::msb_table;
 use veryl_analyzer::namespace::{DefineContext, Namespace};
+use veryl_analyzer::reset_value_table;
 use veryl_analyzer::resolved_type_table;
 use veryl_analyzer::scope;
 use veryl_analyzer::symbol::Direction as SymDirection;
+use veryl_analyzer::symbol::Type as SymType;
 use veryl_analyzer::symbol::TypeModifierKind as SymTypeModifierKind;
 use veryl_analyzer::symbol::{
     Affiliation, GenericMap, GenericTables, Port, Symbol, SymbolId, SymbolKind, TestType, TypeKind,
@@ -138,6 +140,19 @@ pub struct Emitter {
     // ----- Modport expansion -----------------------------------------------
     modport_connections_tables: Vec<ExpandModportConnectionsTable>,
     modport_ports_table: Option<ExpandedModportPortTable>,
+
+    // ----- Inline function expansion ---------------------------------------
+    inline_contexts: Vec<InlineContext>,
+}
+
+/// Context to emit the expression of an `#[inline]` function at its call site
+#[derive(Clone)]
+struct InlineContext {
+    /// The interface where the inlined function is declared
+    interface: Namespace,
+    /// The identifier referring to the interface at the call site like `a_if` of `a_if.f()`,
+    /// and the dot following it. `None` if called inside the interface.
+    prefix: Option<(ExpressionIdentifier, Dot)>,
 }
 
 impl Default for Emitter {
@@ -201,7 +216,24 @@ impl Default for Emitter {
 
             modport_connections_tables: Vec::new(),
             modport_ports_table: None,
+
+            inline_contexts: Vec::new(),
         }
+    }
+}
+
+// Variables local to a statement block or function are updated immediately,
+// so only the other targets of an always_ff assignment need a nonblocking one.
+fn is_nba_target<T: Into<SymbolPathNamespace>>(path: T) -> bool {
+    match symbol_table::resolve(path) {
+        Ok(symbol) => match &symbol.found.kind {
+            SymbolKind::Variable(x) => !matches!(
+                x.affiliation,
+                Affiliation::StatementBlock | Affiliation::Function
+            ),
+            _ => true,
+        },
+        Err(_) => true,
     }
 }
 
@@ -781,7 +813,7 @@ impl Emitter {
         {
             self.global_function_identifier_token(&arg.identifier_token, symbol)
         } else {
-            emitting_identifier_token(&arg.identifier_token, symbol)
+            emitting_identifier_token(&arg.identifier_token, symbol, &self.build_opt)
         };
         self.veryl_token(&text);
         self.push_resolved_identifier(&text.to_string());
@@ -832,21 +864,36 @@ impl Emitter {
     }
 
     fn is_simple_case_statement(arg: &CaseStatement) -> bool {
+        let conditions = arg.case_statement_list.iter().filter_map(|x| {
+            if let CaseItemGroup::CaseCondition(x) = x.case_item.case_item_group.as_ref() {
+                Some(x.case_condition.as_ref())
+            } else {
+                None
+            }
+        });
+        Self::is_simple_case_conditions(conditions)
+    }
+
+    fn is_simple_case_expression(arg: &CaseExpression) -> bool {
+        let conditions = std::iter::once(arg.case_condition.as_ref()).chain(
+            arg.case_expression_list
+                .iter()
+                .map(|x| x.case_condition.as_ref()),
+        );
+        Self::is_simple_case_conditions(conditions)
+    }
+
+    fn is_simple_case_conditions<'a>(conditions: impl Iterator<Item = &'a CaseCondition>) -> bool {
         let mut context = Context::default();
 
-        for statement in &arg.case_statement_list {
-            if let CaseItemGroup::CaseCondition(case_item) =
-                statement.case_item.case_item_group.as_ref()
-            {
-                let condition = &case_item.case_condition;
-                if !Self::is_simple_case_condition(condition.range_item.as_ref(), &mut context) {
-                    return false;
-                }
+        for condition in conditions {
+            if !Self::is_simple_case_condition(condition.range_item.as_ref(), &mut context) {
+                return false;
+            }
 
-                for x in &condition.case_condition_list {
-                    if !Self::is_simple_case_condition(x.range_item.as_ref(), &mut context) {
-                        return false;
-                    }
+            for x in &condition.case_condition_list {
+                if !Self::is_simple_case_condition(x.range_item.as_ref(), &mut context) {
+                    return false;
                 }
             }
         }
@@ -971,13 +1018,19 @@ impl Emitter {
         }
     }
 
-    fn case_expression_condition(&mut self, lhs: &Expression, rhs: &RangeItem) {
+    fn case_expression_condition(&mut self, lhs: &Expression, rhs: &RangeItem, simple: bool) {
         if rhs.range.range_opt.is_some() && !self.build_opt.expand_inside_operation {
             self.str("(");
             self.expression(lhs);
             self.str(") inside {");
             self.range(&rhs.range);
             self.str("}");
+        } else if simple {
+            self.str("(");
+            self.expression(lhs);
+            self.str(") == (");
+            self.expression(&rhs.range.expression);
+            self.str(")");
         } else {
             self.inside_element_operation(lhs, rhs);
         }
@@ -1078,7 +1131,7 @@ impl Emitter {
                 self.space(1);
             }
             self.always_ff_reset(&x.always_ff_reset);
-        } else if self.always_ff_if_reset_exists(decl) {
+        } else if decl.has_if_reset() {
             self.always_ff_implicit_reset_event();
         }
         self.r_paren(&arg.r_paren);
@@ -1087,7 +1140,7 @@ impl Emitter {
     fn always_ff_implicit_event_list(&mut self, arg: &AlwaysFfDeclaration) {
         self.str("(");
         self.always_ff_implicit_clock_event();
-        if self.always_ff_if_reset_exists(arg) {
+        if arg.has_if_reset() {
             self.always_ff_implicit_reset_event();
         }
         self.str(")")
@@ -1095,9 +1148,10 @@ impl Emitter {
 
     fn always_ff_implicit_clock_event(&mut self) {
         let symbol = symbol_table::get(self.default_clock.unwrap()).unwrap();
-        let (clock_kind, prefix, suffix) = match symbol.kind {
-            SymbolKind::Port(x) => (x.r#type.kind, x.prefix.clone(), x.suffix.clone()),
-            SymbolKind::Variable(x) => (x.r#type.kind, x.prefix.clone(), x.suffix.clone()),
+        let (prefix, suffix) = get_variable_prefix_suffix(&symbol, &self.build_opt);
+        let clock_kind = match &symbol.kind {
+            SymbolKind::Port(x) => x.r#type.kind.clone(),
+            SymbolKind::Variable(x) => x.r#type.kind.clone(),
             _ => unreachable!(),
         };
         let clock_type = match clock_kind {
@@ -1121,16 +1175,21 @@ impl Emitter {
         }
     }
 
-    fn always_ff_if_reset_exists(&mut self, arg: &AlwaysFfDeclaration) -> bool {
-        if let Some(x) = arg.statement_block.statement_block_list.first() {
-            let x: Vec<_> = x.statement_block_group.as_ref().into();
-            if let Some(StatementBlockItem::Statement(x)) = x.first() {
-                matches!(*x.statement, Statement::IfResetStatement(_))
-            } else {
-                false
-            }
+    /// Value of a reset value literal according to the polarity of its counterpart
+    fn reset_value_text(&self, token: &VerylToken, is_active: bool) -> &'static str {
+        let reset_type = match reset_value_table::get(token.token.id).unwrap() {
+            TypeKind::ResetAsyncHigh => ResetType::AsyncHigh,
+            TypeKind::ResetAsyncLow => ResetType::AsyncLow,
+            TypeKind::ResetSyncHigh => ResetType::SyncHigh,
+            TypeKind::ResetSyncLow => ResetType::SyncLow,
+            TypeKind::Reset => self.build_opt.reset_type,
+            _ => unreachable!(),
+        };
+        let active_high = matches!(reset_type, ResetType::AsyncHigh | ResetType::SyncHigh);
+        if active_high == is_active {
+            "1'b1"
         } else {
-            false
+            "1'b0"
         }
     }
 
@@ -1147,7 +1206,11 @@ impl Emitter {
             })
             .unwrap();
 
-        let token = emitting_identifier_token(&VerylToken::new(symbol.token), Some(&symbol));
+        let token = emitting_identifier_token(
+            &VerylToken::new(symbol.token),
+            Some(&symbol),
+            &self.build_opt,
+        );
 
         match reset_type {
             ResetType::AsyncHigh => {
@@ -1171,21 +1234,68 @@ impl Emitter {
         self.reset_active_low = matches!(reset_type, ResetType::AsyncLow | ResetType::SyncLow);
     }
 
+    /// Symbols of the identifiers in a hierarchical identifier.
+    /// They are taken from the resolved path, since resolving one of them
+    /// alone may find another symbol of the same name.
+    fn hierarchical_identifier_symbols(arg: &HierarchicalIdentifier) -> Vec<Option<Rc<Symbol>>> {
+        let len = arg.hierarchical_identifier_list0.len() + 1;
+        let Ok(resolved) = symbol_table::resolve(arg) else {
+            return vec![None; len];
+        };
+
+        // `full_path` may be shorter than the identifiers if it reaches
+        // a SystemVerilog member.
+        let mut ret: Vec<_> = (0..len - 1)
+            .map(|i| {
+                resolved
+                    .full_path
+                    .get(i)
+                    .and_then(|x| symbol_table::get_rc(*x))
+            })
+            .collect();
+        ret.push(Some(Rc::clone(&resolved.found)));
+        ret
+    }
+
+    /// Text of a hierarchical identifier as emitted by `hierarchical_identifier`.
+    fn hierarchical_identifier_text(&self, arg: &HierarchicalIdentifier) -> String {
+        let symbols = Self::hierarchical_identifier_symbols(arg);
+        let mut ret = String::new();
+
+        let token = emitting_identifier_token(
+            &arg.identifier.identifier_token,
+            symbols[0].as_deref(),
+            &self.build_opt,
+        );
+        ret.push_str(&token.to_string());
+
+        for x in &arg.hierarchical_identifier_list {
+            let mut stringifier = Stringifier::new();
+            stringifier.select(&x.select);
+            ret.push_str(stringifier.as_str());
+        }
+
+        for (i, x) in arg.hierarchical_identifier_list0.iter().enumerate() {
+            ret.push('.');
+            let token = emitting_identifier_token(
+                &x.identifier.identifier_token,
+                symbols[i + 1].as_deref(),
+                &self.build_opt,
+            );
+            ret.push_str(&token.to_string());
+            for x in &x.hierarchical_identifier_list0_list {
+                let mut stringifier = Stringifier::new();
+                stringifier.select(&x.select);
+                ret.push_str(stringifier.as_str());
+            }
+        }
+
+        ret
+    }
+
     fn always_ff_reset_exist_in_sensitivity_list(&mut self, arg: &AlwaysFfReset) -> bool {
         if let Ok(found) = symbol_table::resolve(arg.hierarchical_identifier.as_ref()) {
-            let reset_kind = match &found.found.kind {
-                SymbolKind::Port(x) => x.r#type.kind.clone(),
-                SymbolKind::Variable(x) => x.r#type.kind.clone(),
-                SymbolKind::ModportVariableMember(x) => {
-                    let symbol = symbol_table::get(x.variable).unwrap();
-                    if let SymbolKind::Variable(x) = symbol.kind {
-                        x.r#type.kind
-                    } else {
-                        unreachable!();
-                    }
-                }
-                _ => unreachable!(),
-            };
+            let reset_kind = get_variable_type_kind(&found.found).unwrap();
 
             match reset_kind {
                 TypeKind::ResetAsyncHigh | TypeKind::ResetAsyncLow => true,
@@ -1270,6 +1380,21 @@ impl Emitter {
             }
             _ => (),
         }
+    }
+
+    /// Emits every attribute in `attrs` and returns how many of them were
+    /// actually pushed onto `self.attribute` (only `ifdef`/`ifndef`/`elsif`/
+    /// `else`/`test` push; others, like `allow`, do not). The caller must
+    /// close exactly that many via `attribute_end`, not `attrs.len()` --
+    /// otherwise a non-pushing attribute (e.g. `allow`) makes the closing
+    /// loop pop an unrelated entry left on the stack by an enclosing scope,
+    /// emitting a stray `` `endif`` in the wrong place.
+    fn emit_attributes<'a>(&mut self, attrs: impl IntoIterator<Item = &'a Attribute>) -> usize {
+        let before = self.attribute.len();
+        for x in attrs {
+            self.attribute(x);
+        }
+        self.attribute.len() - before
     }
 
     fn emit_inferred_type(&mut self, token_id: veryl_parser::resource_table::TokenId) {
@@ -1464,10 +1589,6 @@ impl Emitter {
     fn emit_generate_named_block(&mut self, arg: &GenerateNamedBlock, prefix: &str) {
         self.in_generate_block.push(());
 
-        self.default_block = Some(emitting_identifier_token(
-            &arg.identifier.identifier_token,
-            None,
-        ));
         // The brace carries the comments written at the top of the block, and
         // emitting them with it would put them between `begin` and the label.
         let mut begin = arg.l_brace.l_brace_token.replace(&format!("{prefix}begin"));
@@ -1488,11 +1609,23 @@ impl Emitter {
         self.in_generate_block.pop();
     }
 
-    fn emit_statement_block(&mut self, arg: &StatementBlock, begin_kw: &str, end_kw: &str) {
+    fn emit_statement_block(
+        &mut self,
+        arg: &StatementBlock,
+        begin_kw: &str,
+        end_kw: &str,
+        symbol: Option<&Symbol>,
+    ) {
         self.token_will_push(&arg.l_brace.l_brace_token.replace(begin_kw));
 
-        let mut base = 0;
-        let mut n_newlines = 0;
+        let n_typedefs = if let Some(symbol) = symbol {
+            self.emit_generic_type_typedefs(symbol)
+        } else {
+            0
+        };
+
+        let mut base = n_typedefs;
+        let mut n_newlines = n_typedefs;
         let mut suppress_newline = false;
         for x in &arg.statement_block_list {
             (base, n_newlines) = self.hoist_declarations_in_group(
@@ -1513,7 +1646,7 @@ impl Emitter {
                 &mut suppress_newline,
             );
         }
-        self.newline_list_post(arg.statement_block_list.is_empty());
+        self.newline_list_post(arg.statement_block_list.is_empty() && n_typedefs == 0);
         self.token(&arg.r_brace.r_brace_token.replace(end_kw));
     }
 
@@ -1699,6 +1832,9 @@ impl Emitter {
             StatementBlockItem::ConstDeclaration(x) => {
                 self.const_declaration(&x.const_declaration);
             }
+            StatementBlockItem::GenDeclaration(x) => {
+                self.gen_declaration(&x.gen_declaration);
+            }
             _ => {}
         }
 
@@ -1753,6 +1889,7 @@ impl Emitter {
 
     fn emit_flattened_select(&mut self, select: &[Box<Select>], array_size: &[Expression]) {
         let last_select = select.last().unwrap();
+        let last_index = select.len() - 1;
 
         for (i, x) in select.iter().enumerate() {
             if i == 0 {
@@ -1761,24 +1898,37 @@ impl Emitter {
                 self.token(&x.l_bracket.l_bracket_token.replace("+"));
             }
 
-            self.str("(");
-            self.expression(&x.expression);
-            self.str(")");
+            let inner = array_size.get(i + 1..).unwrap_or(&[]);
+            let select_operator = x
+                .select_opt
+                .as_ref()
+                .filter(|_| i == last_index)
+                .map(|y| (&*y.select_operator, &y.expression));
 
-            if (i + 1) < array_size.len() {
-                self.force_duplicated = true;
-                for x in array_size.iter().skip(i + 1) {
-                    self.str("*(");
-                    self.expression(x);
-                    self.str(")");
+            match select_operator {
+                Some((SelectOperator::MinusColon(_), width)) => {
+                    self.emit_flattened_index(inner, false, |s| {
+                        s.str("(");
+                        s.expression(&x.expression);
+                        s.str(")-(");
+                        s.expression(width);
+                        s.str(")+1");
+                    });
                 }
-                self.force_duplicated = false;
-            } else if let Some(ref y) = x.select_opt
-                && matches!(&*y.select_operator, SelectOperator::Step(_))
-            {
-                self.str("*(");
-                self.expression(&y.expression);
-                self.str(")");
+                Some((SelectOperator::Step(_), step)) => {
+                    self.str("(");
+                    self.expression(&x.expression);
+                    self.str(")*(");
+                    self.expression(step);
+                    self.str(")");
+                    self.emit_flattened_array_size(inner);
+                }
+                _ => {
+                    self.str("(");
+                    self.expression(&x.expression);
+                    self.str(")");
+                    self.emit_flattened_array_size(inner);
+                }
             }
         }
 
@@ -1795,59 +1945,101 @@ impl Emitter {
                 self.token(&x.l_bracket.l_bracket_token.replace("+"));
             }
 
-            if (i + 1) < select.len() || x.select_opt.is_none() {
-                if (i + 1) < select.len() {
-                    self.str("(");
-                    self.expression(&x.expression);
-                    self.str(")");
-                } else {
-                    self.str("((");
-                    self.expression(&x.expression);
-                    self.str(")+1)");
-                }
+            let inner = array_size.get(i + 1..).unwrap_or(&[]);
+            if i < last_index {
+                self.str("(");
+                self.expression(&x.expression);
+                self.str(")");
+                self.emit_flattened_array_size(inner);
+                continue;
+            }
 
-                for x in array_size.iter().skip(i + 1) {
-                    self.str("*(");
-                    self.expression(x);
-                    self.str(")");
-                }
+            let select_operator = x
+                .select_opt
+                .as_ref()
+                .map(|y| (&*y.select_operator, &y.expression));
 
-                if (i + 1) == select.len() {
+            match select_operator {
+                None => {
+                    self.emit_flattened_index(inner, true, |s| {
+                        s.str("(");
+                        s.expression(&x.expression);
+                        s.str(")");
+                    });
+                }
+                Some((SelectOperator::Colon(_), end)) => {
+                    self.emit_flattened_index(inner, true, |s| {
+                        s.str("(");
+                        s.expression(end);
+                        s.str(")");
+                    });
+                }
+                Some((SelectOperator::PlusColon(_), width)) => {
+                    self.emit_flattened_index(inner, false, |s| {
+                        s.str("(");
+                        s.expression(&x.expression);
+                        s.str(")+(");
+                        s.expression(width);
+                        s.str(")");
+                    });
                     self.str("-1");
                 }
-            } else if let Some(ref y) = x.select_opt {
-                match &*y.select_operator {
-                    SelectOperator::Colon(_) => {
-                        self.str("(");
-                        self.expression(&y.expression);
-                        self.str(")");
-                    }
-                    SelectOperator::PlusColon(_) => {
-                        self.str("(");
-                        self.expression(&x.expression);
-                        self.str(")+(");
-                        self.expression(&y.expression);
-                        self.str(")-1");
-                    }
-                    SelectOperator::MinusColon(_) => {
-                        self.str("(");
-                        self.expression(&x.expression);
-                        self.str(")-(");
-                        self.expression(&y.expression);
-                        self.str(")+1");
-                    }
-                    SelectOperator::Step(_) => {
-                        self.str("((");
-                        self.expression(&x.expression);
-                        self.str(")+1)*(");
-                        self.expression(&y.expression);
-                        self.str(")-1");
-                    }
+                Some((SelectOperator::MinusColon(_), _)) => {
+                    self.emit_flattened_index(inner, true, |s| {
+                        s.str("(");
+                        s.expression(&x.expression);
+                        s.str(")");
+                    });
+                }
+                Some((SelectOperator::Step(_), step)) => {
+                    self.str("((");
+                    self.expression(&x.expression);
+                    self.str(")+1)*(");
+                    self.expression(step);
+                    self.str(")");
+                    self.emit_flattened_array_size(inner);
+                    self.str("-1");
                 }
             }
         }
         self.force_duplicated = false;
         self.r_bracket(&last_select.r_bracket);
+    }
+
+    /// Emits the flattened index of the element at `index` in the outer dimension.
+    /// If `last` is true, the index points to the last element of the sub-array of the inner dimensions.
+    fn emit_flattened_index<F: FnOnce(&mut Self)>(
+        &mut self,
+        inner: &[Expression],
+        last: bool,
+        index: F,
+    ) {
+        if inner.is_empty() {
+            index(self);
+            return;
+        }
+
+        self.str("(");
+        index(self);
+        if last {
+            self.str("+1");
+        }
+        self.str(")");
+        self.emit_flattened_array_size(inner);
+        if last {
+            self.str("-1");
+        }
+    }
+
+    fn emit_flattened_array_size(&mut self, array_size: &[Expression]) {
+        let force_duplicated = self.force_duplicated;
+        self.force_duplicated = true;
+        for x in array_size {
+            self.str("*(");
+            self.expression(x);
+            self.str(")");
+        }
+        self.force_duplicated = force_duplicated;
     }
 
     fn emit_width(&mut self, exp: &Expression) {
@@ -2376,42 +2568,47 @@ impl Emitter {
         &mut self,
         token: &VerylToken,
         target: &Symbol,
-        target_map: &Vec<GenericMap>,
+        target_map: &[GenericMap],
         driver: Option<&Symbol>,
         driver_map: Option<&Vec<GenericMap>>,
     ) -> bool {
         fn get_type_symbol(
             symbol: &Symbol,
-            map: &Vec<GenericMap>,
-        ) -> Option<(Symbol, Vec<SymbolId>, GenericTables)> {
-            let r#type = symbol.kind.get_type();
-            if r#type.is_none() || !r#type.unwrap().width.is_empty() {
+            map: &[GenericMap],
+        ) -> Option<(Symbol, Vec<SymbolId>, GenericTables, Vec<GenericMap>)> {
+            // A cast to the named type would not fit a packed or unpacked array of it.
+            let r#type = symbol.kind.get_type()?;
+            if !r#type.width.is_empty() || !r#type.array.is_empty() {
                 return None;
             }
 
-            let user_defined = r#type.unwrap().get_user_defined()?;
+            let user_defined = r#type.get_user_defined()?;
+            let mut map = map.to_vec();
+            map.extend(symbol_table::mixin_member_map(symbol.id, &map));
             let (type_symbol, _) = resolve_generic_path(
                 &user_defined.path,
                 scope::intern_namespace(&symbol.namespace),
                 &symbol.namespace.define_context,
-                Some(map),
+                Some(&map),
             );
             type_symbol.ok().map(|x| {
                 (
                     (*x.found).clone(),
                     x.full_path.clone(),
                     x.generic_tables.clone(),
+                    map,
                 )
             })
         }
 
-        let Some((target_type, target_path, target_tables)) = get_type_symbol(target, target_map)
+        let Some((target_type, target_path, target_tables, target_map)) =
+            get_type_symbol(target, target_map)
         else {
             return false;
         };
 
         if let (Some(driver), Some(driver_map)) = (driver, driver_map)
-            && let Some((driver_type, _, _)) = get_type_symbol(driver, driver_map)
+            && let Some((driver_type, _, _, _)) = get_type_symbol(driver, driver_map)
             && target_type.id == driver_type.id
         {
             return false;
@@ -2423,7 +2620,7 @@ impl Emitter {
             in_import: false,
             in_direction_modport: false,
             emit_package_prefix: false,
-            generic_map: target_map.clone(),
+            generic_map: target_map,
             bound_namespace: self.bound_namespace.clone(),
         };
         let text = symbol_string(
@@ -2733,10 +2930,21 @@ impl Emitter {
     ) {
         let emit_bodies = !arg.interface_declaration_list.is_empty();
         let emit_imports = !import_declarations.is_empty() && !symbol.kind.has_parameters();
-        let push_indent = !in_mixin && (emit_bodies || emit_imports);
 
-        if push_indent {
+        // The typedefs come first, and `newline_list(0)` opens the indented body
+        // just as `newline_push` does, so they open it themselves when present.
+        let n_typedefs = if in_mixin {
+            0
+        } else {
+            self.emit_generic_type_typedefs(symbol)
+        };
+        let push_indent = !in_mixin && (emit_bodies || emit_imports || n_typedefs != 0);
+
+        if push_indent && n_typedefs == 0 {
             self.newline_push();
+        }
+        if n_typedefs != 0 && (emit_imports || emit_bodies) {
+            self.newline();
         }
 
         if emit_imports {
@@ -2793,7 +3001,10 @@ impl Emitter {
 
         let source_map_valid = {
             let mut maps = source_path.to_generic_maps();
-            if let Some(map) = maps.pop() {
+            if let Some(mut map) = maps.pop() {
+                if matches!(source_symbol.kind, SymbolKind::GenericInstance(_)) {
+                    map.id = Some(source_symbol.id);
+                }
                 self.push_generic_map(map);
                 true
             } else {
@@ -2816,6 +3027,309 @@ impl Emitter {
         self.src_line = src_line;
         self.emit_package_prefix = emit_package_prefix;
         self.align_reset();
+    }
+
+    fn get_inline_function(&self, identifier: &ExpressionIdentifier) -> Option<Rc<Symbol>> {
+        let symbol = if let (Ok(symbol), _) = self.resolve_generic_path(&identifier.into(), None) {
+            symbol
+        } else {
+            symbol_table::resolve(identifier).ok()?
+        };
+        // A function reached through an instance has the namespace of the instance's interface,
+        // so get the function from the symbol table to refer to the interface declaring it.
+        let symbol = match &symbol.found.kind {
+            SymbolKind::Function(_) => Rc::new(symbol_table::get(symbol.found.id)?),
+            SymbolKind::ModportFunctionMember(x) => Rc::new(symbol_table::get(x.function)?),
+            _ => return None,
+        };
+        attribute_table::contains(&symbol.token, Attr::Inline).then_some(symbol)
+    }
+
+    /// Returns the generic map of `interface` declaring the inlined function
+    /// reached through the interface `found` which mixes `interface` in.
+    fn get_mixin_source_map(
+        found: &Symbol,
+        map: GenericMap,
+        interface: &Symbol,
+    ) -> Option<GenericMap> {
+        let base = match &found.kind {
+            SymbolKind::Interface(_) => found.clone(),
+            SymbolKind::GenericInstance(x) => symbol_table::get(x.base)?,
+            _ => return None,
+        };
+        if base.id == interface.id {
+            return Some(map);
+        }
+
+        let maps = vec![map];
+        for source in base.kind.get_mixin_sources() {
+            let (scope, define_context) = scope::token_scope(source.paths[0].base.id)?;
+            let (Ok(source_symbol), source_path) =
+                resolve_generic_path(source, scope, &define_context, Some(&maps))
+            else {
+                continue;
+            };
+            match &source_symbol.found.kind {
+                SymbolKind::Interface(_) if source_symbol.found.id == interface.id => {
+                    return Some(GenericMap::default());
+                }
+                SymbolKind::GenericInstance(x) if x.base == interface.id => {
+                    let mut map = source_path.to_generic_maps().pop()?;
+                    map.id = Some(source_symbol.found.id);
+                    return Some(map);
+                }
+                _ => {}
+            }
+        }
+
+        None
+    }
+
+    /// Returns the generic map of `interface` referred by `identifier` like `a_if` of `a_if.f()`
+    fn get_inline_interface_map(
+        &self,
+        identifier: &ExpressionIdentifier,
+        interface: &Symbol,
+    ) -> Option<GenericMap> {
+        let symbol = symbol_table::resolve(identifier).ok()?;
+        let mut path = match &symbol.found.kind {
+            SymbolKind::Port(x) => match &x.r#type.kind {
+                TypeKind::UserDefined(x) => x.path.clone(),
+                _ => return None,
+            },
+            SymbolKind::Instance(x) => x.type_name.clone(),
+            _ => return None,
+        };
+
+        while !path.paths.is_empty() {
+            let (Ok(found), _) = self.resolve_generic_path(&path, Some(&symbol.found.namespace))
+            else {
+                return None;
+            };
+            match &found.found.kind {
+                SymbolKind::Interface(_) => {
+                    return Self::get_mixin_source_map(
+                        &found.found,
+                        GenericMap::default(),
+                        interface,
+                    );
+                }
+                SymbolKind::GenericInstance(_) => {
+                    let map = found.found.generic_maps().pop()?;
+                    return Self::get_mixin_source_map(&found.found, map, interface);
+                }
+                // `a_if: modport InterfaceA::slave`
+                SymbolKind::Modport(_) => {
+                    path.paths.pop();
+                }
+                _ => return None,
+            }
+        }
+
+        None
+    }
+
+    /// Returns the generic map of `interface` declaring the inlined function
+    /// if it is called inside another interface which mixes `interface` in.
+    fn get_caller_interface_map(
+        &self,
+        identifier: &ExpressionIdentifier,
+        interface: &Symbol,
+    ) -> Option<GenericMap> {
+        // A function reached through a mixin has the namespace of the interface mixing it in.
+        let caller = symbol_table::resolve(identifier).ok()?.found.get_parent()?;
+        if caller.id == interface.id {
+            return None;
+        }
+
+        let map = self.get_current_interface_map(&caller);
+        let found = map
+            .id
+            .and_then(symbol_table::get)
+            .unwrap_or_else(|| (*caller).clone());
+        Self::get_mixin_source_map(&found, map, interface)
+    }
+
+    /// Returns the generic map of the given interface which is currently emitted
+    fn get_current_interface_map(&self, interface: &Symbol) -> GenericMap {
+        // The map of the function being emitted may be pushed above the map of the interface
+        self.generic_map
+            .iter()
+            .rev()
+            .flatten()
+            .find(|x| {
+                x.id.and_then(symbol_table::get).is_some_and(
+                    |x| matches!(&x.kind, SymbolKind::GenericInstance(x) if x.base == interface.id),
+                )
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn inline_types_package_name(&mut self, interface: &Symbol, map: &GenericMap) -> String {
+        let name = if map.generic() {
+            let name = map.name(true, self.build_opt.hashed_mangled_name);
+            let name = if self.build_opt.omit_project_prefix {
+                let project_name = format!("{}_", self.project_name.unwrap());
+                name.strip_prefix(&project_name)
+                    .map(|x| x.to_string())
+                    .unwrap_or(name)
+            } else {
+                name
+            };
+            name.replace("$std_", "__std_")
+        } else {
+            let context: SymbolContext = self.into();
+            format!(
+                "{}__{}",
+                namespace_string(&interface.namespace, &GenericTables::default(), &context),
+                interface.token
+            )
+        };
+        format!("{name}__inline_types")
+    }
+
+    /// Emits the call of an `#[inline]` function as its expression.
+    /// Returns false if the given function is not an `#[inline]` function.
+    fn emit_inline_function_call(&mut self, identifier: &ExpressionIdentifier) -> bool {
+        let Some(function) = self.get_inline_function(identifier) else {
+            return false;
+        };
+        let Some(interface) = function.get_parent() else {
+            return false;
+        };
+        let Some(expression) = get_inline_expression(&function) else {
+            return false;
+        };
+
+        let (prefix, map) = if let Some(last) = identifier.expression_identifier_list0.last() {
+            let mut prefix = identifier.clone();
+            prefix.expression_identifier_list0.pop();
+            let Some(map) = self.get_inline_interface_map(&prefix, &interface) else {
+                return false;
+            };
+            (Some((prefix, *last.dot.clone())), Some(map))
+        } else if let Some(context) = self.inline_contexts.last() {
+            // nested call in an inlined expression
+            let map = self.get_caller_interface_map(identifier, &interface);
+            (context.prefix.clone(), map)
+        } else {
+            // call inside the interface
+            (None, self.get_caller_interface_map(identifier, &interface))
+        };
+
+        let current_map = map
+            .clone()
+            .unwrap_or_else(|| self.get_current_interface_map(&interface));
+        let package = self.inline_types_package_name(&interface, &current_map);
+        self.str(&format!("{package}::{}_ret_t'(", function.token));
+
+        let map_pushed = map.is_some();
+        if let Some(map) = map {
+            self.push_generic_map(map);
+        }
+
+        let src_line = self.src_line;
+        let emit_package_prefix = self.emit_package_prefix;
+        self.emit_package_prefix = true;
+        self.clear_adjust_line();
+        self.inline_contexts.push(InlineContext {
+            interface: interface.inner_namespace(),
+            prefix,
+        });
+
+        self.expression(&expression);
+
+        self.inline_contexts.pop();
+        self.src_line = src_line;
+        self.emit_package_prefix = emit_package_prefix;
+
+        if map_pushed {
+            self.pop_generic_map();
+        }
+
+        self.str(")");
+        true
+    }
+
+    /// Returns the identifier prefixed by the interface identifier of the call site
+    /// if `arg` refers to a member of the interface in an inlined expression.
+    fn get_inline_member_identifier(
+        &self,
+        arg: &ExpressionIdentifier,
+    ) -> Option<ExpressionIdentifier> {
+        let context = self.inline_contexts.last()?;
+        let (prefix, dot) = context.prefix.as_ref()?;
+
+        let symbol = symbol_table::resolve(arg.scoped_identifier.as_ref()).ok()?;
+        let is_member = matches!(
+            symbol.found.kind,
+            SymbolKind::Variable(_) | SymbolKind::Function(_)
+        ) && symbol.found.namespace.matched(&context.interface);
+        if !is_member {
+            return None;
+        }
+
+        let mut ret = prefix.clone();
+        ret.expression_identifier_list0
+            .push(ExpressionIdentifierList0 {
+                dot: Box::new(dot.clone()),
+                identifier: Box::new(Identifier {
+                    identifier_token: arg.identifier().clone(),
+                }),
+                expression_identifier_list0_list: arg
+                    .expression_identifier_list
+                    .iter()
+                    .map(|x| ExpressionIdentifierList0List {
+                        select: x.select.clone(),
+                    })
+                    .collect(),
+            });
+        ret.expression_identifier_list0
+            .extend(arg.expression_identifier_list0.iter().cloned());
+        Some(ret)
+    }
+
+    fn emit_inline_types_package(
+        &mut self,
+        arg: &InterfaceDeclaration,
+        interface: &Symbol,
+        map: &GenericMap,
+    ) {
+        let functions = collect_inline_functions(arg);
+        if functions.is_empty() {
+            return;
+        }
+
+        // Emit the blank line before the interface ahead of the package
+        self.consume_adjust_line(&arg.interface.interface_token.token);
+
+        let name = self.inline_types_package_name(interface, map);
+        self.str(&format!("package {name};"));
+        self.newline_push();
+
+        let src_line = self.src_line;
+        let emit_package_prefix = self.emit_package_prefix;
+        self.emit_package_prefix = true;
+        for (i, function) in functions.iter().enumerate() {
+            let Some(ret) = &function.function_declaration_opt1 else {
+                continue;
+            };
+            if i != 0 {
+                self.newline();
+            }
+            self.clear_adjust_line();
+            self.str("typedef ");
+            self.emit_scalar_type(&ret.scalar_type, false);
+            self.str(&format!(" {}_ret_t;", function.identifier.identifier_token));
+        }
+        self.src_line = src_line;
+        self.emit_package_prefix = emit_package_prefix;
+
+        self.newline_pop();
+        self.str("endpackage");
+        self.newline();
+        self.clear_adjust_line();
     }
 
     fn emit_modport_default_member(&mut self, arg: &ModportDeclaration) {
@@ -2878,6 +3392,84 @@ impl Emitter {
                 unreachable!();
             }
         }
+    }
+
+    /// SystemVerilog has no cast to an unnamed type, so a cast through a `type`
+    /// bound generic parameter or `gen` declaration names the `typedef` emitted
+    /// for it instead of expanding into the type itself.
+    /// (refs: veryl-lang/veryl#3479)
+    fn casting_user_defined_type(&mut self, arg: &UserDefinedType) {
+        let (result, path) = self.resolve_scoped_idnetifier(&arg.scoped_identifier);
+        if result.is_err() && is_anonymous_type(&path) {
+            let identifier_token = arg.scoped_identifier.identifier().clone();
+            self.identifier(&Identifier { identifier_token });
+        } else {
+            self.user_defined_type(arg);
+        }
+    }
+
+    /// The SystemVerilog spelling of the anonymous type bound to `name` in the
+    /// generic map of the scope being emitted, for the `typedef` naming it, or
+    /// `None` if nothing is bound to it, or what is bound already has a name.
+    fn anonymous_type_string(&self, name: StrId) -> Option<String> {
+        let map = self.generic_map.last().and_then(|x| x.last())?;
+        let path = map.map.get(&name)?;
+        if !is_anonymous_type(path) {
+            return None;
+        }
+
+        let Literal::Type(x) = path.to_literal().unwrap() else {
+            unreachable!("`is_anonymous_type` has already matched the type literal");
+        };
+
+        let mut ret = x.to_sv_string();
+        if let GenericSymbolPathKind::VariableType(width) = &path.kind
+            && !width.is_empty()
+        {
+            ret.push(' ');
+            for w in width {
+                ret.push_str(&format!("[{w}-1:0]"));
+            }
+        }
+
+        Some(ret)
+    }
+
+    /// The type a `gen` declaration names with a `typedef`, or `None` when it
+    /// declares a value, or a type which already has a name of its own.
+    fn gen_declaration_type(&self, arg: &GenDeclaration) -> Option<String> {
+        if !matches!(
+            arg.gen_declaration_group.as_ref(),
+            GenDeclarationGroup::Type(_)
+        ) {
+            return None;
+        }
+
+        // A `gen` declaration takes part in the generic map of its scope, under
+        // the name it declares, just as a generic parameter does.
+        self.anonymous_type_string(arg.identifier.identifier_token.token.text)
+    }
+
+    /// Emits one `typedef` per `type` bound generic parameter of the generic
+    /// instance being emitted, in declaration order, at the head of its body,
+    /// and answers how many it wrote. A parameter bound to a type which already
+    /// has a name needs none.
+    fn emit_generic_type_typedefs(&mut self, symbol: &Symbol) -> usize {
+        let typedefs: Vec<_> = symbol
+            .generic_parameters()
+            .iter()
+            .filter_map(|(name, _)| {
+                let r#type = self.anonymous_type_string(*name)?;
+                Some(format!("typedef {type} {name};"))
+            })
+            .collect();
+
+        for (i, x) in typedefs.iter().enumerate() {
+            self.newline_list(i);
+            self.str(x);
+        }
+
+        typedefs.len()
     }
 
     fn resolve_scoped_idnetifier(
@@ -2966,8 +3558,7 @@ impl Emitter {
 
                     if inst.affiliation_symbols.contains(&associated_component) {
                         true
-                    } else if is_global_func
-                        && let Some(associated_symbol) = symbol_table::get(associated_component)
+                    } else if let Some(associated_symbol) = symbol_table::get(associated_component)
                         && let SymbolKind::GenericInstance(associated_inst) = associated_symbol.kind
                     {
                         inst.affiliation_symbols.contains(&associated_inst.base)
@@ -3216,6 +3807,20 @@ impl VerylWalker for Emitter {
         self.token(&arg.msb_token.replace(&text));
     }
 
+    /// Semantic action for non-terminal 'ResetActive'
+    fn reset_active(&mut self, arg: &ResetActive) {
+        let token = &arg.reset_active_token;
+        let text = self.reset_value_text(token, true);
+        self.veryl_token(&token.replace(text));
+    }
+
+    /// Semantic action for non-terminal 'ResetInactive'
+    fn reset_inactive(&mut self, arg: &ResetInactive) {
+        let token = &arg.reset_inactive_token;
+        let text = self.reset_value_text(token, false);
+        self.veryl_token(&token.replace(text));
+    }
+
     /// Semantic action for non-terminal 'Param'
     fn param(&mut self, arg: &Param) {
         self.veryl_token(&arg.param_token.replace("parameter"));
@@ -3298,7 +3903,6 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'HierarchicalIdentifier'
     fn hierarchical_identifier(&mut self, arg: &HierarchicalIdentifier) {
-        let list_len = &arg.hierarchical_identifier_list0.len();
         let array_size = if self.build_opt.flatten_array_interface
             && !arg.hierarchical_identifier_list.is_empty()
         {
@@ -3307,12 +3911,8 @@ impl VerylWalker for Emitter {
             vec![]
         };
 
-        if *list_len == 0 {
-            let symbol = symbol_table::resolve(arg).ok().map(|x| Rc::clone(&x.found));
-            self.emit_identifier(&arg.identifier, symbol.as_deref());
-        } else {
-            self.identifier(&arg.identifier);
-        }
+        let symbols = Self::hierarchical_identifier_symbols(arg);
+        self.emit_identifier(&arg.identifier, symbols[0].as_deref());
 
         if array_size.len() > 1 {
             let select: Vec<_> = arg
@@ -3329,12 +3929,7 @@ impl VerylWalker for Emitter {
 
         for (i, x) in arg.hierarchical_identifier_list0.iter().enumerate() {
             self.dot(&x.dot);
-            if (i + 1) == *list_len {
-                let symbol = symbol_table::resolve(arg).ok().map(|x| Rc::clone(&x.found));
-                self.emit_identifier(&x.identifier, symbol.as_deref());
-            } else {
-                self.identifier(&x.identifier);
-            }
+            self.emit_identifier(&x.identifier, symbols[i + 1].as_deref());
             for x in &x.hierarchical_identifier_list0_list {
                 self.select(&x.select);
             }
@@ -3422,6 +4017,14 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'ExpressionIdentifier'
     fn expression_identifier(&mut self, arg: &ExpressionIdentifier) {
+        if let Some(x) = self.get_inline_member_identifier(arg) {
+            // The prefix is an identifier of the call site, so emit it outside the inline context
+            let context = self.inline_contexts.pop();
+            self.expression_identifier(&x);
+            self.inline_contexts.extend(context);
+            return;
+        }
+
         let mut expanded_modport = None;
         if let Some(table) = self.modport_ports_table.as_ref()
             && let Some(member_identifier) = arg.expression_identifier_list0.first()
@@ -3620,7 +4223,7 @@ impl VerylWalker for Emitter {
                 }
                 CastingType::BBool(_) | CastingType::LBool(_) => self.str("(("),
                 CastingType::UserDefinedType(x) => {
-                    self.user_defined_type(&x.user_defined_type);
+                    self.casting_user_defined_type(&x.user_defined_type);
                     self.str("'(");
                 }
                 CastingType::Based(x) => {
@@ -3744,6 +4347,7 @@ impl VerylWalker for Emitter {
         match arg {
             Factor::Number(x) => self.number(&x.number),
             Factor::BooleanLiteral(x) => self.boolean_literal(&x.boolean_literal),
+            Factor::ResetValueLiteral(x) => self.reset_value_literal(&x.reset_value_literal),
             Factor::IdentifierFactor(x) => self.identifier_factor(&x.identifier_factor),
             Factor::LParenExpressionRParen(x) => {
                 self.l_paren(&x.l_paren);
@@ -3826,8 +4430,10 @@ impl VerylWalker for Emitter {
         if let Some(ref x) = arg.identifier_factor_opt {
             match x.identifier_factor_opt_group.as_ref() {
                 IdentifierFactorOptGroup::FunctionCall(x) => {
-                    self.expression_identifier(&arg.expression_identifier);
-                    self.emit_function_call(&arg.expression_identifier, &x.function_call);
+                    if !self.emit_inline_function_call(&arg.expression_identifier) {
+                        self.expression_identifier(&arg.expression_identifier);
+                        self.emit_function_call(&arg.expression_identifier, &x.function_call);
+                    }
                 }
                 IdentifierFactorOptGroup::StructConstructor(x) => {
                     self.expression_identifier(&arg.expression_identifier);
@@ -3971,8 +4577,9 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'CaseExpression'
     fn case_expression(&mut self, arg: &CaseExpression) {
+        let simple = Self::is_simple_case_expression(arg);
         self.token(&arg.case.case_token.replace("(("));
-        self.case_expression_condition(&arg.expression, &arg.case_condition.range_item);
+        self.case_expression_condition(&arg.expression, &arg.case_condition.range_item, simple);
         self.str(") ? (");
         self.newline_push();
         self.expression(&arg.expression0);
@@ -3981,7 +4588,7 @@ impl VerylWalker for Emitter {
             self.token(&x.comma.comma_token.replace(")"));
             self.space(1);
             self.str(": (");
-            self.case_expression_condition(&arg.expression, &x.range_item);
+            self.case_expression_condition(&arg.expression, &x.range_item, simple);
             self.str(") ? (");
             self.newline_push();
             self.expression(&arg.expression0);
@@ -3991,7 +4598,7 @@ impl VerylWalker for Emitter {
         self.space(1);
         for x in &arg.case_expression_list {
             self.str(": (");
-            self.case_expression_condition(&arg.expression, &x.case_condition.range_item);
+            self.case_expression_condition(&arg.expression, &x.case_condition.range_item, simple);
             self.str(") ? (");
             self.newline_push();
             self.expression(&x.expression);
@@ -4000,7 +4607,7 @@ impl VerylWalker for Emitter {
                 self.token(&y.comma.comma_token.replace(")"));
                 self.space(1);
                 self.str(": (");
-                self.case_expression_condition(&arg.expression, &y.range_item);
+                self.case_expression_condition(&arg.expression, &y.range_item, simple);
                 self.str(") ? (");
                 self.newline_push();
                 self.expression(&x.expression);
@@ -4230,7 +4837,7 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'StatementBlock'
     fn statement_block(&mut self, arg: &StatementBlock) {
-        self.emit_statement_block(arg, "begin", "end");
+        self.emit_statement_block(arg, "begin", "end", None);
     }
 
     /// Semantic action for non-terminal 'LetStatement'
@@ -4277,6 +4884,16 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'ConcatenationAssignment'
     fn concatenation_assignment(&mut self, arg: &ConcatenationAssignment) {
+        let list = &arg.assign_concatenation_list;
+        let is_nba = self.in_always_ff
+            && std::iter::once(&*list.assign_concatenation_item)
+                .chain(
+                    list.assign_concatenation_list_list
+                        .iter()
+                        .map(|x| &*x.assign_concatenation_item),
+                )
+                .any(|item| is_nba_target(item.hierarchical_identifier.identifier.as_ref()));
+
         self.align_start(align_kind::IDENTIFIER);
         self.l_brace(&arg.l_brace);
         self.assign_concatenation_list(&arg.assign_concatenation_list);
@@ -4284,7 +4901,7 @@ impl VerylWalker for Emitter {
         self.align_finish(align_kind::IDENTIFIER);
         self.space(1);
         self.align_start(align_kind::ASSIGNMENT);
-        if self.in_always_ff {
+        if is_nba {
             self.str("<");
         }
         self.equ(&arg.equ);
@@ -4296,23 +4913,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'Assignment'
     fn assignment(&mut self, arg: &Assignment) {
-        let is_nba = if !self.in_always_ff {
-            false
-        } else if let Some(lhs) = &self.assignment_lefthand_side {
-            if let Ok(lhs_symbol) = symbol_table::resolve(lhs.scoped_identifier.as_ref()) {
-                match &lhs_symbol.found.kind {
-                    SymbolKind::Variable(x) => !matches!(
-                        x.affiliation,
-                        Affiliation::StatementBlock | Affiliation::Function
-                    ),
-                    _ => true,
-                }
-            } else {
-                true
-            }
-        } else {
-            true
-        };
+        let is_nba = self.in_always_ff
+            && match &self.assignment_lefthand_side {
+                Some(lhs) => is_nba_target(lhs.scoped_identifier.as_ref()),
+                None => true,
+            };
 
         self.space(1);
         if is_nba {
@@ -4887,8 +5492,17 @@ impl VerylWalker for Emitter {
         self.semicolon(&arg.semicolon);
     }
 
-    fn gen_declaration(&mut self, _arg: &GenDeclaration) {
-        // nothing to do
+    fn gen_declaration(&mut self, arg: &GenDeclaration) {
+        let Some(r#type) = self.gen_declaration_type(arg) else {
+            return;
+        };
+
+        self.token(&arg.r#gen.gen_token.replace("typedef"));
+        self.space(1);
+        self.str(&r#type);
+        self.space(1);
+        self.identifier(&arg.identifier);
+        self.semicolon(&arg.semicolon);
     }
 
     /// Semantic action for non-terminal 'TypeDefDeclaration'
@@ -4981,15 +5595,14 @@ impl VerylWalker for Emitter {
                 _ => {}
             };
 
-            let mut stringifier = Stringifier::new();
-            stringifier.hierarchical_identifier(&arg.hierarchical_identifier);
+            let text = self.hierarchical_identifier_text(&arg.hierarchical_identifier);
             let token = arg
                 .hierarchical_identifier
                 .identifier
                 .identifier_token
-                .replace(stringifier.as_str());
+                .replace(&text);
 
-            self.reset_signal = Some(emitting_identifier_token(&token, Some(&found.found)));
+            self.reset_signal = Some(token);
             self.reset_active_low = matches!(reset_type, ResetType::AsyncLow | ResetType::SyncLow);
         } else {
             unreachable!()
@@ -5281,16 +5894,15 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'ModportGroup'
     fn modport_group(&mut self, arg: &ModportGroup) {
-        for x in &arg.modport_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed =
+            self.emit_attributes(arg.modport_group_list.iter().map(|x| x.attribute.as_ref()));
         match &*arg.modport_group_group {
             ModportGroupGroup::LBraceModportListRBrace(x) => {
                 self.modport_list(&x.modport_list);
             }
             ModportGroupGroup::ModportItem(x) => self.modport_item(&x.modport_item),
         }
-        for _ in &arg.modport_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5313,7 +5925,7 @@ impl VerylWalker for Emitter {
         self.enum_width = r#enum.width;
         self.emit_enum_implicit_valiant = matches!(
             r#enum.encoding,
-            EnumEncodingItem::OneHot | EnumEncodingItem::Gray
+            EnumEncodingItem::Onehot | EnumEncodingItem::Gray
         ) || enum_list_has_conditional_attribute(&arg.enum_list);
 
         self.token(
@@ -5358,16 +5970,14 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'EnumGroup'
     fn enum_group(&mut self, arg: &EnumGroup) {
-        for x in &arg.enum_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(arg.enum_group_list.iter().map(|x| x.attribute.as_ref()));
         match &*arg.enum_group_group {
             EnumGroupGroup::LBraceEnumListRBrace(x) => {
                 self.enum_list(&x.enum_list);
             }
             EnumGroupGroup::EnumItem(x) => self.enum_item(&x.enum_item),
         }
-        for _ in &arg.enum_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5487,9 +6097,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'StructUnionGroup'
     fn struct_union_group(&mut self, arg: &StructUnionGroup) {
-        for x in &arg.struct_union_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.struct_union_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.struct_union_group_group {
             StructUnionGroupGroup::LBraceStructUnionListRBrace(x) => {
                 self.struct_union_list(&x.struct_union_list);
@@ -5498,7 +6110,7 @@ impl VerylWalker for Emitter {
                 self.struct_union_item(&x.struct_union_item)
             }
         }
-        for _ in &arg.struct_union_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5576,9 +6188,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'InstParameterGroup'
     fn inst_parameter_group(&mut self, arg: &InstParameterGroup) {
-        for x in &arg.inst_parameter_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.inst_parameter_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.inst_parameter_group_group {
             InstParameterGroupGroup::LBraceInstParameterListRBrace(x) => {
                 self.inst_parameter_list(&x.inst_parameter_list);
@@ -5587,7 +6201,7 @@ impl VerylWalker for Emitter {
                 self.inst_parameter_item(&x.inst_parameter_item)
             }
         }
-        for _ in &arg.inst_parameter_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5626,16 +6240,18 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'InstPortGroup'
     fn inst_port_group(&mut self, arg: &InstPortGroup) {
-        for x in &arg.inst_port_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.inst_port_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.inst_port_group_group {
             InstPortGroupGroup::LBraceInstPortListRBrace(x) => {
                 self.inst_port_list(&x.inst_port_list);
             }
             InstPortGroupGroup::InstPortItem(x) => self.inst_port_item(&x.inst_port_item),
         }
-        for _ in &arg.inst_port_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5736,9 +6352,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'WithParameterGroup'
     fn with_parameter_group(&mut self, arg: &WithParameterGroup) {
-        for x in &arg.with_parameter_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.with_parameter_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.with_parameter_group_group {
             WithParameterGroupGroup::LBraceWithParameterListRBrace(x) => {
                 self.with_parameter_list(&x.with_parameter_list);
@@ -5747,7 +6365,7 @@ impl VerylWalker for Emitter {
                 self.with_parameter_item(&x.with_parameter_item)
             }
         }
-        for _ in &arg.with_parameter_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5841,9 +6459,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'PortDeclarationGroup'
     fn port_declaration_group(&mut self, arg: &PortDeclarationGroup) {
-        for x in &arg.port_declaration_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.port_declaration_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.port_declaration_group_group {
             PortDeclarationGroupGroup::LBracePortDeclarationListRBrace(x) => {
                 self.port_declaration_list(&x.port_declaration_list);
@@ -5852,7 +6472,7 @@ impl VerylWalker for Emitter {
                 self.port_declaration_item(&x.port_declaration_item)
             }
         }
-        for _ in &arg.port_declaration_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -5894,6 +6514,12 @@ impl VerylWalker for Emitter {
                         self.align_finish(align_kind::DIRECTION);
                         self.space(1);
 
+                        // The member's type and dimensions name the parameters
+                        // of the interface it was mixed in from.
+                        let mixin = port.mixin_map.clone();
+                        if let Some(map) = &mixin {
+                            self.generic_map.push(vec![map.clone()]);
+                        }
                         self.scalar_type(&array_type.scalar_type);
                         self.space(1);
 
@@ -5909,6 +6535,9 @@ impl VerylWalker for Emitter {
                             self.align_dummy_location(align_kind::ARRAY, loc);
                         }
                         self.align_finish(align_kind::ARRAY);
+                        if mixin.is_some() {
+                            self.generic_map.pop();
+                        }
 
                         if i != last {
                             self.str(",");
@@ -6045,7 +6674,7 @@ impl VerylWalker for Emitter {
                 self.token(&x.minus_g_t.minus_g_t_token.replace(""));
             }
             self.str(";");
-            self.emit_statement_block(&arg.statement_block, "", "endfunction");
+            self.emit_statement_block(&arg.statement_block, "", "endfunction", Some(&symbol.found));
 
             self.pop_generic_map();
             self.align_reset();
@@ -6096,8 +6725,10 @@ impl VerylWalker for Emitter {
     fn module_declaration(&mut self, arg: &ModuleDeclaration) {
         let symbol = symbol_table::resolve(arg.identifier.as_ref()).unwrap();
         let ports = if let SymbolKind::Module(ref x) = symbol.found.kind {
-            // Native test modules don't need SV output (simulator runs them directly via IR)
-            if matches!(&x.test, Some(test) if matches!(test.r#type, TestType::Native)) {
+            // Native test and testbench modules don't need SV output (simulator runs them directly via IR)
+            if matches!(&x.test, Some(test) if matches!(test.r#type, TestType::Native))
+                || x.testbench
+            {
                 return;
             }
             self.default_clock = x.default_clock;
@@ -6169,8 +6800,9 @@ impl VerylWalker for Emitter {
                 self.port_declaration(&x.port_declaration);
             }
             self.token_will_push(&arg.l_brace.l_brace_token.replace(";"));
+            let n_typedefs = self.emit_generic_type_typedefs(&symbol.found);
             for (i, x) in arg.module_declaration_list.iter().enumerate() {
-                self.newline_list(i);
+                self.newline_list(n_typedefs + i);
                 if i == 0 && !import_declarations.is_empty() && empty_header {
                     for x in &import_declarations {
                         self.emit_import_declaration(x, true);
@@ -6184,7 +6816,7 @@ impl VerylWalker for Emitter {
                 self.module_group(&x.module_group);
             }
             self.emit_global_functions(&symbol.found);
-            self.newline_list_post(arg.module_declaration_list.is_empty());
+            self.newline_list_post(arg.module_declaration_list.is_empty() && n_typedefs == 0);
             self.token(&arg.r_brace.r_brace_token.replace("endmodule"));
 
             self.pop_generic_map();
@@ -6197,9 +6829,8 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'ModuleGroup'
     fn module_group(&mut self, arg: &ModuleGroup) {
-        for x in &arg.module_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed =
+            self.emit_attributes(arg.module_group_list.iter().map(|x| x.attribute.as_ref()));
         match &*arg.module_group_group {
             ModuleGroupGroup::LBraceModuleGroupGroupListRBrace(x) => {
                 for (i, x) in x.module_group_group_list.iter().enumerate() {
@@ -6211,7 +6842,7 @@ impl VerylWalker for Emitter {
             }
             ModuleGroupGroup::ModuleItem(x) => self.module_item(&x.module_item),
         }
-        for _ in &arg.module_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -6227,6 +6858,7 @@ impl VerylWalker for Emitter {
             }
             self.push_generic_map(map.clone());
 
+            self.emit_inline_types_package(arg, &symbol.found, map);
             self.emit_generic_instance_name_comment(map);
             self.interface(&arg.interface);
             self.space(1);
@@ -6268,9 +6900,11 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'InterfaceGroup'
     fn interface_group(&mut self, arg: &InterfaceGroup) {
-        for x in &arg.interface_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.interface_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.interface_group_group {
             InterfaceGroupGroup::LBraceInterfaceGroupGroupListRBrace(x) => {
                 for (i, x) in x.interface_group_group_list.iter().enumerate() {
@@ -6282,7 +6916,7 @@ impl VerylWalker for Emitter {
             }
             InterfaceGroupGroup::InterfaceItem(x) => self.interface_item(&x.interface_item),
         }
-        for _ in &arg.interface_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -6296,7 +6930,16 @@ impl VerylWalker for Emitter {
         self.str(")");
         self.space(1);
         self.generate_named_block(&arg.generate_named_block);
+        // An unlabeled branch takes the label of this `if`, not that of a
+        // block nested in the previous branch. Comments stay with the `if`.
+        let mut label = emitting_identifier_token(
+            &arg.generate_named_block.identifier.identifier_token,
+            None,
+            &self.build_opt,
+        );
+        label.comments.clear();
         for x in &arg.generate_if_declaration_list {
+            self.default_block = Some(label.clone());
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
@@ -6309,6 +6952,7 @@ impl VerylWalker for Emitter {
             self.generate_optional_named_block(&x.generate_optional_named_block);
         }
         if let Some(ref x) = arg.generate_if_declaration_opt {
+            self.default_block = Some(label);
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
@@ -6436,9 +7080,8 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'GenerateGroup'
     fn generate_group(&mut self, arg: &GenerateGroup) {
-        for x in &arg.generate_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed =
+            self.emit_attributes(arg.generate_group_list.iter().map(|x| x.attribute.as_ref()));
         match &*arg.generate_group_group {
             GenerateGroupGroup::LBraceGenerateGroupGroupListRBrace(x) => {
                 for (i, x) in x.generate_group_group_list.iter().enumerate() {
@@ -6450,7 +7093,7 @@ impl VerylWalker for Emitter {
             }
             GenerateGroupGroup::GenerateItem(x) => self.generate_item(&x.generate_item),
         }
-        for _ in &arg.generate_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -6481,8 +7124,9 @@ impl VerylWalker for Emitter {
                 self.veryl_token(&arg.identifier.identifier_token.replace(&text));
             }
             self.token_will_push(&arg.l_brace.l_brace_token.replace(";"));
+            let n_typedefs = self.emit_generic_type_typedefs(&symbol.found);
             for (i, x) in arg.package_declaration_list.iter().enumerate() {
-                self.newline_list(i);
+                self.newline_list(n_typedefs + i);
                 if i == 0 {
                     let mut import_declarations = self.file_scope_import.clone();
                     import_declarations.append(&mut arg.collect_import_declarations());
@@ -6494,7 +7138,7 @@ impl VerylWalker for Emitter {
                 self.package_group(&x.package_group);
             }
             self.emit_global_functions(&symbol.found);
-            self.newline_list_post(arg.package_declaration_list.is_empty());
+            self.newline_list_post(arg.package_declaration_list.is_empty() && n_typedefs == 0);
             self.token(&arg.r_brace.r_brace_token.replace("endpackage"));
 
             self.pop_generic_map();
@@ -6504,9 +7148,8 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'PackageGroup'
     fn package_group(&mut self, arg: &PackageGroup) {
-        for x in &arg.package_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed =
+            self.emit_attributes(arg.package_group_list.iter().map(|x| x.attribute.as_ref()));
         match &*arg.package_group_group {
             PackageGroupGroup::LBracePackageGroupGroupListRBrace(x) => {
                 for (i, x) in x.package_group_group_list.iter().enumerate() {
@@ -6518,7 +7161,7 @@ impl VerylWalker for Emitter {
             }
             PackageGroupGroup::PackageItem(x) => self.package_item(&x.package_item),
         }
-        for _ in &arg.package_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -6594,9 +7237,11 @@ impl VerylWalker for Emitter {
         if self.in_dependency && attribute::has_test_attribute(arg) {
             return;
         }
-        for x in &arg.description_group_list {
-            self.attribute(&x.attribute);
-        }
+        let pushed = self.emit_attributes(
+            arg.description_group_list
+                .iter()
+                .map(|x| x.attribute.as_ref()),
+        );
         match &*arg.description_group_group {
             DescriptionGroupGroup::LBraceDescriptionGroupGroupListRBrace(x) => {
                 for (i, x) in x.description_group_group_list.iter().enumerate() {
@@ -6608,7 +7253,7 @@ impl VerylWalker for Emitter {
             }
             DescriptionGroupGroup::DescriptionItem(x) => self.description_item(&x.description_item),
         }
-        for _ in &arg.description_group_list {
+        for _ in 0..pushed {
             self.attribute_end();
         }
     }
@@ -6747,6 +7392,10 @@ fn namespace_string(
             // "$sv" namespace should be removed
             if text == "$sv_" {
                 in_sv_namespace = true;
+            } else if text == "$define_" {
+                // "$define" namespace is emitted as a macro reference
+                ret.push('`');
+                in_sv_namespace = true;
             } else {
                 let emit_prj_prefix = if context.build_opt.omit_project_prefix {
                     context.project_name != Some(*path)
@@ -6843,6 +7492,14 @@ fn get_generic_instance(symbol: &Symbol, generic_tables: &GenericTables) -> Opti
 
     let resolved = symbol_table::resolve_generic_structural(&path, &symbol.namespace);
     resolved.ok().map(|x| (*x.found).clone())
+}
+
+/// Whether a path is a bare type, such as the argument given for a `type` bound
+/// generic parameter. SystemVerilog has no name for such a type until a
+/// `typedef` gives it one, so a cast through it cannot be emitted as it stands.
+/// A path which names a type is not one of these.
+fn is_anonymous_type(path: &GenericSymbolPath) -> bool {
+    !path.is_resolvable() && matches!(path.to_literal(), Some(Literal::Type(_)))
 }
 
 pub fn symbol_string(
@@ -6998,21 +7655,13 @@ pub fn symbol_string(
             }
         }
         SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_) => (),
-        SymbolKind::Port(x) => {
-            if let Some(ref x) = x.prefix {
+        SymbolKind::Port(_) | SymbolKind::Variable(_) => {
+            let (prefix, suffix) = get_variable_prefix_suffix(symbol, &context.build_opt);
+            if let Some(ref x) = prefix {
                 ret.push_str(x);
             }
             ret.push_str(&token_text);
-            if let Some(ref x) = x.suffix {
-                ret.push_str(x);
-            }
-        }
-        SymbolKind::Variable(x) => {
-            if let Some(ref x) = x.prefix {
-                ret.push_str(x);
-            }
-            ret.push_str(&token_text);
-            if let Some(ref x) = x.suffix {
+            if let Some(ref x) = suffix {
                 ret.push_str(x);
             }
         }
@@ -7076,6 +7725,7 @@ fn get_variable_type_kind(symbol: &Symbol) -> Option<TypeKind> {
     match &symbol.kind {
         SymbolKind::Port(x) => Some(x.r#type.kind.clone()),
         SymbolKind::Variable(x) => Some(x.r#type.kind.clone()),
+        SymbolKind::StructMember(x) => Some(x.r#type.kind.clone()),
         SymbolKind::ModportVariableMember(x) => {
             let symbol = symbol_table::get(x.variable).unwrap();
             get_variable_type_kind(&symbol)
@@ -7084,13 +7734,66 @@ fn get_variable_type_kind(symbol: &Symbol) -> Option<TypeKind> {
     }
 }
 
-fn get_variable_prefix_suffix(symbol: &Symbol) -> (Option<String>, Option<String>) {
+/// The clock/reset kind shared by all members of a struct type.
+fn struct_clock_reset_kind(r#type: &SymType) -> Option<TypeKind> {
+    let TypeKind::UserDefined(x) = &r#type.kind else {
+        return None;
+    };
+    let symbol = symbol_table::get(x.symbol?)?;
     match &symbol.kind {
-        SymbolKind::Port(x) => (x.prefix.clone(), x.suffix.clone()),
-        SymbolKind::Variable(x) => (x.prefix.clone(), x.suffix.clone()),
+        SymbolKind::Struct(x) => x.clock_reset_kind(),
+        SymbolKind::TypeDef(x) => struct_clock_reset_kind(x.r#type.as_ref()?),
+        _ => None,
+    }
+}
+
+/// Prefix and suffix added to the name of a clock/reset signal,
+/// which follow the polarity given by the build option.
+fn signal_prefix_suffix(kind: &TypeKind, build_opt: &Build) -> (Option<String>, Option<String>) {
+    match kind {
+        TypeKind::Clock => match build_opt.clock_type {
+            ClockType::PosEdge => (
+                build_opt.clock_posedge_prefix.clone(),
+                build_opt.clock_posedge_suffix.clone(),
+            ),
+            ClockType::NegEdge => (
+                build_opt.clock_negedge_prefix.clone(),
+                build_opt.clock_negedge_suffix.clone(),
+            ),
+        },
+        TypeKind::Reset => match build_opt.reset_type {
+            ResetType::AsyncHigh | ResetType::SyncHigh => (
+                build_opt.reset_high_prefix.clone(),
+                build_opt.reset_high_suffix.clone(),
+            ),
+            ResetType::AsyncLow | ResetType::SyncLow => (
+                build_opt.reset_low_prefix.clone(),
+                build_opt.reset_low_suffix.clone(),
+            ),
+        },
+        _ => (None, None),
+    }
+}
+
+fn variable_prefix_suffix(r#type: &SymType, build_opt: &Build) -> (Option<String>, Option<String>) {
+    // A struct made of clock/reset only is named as the clock/reset.
+    if let Some(kind) = struct_clock_reset_kind(r#type) {
+        signal_prefix_suffix(&kind, build_opt)
+    } else {
+        signal_prefix_suffix(&r#type.kind, build_opt)
+    }
+}
+
+fn get_variable_prefix_suffix(
+    symbol: &Symbol,
+    build_opt: &Build,
+) -> (Option<String>, Option<String>) {
+    match &symbol.kind {
+        SymbolKind::Port(x) => variable_prefix_suffix(&x.r#type, build_opt),
+        SymbolKind::Variable(x) => variable_prefix_suffix(&x.r#type, build_opt),
         SymbolKind::ModportVariableMember(x) => {
             let symbol = symbol_table::get(x.variable).unwrap();
-            get_variable_prefix_suffix(&symbol)
+            get_variable_prefix_suffix(&symbol, build_opt)
         }
         _ => (None, None),
     }
@@ -7109,9 +7812,13 @@ fn identifier_token_with_prefix_suffix(
     }
 }
 
-fn emitting_identifier_token(token: &VerylToken, symbol: Option<&Symbol>) -> VerylToken {
+fn emitting_identifier_token(
+    token: &VerylToken,
+    symbol: Option<&Symbol>,
+    build_opt: &Build,
+) -> VerylToken {
     let (prefix, suffix) = if let Some(symbol) = symbol {
-        get_variable_prefix_suffix(symbol)
+        get_variable_prefix_suffix(symbol, build_opt)
     } else {
         (None, None)
     };
@@ -7235,4 +7942,57 @@ fn estimated_token_width(tokens: &[Token]) -> u32 {
         total += gap;
     }
     total
+}
+
+fn get_inline_expression(function: &Symbol) -> Option<Expression> {
+    let SymbolKind::Function(x) = &function.kind else {
+        return None;
+    };
+    let definition = definition_table::get(x.definition?)?;
+    let Definition::Function(definition) = definition.as_ref() else {
+        return None;
+    };
+    let [item] = definition.statement_block.statement_block_list.as_slice() else {
+        return None;
+    };
+    if let StatementBlockGroupGroup::StatementBlockItem(x) = item
+        .statement_block_group
+        .statement_block_group_group
+        .as_ref()
+        && let StatementBlockItem::Statement(x) = x.statement_block_item.as_ref()
+        && let Statement::ReturnStatement(x) = x.statement.as_ref()
+    {
+        Some(*x.return_statement.expression.clone())
+    } else {
+        None
+    }
+}
+
+fn collect_inline_functions(arg: &InterfaceDeclaration) -> Vec<FunctionDeclaration> {
+    fn collect(group: &InterfaceGroup, ret: &mut Vec<FunctionDeclaration>) {
+        match group.interface_group_group.as_ref() {
+            InterfaceGroupGroup::LBraceInterfaceGroupGroupListRBrace(x) => {
+                for x in &x.interface_group_group_list {
+                    collect(&x.interface_group, ret);
+                }
+            }
+            InterfaceGroupGroup::InterfaceItem(x) => {
+                if let InterfaceItem::GenerateItem(x) = x.interface_item.as_ref()
+                    && let GenerateItem::FunctionDeclaration(x) = x.generate_item.as_ref()
+                    && attribute_table::contains(
+                        &x.function_declaration.identifier.identifier_token.token,
+                        Attr::Inline,
+                    )
+                {
+                    ret.push(*x.function_declaration.clone());
+                }
+            }
+        }
+    }
+
+    let mut ret = Vec::new();
+    for x in &arg.interface_declaration_list {
+        collect(&x.interface_group, &mut ret);
+    }
+    ret
 }
