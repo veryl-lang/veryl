@@ -3,6 +3,7 @@
 //! the input. A pattern matches the whole input if its bit survives every AND.
 use super::{Op, ProtoExpression, VarOffset, emit_var_load, width_mask};
 use std::fmt::Write;
+use std::sync::OnceLock;
 
 fn literal(expr: &ProtoExpression) -> Option<u64> {
     let ProtoExpression::Value { value, width, .. } = expr else {
@@ -59,10 +60,23 @@ fn pattern(expr: &ProtoExpression) -> Option<((VarOffset, usize), u64, u64)> {
     Some(((*var_offset, *input_width), mask, expected))
 }
 
+/// Set `VERYL_AOT_C_MASKED_DECODE=0` to keep the comparison chain.
+pub(super) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VERYL_AOT_C_MASKED_DECODE").as_deref() != Ok("0"))
+}
+
 pub(super) fn emit(mut expr: &ProtoExpression) -> Option<String> {
     let mut selector = None;
     let mut terms = Vec::new();
-    // Wildcard alternatives lower to a left-associated OR seeded with false.
+    let mut push_pattern = |term: &ProtoExpression| {
+        let (input, mask, expected) = pattern(term)?;
+        if *selector.get_or_insert(input) != input || terms.len() == 128 {
+            return None;
+        }
+        terms.push((mask, expected));
+        Some(())
+    };
     while let ProtoExpression::Binary {
         x,
         op: Op::LogicOr,
@@ -70,15 +84,13 @@ pub(super) fn emit(mut expr: &ProtoExpression) -> Option<String> {
         ..
     } = expr
     {
-        let (input, mask, expected) = pattern(y)?;
-        if *selector.get_or_insert(input) != input || terms.len() == 128 {
-            return None;
-        }
-        terms.push((mask, expected));
+        push_pattern(y)?;
         expr = x;
     }
-    if literal(expr)? != 0 {
-        return None;
+    // A case arm or inside list starts with its first comparison. An explicit
+    // OR reduction may instead start with false.
+    if literal(expr) != Some(0) {
+        push_pattern(expr)?;
     }
     // Short chains do not justify the indexed loads; identical patterns
     // across cells produce identical constant tables.

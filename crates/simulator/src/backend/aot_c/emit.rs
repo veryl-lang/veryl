@@ -10510,6 +10510,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 return Some(s);
             }
             if *op == Op::LogicOr
+                && masked_decode::enabled()
                 && let Some(s) = masked_decode::emit(expr)
             {
                 return Some(s);
@@ -18956,8 +18957,11 @@ mod tests {
         let other = masked(var_expr(VarOffset::Comb(4), 10), 0x3ff, 0);
         assert!(masked_decode::emit(&binary(expr.clone(), Op::LogicOr, other, 1)).is_none());
         let src = emit_test_function(&[cassign(2, 1, expr)]).unwrap();
-        assert!(src.contains("static const uint64_t _md0_"));
-        assert!(src.contains("_md1_"));
+        assert_eq!(
+            src.contains("static const uint64_t _md0_"),
+            masked_decode::enabled()
+        );
+        assert_eq!(src.contains("_md1_"), masked_decode::enabled());
         if !cc_available() {
             return;
         }
