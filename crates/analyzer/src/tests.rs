@@ -29415,3 +29415,79 @@ fn testbench_attribute_with_test_attribute() {
         }
     ));
 }
+
+#[test]
+fn tb_component_in_inactive_ifdef() {
+    let code = r#"
+    module ModuleA (
+        o_clk: output clock,
+    ) {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+            assign o_clk = u_clk;
+        }
+        #[else]
+        {
+            assign o_clk = 0;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            var f: $tb::file;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    #[ifdef(SIM)]
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_active_branch_is_reported_once() {
+    let code = r#"
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_inactive_ifdef_of_test_module() {
+    let code = r#"
+    #[test(t)]
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+        }
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
