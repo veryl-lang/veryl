@@ -1126,8 +1126,25 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("$tb/$comp components can only be used inside a test module")]
+    #[error("$tb/$comp components can only be used inside a test or testbench module")]
     InvalidTbUsage {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(invalid_testbench_module_usage),
+        help("a #[testbench] module is not emitted as SystemVerilog"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a #[testbench] module can only be instantiated from a test or testbench module")]
+    InvalidTestbenchModuleUsage {
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -2883,6 +2900,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
@@ -3020,6 +3038,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
@@ -3193,6 +3212,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance,
             AnalyzerError::InvalidForStep { instance, .. } => instance,
             AnalyzerError::InvalidTbUsage { instance, .. } => instance,
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance,
             AnalyzerError::MissingTbPort { instance, .. } => instance,
             AnalyzerError::UnknownTbPort { instance, .. } => instance,
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance,
@@ -3330,6 +3350,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidForStep { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidTbUsage { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::UnknownTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance.as_ref(),
@@ -3467,6 +3488,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { token_source, .. } => *token_source,
             AnalyzerError::InvalidForStep { token_source, .. } => *token_source,
             AnalyzerError::InvalidTbUsage { token_source, .. } => *token_source,
+            AnalyzerError::InvalidTestbenchModuleUsage { token_source, .. } => *token_source,
             AnalyzerError::MissingTbPort { token_source, .. } => *token_source,
             AnalyzerError::UnknownTbPort { token_source, .. } => *token_source,
             AnalyzerError::ComponentInterfaceMismatch { token_source, .. } => *token_source,
@@ -4180,6 +4202,16 @@ impl AnalyzerError {
             instance: None,
         }
     }
+
+    pub fn invalid_testbench_module_usage(token: &TokenRange) -> Self {
+        AnalyzerError::InvalidTestbenchModuleUsage {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+
     pub fn missing_tb_port(name: &str, port: &str, token: &TokenRange) -> Self {
         AnalyzerError::MissingTbPort {
             name: name.into(),
@@ -5534,12 +5566,14 @@ impl fmt::Display for InvalidForStepKind {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidTestKind {
     NoTopModuleCocotb,
+    TestWithTestbench,
 }
 
 impl fmt::Display for InvalidTestKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvalidTestKind::NoTopModuleCocotb => "`cocotb` test requires top module name at the second argument of `#[test]` attribute".fmt(f),
+            InvalidTestKind::TestWithTestbench => "`#[test]` and `#[testbench]` can't be applied to the same module".fmt(f),
         }
     }
 }

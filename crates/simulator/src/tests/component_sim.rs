@@ -4961,6 +4961,53 @@ fn nested_test_module_components() {
 }
 
 #[test]
+fn testbench_module_components() {
+    let code = r#"
+    #[testbench]
+    module harness {
+        inst clk: $tb::clock_gen;
+
+        var d: logic<8>;
+        var q: logic<8>;
+        var y: logic<64>;
+        var g: $comp::golden;
+
+        inst m: $comp::mirror ( clk, d, q );
+
+        initial {
+            g.set(7);
+            y = g.get();
+            $assert(y == 7, "nested method");
+            d = 8'h5a;
+            clk.next();
+            $assert(q == 8'h5a, "nested component output");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u: harness;
+
+        var x: logic<64>;
+
+        initial {
+            u.g.set(42);
+            x = u.g.get();
+            $assert(x == 42, "hierarchical method");
+        }
+    }
+    "#;
+    LazyLock::force(&REGISTER);
+    for config in Config::all() {
+        let ir = analyze_component_top(code, &config, "top")
+            .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
 fn nested_component_resolves_hierarchical_connection_locally() {
     // `dut` names the harness's own instance, not the parent's `dut`.
     let code = r#"

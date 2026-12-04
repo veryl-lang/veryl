@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, InvalidForRangeKind};
 use crate::attribute::Attribute;
 use crate::attribute_table;
+use crate::tb_component::is_tb_namespace;
 use veryl_parser::ParolError;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
@@ -57,11 +58,27 @@ impl VerylGrammarTrait for CheckStatement {
         Ok(())
     }
 
+    // Checked here rather than in IR conversion because an inactive `ifdef`
+    // branch is skipped there but still emitted.
+    fn scoped_identifier(&mut self, arg: &ScopedIdentifier) -> Result<(), ParolError> {
+        if let HandlerPoint::Before = self.point
+            && !self.in_test_module
+            && let ScopedIdentifierGroup::DollarIdentifier(x) = arg.scoped_identifier_group.as_ref()
+            && is_tb_namespace(x.dollar_identifier.dollar_identifier_token.token.text)
+        {
+            self.errors
+                .push(AnalyzerError::invalid_tb_usage(&arg.into()));
+        }
+        Ok(())
+    }
+
     fn module_declaration(&mut self, arg: &ModuleDeclaration) -> Result<(), ParolError> {
         match self.point {
             HandlerPoint::Before => {
                 let attrs = attribute_table::get(&arg.module.module_token.token);
-                self.in_test_module = attrs.iter().any(|a| matches!(a, Attribute::Test(..)));
+                self.in_test_module = attrs
+                    .iter()
+                    .any(|a| matches!(a, Attribute::Test(..) | Attribute::Testbench));
             }
             HandlerPoint::After => {
                 self.in_test_module = false;

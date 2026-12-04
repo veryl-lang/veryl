@@ -7823,3 +7823,36 @@ endmodule
     println!("ret\n{}exp\n{}", ret, expect);
     assert_eq!(ret, expect);
 }
+
+#[test]
+fn testbench_module_is_not_emitted() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module ModuleTop (
+    o_cnt: output logic<8>,
+) {
+    assign o_cnt = 0;
+}
+
+#[testbench]
+module ModuleTb (
+    o_cnt: output logic<8>,
+) {
+    inst clk: $tb::clock_gen;
+    var cnt: logic<8>;
+    always_ff (clk) {
+        cnt = cnt + 1;
+    }
+    assign o_cnt = cnt;
+    initial {
+        clk.next(5);
+    }
+}
+"#;
+
+    let ret = emit(&metadata, code);
+
+    assert!(ret.contains("module prj_ModuleTop"));
+    assert!(!ret.contains("module prj_ModuleTb"));
+    assert!(!ret.contains("clock_gen"));
+}

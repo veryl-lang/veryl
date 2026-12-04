@@ -37,6 +37,7 @@ use crate::symbol::{
 };
 use crate::symbol_path::{GenericSymbol, GenericSymbolPath, SymbolPath, SymbolPathNamespace};
 use crate::symbol_table;
+use crate::tb_component::is_tb_namespace;
 use crate::value::Value;
 use crate::{HashMap, HashSet, ir_error};
 use std::sync::Arc;
@@ -780,7 +781,10 @@ impl Conv<&VarDeclaration> for ir::Declaration {
                 match &c.kind {
                     TbComponentKind::External(component) => {
                         if !context.in_test_module {
-                            context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                            if !is_tb_namespace(ud.path.paths[0].base.text) {
+                                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            }
                             return Ok(ir::Declaration::Null);
                         }
                         if let Some(manifest) = crate::component_manifest_table::get(*component)
@@ -1514,16 +1518,41 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             .scoped_identifier
             .as_ref()
             .into();
+
+        // A #[testbench] module is not emitted, so an instance of it in
+        // emitted code would reference a missing module.
+        if let Ok(symbol) = symbol_table::resolve(&path)
+            && let SymbolKind::Module(target) = &symbol.found.kind
+            && target.testbench
+            && !context.in_test_module
+        {
+            let token: TokenRange = value
+                .component_instantiation
+                .scoped_identifier
+                .as_ref()
+                .into();
+            context.insert_error(AnalyzerError::invalid_testbench_module_usage(&token));
+            return Ok(ir::Declaration::Null);
+        }
+
         if let Ok(symbol) = symbol_table::resolve(&path)
             && let SymbolKind::TbComponent(ref tb_prop) = symbol.found.kind
         {
             if !context.in_test_module {
-                let token: TokenRange = value
+                let type_path: GenericSymbolPath = value
                     .component_instantiation
                     .scoped_identifier
                     .as_ref()
                     .into();
-                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                if !is_tb_namespace(type_path.paths[0].base.text) {
+                    let token: TokenRange = value
+                        .component_instantiation
+                        .scoped_identifier
+                        .as_ref()
+                        .into();
+                    context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                }
                 return Ok(ir::Declaration::Null);
             }
 

@@ -22932,6 +22932,97 @@ module ModuleB {
     );
 }
 
+fn doc_of(name: &str) -> crate::symbol::DocComment {
+    symbol_table::get_all()
+        .into_iter()
+        .find(|x| x.token.line != 0 && x.token.to_string() == name)
+        .unwrap_or_else(|| panic!("symbol `{name}` not found"))
+        .doc_comment
+}
+
+#[test]
+fn block_doc_comment() {
+    let code = r#"/**
+a
+
+b
+*/
+module ModuleA (
+    /** Reset */
+    i_rst: input reset,
+    i_clk: input clock, /** Clock */
+) {
+    /**
+        indented
+          more
+    */
+    var x: logic;
+
+    /** single line */
+    #[allow(multiple_assign)]
+    var y: logic;
+
+    /* plain */
+    var z: logic;
+
+    /**/
+    var w: logic;
+
+    /*** banner ***/
+    var v: logic;
+}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "a\n\nb\n");
+    assert_eq!(doc_of("ModuleA").format(true), "a\n");
+    assert_eq!(doc_of("i_clk").format(false), "Clock\n");
+    assert_eq!(doc_of("i_rst").format(false), "Reset\n");
+    assert_eq!(doc_of("x").format(false), "indented\n  more\n");
+    assert_eq!(doc_of("y").format(false), "single line\n");
+    assert!(doc_of("z").is_empty());
+    assert!(doc_of("w").is_empty());
+    assert!(doc_of("v").is_empty());
+}
+
+#[test]
+fn line_doc_comment_format() {
+    let code = r#"///
+/// Summary
+/// Detail
+module ModuleA {}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "\n Summary\n Detail\n");
+    assert_eq!(doc_of("ModuleA").format(true), " Summary\n");
+}
+
+#[test]
+fn block_doc_comment_wavedrom() {
+    let code = r#"/**
+```wavedrom
+{signal: [{name: 'sig', wave: '01Q10'}]}
+```
+*/
+module ModuleA (
+    clk: input clock,
+    rst: input reset,
+) {}
+"#;
+    let errors = analyze(code);
+    let wavedrom_errors: Vec<_> = errors
+        .iter()
+        .filter(|e| matches!(e, AnalyzerError::InvalidWavedrom { .. }))
+        .collect();
+    assert_eq!(wavedrom_errors.len(), 1);
+
+    let block = doc_of("ModuleA").extract_wavedrom_block(false).unwrap();
+    assert_eq!(block.fence_line, 2);
+    assert_eq!(block.end_line, 4);
+    assert_eq!(block.find_line_containing("01Q10"), Some(3));
+}
+
 #[test]
 fn unevaluable_value_for_range() {
     // non-const variable used as generate for range bound
@@ -29265,6 +29356,226 @@ fn op_assign_on_multidimensional_struct_array_element() {
             b[1][2] |= 16'h0002;
         }
         assign o = b[1][2];
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_attribute() {
+    let code = r#"
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_features_need_the_attribute() {
+    let code = r#"
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvisibleIndentifier { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_outside_test_is_rejected() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTestbenchModuleUsage { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_from_test_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[test(t)]
+    module ModuleB {
+        inst dut: ModuleA;
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_module_instantiated_from_testbench_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_attribute_takes_no_argument() {
+    let code = r#"
+    #[testbench(foo)]
+    module ModuleA {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn testbench_attribute_with_test_attribute() {
+    let code = r#"
+    #[test(t)]
+    #[testbench]
+    module ModuleA {
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTest {
+            cause: crate::analyzer_error::InvalidTestKind::TestWithTestbench,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tb_component_in_inactive_ifdef() {
+    let code = r#"
+    module ModuleA (
+        o_clk: output clock,
+    ) {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+            assign o_clk = u_clk;
+        }
+        #[else]
+        {
+            assign o_clk = 0;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            var f: $tb::file;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    #[ifdef(SIM)]
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_active_branch_is_reported_once() {
+    let code = r#"
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_inactive_ifdef_of_test_module() {
+    let code = r#"
+    #[test(t)]
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+        }
+        initial {
+            $finish();
+        }
     }
     "#;
 
