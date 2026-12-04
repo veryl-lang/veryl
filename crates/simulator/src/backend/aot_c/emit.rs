@@ -4305,6 +4305,8 @@ struct CompileJob {
     cell: AotCell,
     /// A batch's events, filled from its table instead of `cell`.
     fanout: Vec<AotCell>,
+    /// Compilers it runs at once: its translation units, within the pool.
+    slots: usize,
 }
 
 // Largest source first: cold, longest-job-first shortens the makespan; warm,
@@ -4330,27 +4332,45 @@ impl Ord for CompileJob {
 }
 
 struct CompileQueue {
-    jobs: Mutex<BinaryHeap<CompileJob>>,
+    state: Mutex<QueueState>,
     ready: Condvar,
+    /// Compiler slots in all, fixed when the pool starts.
+    slots: usize,
+}
+
+struct QueueState {
+    jobs: BinaryHeap<CompileJob>,
+    /// Compiler slots not taken by a running job.
+    free: usize,
 }
 
 /// Concurrent external `cc` cap — the `-jN` knob for the compile pool (see
-/// [`compile_pool`]).  Default `max(2, available_parallelism / 4)`, override
-/// with `VERYL_AOT_C_COMPILE_JOBS`.  Only a quarter of the cores because
-/// `veryl test` already runs the testbenches on `available_parallelism` sim
-/// threads; sizing this background pool at the core count makes the (mostly
-/// wasted) compiles contend with that useful work and slows the suite.  The
-/// floor of 2 lets a boot compile its comb and clock-event in parallel.
+/// [`compile_pool`]), counted in compiler processes.  Override with
+/// `VERYL_AOT_C_COMPILE_JOBS`.  By default the cores the simulation threads
+/// leave free ([`set_sim_threads`]), so the compiles never contend with that
+/// useful work; a quarter of the cores when the caller has not said.  Never
+/// fewer than 2, so a split source still compiles in parallel.
 fn compile_jobs() -> usize {
     std::env::var("VERYL_AOT_C_COMPILE_JOBS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map(|n| (n.get() / 4).max(2))
-                .unwrap_or(2)
+            let cores = thread::available_parallelism().map_or(1, |n| n.get());
+            match SIM_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => cores / 4,
+                sims => cores.saturating_sub(sims),
+            }
+            .max(2)
         })
+}
+
+static SIM_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many simulation threads the caller runs at once, which sizes the
+/// background compile pool.  Takes effect only before the first compile.
+pub fn set_sim_threads(n: usize) {
+    SIM_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Background-compile niceness (`VERYL_AOT_C_NICE`, default 10; 0 keeps the
@@ -4391,26 +4411,35 @@ static POOL: OnceLock<Arc<CompileQueue>> = OnceLock::new();
 
 fn compile_pool() -> &'static CompileQueue {
     POOL.get_or_init(|| {
+        let slots = compile_jobs();
         let queue = Arc::new(CompileQueue {
-            jobs: Mutex::new(BinaryHeap::new()),
+            state: Mutex::new(QueueState {
+                jobs: BinaryHeap::new(),
+                free: slots,
+            }),
             ready: Condvar::new(),
+            slots,
         });
-        for _ in 0..compile_jobs() {
+        for _ in 0..slots {
             let queue = Arc::clone(&queue);
             let _ = thread::Builder::new()
                 .name("veryl-aot-cc".into())
                 .spawn(move || {
                     renice_compile_thread();
                     loop {
+                        // The largest job waits for its slots rather than
+                        // letting smaller ones overtake it.
                         let job = {
-                            let Ok(mut jobs) = queue.jobs.lock() else {
+                            let Ok(mut state) = queue.state.lock() else {
                                 break; // poisoned: drop this worker
                             };
                             loop {
-                                if let Some(job) = jobs.pop() {
+                                if state.jobs.peek().is_some_and(|j| j.slots <= state.free) {
+                                    let job = state.jobs.pop().expect("peeked");
+                                    state.free -= job.slots;
                                     break job;
                                 }
-                                jobs = match queue.ready.wait(jobs) {
+                                state = match queue.ready.wait(state) {
                                     Ok(g) => g,
                                     Err(_) => return,
                                 };
@@ -4420,12 +4449,16 @@ fn compile_pool() -> &'static CompileQueue {
                         // the pool (compile_source returns Err for all expected
                         // failures, so this only ever fires on a bug).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let Ok(m) = compile_source(&job.src)
+                            if let Ok(m) = compile_source_with_slots(&job.src, job.slots)
                                 && tev_ready(&job.src)
                             {
                                 publish(m, &job.cell, &job.fanout);
                             }
                         }));
+                        if let Ok(mut state) = queue.state.lock() {
+                            state.free += job.slots;
+                            queue.ready.notify_all();
+                        }
                     }
                 });
         }
@@ -4463,16 +4496,17 @@ fn compile_or_spawn_fanout(src: String, async_mode: bool, fanout: Vec<AotCell>) 
 
 fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCell>) {
     if async_mode {
+        let pool = compile_pool();
         let job = CompileJob {
+            slots: planned_units(&src).min(pool.slots),
             src,
             cell: Arc::clone(&cell),
             fanout,
         };
-        let pool = compile_pool();
         // A poisoned queue just leaves the cell empty → Cranelift handles it.
-        if let Ok(mut jobs) = pool.jobs.lock() {
-            jobs.push(job);
-            pool.ready.notify_one();
+        if let Ok(mut state) = pool.state.lock() {
+            state.jobs.push(job);
+            pool.ready.notify_all();
         }
     } else if let Ok(m) = compile_source(&src)
         && tev_ready(&src)
@@ -6104,8 +6138,13 @@ fn wrap_expect(c: &str) -> String {
 /// Any failure (compile / dlopen / missing symbol) returns `Err`;
 /// `compile_or_spawn` discards it to fall back to Cranelift.
 pub fn compile_source(src: &str) -> Result<EmittedModule, String> {
+    compile_source_with_slots(src, usize::MAX)
+}
+
+/// [`compile_source`] running at most `slots` compilers at once.
+fn compile_source_with_slots(src: &str, slots: usize) -> Result<EmittedModule, String> {
     let cache_dir = aot_c_cache_dir().map_err(|e| format!("cache dir: {e}"))?;
-    compile_source_in(&cache_dir, src)
+    compile_source_in(&cache_dir, src, slots)
 }
 
 fn gc_age() -> Option<Duration> {
@@ -6324,6 +6363,29 @@ const CELL_FN_MARKER: &str = "static __attribute__((noinline)) uint64_t veryl_ao
 const TU_SPLIT_BYTES: usize = 1536 * 1024;
 const TU_SPLIT_MAX: usize = 8;
 
+/// How many compilers `src` runs: one per translation unit
+/// [`split_translation_units`] makes of it, one when it declines or the
+/// artifact is cached already.  Counted from the movable functions alone, so a
+/// source of an unrecognised shape may be planned more than it uses.
+fn planned_units(src: &str) -> usize {
+    let n = tu_split_count(src);
+    if n < 2 || !cfg!(unix) || is_compiled(src) {
+        return 1;
+    }
+    let chunks = src
+        .lines()
+        .filter(|l| split_fn_signature(l).is_some())
+        .count();
+    split_unit_count(n, chunks)
+}
+
+/// Units for a split asked for `n` of a source with `chunks` movable
+/// functions; below 2 the split declines.
+fn split_unit_count(n: usize, chunks: usize) -> usize {
+    // Every unit needs a chunk of its own.
+    n.min(chunks)
+}
+
 /// How many translation units to compile `src` as.
 ///
 /// Derived from the source alone, never from machine load: a split that varied
@@ -6372,12 +6434,13 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
         .filter(|(_, l)| split_fn_signature(l).is_some())
         .map(|(i, _)| i)
         .collect();
-    // Every unit needs a chunk of its own; the entry functions must follow the
-    // last chunk for the tail split below to hold.
-    let n = n.min(chunk_starts.len());
+    // Every unit needs a chunk of its own.
+    let n = split_unit_count(n, chunk_starts.len());
     if n < 2 {
         return None;
     }
+    // The entry functions must follow the last chunk for the tail split below
+    // to hold.
     let last_chunk = *chunk_starts.last()?;
     let entry_start = lines
         .iter()
@@ -6684,7 +6747,7 @@ fn is_compiled(src: &str) -> bool {
 /// so mutating it from one test perturbs every other test compiling
 /// concurrently (libtest runs tests multi-threaded by default).  Passing it
 /// as an argument keeps each test hermetic without touching shared state.
-fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, String> {
+fn compile_source_in(cache_dir: &Path, src: &str, slots: usize) -> Result<EmittedModule, String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all: {e}"))?;
     gc_orphan_temps(cache_dir);
 
@@ -6717,6 +6780,7 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
                 hash: &hash,
             },
             lock_path.as_deref(),
+            slots,
         )?;
         #[cfg(unix)]
         let (tmp_c, log_path) = (staged.tmp_c.clone(), staged.log.clone());
@@ -6949,6 +7013,7 @@ fn stage_compile(
     src: &str,
     key: &CompileKey,
     lock: Option<&Path>,
+    slots: usize,
 ) -> Result<StagedCompile, String> {
     let hash = key.hash;
     // Identical sources hash to the same published path, so a `cc -o` straight
@@ -6996,7 +7061,7 @@ fn stage_compile(
     } else {
         (
             SPLIT_COMPILE_SCRIPT,
-            split_script_args(&paths, key.flags, &unit_paths),
+            split_script_args(&paths, key.flags, &unit_paths, slots),
         )
     };
     let mut temps = vec![tmp_c.clone()];
@@ -7018,14 +7083,17 @@ pub fn detach_pending_compiles() {
         return;
     };
     let mut jobs = Vec::new();
-    if let Ok(mut heap) = pool.jobs.lock() {
-        while let Some(job) = heap.pop() {
+    if let Ok(mut state) = pool.state.lock() {
+        while let Some(job) = state.jobs.pop() {
             jobs.push(job);
         }
     }
     if jobs.is_empty() {
         return;
     }
+    // Runners times the compilers each job runs stays within the pool's slots.
+    let runners = pool.slots.min(jobs.len());
+    let slots = (pool.slots / runners).max(1);
     let Ok(cache_dir) = aot_c_cache_dir() else {
         return;
     };
@@ -7044,7 +7112,7 @@ pub fn detach_pending_compiles() {
             flags: &flags,
             hash: &hash,
         };
-        let Ok(staged) = stage_compile(&cache_dir, &job.src, &key, Some(&lock_path)) else {
+        let Ok(staged) = stage_compile(&cache_dir, &job.src, &key, Some(&lock_path), slots) else {
             continue;
         };
         // `exec` keeps the pid written into the lock for the compile.
@@ -7080,7 +7148,7 @@ pub fn detach_pending_compiles() {
         .arg(r#"nice -n "$1" xargs -0 -P "$2" -n 1 /bin/sh < "$3"; rm -f "$3""#)
         .arg("sh")
         .arg(compile_nice().to_string())
-        .arg(compile_jobs().to_string())
+        .arg(runners.to_string())
         .arg(&list_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -7119,11 +7187,13 @@ const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; l
 /// take the variadic slot.  `-shared` belongs to the link, so the caller sends
 /// two lists (see [`split_script_args`]).
 ///
-/// The units are backgrounded together rather than fed to one `cc`: a single
-/// invocation compiles them in sequence, which is the latency this exists to
-/// remove.
+/// The units are backgrounded rather than fed to one `cc`: a single invocation
+/// compiles them in sequence, which is the latency this exists to remove.  At
+/// most `$9` run at once, the slots the pool gave the job.  Without a portable
+/// wait for any child, the next unit waits for the oldest running one, so a
+/// slot may idle while that one finishes.
 #[cfg(unix)]
-const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; cf="$9"; shift 9; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; for u in "$@"; do "$cc" $cf -c "$u" -o "$u.o" & ps="$ps $!"; os="$os $u.o"; done; ok=1; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; "$cc" $cf -c "$u" -o "$u.o" & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// Whether a successful compile keeps its C source beside the `.so`
 /// (`VERYL_AOT_C_KEEP_SOURCE=1`).  Off by default: nothing reads it back, and
@@ -7193,6 +7263,7 @@ fn split_script_args(
     p: &CompileScriptPaths,
     flags: &[String],
     units: &[PathBuf],
+    slots: usize,
 ) -> Vec<std::ffi::OsString> {
     let compile_flags: Vec<&str> = flags
         .iter()
@@ -7213,6 +7284,7 @@ fn split_script_args(
             .unwrap_or_default(),
         p.log.as_os_str().to_os_string(),
         compile_mem_limit_kb().to_string().into(),
+        slots.clamp(1, units.len().max(1)).to_string().into(),
         compile_flags.join(" ").into(),
     ];
     args.extend(units.iter().map(|u| u.as_os_str().to_os_string()));
@@ -15514,7 +15586,7 @@ mod tests {
         for _ in 0..4 {
             let dir = tmp.clone();
             handles.push(thread::spawn(move || {
-                compile_source_in(&dir, src).map(|_| ())
+                compile_source_in(&dir, src, usize::MAX).map(|_| ())
             }));
         }
         let mut skip = false;
@@ -17407,7 +17479,7 @@ mod tests {
             let (script, args) = if split {
                 (
                     SPLIT_COMPILE_SCRIPT,
-                    split_script_args(&paths, &flags, &units),
+                    split_script_args(&paths, &flags, &units, units.len()),
                 )
             } else {
                 (COMPILE_SCRIPT, compile_script_args(&paths, &flags))
@@ -17435,6 +17507,61 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn split_script_runs_no_more_compilers_than_its_slots() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_slots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Each compile marks itself running, records how many are, and ends.
+        let fake_cc = tmp.join("slow_cc.sh");
+        write_executable(
+            &fake_cc,
+            &format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 : > \"$out.run\"\nls {d}/*.run | wc -l >> {d}/seen\nsleep 0.2\n\
+                 rm -f \"$out.run\"\n: > \"$out\"\n",
+                d = tmp.display()
+            ),
+        );
+        let cc = fake_cc.to_string_lossy();
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+        let tmp_c = tmp.join("t.c");
+        let so_path = tmp.join("p.so");
+        fs::write(&tmp_c, b"").unwrap();
+        let units: Vec<PathBuf> = (0..5).map(|i| tmp.join(format!("t.u{i}.c"))).collect();
+        for u in &units {
+            fs::write(u, b"").unwrap();
+        }
+        let paths = CompileScriptPaths {
+            cc: &cc,
+            tmp_so: &tmp.join("t.so"),
+            tmp_c: &tmp_c,
+            published_c: None,
+            published_so: &so_path,
+            lock: None,
+            log: &tmp.join("p.log"),
+        };
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SPLIT_COMPILE_SCRIPT)
+            .args(split_script_args(&paths, &flags, &units, 2))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(so_path.exists(), "every unit must still compile and link");
+        let seen: Vec<usize> = fs::read_to_string(tmp.join("seen"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        // The link runs the same `cc` once more, alone.
+        assert_eq!(seen.len(), units.len() + 1);
+        assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
+        assert!(seen.contains(&2), "the slots must be used: {seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn aot_cache_publish_survives_process_exit() {
         // A short run exits while cc is still going, so the publish must not
         // depend on this process surviving to rename the temp files.  The
@@ -17444,7 +17571,7 @@ mod tests {
         if let Ok(dir) = std::env::var(CHILD_DIR) {
             let dir = PathBuf::from(dir);
             thread::spawn(move || {
-                let _ = compile_source_in(&dir, "// AOT-C publish probe\n");
+                let _ = compile_source_in(&dir, "// AOT-C publish probe\n", usize::MAX);
             });
             thread::sleep(Duration::from_millis(200));
             std::process::exit(0);
@@ -17493,7 +17620,7 @@ mod tests {
     /// can't load on this host (e.g. cross-arch `cc` on Windows-on-ARM).
     /// Genuine compile failures still panic.
     fn compile_for_test(cache_dir: &Path, src: &str, what: &str) -> Option<EmittedModule> {
-        match compile_source_in(cache_dir, src) {
+        match compile_source_in(cache_dir, src, usize::MAX) {
             Ok(m) => Some(m),
             Err(e) if e.starts_with("dlopen") || e.starts_with("dlsym") => {
                 eprintln!("{what}: shared object not loadable on this host ({e}); skipping");
