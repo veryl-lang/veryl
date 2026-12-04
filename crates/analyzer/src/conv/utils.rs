@@ -27,6 +27,7 @@ use crate::symbol_path::{
     GenericSymbolPath, GenericSymbolPathKind, SymbolPath, SymbolPathNamespace,
 };
 use crate::symbol_table::{self, ResolveResult};
+use crate::tb_component::is_tb_namespace;
 use crate::r#unsafe::Unsafe;
 use crate::unsafe_table;
 use crate::value::Value;
@@ -1813,7 +1814,8 @@ pub fn eval_type(
                     }
                 }
                 SymbolKind::TbComponent(x) if x.kind.is_variable() => {
-                    if !context.in_test_module {
+                    // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                    if !context.in_test_module && !is_tb_namespace(path.paths[0].base.text) {
                         let token: TokenRange = path.paths[0].base.into();
                         context.insert_error(AnalyzerError::invalid_tb_usage(&token));
                     }

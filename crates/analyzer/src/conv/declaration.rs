@@ -37,6 +37,7 @@ use crate::symbol::{
 };
 use crate::symbol_path::{GenericSymbol, GenericSymbolPath, SymbolPath, SymbolPathNamespace};
 use crate::symbol_table;
+use crate::tb_component::is_tb_namespace;
 use crate::value::Value;
 use crate::{HashMap, HashSet, ir_error};
 use std::sync::Arc;
@@ -780,7 +781,10 @@ impl Conv<&VarDeclaration> for ir::Declaration {
                 match &c.kind {
                     TbComponentKind::External(component) => {
                         if !context.in_test_module {
-                            context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                            if !is_tb_namespace(ud.path.paths[0].base.text) {
+                                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            }
                             return Ok(ir::Declaration::Null);
                         }
                         if let Some(manifest) = crate::component_manifest_table::get(*component)
@@ -1502,26 +1506,6 @@ impl Conv<&InstDeclaration> for ir::Declaration {
     fn conv(context: &mut Context, value: &InstDeclaration) -> IrResult<Self> {
         let define_context: DefineContext = (&value.inst.inst_token).into();
         if !define_context.is_active(&context.config.defines) {
-            // An inactive `ifdef` branch is still emitted, so a `$tb`/`$comp`
-            // component in a non-test module has to be rejected here as well.
-            // The emitter has no case for one and would hit `unreachable!()`.
-            if !context.in_test_module {
-                let path: SymbolPathNamespace = value
-                    .component_instantiation
-                    .scoped_identifier
-                    .as_ref()
-                    .into();
-                if let Ok(symbol) = symbol_table::resolve(&path)
-                    && matches!(symbol.found.kind, SymbolKind::TbComponent(_))
-                {
-                    let token: TokenRange = value
-                        .component_instantiation
-                        .scoped_identifier
-                        .as_ref()
-                        .into();
-                    context.insert_error(AnalyzerError::invalid_tb_usage(&token));
-                }
-            }
             return Ok(ir::Declaration::Null);
         }
 
@@ -1555,12 +1539,20 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             && let SymbolKind::TbComponent(ref tb_prop) = symbol.found.kind
         {
             if !context.in_test_module {
-                let token: TokenRange = value
+                let type_path: GenericSymbolPath = value
                     .component_instantiation
                     .scoped_identifier
                     .as_ref()
                     .into();
-                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                if !is_tb_namespace(type_path.paths[0].base.text) {
+                    let token: TokenRange = value
+                        .component_instantiation
+                        .scoped_identifier
+                        .as_ref()
+                        .into();
+                    context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                }
                 return Ok(ir::Declaration::Null);
             }
 

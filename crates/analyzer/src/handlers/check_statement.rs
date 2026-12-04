@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, InvalidForRangeKind};
 use crate::attribute::Attribute;
 use crate::attribute_table;
+use crate::tb_component::is_tb_namespace;
 use veryl_parser::ParolError;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
@@ -53,6 +54,20 @@ impl VerylGrammarTrait for CheckStatement {
     ) -> Result<(), ParolError> {
         if let HandlerPoint::Before = self.point {
             self.statement_depth_in_always_ff += 1;
+        }
+        Ok(())
+    }
+
+    // Checked here rather than in IR conversion because an inactive `ifdef`
+    // branch is skipped there but still emitted.
+    fn scoped_identifier(&mut self, arg: &ScopedIdentifier) -> Result<(), ParolError> {
+        if let HandlerPoint::Before = self.point
+            && !self.in_test_module
+            && let ScopedIdentifierGroup::DollarIdentifier(x) = arg.scoped_identifier_group.as_ref()
+            && is_tb_namespace(x.dollar_identifier.dollar_identifier_token.token.text)
+        {
+            self.errors
+                .push(AnalyzerError::invalid_tb_usage(&arg.into()));
         }
         Ok(())
     }

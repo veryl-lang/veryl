@@ -6,6 +6,7 @@ use crate::symbol::{
 };
 use crate::symbol_path::{GenericSymbol, GenericSymbolPath, GenericSymbolPathKind};
 use crate::symbol_table::SymbolTable;
+use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_token::{Token, VerylToken};
 
@@ -454,6 +455,11 @@ fn insert_runtime_args(symbol_table: &mut SymbolTable, tb_ns: &Namespace) {
         &[("name", Direction::Input), ("default", Direction::Input)],
         Some(builtin_type(TypeKind::String)),
     );
+}
+
+/// Whether `text` names the `$tb` or `$comp` namespace.
+pub fn is_tb_namespace(text: StrId) -> bool {
+    text == resource_table::insert_str("$tb") || text == resource_table::insert_str("$comp")
 }
 
 pub fn insert_symbols(symbol_table: &mut SymbolTable, namespace: &Namespace) {
