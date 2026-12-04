@@ -1,8 +1,10 @@
 use crate::conv::Context;
+use crate::ir::Module;
 use crate::ir::assign_table::{AssignContext, AssignTable};
+use crate::ir::write_summary::lifted_processes;
 use crate::ir::{
-    AssignDestination, Component, Comptime, Expression, FfTable, Statement, VarId, VarIndex,
-    VarSelect,
+    AssignDestination, Component, Comptime, Expression, FfTable, Statement, SystemFunctionInput,
+    VarId, VarIndex, VarSelect,
 };
 use crate::value::Value;
 use indent::indent_all_by;
@@ -159,6 +161,71 @@ pub struct ExternalConnect {
     pub token: TokenRange,
 }
 
+/// An argument of a component method call.
+#[derive(Clone)]
+pub enum ComponentArg {
+    Value(SystemFunctionInput),
+    /// An argument the manifest declares as a reference
+    /// (`tb.probe("x", dut.x)`): the component gets a port bound to each
+    /// referenced variable.
+    Ref(ComponentRef),
+}
+
+impl fmt::Display for ComponentArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ComponentArg::Value(x) => x.fmt(f),
+            ComponentArg::Ref(x) => {
+                let path = x.members.first().map_or("", |m| m.path.as_str());
+                match &x.modport {
+                    Some((_, modport)) => match path.rsplit_once('.') {
+                        Some((instance, _)) => write!(f, "{instance}.{modport}"),
+                        None => modport.fmt(f),
+                    },
+                    None => path.fmt(f),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ComponentRef {
+    /// The interface and modport of a modport reference; `None` for a
+    /// signal.
+    pub modport: Option<(String, StrId)>,
+    /// One per referenced variable: the signal, or each member of the
+    /// modport.
+    pub members: Vec<ComponentRefMember>,
+}
+
+/// How the component uses a referenced variable.
+#[derive(Clone)]
+pub enum ComponentRefRole {
+    Input,
+    Output(Box<AssignDestination>),
+    /// Fires the component's `on_clock`.
+    Clock(VarId),
+    /// Fires the component's `on_reset`.
+    Reset(VarId),
+}
+
+#[derive(Clone)]
+pub struct ComponentRefMember {
+    /// Member name of a modport reference.
+    pub member: Option<StrId>,
+    /// Reads the variable.
+    pub expr: Expression,
+    pub role: ComponentRefRole,
+    /// Width of the variable (one element).
+    pub width: u32,
+    /// Packed dimensions, outermost first.
+    pub dims: Vec<u32>,
+    /// Hierarchical path, for the component's diagnostics.
+    pub path: String,
+    pub token: TokenRange,
+}
+
 impl ExternalDeclaration {
     /// Direction is unknown until load time; treat plain-variable
     /// connections like SystemVerilog blackbox ports (may be read or
@@ -304,37 +371,12 @@ impl fmt::Display for FfDeclaration {
 #[derive(Clone)]
 pub struct InstInput {
     pub id: VarId,
-    /// One entry per port array element for a slice of an unpacked array
-    /// (`i: arr[2*n+:2]`), which has no single-expression form; one entry
-    /// otherwise.
-    pub exprs: Vec<Expression>,
-}
-
-impl InstInput {
-    pub fn single(&self) -> Option<&Expression> {
-        if self.exprs.len() == 1 {
-            Some(&self.exprs[0])
-        } else {
-            None
-        }
-    }
+    pub expr: Expression,
 }
 
 impl fmt::Display for InstInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ret = format!("{} <- ", self.id);
-
-        if self.exprs.len() == 1 {
-            ret.push_str(&format!("{}", self.exprs[0]));
-        } else if !self.exprs.is_empty() {
-            ret.push_str(&format!("{{{}", self.exprs[0]));
-            for e in &self.exprs[1..] {
-                ret.push_str(&format!(", {}", e));
-            }
-            ret.push('}');
-        }
-
-        ret.fmt(f)
+        write!(f, "{} <- {}", self.id, self.expr)
     }
 }
 
@@ -379,9 +421,8 @@ pub struct InstDeclaration {
     pub hierarchy: Vec<StrId>,
     pub inputs: Vec<InstInput>,
     pub outputs: Vec<InstOutput>,
-    /// Bindings for interface members captured by imported modport functions.
-    /// These members do not appear in `inputs` or `outputs` because the
-    /// modport exposes the function rather than the underlying signal.
+    /// Reference bindings for direction-free interface members and members
+    /// captured by imported modport functions.
     pub interface_bindings: Vec<InstInterfaceBinding>,
     /// `Arc`-shared: without it, repeated instantiations of the same generic
     /// module each deep-clone the `Component`, blowing pass2 memory.
@@ -396,10 +437,14 @@ impl InstDeclaration {
                 dst.eval_assign(context, assign_table, AssignContext::Ff);
             }
         }
-
         if let Component::SystemVerilog(x) = self.component.as_ref() {
             for dst in &x.connects {
                 dst.eval_assign(context, assign_table, AssignContext::SystemVerilog);
+            }
+        }
+        for process in lifted_processes(context, self, Module::is_direction_free_member) {
+            for write in &process.writes {
+                assign_table.insert_region(context, write);
             }
         }
     }
@@ -411,8 +456,31 @@ impl InstDeclaration {
     /// `from_ff=false` so the `is_ff` classifier ignores them.
     pub fn gather_ff(&self, context: &mut Context, table: &mut FfTable, decl: usize) {
         for input in &self.inputs {
-            for expr in &input.exprs {
-                expr.gather_ff(context, table, decl, None, false);
+            input.expr.gather_ff(context, table, decl, None, false);
+        }
+        if let Component::Module(module) = self.component.as_ref() {
+            for binding in &self.interface_bindings {
+                if !module
+                    .variables
+                    .get(&binding.child)
+                    .is_some_and(|v| v.kind == crate::ir::VarKind::Inout)
+                {
+                    continue;
+                }
+                if let Some(parent) = context.get_variable_info(binding.parent) {
+                    let comptime = Comptime::from_type(
+                        parent.r#type,
+                        crate::symbol::ClockDomain::None,
+                        self.token,
+                    );
+                    let expr = Expression::Term(Box::new(crate::ir::Factor::Variable(
+                        binding.parent,
+                        binding.index.clone(),
+                        binding.select.clone(),
+                        comptime,
+                    )));
+                    expr.gather_ff(context, table, decl, None, false);
+                }
             }
         }
     }

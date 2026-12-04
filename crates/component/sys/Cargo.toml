@@ -1,6 +1,6 @@
 [package]
 name                  = "veryl-component-sys"
-version               = "0.1.1"
+version               = "0.2.0"
 authors.workspace     = true
 repository.workspace  = true
 keywords.workspace    = true
@@ -12,6 +12,6 @@ edition.workspace     = true
 
 [package.metadata.release]
 # Block the release if the public API/ABI broke without a version bump.
-pre-release-hook = ["cargo", "semver-checks", "check-release", "--package", "veryl-component-sys"]
+pre-release-hook = ["../../../support/scripts/semver_check.sh", "veryl-component-sys", "{{prev_version}}", "{{version}}"]
 
 [dependencies]

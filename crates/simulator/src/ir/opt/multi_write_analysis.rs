@@ -1,9 +1,10 @@
 //! Analyzer-IR multi-RMW write analysis.
 //!
 //! Walks `air::Declaration` (post comb_to_ff_hoist) and computes
-//! per-`(VarId, element_index)` max writes per cycle event.  An element
-//! with ≥2 writes in any event is "multi-RMW" and requires dual-slot
-//! storage (the packed layout cannot be applied).
+//! per-`(VarId, element_index)` max writes per commit.  An element
+//! with ≥2 writes in any commit is "multi-RMW" and requires dual-slot
+//! storage (the packed layout cannot be applied).  A runtime-index write
+//! counts against every element of its array and is reported at element 0.
 //!
 //! Operating on analyzer IR lets `create_variable_meta` allocate
 //! packed-aware FF storage from the start, avoiding a post-hoc remap
@@ -18,7 +19,7 @@ use veryl_analyzer::ir as air;
 use veryl_analyzer::ir::VarId;
 
 /// Returns the set of `(VarId, element_index)` pairs that receive ≥2
-/// writes in any single cycle event.  `decls` should be the post-hoist
+/// writes in any single commit.  `decls` should be the post-hoist
 /// declaration list so comb-to-FF hoist writes are attributed to FF
 /// blocks.
 ///
@@ -30,20 +31,16 @@ pub fn analyze_multi_write(
     analyzer_ctx: &mut AnalyzerContext,
     force_all_ff: bool,
 ) -> HashSet<(VarId, usize)> {
-    // Group declarations by event identity.  Multiple `FfDeclaration`s
-    // with the same `(clock, reset)` are merged at simulator level
-    // (`events.values()` in `collect_multi_write_offsets`), so writes
-    // within them accumulate per cycle.
+    // Writes accumulate over every declaration that can land in one commit:
+    // the `always_ff` blocks on a clock share its event whatever their reset,
+    // a copied clock's event joins its source's, and blocks on different
+    // clocks sharing an async reset fire in one reset event.
     let mut events: HashMap<EventKey, Vec<&Vec<air::Statement>>> = HashMap::default();
 
     for decl in decls {
         match decl {
             air::Declaration::Ff(ff) => {
-                let key = EventKey::Ff {
-                    clock: ff.clock.id,
-                    reset: ff.reset.as_ref().map(|r| r.id),
-                };
-                events.entry(key).or_default().push(&ff.statements);
+                events.entry(EventKey::Ff).or_default().push(&ff.statements);
             }
             air::Declaration::Comb(c) if force_all_ff => {
                 events
@@ -64,9 +61,19 @@ pub fn analyze_multi_write(
                 *event_counts.entry(k).or_insert(0) += n;
             }
         }
-        for (k, n) in event_counts {
-            if n >= 2 {
-                result.insert(k);
+        let dynamic: HashMap<VarId, u32> = event_counts
+            .iter()
+            .filter(|((_, elem), _)| *elem == DYNAMIC)
+            .map(|((id, _), n)| (*id, *n))
+            .collect();
+        for ((id, elem), n) in event_counts {
+            let total = if elem == DYNAMIC {
+                n
+            } else {
+                n + dynamic.get(&id).copied().unwrap_or(0)
+            };
+            if total >= 2 {
+                result.insert((id, if elem == DYNAMIC { 0 } else { elem }));
             }
         }
     }
@@ -76,7 +83,7 @@ pub fn analyze_multi_write(
 
 #[derive(Eq, PartialEq, Hash, Clone)]
 enum EventKey {
-    Ff { clock: VarId, reset: Option<VarId> },
+    Ff,
     Comb,
 }
 
@@ -96,8 +103,7 @@ fn count_writes_seq(
     result
 }
 
-/// Branches take per-key max; a loop counts one iteration, save for the
-/// partial writes `add_dst_write` raises.
+/// Branches take per-key max; repeated loop writes require dual-slot storage.
 fn count_writes_one(
     stmt: &air::Statement,
     ctx: &mut AnalyzerContext,
@@ -126,7 +132,12 @@ fn count_writes_one(
             merge_branches_max(&t, &f, &mut result);
         }
         Statement::For(f) => {
-            return count_writes_seq(&f.body, ctx, true);
+            let iterations = f.range.eval_iter(ctx);
+            if iterations.as_ref().is_some_and(Vec::is_empty) {
+                return result;
+            }
+            let repeated = iterations.as_ref().is_none_or(|values| values.len() > 1);
+            return count_writes_seq(&f.body, ctx, in_for || repeated);
         }
         Statement::FunctionCall(call) => {
             for outputs in call.outputs.values() {
@@ -144,22 +155,27 @@ fn count_writes_one(
     result
 }
 
+/// Per-key max, except that an element's count is taken together with its
+/// array's runtime-index count, so that their sum stays the worst path's.
 fn merge_branches_max(
     a: &HashMap<(VarId, usize), u32>,
     b: &HashMap<(VarId, usize), u32>,
     out: &mut HashMap<(VarId, usize), u32>,
 ) {
-    for (k, n) in a {
-        let e = out.entry(*k).or_insert(0);
-        if *n > *e {
-            *e = *n;
-        }
-    }
-    for (k, n) in b {
-        let e = out.entry(*k).or_insert(0);
-        if *n > *e {
-            *e = *n;
-        }
+    let dynamic =
+        |m: &HashMap<(VarId, usize), u32>, id: VarId| m.get(&(id, DYNAMIC)).copied().unwrap_or(0);
+    for k in a.keys().chain(b.keys()) {
+        let (id, elem) = *k;
+        let (da, db) = (dynamic(a, id), dynamic(b, id));
+        let d = da.max(db);
+        let n = if elem == DYNAMIC {
+            d
+        } else {
+            let na = a.get(k).copied().unwrap_or(0) + da;
+            let nb = b.get(k).copied().unwrap_or(0) + db;
+            na.max(nb) - d
+        };
+        out.insert(*k, n);
     }
 }
 
@@ -230,10 +246,12 @@ fn check_dyn_dst(dst: &air::AssignDestination, out: &mut HashSet<VarId>) {
     }
 }
 
-/// Mirror of `AssignDestination::gather_ff` element resolution.  A
-/// non-const index in the simulator becomes `AssignDynamic` at
-/// `base_offset = element[0].current_offset`, so we key the
-/// indeterminate case at `(id, 0)` to match.
+/// The element key of a write that may land on any element: a runtime index,
+/// a whole array, or a partial index into a multi-dimensional one.
+const DYNAMIC: usize = usize::MAX;
+
+/// `AssignDestination::gather_ff` element resolution, except that a runtime
+/// index is keyed at `DYNAMIC`.
 fn add_dst_write(
     dst: &air::AssignDestination,
     ctx: &mut AnalyzerContext,
@@ -248,16 +266,11 @@ fn add_dst_write(
         return;
     }
 
-    // A `for` still standing here has a runtime bound (a constant one is
-    // unrolled first), so one write site lands on the same slot repeatedly.  A
+    // A retained loop can write the same slot on successive iterations. A
     // packed FF merges a PARTIAL write against the slot's pre-edge value, which
     // keeps only the last repeat to land in a word; two writes earn the dual
     // slot the merges forward.  A whole element per iteration needs no merge.
-    let n = if in_for && (!dst.select.0.is_empty() || dst.select.1.is_some()) {
-        2
-    } else {
-        1
-    };
+    let n = if in_for { 2 } else { 1 };
 
     if let Some(idx_vec) = dst.index.eval_value(ctx)
         && let Some(flat) = variable.r#type.array.calc_index(&idx_vec)
@@ -266,5 +279,5 @@ fn add_dst_write(
         return;
     }
 
-    *out.entry((dst.id, 0)).or_insert(0) += n;
+    *out.entry((dst.id, DYNAMIC)).or_insert(0) += n;
 }

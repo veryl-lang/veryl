@@ -50,7 +50,7 @@ impl LsIncremental {
         let hash = veryl_cache::content_hash(text.as_bytes());
 
         let entry = self.store.entry(&src);
-        if !entry.is_some_and(|x| x.hash == hash && x.fragment.is_some()) {
+        if !entry.is_some_and(|x| x.file_hash == hash && x.fragment.is_some()) {
             return false;
         }
         let Some(bytes) = entry.and_then(|x| self.store.load(x)) else {
@@ -69,7 +69,7 @@ impl LsIncremental {
         scope::set_project(prj, is_root);
 
         match fragment_cache::restore(&fragment, prj) {
-            Ok(()) => {
+            Ok(_) => {
                 self.store.keep(&src);
                 self.restored += 1;
                 true
@@ -198,7 +198,16 @@ incremental = true
                 let mut metadata = Metadata::load(root.join("Veryl.toml")).unwrap();
                 let paths = metadata.paths::<&str>(&[], false, false).unwrap();
                 let analyzer = Analyzer::new(&metadata);
-                let mut inc = LsIncremental::open(&metadata).expect("store opens");
+                // On macOS the previous run's lock can still be visible right
+                // after it was closed, so a non-blocking open may transiently fail.
+                let mut inc = (0..100)
+                    .find_map(|_| {
+                        LsIncremental::open(&metadata).or_else(|| {
+                            thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        })
+                    })
+                    .expect("store opens");
 
                 for path in &paths {
                     let text = fs::read_to_string(&path.src).unwrap();

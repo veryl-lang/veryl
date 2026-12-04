@@ -2,8 +2,8 @@ use crate::analyzer_error::{AnalyzerError, InvalidSelectKind};
 use crate::conv::Context;
 use crate::conv::utils::get_component;
 use crate::ir::{
-    Component, Expression, IrResult, Op, Shape, ShapeRef, Signature, VarIndex, VarPath, VarSelect,
-    VarSelectOp,
+    Component, Expression, Factor, IrResult, Op, Shape, ShapeRef, Signature, VarIndex, VarPath,
+    VarSelect, VarSelectOp,
 };
 use crate::ir_error;
 use crate::literal::TypeLiteral;
@@ -44,6 +44,58 @@ pub struct MemberSelectDomain {
 }
 
 impl PartSelectPath {
+    /// Enum type selected by a member-relative `select` before rebasing onto
+    /// the base variable. Returns `Some` on reads landing on a whole enum
+    /// member (`s.e`, `s[0].e`) or a single element of a packed enum array
+    /// member (`s.arr[0]`, `s[0].arr[1]`), and `None` for bit/range selects.
+    pub fn selected_enum_read(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() || select.1.is_some() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        if select.0.len() == prefix_dims {
+            Some(member.r#type.clone())
+        } else if select.0.len() == total_dims {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
+    /// Scalar enum type targeted by an assignment destination's member-relative
+    /// `select` before rebasing onto the base variable. Returns `Some` when the
+    /// assignment targets a scalar enum member (`s.e`, `s[0].e`, `s.e[0]`) or a
+    /// single element of a packed enum array member (`s.arr[0]`, `s[0].arr[1]`,
+    /// `s.arr[0][0]`), and `None` when writing a packed enum array as a vector.
+    pub fn selected_enum_write(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        let targets_scalar = if member.r#type.width.is_empty() {
+            select.0.len() >= prefix_dims
+        } else if select.1.is_some() {
+            select.0.len() > total_dims
+        } else {
+            select.0.len() >= total_dims
+        };
+        if targets_scalar {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn to_base_select_with_domain(
         &self,
         context: &mut Context,
@@ -106,17 +158,38 @@ impl PartSelectPath {
     }
 
     pub fn to_base_select(&self, context: &mut Context, select: &VarSelect) -> Option<VarSelect> {
+        if self.base.total_width()? == 0 || (select.1.is_some() && select.0.is_empty()) {
+            return None;
+        }
         let mut pos_width: Option<(Expression, usize, Option<usize>)> = None;
+        let mut valid_coordinate: Option<Expression> = None;
 
         let (range_select, range_op_width) = if let Some((op, end)) = &select.1 {
-            // Keep `+:`/`-:` width so the rebased select stays `low +: w`.
+            // Keep the width so the rebased select stays `low +: w`. A constant
+            // `[hi:lo]` needs it too when an outer coordinate is dynamic.
             let op_width = if matches!(op, VarSelectOp::Colon) {
-                None
+                let (coords, beg) = select.0.split_at(select.0.len() - 1);
+                let beg = &beg[0];
+                if coords.iter().any(|x| !x.comptime().is_const)
+                    && beg.comptime().is_const
+                    && end.comptime().is_const
+                {
+                    let beg = const_usize(context, beg);
+                    let end = const_usize(context, end);
+                    beg.zip(end)
+                        .and_then(|(beg, end)| beg.checked_sub(end)?.checked_add(1))
+                } else {
+                    None
+                }
             } else {
-                end.clone()
+                let width = end
+                    .clone()
                     .eval_value(context)
-                    .and_then(|v| v.to_usize())
-                    .map(|w| w.max(1))
+                    .and_then(|v| v.to_usize_saturating());
+                if width == Some(0) {
+                    return None;
+                }
+                width
             };
             let (beg, end) = op.eval_expr(select.0.last().unwrap(), end);
             (Some((beg, end)), op_width)
@@ -159,11 +232,49 @@ impl PartSelectPath {
                 // out-of-range member index would otherwise remap past the
                 // member into an adjacent field, emitting out-of-bounds SV.
                 for (k, coord) in sel.iter().enumerate() {
+                    if !coord.comptime().is_const
+                        && repeatable_coordinate(coord)
+                        && let Some(Some(size)) = x.r#type.width.get(k).copied()
+                    {
+                        let limit =
+                            Expression::create_value(Value::new(size as u64, 64, false), token);
+                        let mut valid = Expression::Binary(
+                            Box::new(coord.clone()),
+                            Op::Less,
+                            Box::new(limit),
+                            comptime.clone(),
+                        );
+                        if coord.comptime().r#type.signed {
+                            let zero = Expression::create_value(Value::new(0, 64, true), token);
+                            let nonnegative = Expression::Binary(
+                                Box::new(coord.clone()),
+                                Op::GreaterEq,
+                                Box::new(zero),
+                                comptime.clone(),
+                            );
+                            valid = Expression::Binary(
+                                Box::new(nonnegative),
+                                Op::LogicAnd,
+                                Box::new(valid),
+                                comptime.clone(),
+                            );
+                        }
+                        valid_coordinate = Some(if let Some(previous) = valid_coordinate {
+                            Expression::Binary(
+                                Box::new(previous),
+                                Op::LogicAnd,
+                                Box::new(valid),
+                                comptime.clone(),
+                            )
+                        } else {
+                            valid
+                        });
+                    }
                     if let Some(Some(size)) = x.r#type.width.get(k).copied()
                         && let Some(value) = coord.eval_value(context)
                         && !value.is_xz()
                     {
-                        let idx = value.to_usize().unwrap_or(0);
+                        let idx = value.to_usize_saturating().unwrap_or(0);
                         if idx >= size {
                             context.insert_error(AnalyzerError::invalid_select(
                                 &InvalidSelectKind::OutOfRange {
@@ -206,7 +317,7 @@ impl PartSelectPath {
                     if let Some(value) = coord.eval_value(context)
                         && !value.is_xz()
                     {
-                        let idx = value.to_usize().unwrap_or(0);
+                        let idx = value.to_usize_saturating().unwrap_or(0);
                         if idx >= size {
                             context.insert_error(AnalyzerError::invalid_select(
                                 &InvalidSelectKind::OutOfRange {
@@ -231,9 +342,12 @@ impl PartSelectPath {
                 x.r#type.total_width()?
             };
 
+            if width == 0 {
+                return None;
+            }
             let range_width = if let Some(x) = remaining_width.first() {
                 let x = (*x)?;
-                Some(width / x)
+                Some(width.checked_div(x)?)
             } else {
                 None
             };
@@ -321,7 +435,25 @@ impl PartSelectPath {
                 );
                 end = Expression::Binary(Box::new(end), Op::Add, Box::new(expr), comptime);
 
-                select_width = range_op_width.map(|w| w * rw);
+                select_width = match range_op_width {
+                    Some(w) => Some(w.checked_mul(rw)?),
+                    None => None,
+                };
+            }
+
+            if let Some(valid) = valid_coordinate {
+                let outside = Expression::create_value(
+                    Value::new(self.base.total_width()? as u64, 64, false),
+                    token,
+                );
+                let guard = Box::new(Comptime::create_unknown(token));
+                beg = Expression::Ternary(
+                    Box::new(valid.clone()),
+                    Box::new(beg),
+                    Box::new(outside.clone()),
+                    guard.clone(),
+                );
+                end = Expression::Ternary(Box::new(valid), Box::new(end), Box::new(outside), guard);
             }
 
             beg.eval_comptime(context, None);
@@ -340,6 +472,40 @@ impl PartSelectPath {
             None
         }
     }
+}
+
+// Bounds guards repeat their coordinates; calls must keep their single evaluation.
+fn repeatable_coordinate(expression: &Expression) -> bool {
+    match expression {
+        Expression::Term(factor) => match &**factor {
+            Factor::Value(_) => true,
+            Factor::Variable(_, index, select, _) => {
+                index.expressions().all(repeatable_coordinate)
+                    && select.0.iter().all(repeatable_coordinate)
+                    && select
+                        .1
+                        .as_ref()
+                        .is_none_or(|(_, end)| repeatable_coordinate(end))
+            }
+            _ => false,
+        },
+        Expression::Unary(_, value, _) => repeatable_coordinate(value),
+        Expression::Binary(left, _, right, _) => {
+            repeatable_coordinate(left) && repeatable_coordinate(right)
+        }
+        Expression::Ternary(condition, left, right, _) => {
+            repeatable_coordinate(condition)
+                && repeatable_coordinate(left)
+                && repeatable_coordinate(right)
+        }
+        _ => false,
+    }
+}
+
+fn const_usize(context: &mut Context, x: &Expression) -> Option<usize> {
+    x.eval_value(context)
+        .filter(|v| !v.is_xz())
+        .and_then(|v| v.to_usize_saturating())
 }
 
 impl fmt::Display for PartSelectPath {
@@ -363,6 +529,13 @@ pub struct ExpressionContext {
 }
 
 impl ExpressionContext {
+    pub fn cast_operand(&self, width: usize) -> Self {
+        Self {
+            width: self.width.max(width),
+            ..*self
+        }
+    }
+
     pub fn merge(&self, other: ExpressionContext) -> ExpressionContext {
         ExpressionContext {
             width: self.width.max(other.width),
@@ -373,23 +546,69 @@ impl ExpressionContext {
     }
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Default, Debug)]
 pub struct Comptime {
     pub value: ValueVariant,
     pub r#type: Type,
+    /// Eligible for evaluation/constant folding within the current IR context.
+    /// This includes procedural loop variables while their loop is unrolled.
     pub is_const: bool,
+    /// The source expression depends on runtime values, even if optimization
+    /// has replaced it with a value. Keep this when folding or substituting IR.
+    /// Type queries do not depend on the value of their queried operand.
+    pub runtime_dependent: bool,
+    /// Cached source classification, independent of value evaluation. Cleared
+    /// when cloning metadata, which may be reused for a different expression.
+    pub elaboration_const: Option<bool>,
     pub is_global: bool,
     pub part_select: Option<PartSelectPath>,
     /// Packed base-variable domain retained from the member path and the
     /// constant coordinates before this access's first dynamic coordinate.
     pub member_select_domain: Option<MemberSelectDomain>,
+    /// Signedness of the member that `rebase_part_select` replaced by the
+    /// base type.
+    pub member_signed: Option<bool>,
+    /// Clock/reset kind of the member that `rebase_part_select` replaced by
+    /// the base type. `None` for any other member.
+    pub member_clock_reset: Option<TypeKind>,
+    /// Enum type resolved from a member-relative select before `to_base_select`
+    /// replaces it with a flat bit range.
+    pub member_enum: Option<Type>,
     pub clock_domain: ClockDomain,
     pub expr_context: ExpressionContext,
     pub evaluated: bool,
     pub token: TokenRange,
 }
 
+impl Clone for Comptime {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            r#type: self.r#type.clone(),
+            is_const: self.is_const,
+            runtime_dependent: self.runtime_dependent,
+            elaboration_const: None,
+            is_global: self.is_global,
+            part_select: self.part_select.clone(),
+            member_select_domain: self.member_select_domain,
+            member_signed: self.member_signed,
+            member_clock_reset: self.member_clock_reset.clone(),
+            member_enum: self.member_enum.clone(),
+            clock_domain: self.clock_domain,
+            expr_context: self.expr_context,
+            evaluated: self.evaluated,
+            token: self.token,
+        }
+    }
+}
+
 impl Comptime {
+    /// Whether an evaluated expression is a legal elaboration-time constant.
+    /// A concrete numeric value is not required (e.g. an external SV constant).
+    pub fn is_elaboration_const(&self) -> bool {
+        self.is_const && !self.runtime_dependent
+    }
+
     /// Rebase a struct/union member onto the whole variable's type, and report
     /// the array dimensions a select has to be split on.
     ///
@@ -401,6 +620,10 @@ impl Comptime {
     /// interface array (`arr[2].s.f`, on the member).
     pub fn rebase_part_select(&mut self) -> usize {
         if let Some(part_select) = &self.part_select {
+            let mut member = self.r#type.clone();
+            member.flatten_struct_union_enum();
+            self.member_signed = Some(member.signed);
+            self.member_clock_reset = self.r#type.clock_reset_kind();
             let own = self.r#type.array.clone();
             let mut base = part_select.base.clone();
             if own.dims() > base.array.dims() {
@@ -409,6 +632,14 @@ impl Comptime {
             self.r#type = base;
         }
         self.r#type.array.dims()
+    }
+
+    /// The clock/reset kind a select of this keeps: the one of the member
+    /// rebased onto the whole variable, or else its own.
+    pub fn select_clock_reset(&self) -> Option<TypeKind> {
+        self.member_clock_reset
+            .clone()
+            .or_else(|| self.r#type.clock_reset_kind())
     }
 
     pub fn create_unknown(token: TokenRange) -> Self {
@@ -689,6 +920,11 @@ impl Type {
         self.total_width() == Some(1)
     }
 
+    /// The width of a `$sv` type is unknown, so it may be 1-bit.
+    pub fn may_be_binary(&self) -> bool {
+        self.is_binary() || self.is_systemverilog()
+    }
+
     pub fn is_struct(&self) -> bool {
         matches!(&self.kind, TypeKind::Struct(_))
     }
@@ -703,6 +939,12 @@ impl Type {
 
     pub fn is_enum(&self) -> bool {
         matches!(&self.kind, TypeKind::Enum(_))
+    }
+
+    /// An enum that is not a packed array of it (`E`, `E [N]`), which takes
+    /// only a value of the same enum.
+    pub fn is_scalar_enum(&self) -> bool {
+        self.is_enum() && self.width.is_empty()
     }
 
     pub fn is_interface(&self) -> bool {
@@ -728,6 +970,59 @@ impl Type {
         matches!(&self.kind, TypeKind::SystemVerilog)
     }
 
+    /// Whether a struct has a clock/reset member, nested ones included.
+    pub fn has_clock_reset_member(&self) -> bool {
+        if let TypeKind::Struct(x) = &self.kind {
+            x.members.iter().any(|x| x.r#type.include_clock_reset())
+        } else {
+            false
+        }
+    }
+
+    /// The kinds of the leaves of a struct, nested structs expanded, or the
+    /// kind itself for any other type.
+    pub fn leaf_kinds(&self) -> Vec<&TypeKind> {
+        if let TypeKind::Struct(x) = &self.kind {
+            x.members
+                .iter()
+                .flat_map(|x| x.r#type.leaf_kinds())
+                .collect()
+        } else {
+            vec![&self.kind]
+        }
+    }
+
+    /// The clock/reset kind of a clock/reset, or of a struct whose leaves are
+    /// all of that kind. A select keeps it, since every bit has that kind.
+    pub fn clock_reset_kind(&self) -> Option<TypeKind> {
+        let kinds = self.leaf_kinds();
+        let first = *kinds.first()?;
+        let is_clock_reset = matches!(
+            first,
+            TypeKind::Clock
+                | TypeKind::ClockPosedge
+                | TypeKind::ClockNegedge
+                | TypeKind::Reset
+                | TypeKind::ResetAsyncHigh
+                | TypeKind::ResetAsyncLow
+                | TypeKind::ResetSyncHigh
+                | TypeKind::ResetSyncLow
+        );
+        (is_clock_reset && kinds.iter().all(|x| *x == first)).then(|| first.clone())
+    }
+
+    /// Whether it is a clock/reset or a struct having one.
+    pub fn include_clock_reset(&self) -> bool {
+        self.is_clock() || self.is_reset() || self.has_clock_reset_member()
+    }
+
+    /// A struct having clock/reset members accepts only the same type, so that
+    /// the clock/reset-ness of the members is never given by a value of another
+    /// type.
+    pub fn accepts_clock_reset_aggregate(&self, src: &Type) -> bool {
+        self.kind == src.kind && self.width == src.width
+    }
+
     pub fn get_member_type(&self, name: StrId) -> Option<Type> {
         if let TypeKind::Struct(x) = &self.kind {
             for x in &x.members {
@@ -744,13 +1039,13 @@ impl Type {
     }
 
     pub fn total_width(&self) -> Option<usize> {
-        Some(self.kind.width()? * self.width.total()?)
+        self.kind.width()?.checked_mul(self.width.total()?)
     }
 
     /// Every bit the type holds, unpacked dimensions included. This is what
     /// `$bits` answers; `total_width` stops at one element.
     pub fn total_bits(&self) -> Option<usize> {
-        Some(self.total_width()? * self.array.total()?)
+        self.total_width()?.checked_mul(self.array.total()?)
     }
 
     /// Size of the `n`th dimension (1-based) as numbered by `$size(x, n)`:
@@ -782,6 +1077,57 @@ impl Type {
         matches!(self.kind, TypeKind::Logic | TypeKind::Bit)
             && self.total_width().unwrap_or(1) == 1
             && self.array.is_empty()
+    }
+
+    /// When `self` is a packed array of enums (`E<N>`) and `select` indexes
+    /// every packed dimension without a range (`arr[i]`), returns the element's
+    /// enum kind so callers can restore scalar `Enum` after flattening.
+    pub fn selected_packed_enum(&self, select: &VarSelect) -> Option<Arc<TypeKindEnum>> {
+        if let TypeKind::Enum(enum_kind) = &self.kind
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() == self.width.dims()
+        {
+            Some(enum_kind.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Whether a write through `select` targets one element of a packed enum
+    /// array (`arr[i]`) or bits within it, which take only that enum.
+    pub fn writes_packed_enum_element(&self, select: &VarSelect) -> bool {
+        self.is_enum()
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() >= self.width.dims()
+    }
+
+    /// Restore the enum type that flattening for a select dropped: the
+    /// element of a packed enum array, or else a selected enum member.
+    pub fn restore_selected_enum(
+        &mut self,
+        packed_element: Option<Arc<TypeKindEnum>>,
+        member: Option<&Type>,
+    ) {
+        if let Some(element) = packed_element {
+            self.kind = TypeKind::Enum(element);
+            self.set_concrete_width(Shape::default());
+        } else if let Some(member) = member {
+            self.kind = member.kind.clone();
+            self.set_concrete_width(member.width.clone());
+        }
+    }
+
+    /// Restore what a member read keeps from the member's own type after the
+    /// rebased select flattened it: its sign (`None` for a part-select) and
+    /// its clock/reset kind, which a bit select of a multi-bit clock/reset
+    /// keeps as it does for a plain variable.
+    pub fn restore_member(&mut self, signed: Option<bool>, clock_reset: Option<&TypeKind>) {
+        self.signed = signed.unwrap_or(false);
+        if let Some(kind) = clock_reset {
+            self.kind = kind.clone();
+        }
     }
 
     /// INVARIANT: operated values never carry clock/reset-ness — only a
@@ -851,6 +1197,10 @@ impl Type {
             }
         } else if self.is_type() || src.r#type.is_type() {
             self.is_type() && src.r#type.is_type()
+        } else if self.has_clock_reset_member() {
+            // Unlike a single clock/reset, no binding-point conversion: the
+            // value has to say where its clocks/resets are.
+            src.is_const || self.accepts_clock_reset_aggregate(&src.r#type)
         } else if self.is_2state() {
             src.r#type.is_2state()
         } else if self.is_array() || src.r#type.is_array() {
@@ -1227,7 +1577,6 @@ impl TypeKind {
             | TypeKind::Type
             | TypeKind::String
             | TypeKind::Unknown
-            | TypeKind::SystemVerilog
             | TypeKind::Module(_)
             | TypeKind::Interface(_)
             | TypeKind::Modport(_, _)
@@ -1237,12 +1586,21 @@ impl TypeKind {
             TypeKind::Union(x) => x.width(),
             TypeKind::Struct(x) => x.width(),
             TypeKind::Enum(x) => x.width(),
-            TypeKind::Void => None,
+            TypeKind::SystemVerilog | TypeKind::Void => None,
         }
     }
 
     pub fn is_float(&self) -> bool {
         matches!(self, TypeKind::F32 | TypeKind::F64)
+    }
+
+    /// The defining symbol of a struct or union type.
+    pub fn aggregate_id(&self) -> Option<SymbolId> {
+        match self {
+            TypeKind::Struct(x) => Some(x.id),
+            TypeKind::Union(x) => Some(x.id),
+            _ => None,
+        }
     }
 
     pub fn signature(&self) -> Option<Signature> {
@@ -1312,9 +1670,9 @@ impl TypeKindStruct {
     }
 
     pub fn width(&self) -> Option<usize> {
-        let mut ret = 0;
+        let mut ret = 0usize;
         for x in &self.members {
-            ret += x.width()?;
+            ret = ret.checked_add(x.width()?)?;
         }
         Some(ret)
     }
@@ -1326,9 +1684,12 @@ impl TypeKindStruct {
         base: Option<&Type>,
     ) -> Vec<PartSelectPath> {
         let mut ret = vec![];
-        let mut offset = 0;
+        let mut offset = 0usize;
         for x in self.members.iter().rev() {
             let width = x.width().unwrap_or(1);
+            let Some(next_offset) = offset.checked_add(width) else {
+                return vec![];
+            };
             let x = x.expand_struct_union(path, part_select, base);
             for mut x in x.into_iter().rev() {
                 if let Some(x) = x.part_select.get_mut(part_select.len()) {
@@ -1336,7 +1697,7 @@ impl TypeKindStruct {
                 }
                 ret.push(x);
             }
-            offset += width;
+            offset = next_offset;
         }
         ret.reverse();
         ret

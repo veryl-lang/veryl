@@ -18,11 +18,10 @@ use crate::conv::checker::port::{check_direction, check_port_default_value, chec
 use crate::conv::checker::portability::check_statement_after_if_reset;
 use crate::conv::context::{FunctionOutputBinding, RuntimeFunctionEffect};
 use crate::conv::utils::{
-    TypePosition, assign_rhs_context_type, check_assign_before_definition,
-    check_assign_clock_domain, eval_array_range_assign, eval_assign_statement, eval_clock,
-    eval_const_assign, eval_expr, eval_factor_symbol, eval_factor_symbol_external,
-    eval_generate_for_range, eval_reset, eval_size, eval_type, eval_variable, expand_connect,
-    expand_connect_const, expand_input_connect, get_component, get_instantiated_component,
+    TypePosition, assign_rhs_context_type, check_assign_clock_domain, eval_array_range_assign,
+    eval_assign_statement, eval_clock, eval_const_assign, eval_expr, eval_factor_symbol,
+    eval_factor_symbol_external, eval_generate_for_range, eval_reset, eval_size, eval_type,
+    eval_variable, expand_connect, expand_connect_const, get_component, get_instantiated_component,
     get_overridden_params, get_port_connects, get_return_str, insert_port_connect,
     try_infer_decl_type, try_infer_var_assign, var_path_to_assign_destination,
 };
@@ -49,6 +48,14 @@ use veryl_parser::veryl_token::Token;
 
 impl Conv<&GenerateItem> for ir::DeclarationBlock {
     fn conv(context: &mut Context, value: &GenerateItem) -> IrResult<Self> {
+        // Not every declaration kind checks this itself: an inactive
+        // `always_ff` would otherwise keep its clock and reset without a body.
+        let range: TokenRange = value.into();
+        let define_context: DefineContext = range.beg.into();
+        if !define_context.is_active(&context.config.defines) {
+            return Ok(ir::DeclarationBlock::default());
+        }
+
         match value {
             GenerateItem::LetDeclaration(x) => Ok(ir::DeclarationBlock::new(Conv::conv(
                 context,
@@ -84,10 +91,13 @@ impl Conv<&GenerateItem> for ir::DeclarationBlock {
             GenerateItem::GenerateForDeclaration(x) => {
                 Conv::conv(context, x.generate_for_declaration.as_ref())
             }
-            GenerateItem::GenerateBlockDeclaration(x) => Conv::conv(
-                context,
-                x.generate_block_declaration.generate_named_block.as_ref(),
-            ),
+            GenerateItem::GenerateBlockDeclaration(x) => {
+                let block = x.generate_block_declaration.generate_named_block.as_ref();
+                context.push_hierarchy(block.identifier.text());
+                let ret = context.block(|c| Conv::conv(c, block));
+                context.pop_hierarchy();
+                ret
+            }
             GenerateItem::ConstDeclaration(x) => Ok(ir::DeclarationBlock::new(Conv::conv(
                 context,
                 x.const_declaration.as_ref(),
@@ -218,7 +228,7 @@ impl Conv<&GenerateIfDeclaration> for ir::DeclarationBlock {
         let (comptime, _) = eval_expr(context, None, value.expression.as_ref(), false)?;
         let cond = comptime.get_value()?;
 
-        if cond.to_usize().unwrap_or(0) != 0 {
+        if cond.is_true() {
             context.push_hierarchy(label);
 
             let block = context.block(|c| {
@@ -235,7 +245,7 @@ impl Conv<&GenerateIfDeclaration> for ir::DeclarationBlock {
 
                 let cond = comptime.get_value()?;
 
-                if cond.to_usize().unwrap_or(0) != 0 {
+                if cond.is_true() {
                     let label = get_label(&x.generate_optional_named_block, label);
 
                     context.push_hierarchy(label);
@@ -444,8 +454,16 @@ impl Conv<&WithParameterItem> for () {
 
             let r#type = x.r#type.to_ir_type(context, TypePosition::Variable)?;
 
-            // parameter default value
-            let expr = if context.is_affiliated(Affiliation::ProtoModule) {
+            let overridden = context
+                .get_override(&symbol.found.namespace, &path)
+                .cloned();
+
+            // The default is sized by the parameters as overridden, so a default
+            // that fits only the default shape must not be evaluated when unused.
+            let is_overridden = overridden.is_some();
+            let mut expr = if let Some(expr) = overridden {
+                expr
+            } else if context.is_affiliated(Affiliation::ProtoModule) {
                 let comptime = Comptime::create_unknown(token);
                 let expr = ir::Expression::Term(Box::new(ir::Factor::Unknown(comptime.clone())));
                 (comptime, expr)
@@ -461,12 +479,6 @@ impl Conv<&WithParameterItem> for () {
                 eval_expr(context, Some(r#type.clone()), expr, false)?
             };
 
-            // Get overridden parameter if it exists
-            let mut expr = context
-                .get_override(&symbol.found.namespace, &path)
-                .cloned()
-                .unwrap_or(expr);
-
             let dst = ir::AssignDestination {
                 id: VarId::default(),
                 path: path.clone(),
@@ -476,7 +488,7 @@ impl Conv<&WithParameterItem> for () {
                 token: variable_token,
             };
 
-            eval_const_assign(context, kind, &dst, &mut expr)?;
+            eval_const_assign(context, kind, &dst, &mut expr, is_overridden)?;
 
             Ok(())
         } else {
@@ -509,8 +521,42 @@ impl Conv<&PortDeclarationItem> for () {
                 _ => TypePosition::Variable,
             };
 
-            let r#type = x.r#type.to_ir_type(context, pos)?;
+            let mut r#type = x.r#type.to_ir_type(context, pos)?;
             let clock_domain = x.clock_domain;
+
+            // Generic interface ports acquire their member types from the
+            // actual connection. Register that signature for pass-through
+            // connections too, so each child is specialized independently.
+            if let ir::TypeKind::AbstractInterface(modport) = r#type.kind
+                && let Some(sig) = context.get_modport_signature(&value.identifier)
+            {
+                let component = get_component(context, &sig, token)?;
+                if let ir::Component::Interface(component) = component.as_ref() {
+                    context.insert_inst_signature(value.identifier.as_ref(), &sig);
+                    context.extract_interface_member(
+                        value.identifier.text(),
+                        &r#type.array,
+                        component.clone(),
+                        modport,
+                        clock_domain,
+                        variable_token,
+                    );
+                    if let Some(name) = modport {
+                        r#type.kind = ir::TypeKind::Modport(Arc::new(sig), name);
+                    } else {
+                        // Direction-free members remain references. What
+                        // the module writes through them is in its write
+                        // summary.
+                        for variable in context.variables.values_mut() {
+                            if variable.path.starts_with(&path.0)
+                                && variable.kind == VarKind::Variable
+                            {
+                                variable.kind = VarKind::Inout;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Function args share the PortDeclarationItem grammar; skip here
             // so they don't shadow same-named module ports in port_types.
@@ -580,8 +626,17 @@ impl Conv<&PortDeclarationItem> for () {
                     return Ok(());
                 }
                 Direction::Interface => {
-                    if let ir::TypeKind::AbstractInterface(_) = &r#type.kind {
+                    if matches!(
+                        r#type.kind,
+                        ir::TypeKind::AbstractInterface(_) | ir::TypeKind::Modport(_, _)
+                    ) {
                         let path = VarPath::new(value.identifier.text());
+                        if matches!(r#type.kind, ir::TypeKind::AbstractInterface(None))
+                            && let Some(sig) = context.get_modport_signature(&value.identifier)
+                        {
+                            r#type.kind =
+                                ir::TypeKind::Instance(Arc::new(sig), InstanceKind::Interface);
+                        }
                         let comptime =
                             Comptime::from_type(r#type.clone(), clock_domain, variable_token);
                         context.insert_var_path(path.clone(), comptime);
@@ -723,15 +778,6 @@ impl Conv<&VarDeclaration> for ir::Declaration {
                 && let SymbolKind::TbComponent(c) = &ty_symbol.found.kind
             {
                 match &c.kind {
-                    TbComponentKind::File | TbComponentKind::Random => {
-                        // `file` handle and `random` generator are never assigned
-                        // (their state lives in the simulator), so suppress the
-                        // unassigned lint.
-                        attribute_table::insert(
-                            variable_token,
-                            Attribute::Allow(AllowItem::UnassignVariable),
-                        );
-                    }
                     TbComponentKind::External(component) => {
                         if !context.in_test_module {
                             context.insert_error(AnalyzerError::invalid_tb_usage(&token));
@@ -764,6 +810,15 @@ impl Conv<&VarDeclaration> for ir::Declaration {
                                 token,
                             },
                         )));
+                    }
+                    kind if kind.is_variable() => {
+                        // `file` handle, `random` generator and `queue` are never
+                        // assigned (their state lives in the simulator), so suppress
+                        // the unassigned lint.
+                        attribute_table::insert(
+                            variable_token,
+                            Attribute::Allow(AllowItem::UnassignVariable),
+                        );
                     }
                     _ => {}
                 }
@@ -893,7 +948,7 @@ impl Conv<&ConstDeclaration> for ir::Declaration {
                 token: variable_token,
             };
 
-            eval_const_assign(context, kind, &dst, &mut (comptime, expr))?;
+            eval_const_assign(context, kind, &dst, &mut (comptime, expr), false)?;
 
             Ok(ir::Declaration::Null)
         } else {
@@ -967,11 +1022,6 @@ impl Conv<&AssignDeclaration> for ir::Declaration {
 
                     Ok(ir::Declaration::new_comb(statements))
                 } else {
-                    check_assign_before_definition(
-                        context,
-                        x.hierarchical_identifier.as_ref(),
-                        ident.identifier.identifier_token.token,
-                    );
                     Err(ir_error!(token))
                 }
             }
@@ -985,11 +1035,6 @@ impl Conv<&AssignDeclaration> for ir::Declaration {
                     if let Some(x) = x.to_assign_destination(context, false) {
                         dst.push(x);
                     } else {
-                        check_assign_before_definition(
-                            context,
-                            item.hierarchical_identifier.as_ref(),
-                            ident.identifier.identifier_token.token,
-                        );
                         return Err(ir_error!(token));
                     }
                 }
@@ -1141,7 +1186,10 @@ fn conv_function(
     if context.converting_funcs.contains(&symbol.id) {
         return Ok(());
     }
-    let id = context.insert_func_path(path.clone());
+    let in_generate_block = crate::scope::owner_of(symbol.scope)
+        .and_then(symbol_table::get)
+        .is_none_or(|x| matches!(x.kind, SymbolKind::Block));
+    let id = context.insert_func_path(path.clone(), in_generate_block);
 
     let proeprty = match &symbol.kind {
         SymbolKind::Function(x) => x,
@@ -1178,7 +1226,7 @@ fn conv_function(
     // kept below the `?`-bearing setup so an early error leaves no stale entry.
     context.converting_funcs.push(symbol.id);
     context.push_affiliation(Affiliation::Function);
-    context.push_hierarchy(name);
+    context.push_function_hierarchy(name);
     context.push_namespace(namespace);
 
     let token: TokenRange = symbol.token.into();
@@ -1499,8 +1547,11 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                 return Ok(ir::Declaration::Null);
             }
 
-            // `$tb::file` is declared with `var`, not `inst`.
-            if matches!(tb_prop.kind, TbComponentKind::File) {
+            if let TbComponentKind::External(component) = &tb_prop.kind {
+                return conv_external_component(context, value, *component);
+            }
+
+            if tb_prop.kind.is_variable() {
                 let token: TokenRange = value
                     .component_instantiation
                     .scoped_identifier
@@ -1508,10 +1559,6 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     .into();
                 context.insert_error(AnalyzerError::invalid_tb_usage(&token));
                 return Ok(ir::Declaration::Null);
-            }
-
-            if let TbComponentKind::External(component) = &tb_prop.kind {
-                return conv_external_component(context, value, *component);
             }
 
             // Generate clock/reset variable for $tb component instances
@@ -1526,17 +1573,15 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             let type_kind = match tb_prop.kind {
                 TbComponentKind::ClockGen => ir::TypeKind::Clock,
                 TbComponentKind::ResetGen => ir::TypeKind::Reset,
-                // `file`/`random` are `var`-form; external handled above.
-                TbComponentKind::File | TbComponentKind::Random | TbComponentKind::External(_) => {
-                    unreachable!()
-                }
+                // `var`-form components are rejected above.
+                _ => unreachable!(),
             };
             let ir_type = {
                 let mut t = ir::Type::new(type_kind);
                 t.set_concrete_width(ir::Shape::new(vec![Some(1)]));
                 t
             };
-            eval_variable(
+            let id = eval_variable(
                 context,
                 &var_path,
                 ir::VarKind::Variable,
@@ -1544,6 +1589,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                 ClockDomain::None,
                 inst_token,
             );
+            context.tb_handles.generators.insert(inst_name, id);
 
             // Suppress UnassignVariable for $tb component variables
             attribute_table::insert(inst_token, Attribute::Allow(AllowItem::UnassignVariable));
@@ -1599,12 +1645,8 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                             let type_name = match tb_prop.kind {
                                 TbComponentKind::ClockGen => "$tb::clock_gen",
                                 TbComponentKind::ResetGen => "$tb::reset_gen",
-                                // `file`/`random` are `var`-form; external handled above.
-                                TbComponentKind::File
-                                | TbComponentKind::Random
-                                | TbComponentKind::External(_) => {
-                                    unreachable!()
-                                }
+                                // `var`-form components are rejected above.
+                                _ => unreachable!(),
                             };
                             context.insert_error(AnalyzerError::unknown_tb_port(
                                 type_name,
@@ -1666,7 +1708,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
         context.push_override(symbol.inner_namespace(), overridden_params);
         let modport_signatures = context.collect_modport_signatures(value);
 
-        // The interfaces connected to this instance's modport ports are part of
+        // The interfaces connected to this instance's interface ports are part of
         // the instantiated body (their parameters size its members), so they
         // must distinguish the instance cache entry.
         let mut modport_signatures: Vec<_> = modport_signatures.into_iter().collect();
@@ -1683,6 +1725,14 @@ impl Conv<&InstDeclaration> for ir::Declaration {
         let component_arc = component?;
         match component_arc.as_ref() {
             ir::Component::Module(component) => {
+                let inst = value.identifier.text();
+                for (name, params) in &component.tb_handles.component_params {
+                    let path = resource_table::insert_str(&format!("{inst}.{name}"));
+                    context
+                        .tb_handles
+                        .component_params
+                        .insert(path, params.clone());
+                }
                 let mut inputs = vec![];
                 let mut outputs = vec![];
                 let mut interface_bindings = vec![];
@@ -1697,20 +1747,26 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                         let path = VarPath::new(name);
                         let token: TokenRange = port.identifier.as_ref().into();
                         if let Some((dst_type, clock_domain)) = component.port_types.get(&path) {
-                            context.in_inst_port = component
+                            context.inst_port_kind = component
                                 .ports
                                 .get(&path)
                                 .and_then(|id| component.variables.get(id))
-                                .is_some_and(|v| v.kind == ir::VarKind::Input);
+                                .map(|v| v.kind);
                             let connects =
                                 get_port_connects(context, component, port, &path, dst_type, token);
-                            context.in_inst_port = false;
+                            context.inst_port_kind = None;
                             let Ok(connects) = connects else {
                                 continue;
                             };
 
                             if let Some(actual) = connects.interface_binding {
-                                for (child, child_variable) in &component.interface_members {
+                                let references = component
+                                    .variables
+                                    .iter()
+                                    .filter(|(id, _)| component.is_direction_free_member(**id));
+                                for (child, child_variable) in
+                                    component.interface_members.iter().chain(references)
+                                {
                                     if !child_variable.path.starts_with(&path.0) {
                                         continue;
                                     }
@@ -1738,37 +1794,25 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                                 if let Some(id) = component.ports.get(&path)
                                     && let Some(variable) = component.variables.get(id)
                                 {
-                                    // Expand before the check: unexpanded, a
-                                    // slice evaluates to `Unknown`, which
-                                    // carries no clock domain.
-                                    let mut exprs =
-                                        expand_input_connect(context, variable, &dst, expr);
+                                    let mut expr = expr;
+                                    let expr_comptime = expr.eval_comptime(context, None);
 
-                                    for expr in exprs.iter_mut() {
-                                        let expr_comptime = expr.eval_comptime(context, None);
-
-                                        if let Some(x) =
-                                            clock_domain_table.get(&dst_comptime.clock_domain)
-                                        {
-                                            check_clock_domain(
-                                                context,
-                                                x,
-                                                expr_comptime,
-                                                &token.beg,
-                                            );
-                                        } else {
-                                            clock_domain_table.insert(
-                                                dst_comptime.clock_domain,
-                                                expr_comptime.clone(),
-                                            );
-                                        }
+                                    if let Some(x) =
+                                        clock_domain_table.get(&dst_comptime.clock_domain)
+                                    {
+                                        check_clock_domain(context, x, expr_comptime, &token.beg);
+                                    } else {
+                                        clock_domain_table.insert(
+                                            dst_comptime.clock_domain,
+                                            expr_comptime.clone(),
+                                        );
                                     }
 
                                     insert_port_connect(
                                         context,
                                         variable,
                                         dst,
-                                        exprs,
+                                        expr,
                                         &mut inputs,
                                         &mut outputs,
                                     );
@@ -1932,7 +1976,7 @@ fn insert_component_params(
             ir::ExternalParamValue::Str(_) => None,
         })
         .collect();
-    context.tb_component_params.insert(inst, numeric);
+    context.tb_handles.component_params.insert(inst, numeric);
 }
 
 /// What an interface port's modport connection is actually bound to.
@@ -1977,7 +2021,8 @@ fn insert_group_params(
     }
     if !resolved.is_empty() {
         context
-            .tb_component_params
+            .tb_handles
+            .component_params
             .entry(inst)
             .or_default()
             .extend(resolved);

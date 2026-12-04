@@ -2,6 +2,7 @@ use crate::build::{Build, Target};
 use crate::build_info::BuildInfo;
 use crate::component::Component;
 use crate::doc::Doc;
+use crate::export::Export;
 use crate::format::Format;
 use crate::git::Git;
 use crate::lint::Lint;
@@ -9,6 +10,7 @@ use crate::lockfile::Lockfile;
 use crate::project::Project;
 use crate::pubfile::{Pubfile, Release};
 use crate::publish::Publish;
+use crate::sv;
 use crate::synth::Synth;
 use crate::test::Test;
 use crate::{FilelistType, MetadataError, SourceMapTarget};
@@ -54,9 +56,13 @@ pub struct Metadata {
     #[serde(default)]
     pub synth: Synth,
     #[serde(default)]
+    pub sv: sv::SV,
+    #[serde(default)]
     pub properties: BTreeMap<String, ProjectProperty>,
     #[serde(default)]
     pub components: Vec<Component>,
+    #[serde(default)]
+    pub exports: Vec<Export>,
     #[serde(default)]
     pub dependencies: HashMap<String, Dependency>,
     #[serde(default)]
@@ -137,12 +143,12 @@ impl fmt::Display for UrlPath {
     }
 }
 
-static VALID_PROJECT_NAME: Lazy<Regex> =
+static VALID_IDENTIFIER: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-zA-Z_][0-9a-zA-Z_]*$").unwrap());
 
 /// Validates a project or component name: identifiers only, `__` reserved.
 pub fn check_project_name(name: &str) -> Result<(), MetadataError> {
-    if !VALID_PROJECT_NAME.is_match(name) {
+    if !VALID_IDENTIFIER.is_match(name) {
         return Err(MetadataError::InvalidProjectName(name.to_string()));
     }
     if name.starts_with("__") {
@@ -209,6 +215,8 @@ impl Metadata {
     }
 
     pub fn publish(&mut self) -> Result<(), MetadataError> {
+        self.sv.check_publish()?;
+
         let prj_path = self.project_path();
         let git = Git::open(&prj_path)?;
         if !git.is_clean()? {
@@ -256,6 +264,13 @@ impl Metadata {
 
     pub fn check(&self) -> Result<(), MetadataError> {
         check_project_name(&self.project.name)?;
+
+        // Properties are referred from Veryl sources as `$prop::name`
+        for name in self.properties.keys() {
+            if !VALID_IDENTIFIER.is_match(name) {
+                return Err(MetadataError::InvalidPropertyName(name.clone()));
+            }
+        }
 
         if let Some(ref license) = self.project.license {
             let _ = Expression::parse(license)?;
@@ -344,17 +359,21 @@ impl Metadata {
     }
 
     pub fn add_generated_file(&mut self, path: PathBuf) {
+        match fs::metadata(&path).and_then(|x| x.modified()) {
+            Ok(mtime) => self.build_info.generated_mtimes.insert(path.clone(), mtime),
+            Err(_) => self.build_info.generated_mtimes.remove(&path),
+        };
         self.build_info
             .generated_files
             .insert(path, SystemTime::now());
     }
 
-    pub fn paths<T: AsRef<Path>>(
-        &mut self,
-        files: &[T],
-        symlink: bool,
-        include_dependencies: bool,
-    ) -> Result<Vec<PathSet>, MetadataError> {
+    pub fn remove_generated_file(&mut self, path: &Path) {
+        self.build_info.generated_files.remove(path);
+        self.build_info.generated_mtimes.remove(path);
+    }
+
+    fn source_dirs(&self, examples_base: &Path) -> Result<Vec<(PathBuf, bool)>, MetadataError> {
         let sources = if self.build.source.iter().count() > 0 {
             warn!(
                 "[Veryl.toml] \"source\" field is deprecated. Replace it with \"sources\" field."
@@ -365,6 +384,36 @@ impl Metadata {
         };
 
         let base = self.project_path();
+        // `examples/` is reserved; dependency source collection skips it.
+        if let Some(source) = sources
+            .iter()
+            .find(|x| base.join(x).starts_with(examples_base))
+        {
+            return Err(MetadataError::ReservedSourceDir(base.join(source)));
+        }
+        let mut dirs: Vec<_> = sources.iter().map(|x| (base.join(x), false)).collect();
+        if examples_base.exists() {
+            dirs.push((examples_base.to_path_buf(), true));
+        }
+        Ok(dirs)
+    }
+
+    /// Checks a discovered source path using its location in the project, including symlinks.
+    pub fn contains_source_path(&self, path: &Path) -> bool {
+        let examples_base = self.project_path().join("examples");
+        self.source_dirs(&examples_base).is_ok_and(|dirs| {
+            dirs.iter().any(|(dir, is_example)| {
+                path.starts_with(dir) && (*is_example || !path.starts_with(&examples_base))
+            })
+        })
+    }
+
+    pub fn paths<T: AsRef<Path>>(
+        &mut self,
+        files: &[T],
+        symlink: bool,
+        include_dependencies: bool,
+    ) -> Result<Vec<PathSet>, MetadataError> {
         // Build outputs may be redirected (e.g. `veryl build --out-dir`);
         // sources are always resolved against the project path.
         let out_base = self.output_dir();
@@ -387,23 +436,8 @@ impl Metadata {
         };
         let mut explicit_routed = canonical_files.as_ref().map(|v| vec![false; v.len()]);
 
-        // `examples/` is reserved; dependency source collection
-        // (`Lockfile::paths`) skips it entirely.
-        let examples_base = base.join("examples");
-        if let Some(source) = sources
-            .iter()
-            .find(|x| base.join(x).starts_with(&examples_base))
-        {
-            return Err(MetadataError::ReservedSourceDir(base.join(source)));
-        }
-
-        let mut source_dirs: Vec<(PathBuf, bool)> =
-            sources.iter().map(|x| (base.join(x), false)).collect();
-        if examples_base.exists() {
-            source_dirs.push((examples_base.clone(), true));
-        }
-
-        for (src_base, is_example) in source_dirs {
+        let examples_base = self.project_path().join("examples");
+        for (src_base, is_example) in self.source_dirs(&examples_base)? {
             let src_files = if let Some(cf) = canonical_files.as_ref() {
                 // Only keep files that live under this source dir; other
                 // source dirs in `sources` will pick them up. Files under
@@ -505,6 +539,43 @@ impl Metadata {
         Ok(ret)
     }
 
+    /// Resolves SystemVerilog files and include directories of enabled
+    /// `[[sv.filesets]]`. Those of dependencies are placed before this
+    /// project's own ones. Paths written as absolute paths are returned as
+    /// absolute paths, and the others are relative to the output directory.
+    pub fn sv_sources(&mut self, include_dependencies: bool) -> Result<sv::Sources, MetadataError> {
+        let mut ret = sv::Sources::default();
+        let mut copied = Vec::new();
+
+        let out_base = self.output_dir();
+        let out_base = out_base.canonicalize().unwrap_or(out_base);
+
+        if include_dependencies {
+            self.update_lockfile()?;
+            let base_dst = self.output_dependencies_path();
+            ret.append(
+                self.lockfile
+                    .sv_sources(&base_dst, &out_base, &mut copied)?,
+            );
+        }
+
+        let base = self.project_path();
+        ret.append(self.sv.resolve(
+            &base,
+            &out_base,
+            &self.properties,
+            &self.project.name,
+            None,
+            &mut copied,
+        )?);
+
+        for path in copied {
+            self.add_generated_file(path);
+        }
+
+        Ok(ret)
+    }
+
     pub fn create_default_toml(name: &str) -> Result<String, MetadataError> {
         check_project_name(name)?;
 
@@ -533,6 +604,33 @@ target = {{type = "directory", path = "target"}}"###
 # Verilator
 obj_dir/
 "#
+    }
+
+    pub fn create_default_agents_md(name: &str) -> String {
+        format!(
+            r#"# AGENTS.md - Instructions for {name}
+
+This project is written in [Veryl](https://doc.veryl-lang.org), a modern hardware description language.
+
+## Project Layout
+
+- `Veryl.toml`: Main project manifest and dependency configuration.
+- `src/`: Veryl source files (`*.veryl`).
+
+## Development Commands
+
+Use these commands during development:
+
+- **Check diagnostics**: `veryl check` (or `veryl check --format json` for machine-readable output)
+- **Formatting**: `veryl fmt` (or `veryl fmt --check` to verify)
+- **Run tests**: `veryl test`
+- **Build SystemVerilog**: `veryl build`
+
+## Initial Setup
+
+If the project is not configured yet, read the [Development Environment](https://doc.veryl-lang.org/book/06_development_environment.html) and [Project Configuration](https://doc.veryl-lang.org/book/06_development_environment/01_project_configuration.html) chapters of the Veryl book and settle the configuration with the user.
+"#
+        )
     }
 
     pub fn project_path(&self) -> PathBuf {
@@ -573,6 +671,13 @@ obj_dir/
 
     pub fn doc_path(&self) -> PathBuf {
         self.metadata_path.parent().unwrap().join(&self.doc.path)
+    }
+
+    /// The dependencies given by a path (see
+    /// [`crate::Lockfile::collect_path_dependencies`]). Requires a loaded
+    /// lockfile.
+    pub fn collect_path_dependencies(&self) -> Result<Vec<(String, Metadata)>, MetadataError> {
+        self.lockfile.collect_path_dependencies()
     }
 
     /// Collects `[[components]]` declared by direct dependencies. Requires a

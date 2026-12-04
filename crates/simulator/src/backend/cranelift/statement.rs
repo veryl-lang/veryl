@@ -3,11 +3,12 @@
 
 use super::helpers::*;
 use super::runtime::{
-    Context as CraneliftContext, emit_inline_write_log_push, emit_inline_write_log_push_wide,
-    scratch_mark, scratch_release,
+    Context as CraneliftContext, MARK_COMPARE_MAX_BYTES, emit_inline_write_log_push,
+    emit_inline_write_log_push_wide, load_pieces, scratch_mark, scratch_release,
 };
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain};
 use crate::ir::variable::native_bytes as calc_native_bytes;
+use crate::ir::write_log::log_window_for_span;
 use crate::ir::{
     ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseStatement, ProtoDynamicBitSelect,
     ProtoForBound, ProtoForRange, ProtoForStatement, ProtoIfStatement, ProtoStatement,
@@ -15,27 +16,10 @@ use crate::ir::{
 };
 use cranelift::codegen::ir::{Block, BlockArg};
 use cranelift::prelude::Value as CraneliftValue;
-use cranelift::prelude::types::{I32, I64, I128};
+use cranelift::prelude::types::{I8, I16, I32, I64, I128};
 use cranelift::prelude::{FunctionBuilder, InstBuilder, IntCC, MemFlagsData};
 use veryl_analyzer::ir as air;
 use veryl_analyzer::value::ValueU64;
-
-/// Aligned 1/2/4/8-byte window containing byte span `[blo, bhi]`, or None.
-/// It must not run past `nb`: the commit writes the whole window.
-fn log_window_for_span(blo: usize, bhi: usize, nb: usize) -> Option<(usize, usize)> {
-    if bhi < blo || bhi >= nb {
-        return None;
-    }
-    let mut w = 1usize;
-    while w <= 8 {
-        let start = blo & !(w - 1);
-        if start + w > bhi && start + w <= nb {
-            return Some((start, w));
-        }
-        w <<= 1;
-    }
-    None
-}
 
 /// Push an FF write-log entry for a post-RMW `payload` (+ optional 4-state
 /// `mask_xz`). Narrow FFs (`nb <= 8`) push one I64 entry; wide FFs (`nb > 8`,
@@ -58,6 +42,9 @@ fn emit_ff_log_push(
     span: Option<(usize, usize)>,
 ) {
     let nb_i32 = nb as i32;
+    let off = builder.ins().iconst(I32, log_current_offset as i64);
+    let elem = ff_static_span(log_current_offset, nb);
+    emit_ff_push_mark(context, builder, off, nb, PushedBytes::Value(payload), elem);
     if nb > 8
         && let Some((start, w)) = span.and_then(|(hi, lo)| log_window_for_span(lo / 8, hi / 8, nb))
         && w < nb
@@ -205,19 +192,45 @@ fn mask_out_of_range(
 }
 
 impl ProtoAssignDynamicStatement {
-    /// `Some(cond)` when this statement's runtime index can leave the array.
+    /// `Some(cond)` when the element index may be unknown or outside the array.
     fn dst_in_range(
         &self,
         idx_payload: CraneliftValue,
+        idx_mask_xz: Option<CraneliftValue>,
+        context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<CraneliftValue> {
-        index_may_exceed(self.dst_index_expr.width(), self.dst_num_elements).then(|| {
-            let n = builder.ins().iconst(I64, self.dst_num_elements as i64);
-            builder.ins().icmp(IntCC::UnsignedLessThan, idx_payload, n)
-        })
+        let bounds =
+            index_may_exceed(self.dst_index_expr.width(), self.dst_num_elements).then(|| {
+                let n = builder.ins().iconst(I64, self.dst_num_elements as i64);
+                builder.ins().icmp(IntCC::UnsignedLessThan, idx_payload, n)
+            });
+        let known = wide_any_xz(
+            context,
+            builder,
+            idx_mask_xz,
+            None,
+            returns_wide_pointer(&self.dst_index_expr),
+            false,
+            self.dst_index_expr.width(),
+            0,
+        )
+        .map(|unknown| builder.ins().icmp_imm_s(IntCC::Equal, unknown, 0));
+        and_in_range(builder, bounds, known)
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if let Some(ds) = self
+            .dynamic_select
+            .as_ref()
+            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
+        {
+            return ds.index_expr.width() <= 64
+                && ds.index_expr.can_build_binary()
+                && self.dst_index_expr.width() <= 64
+                && self.dst_index_expr.can_build_binary()
+                && self.expr.can_build_binary();
+        }
         if !self.expr.can_build_binary() || !self.dst_index_expr.can_build_binary() {
             return false;
         }
@@ -242,7 +255,7 @@ impl ProtoAssignDynamicStatement {
             if self.dst_width > 64 {
                 return self.dst_base.is_ff() && self.rhs_select.is_none();
             }
-            return dyn_sel.elem_width * dyn_sel.num_elements <= 64;
+            return dyn_sel.storage_width() <= 64;
         }
         // build_binary's rhs_select slicing assumes a ≤64-bit scalar
         // payload; wider sources stay on the interpreter (rare).
@@ -269,6 +282,13 @@ impl ProtoAssignDynamicStatement {
         context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
+        if self
+            .dynamic_select
+            .as_ref()
+            .is_some_and(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
+        {
+            return super::selection::assign_dynamic(self, context, builder);
+        }
         // The narrow path below assumes a native (≤8-byte) dst; route the
         // wide comb-base cases to their own emitter.  The 65..128-bit band
         // joins it only without `dynamic_select`, which that emitter declines.
@@ -325,8 +345,8 @@ impl ProtoAssignDynamicStatement {
         }
 
         // Compute dynamic address
-        let (idx_payload, _idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
-        let mut in_range = self.dst_in_range(idx_payload, builder);
+        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let mut in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
 
         let max_idx = builder
             .ins()
@@ -398,11 +418,25 @@ impl ProtoAssignDynamicStatement {
             }
         };
 
+        let array_span = dyn_ff_span(
+            self.dst_ff_current_base_offset,
+            self.dst_stride,
+            self.dst_num_elements,
+            nb,
+        );
         let emit_log_push = |context: &mut CraneliftContext,
                              builder: &mut FunctionBuilder,
                              payload: cranelift::prelude::Value,
                              mask: Option<cranelift::prelude::Value>| {
             if let Some(offset_val) = log_offset_i32 {
+                emit_ff_push_mark(
+                    context,
+                    builder,
+                    offset_val,
+                    nb,
+                    PushedBytes::Value(payload),
+                    array_span,
+                );
                 let width_class_val = builder.ins().iconst(I32, nb as i64);
                 emit_inline_write_log_push(context, builder, offset_val, payload, width_class_val);
                 if context.use_4state
@@ -423,27 +457,29 @@ impl ProtoAssignDynamicStatement {
         // test can join the element one; both must hold for the store.
         let dyn_shift = match &self.dynamic_select {
             Some(dyn_sel) => {
-                let (shift, sel_in_range) =
+                let (shift, sel_in_range, rhs_shift) =
                     build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
                 in_range = and_in_range(builder, in_range, sel_in_range);
-                Some(shift)
+                Some((shift, rhs_shift))
             }
             None => None,
         };
         *guard = begin_oob_guard(builder, in_range);
 
         if let Some(dyn_sel) = &self.dynamic_select {
-            let shift = dyn_shift?;
+            let (shift, rhs_shift) = dyn_shift?;
 
             // Clip mask and payload to the element width: a last-element
             // window can overhang, and RHS bits above the window must not
             // leak into neighbouring bits the interpreter leaves alone.
             let elem_mask = gen_mask_for_width(dyn_sel.window);
             let mask_val = builder.ins().iconst(I64, elem_mask as i64);
+            let mask_val = builder.ins().ushr(mask_val, rhs_shift);
             let dyn_mask = builder.ins().ishl(mask_val, shift);
             let dyn_mask = band_const(builder, dyn_mask, gen_mask_for_width(self.dst_width), false);
             let not_mask = builder.ins().bnot(dyn_mask);
 
+            let payload = builder.ins().ushr(payload, rhs_shift);
             let payload = builder.ins().ishl(payload, shift);
             let payload = builder.ins().band(payload, dyn_mask);
 
@@ -454,6 +490,7 @@ impl ProtoAssignDynamicStatement {
                 store_i64_to_native(builder, result, addr, 0);
             }
             let mask_result = if let Some(mask_xz) = mask_xz {
+                let mask_xz = builder.ins().ushr(mask_xz, rhs_shift);
                 let mask_xz = builder.ins().ishl(mask_xz, shift);
                 let mask_xz = builder.ins().band(mask_xz, dyn_mask);
                 let org = load_native_to_i64(builder, addr, nb_i32);
@@ -496,22 +533,21 @@ impl ProtoAssignDynamicStatement {
             };
             emit_log_push(context, builder, result, mask_result);
         } else {
-            // Mask payload to dst_width when not a clean native width;
-            // matches the loaded-width semantics that ff_commit_from_log
-            // expects from the log payload.
-            let (payload_to_store, payload_for_log) = match self.dst_width {
-                8 | 16 | 32 | 64 => (payload, payload),
-                _ => {
-                    if self.dst_width >= 64 {
-                        return None;
-                    }
-                    let mask = (1u64 << self.dst_width) - 1;
-                    let masked = builder.ins().band_imm_u(payload, mask as i64);
-                    (masked, masked)
+            // A 12-bit element has 2-byte storage, and its readers load all
+            // of it trusting the bits above the width to be zero.
+            let fills_storage = self.dst_width == nb * 8;
+            let (payload_to_store, payload_for_log) = if fills_storage {
+                (payload, payload)
+            } else {
+                if self.dst_width >= 64 {
+                    return None;
                 }
+                let mask = (1u64 << self.dst_width) - 1;
+                let masked = builder.ins().band_imm_u(payload, mask as i64);
+                (masked, masked)
             };
             let mask_xz_for_log = if let Some(mask_xz_v) = mask_xz {
-                let m = if !matches!(self.dst_width, 8 | 16 | 32 | 64) {
+                let m = if !fills_storage {
                     let mask = (1u64 << self.dst_width) - 1;
                     builder.ins().band_imm_u(mask_xz_v, mask as i64)
                 } else {
@@ -580,8 +616,8 @@ impl ProtoAssignDynamicStatement {
         builder: &mut FunctionBuilder,
         guard: &mut Option<Block>,
     ) -> Option<cranelift::prelude::Value> {
-        let (idx_payload, _) = self.dst_index_expr.build_binary(context, builder)?;
-        let in_range = self.dst_in_range(idx_payload, builder);
+        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
         let max_idx = builder
             .ins()
             .iconst(I64, (self.dst_num_elements as i64).saturating_sub(1));
@@ -756,8 +792,8 @@ impl ProtoAssignDynamicStatement {
 
         let (payload, _mask_xz) = self.expr.build_binary(context, builder)?;
 
-        let (idx_payload, _) = self.dst_index_expr.build_binary(context, builder)?;
-        let mut in_range = self.dst_in_range(idx_payload, builder);
+        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let mut in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
         let max_idx = builder
             .ins()
             .iconst(I64, (self.dst_num_elements as i64).saturating_sub(1));
@@ -779,7 +815,7 @@ impl ProtoAssignDynamicStatement {
         // `AssignDynamicStatement::eval_step`'s order.
         let dyn_window = match self.dynamic_select.as_ref() {
             Some(dyn_sel) => {
-                let (shift, sel_in_range) =
+                let (shift, sel_in_range, _) =
                     build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
                 in_range = and_in_range(builder, in_range, sel_in_range);
                 Some((shift, dyn_sel.window))
@@ -816,6 +852,13 @@ impl ProtoAssignDynamicStatement {
                 let log_base = builder.ins().iadd(cur_base, byte_offset);
                 let log_base = builder.ins().ireduce(I32, log_base);
                 let log = builder.ins().iadd(log_base, context.ff_delta);
+                let span = dyn_ff_span(
+                    self.dst_ff_current_base_offset,
+                    self.dst_stride,
+                    self.dst_num_elements,
+                    nb,
+                );
+                emit_ff_mark_readers(context, builder, span);
                 emit_wide_window_store(
                     context,
                     builder,
@@ -899,18 +942,49 @@ impl ProtoAssignDynamicStatement {
             .iconst(I64, self.dst_ff_current_base_offset as i64);
         let log_base = builder.ins().iadd(cur_base, byte_offset);
         let log_base_i32 = builder.ins().ireduce(I32, log_base);
+        let span = dyn_ff_span(
+            self.dst_ff_current_base_offset,
+            self.dst_stride,
+            self.dst_num_elements,
+            nb,
+        );
+        emit_ff_push_mark(
+            context,
+            builder,
+            log_base_i32,
+            nb,
+            PushedBytes::Ptr(src_ptr),
+            span,
+        );
         emit_wide_log_chunks_dyn(context, builder, src_ptr, log_base_i32, nb);
 
         Some(())
     }
 }
+fn extend_i64(
+    builder: &mut FunctionBuilder,
+    v: CraneliftValue,
+    width: usize,
+    signed: bool,
+) -> CraneliftValue {
+    if width == 0 || width >= 64 {
+        v
+    } else if signed {
+        let sh = (64 - width) as i64;
+        let v = builder.ins().ishl_imm_u(v, sh);
+        builder.ins().sshr_imm_u(v, sh)
+    } else {
+        band_const(builder, v, (1u128 << width) - 1, false)
+    }
+}
+
 impl ProtoForStatement {
     pub fn can_build_binary(&self) -> bool {
         // A bound is JIT-able when it is a compile-time constant, or a runtime
         // expression that is itself JIT-able and fits an i64 counter (≤64 bits,
         // so its payload materialises as a scalar we can compare against).
         let bound_ok = |b: &ProtoForBound| match b {
-            ProtoForBound::Const(_) => true,
+            ProtoForBound::Const(..) => true,
             ProtoForBound::Dynamic(e) => e.can_build_binary() && e.width() <= 64,
         };
         let bounds_jittable = match &self.range {
@@ -924,7 +998,7 @@ impl ProtoForStatement {
             // analysis, but runtime bounds have no such guard — so only JIT
             // const-bound Stepped loops (matching the pre-existing behaviour).
             ProtoForRange::Stepped { start, end, .. } => {
-                matches!(start, ProtoForBound::Const(_)) && matches!(end, ProtoForBound::Const(_))
+                matches!(start, ProtoForBound::Const(..)) && matches!(end, ProtoForBound::Const(..))
             }
         };
         bounds_jittable && self.body.iter().all(|s| s.can_build_binary())
@@ -972,20 +1046,28 @@ impl ProtoForStatement {
 
         // Evaluate the loop bounds once, here in the entry block, matching the
         // interpreter which reads `r.start`/`r.end` a single time before
-        // looping (`Statement::For` in `ir::statement`).  Const bounds fold to
-        // `iconst`; dynamic bounds evaluate their expression to an i64.
-        // `inclusive` bumps the end by one, as the const path did with `e += 1`.
-        let start_v = Self::bound_value(start_bound, false, context, builder)?;
-        let end_v = Self::bound_value(end_bound, inclusive, context, builder)?;
+        // looping (`Statement::For` in `ir::statement`), whose
+        // `for_bound_reached` is the comparison this mirrors.
+        let start_v = Self::bound_value(start_bound, context, builder)?;
+        let end_v = Self::bound_value(end_bound, context, builder)?;
 
         // Reverse mirrors the emitted SV `for (int i = hi - 1; i >= lo;
-        // i -= step)`. The signed `>= lo` guard makes underflow past `lo`
-        // terminate, matching the signed `int i`.
-        let init_i = if is_reverse {
+        // i -= step)`, `hi` itself when inclusive.
+        let init_i = if is_reverse && !inclusive {
             builder.ins().iadd_imm_s(end_v, -1)
+        } else if is_reverse {
+            end_v
         } else {
             start_v
         };
+        let init_i = self.wrap_counter(builder, init_i);
+
+        // The counter is stored straight into FF storage, with no log push to
+        // mark at.
+        if self.var_offset.is_ff() {
+            let span = ff_static_span(var_mem_offset, nb);
+            emit_ff_mark_readers(context, builder, span);
+        }
 
         // Carry the counter in a block param (a register), mirroring the
         // interpreter's local `i`: `var_mem` is written only at the top of the
@@ -1003,19 +1085,9 @@ impl ProtoForStatement {
         let i_val = builder.block_params(header_block)[0];
 
         let cond = if is_reverse {
-            // Sign-extend the counter from its native width so an underflow
-            // below `lo` compares as negative, matching the signed `int i`.
-            let i_signed = if nb <= 4 {
-                let r = builder.ins().ireduce(I32, i_val);
-                builder.ins().sextend(I64, r)
-            } else {
-                i_val
-            };
-            builder
-                .ins()
-                .icmp(IntCC::SignedGreaterThanOrEqual, i_signed, start_v)
+            self.in_range(builder, i_val, start_v, start_bound, true, false)
         } else {
-            builder.ins().icmp(IntCC::UnsignedLessThan, i_val, end_v)
+            self.in_range(builder, i_val, end_v, end_bound, false, inclusive)
         };
         builder
             .ins()
@@ -1064,6 +1136,7 @@ impl ProtoForStatement {
                 _ => builder.ins().iadd(i_cur, step_c),
             }
         };
+        let new_i = self.wrap_counter(builder, new_i);
 
         builder.ins().jump(header_block, &[BlockArg::Value(new_i)]);
 
@@ -1074,24 +1147,20 @@ impl ProtoForStatement {
         Some(())
     }
 
-    /// Materialise a loop bound as an i64 cranelift value.  Const bounds fold
-    /// to `iconst`; dynamic bounds evaluate their (JIT-able, ≤64-bit) expression
-    /// and normalise its payload to I64.  `add_one` applies the `inclusive`
-    /// end-bound bump.  Callers gate on `can_build_binary`, so the payload is a
-    /// scalar; the `None` arms are defensive (a type mismatch bails to the
-    /// interpreter instead of panicking cranelift).
+    /// Callers gate on `can_build_binary`, so the payload is a scalar; the
+    /// `None` arms are defensive (a type mismatch bails to the interpreter
+    /// instead of panicking cranelift).
     fn bound_value(
         bound: &ProtoForBound,
-        add_one: bool,
         context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<CraneliftValue> {
-        let raw = match bound {
-            ProtoForBound::Const(c) => builder.ins().iconst(I64, *c as i64),
+        Some(match bound {
+            ProtoForBound::Const(c, _) => builder.ins().iconst(I64, *c as i64),
             ProtoForBound::Dynamic(expr) => {
                 let (payload, _mask) = expr.build_binary(context, builder)?;
                 let ty = builder.func.dfg.value_type(payload);
-                if ty == I64 {
+                let raw = if ty == I64 {
                     payload
                 } else if ty == I128 {
                     builder.ins().ireduce(I64, payload)
@@ -1099,14 +1168,46 @@ impl ProtoForStatement {
                     builder.ins().uextend(I64, payload)
                 } else {
                     return None;
-                }
+                };
+                let (width, signed) = bound.shape();
+                extend_i64(builder, raw, width, signed)
             }
-        };
-        Some(if add_one {
-            builder.ins().iadd_imm_s(raw, 1)
-        } else {
-            raw
         })
+    }
+
+    fn wrap_counter(&self, builder: &mut FunctionBuilder, v: CraneliftValue) -> CraneliftValue {
+        extend_i64(builder, v, self.var_width, self.var_signed)
+    }
+
+    /// The loop's continue condition: the negation of `for_bound_reached`.
+    fn in_range(
+        &self,
+        builder: &mut FunctionBuilder,
+        i: CraneliftValue,
+        bound: CraneliftValue,
+        shape: &ProtoForBound,
+        ge: bool,
+        inclusive: bool,
+    ) -> CraneliftValue {
+        let (bound_width, bound_signed) = shape.shape();
+        let (i, bound, cc) = if self.var_signed && bound_signed {
+            let cc = match (ge, inclusive) {
+                (true, _) => IntCC::SignedGreaterThanOrEqual,
+                (false, true) => IntCC::SignedLessThanOrEqual,
+                (false, false) => IntCC::SignedLessThan,
+            };
+            (i, bound, cc)
+        } else {
+            let i = extend_i64(builder, i, self.var_width, false);
+            let bound = extend_i64(builder, bound, bound_width, false);
+            let cc = match (ge, inclusive) {
+                (true, _) => IntCC::UnsignedGreaterThanOrEqual,
+                (false, true) => IntCC::UnsignedLessThanOrEqual,
+                (false, false) => IntCC::UnsignedLessThan,
+            };
+            (i, bound, cc)
+        };
+        builder.ins().icmp(cc, i, bound)
     }
 
     fn store_counter(
@@ -1118,12 +1219,18 @@ impl ProtoForStatement {
         nb: usize,
     ) {
         if nb <= 4 {
-            let v32 = builder.ins().ireduce(I32, val_i64);
+            // A narrow slot's neighbour starts right after it.
+            let ty = match nb {
+                1 => I8,
+                2 => I16,
+                _ => I32,
+            };
+            let v = builder.ins().ireduce(ty, val_i64);
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), v32, base_addr, offset);
+                .store(MemFlagsData::trusted(), v, base_addr, offset);
             if context.use_4state {
-                let zero = builder.ins().iconst(I32, 0);
+                let zero = builder.ins().iconst(ty, 0);
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), zero, base_addr, offset + nb as i32);
@@ -1171,6 +1278,9 @@ impl ProtoStatement {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
     pub fn build_binary(
@@ -1183,9 +1293,61 @@ impl ProtoStatement {
         // only after their bodies, so an arm can never recycle its
         // condition's slots.
         let mark = scratch_mark();
-        let result = self.build_binary_body(context, builder, is_last);
+        let result = match self.df_store_hits(context) {
+            Some(hits) => self.build_binary_store_marked(context, builder, is_last, hits),
+            None => self.build_binary_body(context, builder, is_last),
+        };
         scratch_release(mark);
         result
+    }
+
+    /// The dataflow marks this comb store must set when it changes what
+    /// readers see; `None` outside event code or when no reader is hit.
+    fn df_store_hits(
+        &self,
+        context: &CraneliftContext,
+    ) -> Option<crate::ir::opt::dataflow::MarkSpan> {
+        let marks = context.df_marks.as_ref()?;
+        let (lo, hi) = crate::ir::opt::dataflow::store_span(self)?;
+        crate::ir::opt::dataflow::store_hits(marks, lo, hi)
+    }
+
+    /// The store, then the readers' bits set when the hit ranges changed.
+    fn build_binary_store_marked(
+        &self,
+        context: &mut CraneliftContext,
+        builder: &mut FunctionBuilder,
+        is_last: bool,
+        (a, b, words): crate::ir::opt::dataflow::MarkSpan,
+    ) -> Option<()> {
+        let flags = MemFlagsData::trusted();
+        let compare = b - a <= MARK_COMPARE_MAX_BYTES;
+        let pieces = if compare {
+            load_pieces(a, b)
+        } else {
+            Vec::new()
+        };
+        let before: Vec<CraneliftValue> = pieces
+            .iter()
+            .map(|&(o, ty)| builder.ins().load(ty, flags, context.comb_values, o as i32))
+            .collect();
+        self.build_binary_body(context, builder, is_last)?;
+        let changed = compare.then(|| {
+            let mut acc = builder.ins().iconst(I64, 0);
+            for (&(o, ty), &old) in pieces.iter().zip(&before) {
+                let new = builder.ins().load(ty, flags, context.comb_values, o as i32);
+                let x = builder.ins().bxor(old, new);
+                let x = if ty == I64 {
+                    x
+                } else {
+                    builder.ins().uextend(I64, x)
+                };
+                acc = builder.ins().bor(acc, x);
+            }
+            builder.ins().icmp_imm_u(IntCC::NotEqual, acc, 0)
+        });
+        emit_set_dirty(context, builder, changed, &words);
+        Some(())
     }
 
     fn build_binary_body(
@@ -1218,6 +1380,9 @@ impl ProtoStatement {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
 }
@@ -1242,6 +1407,15 @@ impl ProtoAssignStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if let Some(ds) = self
+            .dynamic_select
+            .as_ref()
+            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128))
+        {
+            return ds.index_expr.width() <= 64
+                && ds.index_expr.can_build_binary()
+                && self.expr.can_build_binary();
+        }
         if !self.expr.can_build_binary() {
             return false;
         }
@@ -1268,7 +1442,7 @@ impl ProtoAssignStatement {
             // Wider than a register → `build_binary_wide`'s width-generic
             // RMW; narrower → the register RMW below, which needs the whole
             // span in an I64/I128.
-            if self.dst_width <= 128 && dyn_sel.elem_width * dyn_sel.num_elements > 128 {
+            if self.dst_width <= 128 && dyn_sel.storage_width() > 128 {
                 return false;
             }
         }
@@ -1296,6 +1470,11 @@ impl ProtoAssignStatement {
         context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
+        if self.dynamic_select.as_ref().is_some_and(|d| {
+            d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128)
+        }) {
+            return super::selection::assign(self, context, builder);
+        }
         // Wide path: >128-bit destination
         if self.dst_width > 128 {
             return self.build_binary_wide(context, builder);
@@ -1502,10 +1681,11 @@ impl ProtoAssignStatement {
             };
 
         if let Some(dyn_sel) = &self.dynamic_select {
-            let (shift, in_range) = build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
+            let (shift, in_range, rhs_shift) =
+                build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
 
             // Clip mask and payload to the declared width: a last-element
-            // window can overhang, and `clip_window_to_width` drops those
+            // window can overhang, and `clip_select_to_width` drops those
             // bits on the interpreter side.
             let elem_mask = gen_mask_for_width(dyn_sel.window);
             let mask_val = if wide {
@@ -1513,11 +1693,13 @@ impl ProtoAssignStatement {
             } else {
                 builder.ins().iconst(I64, elem_mask as i64)
             };
+            let mask_val = builder.ins().ushr(mask_val, rhs_shift);
             let dyn_mask = builder.ins().ishl(mask_val, shift);
             let dyn_mask = band_const(builder, dyn_mask, gen_mask_for_width(self.dst_width), wide);
             let dyn_mask = mask_out_of_range(context, builder, in_range, dyn_mask, wide);
             let not_mask = builder.ins().bnot(dyn_mask);
 
+            let payload = builder.ins().ushr(payload, rhs_shift);
             let payload = builder.ins().ishl(payload, shift);
             let payload = builder.ins().band(payload, dyn_mask);
 
@@ -1542,6 +1724,7 @@ impl ProtoAssignStatement {
             }
 
             let result_mask_xz = if let Some(mask_xz) = mask_xz {
+                let mask_xz = builder.ins().ushr(mask_xz, rhs_shift);
                 let mask_xz = builder.ins().ishl(mask_xz, shift);
                 let mask_xz = builder.ins().band(mask_xz, dyn_mask);
                 let z = if wide { context.zero_128 } else { context.zero };
@@ -1939,7 +2122,8 @@ impl ProtoAssignStatement {
                 }
                 None => sv,
             };
-            let (shift, in_range) = build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
+            let (shift, in_range, _) =
+                build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
             *guard = begin_oob_guard(builder, in_range);
             emit_wide_dynamic_field_store(
                 builder,
@@ -2010,7 +2194,7 @@ impl ProtoAssignStatement {
         // dead.
         let dyn_window = match self.dynamic_select.as_ref() {
             Some(dyn_sel) => {
-                let (shift, in_range) =
+                let (shift, in_range, _) =
                     build_dynamic_select_shift_checked(dyn_sel, context, builder)?;
                 *guard = begin_oob_guard(builder, in_range);
                 Some((shift, dyn_sel.window))
@@ -2048,6 +2232,10 @@ impl ProtoAssignStatement {
                 None
             };
             if let Some(src_ptr) = src {
+                if is_ff {
+                    let span = ff_static_span(log_current_offset, nb);
+                    emit_ff_mark_readers(context, builder, span);
+                }
                 let old_ptr = builder.ins().iadd_imm_s(base_addr, dst_offset as i64);
                 let log = is_ff.then(|| {
                     let base = builder.ins().iconst(I32, log_current_offset as i64);
@@ -2187,6 +2375,10 @@ impl ProtoAssignStatement {
             && mask_xz.is_none()
             && let Some((amount, width)) = window
         {
+            if is_ff {
+                let span = ff_static_span(log_current_offset, nb);
+                emit_ff_mark_readers(context, builder, span);
+            }
             let old_ptr = builder.ins().iadd_imm_s(base_addr, dst_offset as i64);
             let log = is_ff.then(|| {
                 let base = builder.ins().iconst(I32, log_current_offset as i64);
@@ -2575,6 +2767,9 @@ fn emit_wide_log_chunks(
         builder.ins().iadd_imm_s(src_ptr, skip as i64)
     };
     let base_offset = base_offset + skip as i32;
+    let off = builder.ins().iconst(I32, base_offset as i64);
+    let elem = ff_static_span(base_offset, nb);
+    emit_ff_push_mark(context, builder, off, nb, PushedBytes::Ptr(src_ptr), elem);
     let mut written: usize = 0;
     while written < nb {
         let chunk = std::cmp::min(WRITE_LOG_WIDE_ENTRY_PAYLOAD_BYTES, nb - written);
@@ -2601,6 +2796,24 @@ fn emit_wide_log_chunks_dyn(
     nb: usize,
 ) {
     use crate::ir::write_log::WRITE_LOG_WIDE_ENTRY_PAYLOAD_BYTES;
+    // An element up to 16 bytes is logged to the narrow pool, as every other
+    // write to it is: the commit applies the narrow pool before the wide one,
+    // so writes split across the two would lose their order.
+    if nb <= 16 {
+        let width_class = builder.ins().iconst(I32, 8);
+        for i in 0..nb / 8 {
+            let word = builder
+                .ins()
+                .load(I64, MemFlagsData::trusted(), src_ptr, (i * 8) as i32);
+            let off = if i == 0 {
+                base_offset_val
+            } else {
+                builder.ins().iadd_imm_s(base_offset_val, (i * 8) as i64)
+            };
+            emit_inline_write_log_push(context, builder, off, word, width_class);
+        }
+        return;
+    }
     let mut written: usize = 0;
     while written < nb {
         let chunk = std::cmp::min(WRITE_LOG_WIDE_ENTRY_PAYLOAD_BYTES, nb - written);
@@ -2801,6 +3014,144 @@ fn cold_if_true_enabled() -> bool {
     *V.get_or_init(|| std::env::var("VERYL_COLD_IF_TRUE").ok().as_deref() != Some("0"))
 }
 
+/// Sets the dirty bits of the dataflow cells reading FF bytes `span` without
+/// comparing: a window store merges inside its helper call, so the new value
+/// is never in hand to compare against.
+pub(super) fn emit_ff_mark_readers(
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+    span: Option<(u32, u32)>,
+) {
+    if context.use_4state {
+        return;
+    }
+    let Some(words) = ff_reader_words(context, span) else {
+        return;
+    };
+    emit_set_dirty(context, builder, None, &words);
+}
+
+/// The dirty words of the cells reading FF bytes `span`.  An unknown span
+/// takes every FF reader: the event still counts as marking its pushes, so
+/// nothing compares them at commit.
+fn ff_reader_words(
+    context: &CraneliftContext,
+    span: Option<(u32, u32)>,
+) -> Option<Vec<(u32, u64)>> {
+    let marks = context.df_marks.as_ref()?;
+    let (lo, hi) = span.unwrap_or((0, u32::MAX));
+    crate::ir::opt::dataflow::ff_push_hits(marks, lo, hi).map(|(_, _, words)| words)
+}
+
+/// The FF bytes a push of `nb` bytes at a constant `offset` writes.
+fn ff_static_span(offset: i32, nb: usize) -> Option<(u32, u32)> {
+    let lo = u32::try_from(offset).ok()?;
+    Some((lo, lo.checked_add(u32::try_from(nb).ok()?)?))
+}
+
+/// ORs `words` into the dirty words the write log header points at when
+/// `cond` holds.  A null pointer (no dataflow settle at run time) skips them.
+fn emit_set_dirty(
+    context: &CraneliftContext,
+    builder: &mut FunctionBuilder,
+    cond: Option<CraneliftValue>,
+    words: &[(u32, u64)],
+) {
+    use crate::ir::write_log::WRITE_LOG_OFFSET_DF_DIRTY;
+    let flags = MemFlagsData::trusted();
+    let dirty = builder
+        .ins()
+        .load(I64, flags, context.log_buf, WRITE_LOG_OFFSET_DF_DIRTY);
+    let live = builder.ins().icmp_imm_u(IntCC::NotEqual, dirty, 0);
+    let take = match cond {
+        Some(c) => builder.ins().band(c, live),
+        None => live,
+    };
+    let mark = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(take, mark, &[], done, &[]);
+    builder.switch_to_block(mark);
+    for &(w, m) in words {
+        let woff = (w * 8) as i32;
+        let v = builder.ins().load(I64, flags, dirty, woff);
+        let v = builder.ins().bor_imm_u(v, m as i64);
+        builder.ins().store(flags, v, dirty, woff);
+    }
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+}
+
+/// The bytes an FF log push carries: an integer, low byte first, or memory.
+enum PushedBytes {
+    Value(CraneliftValue),
+    Ptr(CraneliftValue),
+}
+
+/// Before an FF log push of `nb` bytes at current-slot `offset`: when they
+/// differ from what the slot holds, set the dirty bits of the dataflow cells
+/// reading FF bytes `span` (the element, or the whole array for a runtime
+/// index).
+fn emit_ff_push_mark(
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+    offset: CraneliftValue,
+    nb: usize,
+    bytes: PushedBytes,
+    span: Option<(u32, u32)>,
+) {
+    // The compare sees values, not 4-state masks; such events stay unmarked.
+    if context.use_4state {
+        return;
+    }
+    let Some(words) = ff_reader_words(context, span) else {
+        return;
+    };
+    let flags = MemFlagsData::trusted();
+    let off = builder.ins().iadd(offset, context.ff_delta);
+    let off = builder.ins().uextend(I64, off);
+    let addr = builder.ins().iadd(context.ff_values, off);
+    let mut acc = builder.ins().iconst(I64, 0);
+    for (o, ty) in load_pieces(0, nb as u32) {
+        let cur = builder.ins().load(ty, flags, addr, o as i32);
+        let new = match bytes {
+            PushedBytes::Value(v) => {
+                let v = if o == 0 {
+                    v
+                } else {
+                    builder.ins().ushr_imm_u(v, (o * 8) as i64)
+                };
+                if builder.func.dfg.value_type(v) == ty {
+                    v
+                } else {
+                    builder.ins().ireduce(ty, v)
+                }
+            }
+            PushedBytes::Ptr(p) => builder.ins().load(ty, flags, p, o as i32),
+        };
+        let x = builder.ins().bxor(cur, new);
+        let x = if ty == I64 {
+            x
+        } else {
+            builder.ins().uextend(I64, x)
+        };
+        acc = builder.ins().bor(acc, x);
+    }
+    let changed = builder.ins().icmp_imm_u(IntCC::NotEqual, acc, 0);
+    emit_set_dirty(context, builder, Some(changed), &words);
+}
+
+/// The FF bytes every element of a runtime-indexed array covers, from its
+/// current base `cur_base` with `nb`-byte elements.
+fn dyn_ff_span(
+    cur_base: isize,
+    stride: isize,
+    num_elements: usize,
+    nb: usize,
+) -> Option<(u32, u32)> {
+    let (lo, hi) = crate::ir::strided_span(cur_base, stride, num_elements, nb)?;
+    Some((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::log_window_for_span;
@@ -2840,6 +3191,184 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    mod dataflow_marks {
+        use crate::backend::cranelift::runtime::{
+            CellWatch, build_binary_marked, build_cell_binary, build_reporting_binary,
+        };
+        use crate::ir::opt::dataflow::{EventMarks, MarkTable, StoreMarks};
+        use crate::ir::variable::VarOffset;
+        use crate::ir::write_log::WriteLogBuffer;
+        use crate::ir::{
+            Config, ExpressionContext, ProtoAssignStatement, ProtoExpression, ProtoStatement,
+        };
+        use veryl_parser::token_range::TokenRange;
+
+        fn cvar(off: isize) -> ProtoExpression {
+            ProtoExpression::Variable {
+                var_offset: VarOffset::Comb(off),
+                select: None,
+                dynamic_select: None,
+                width: 8,
+                var_full_width: 8,
+                expr_context: ExpressionContext {
+                    width: 8,
+                    signed: false,
+                },
+            }
+        }
+
+        fn assign(dst: VarOffset, src: isize) -> ProtoStatement {
+            ProtoStatement::Assign(ProtoAssignStatement {
+                dst,
+                dst_width: 8,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: cvar(src),
+                dst_ff_current_offset: dst.raw(),
+                comb_direct: false,
+                token: TokenRange::default(),
+            })
+        }
+
+        /// A cell copying comb byte 0 to byte 8 marks its consumers exactly
+        /// when byte 8 changed, or on every run when told to.
+        #[test]
+        fn a_cell_marks_its_consumers_only_when_its_boundary_moved() {
+            let consumers = [(0u32, 0b100u64), (1, 0b1)];
+            let run = |always: bool, src: u8, old: u8| -> [u64; 2] {
+                let watch = CellWatch {
+                    boundary: &[(8, 9)],
+                    consumers: &consumers,
+                    always,
+                };
+                let stmt = assign(VarOffset::Comb(8), 0);
+                let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch)
+                    .expect("the cell must compile");
+                let mut comb = [0u8; 16];
+                comb[0] = src;
+                comb[8] = old;
+                let ff = [0u8; 8];
+                let mut log = WriteLogBuffer::with_capacity(4, 4);
+                let mut dirty = [0u64; 2];
+                unsafe {
+                    f(
+                        ff.as_ptr(),
+                        comb.as_mut_ptr(),
+                        &mut log as *mut _ as *mut u8,
+                        dirty.as_mut_ptr() as isize,
+                    )
+                };
+                assert_eq!(comb[8], src);
+                dirty
+            };
+            assert_eq!(run(false, 5, 0), [0b100, 0b1], "a change must mark");
+            assert_eq!(run(false, 5, 5), [0, 0], "no change marks nothing");
+            assert_eq!(run(true, 5, 5), [0b100, 0b1], "`always` marks every run");
+        }
+
+        /// A reporting cell copying comb byte 0 to byte 8 returns nonzero
+        /// exactly when byte 8 changed, and keeps its fourth argument as the
+        /// FF delta.
+        #[test]
+        fn a_reporting_cell_returns_whether_its_boundary_moved() {
+            let stmt = assign(VarOffset::Comb(8), 0);
+            let (f, _keep) = build_reporting_binary(&Config::default(), vec![stmt], &[(8, 9)])
+                .expect("the cell must compile");
+            let run = |src: u8, old: u8| -> u64 {
+                let mut comb = [0u8; 16];
+                comb[0] = src;
+                comb[8] = old;
+                let ff = [0u8; 8];
+                let mut log = WriteLogBuffer::with_capacity(4, 4);
+                let changed = unsafe {
+                    f(
+                        ff.as_ptr(),
+                        comb.as_mut_ptr(),
+                        &mut log as *mut _ as *mut u8,
+                        0,
+                    )
+                };
+                assert_eq!(comb[8], src);
+                changed
+            };
+            assert_ne!(run(5, 0), 0, "a change must report");
+            assert_eq!(run(5, 5), 0, "no change reports nothing");
+            assert!(
+                build_reporting_binary(&Config::default(), vec![], &[(0, 65)]).is_none(),
+                "a boundary past the compare cap is left to the caller"
+            );
+        }
+
+        fn event_marks(comb: MarkTable, ff: MarkTable) -> StoreMarks {
+            std::sync::Arc::new(EventMarks { comb, ff })
+        }
+
+        /// Runs `stmt` as marked event code, `dirty` wired through the write
+        /// log header unless `live` is false.
+        fn run_event(
+            stmt: ProtoStatement,
+            marks: StoreMarks,
+            comb: &mut [u8],
+            ff: &mut [u8],
+            live: bool,
+        ) -> ([u64; 2], WriteLogBuffer) {
+            let (f, _keep) =
+                build_binary_marked(&Config::default(), vec![stmt], false, Some(marks))
+                    .expect("the event chunk must compile");
+            let mut log = WriteLogBuffer::with_capacity(4, 4);
+            let mut dirty = [0u64; 2];
+            if live {
+                log.df_dirty = dirty.as_mut_ptr();
+            }
+            unsafe {
+                f(
+                    ff.as_ptr(),
+                    comb.as_mut_ptr(),
+                    &mut log as *mut _ as *mut u8,
+                    0,
+                )
+            };
+            (dirty, log)
+        }
+
+        /// An event store into the middle of a watched comb span marks the
+        /// span's readers when the byte changed, and only then.
+        #[test]
+        fn an_event_comb_store_marks_readers_when_it_changes_a_byte() {
+            let marks = || event_marks(vec![(8, 16, vec![(1, 0b10)])], Vec::new());
+            let stmt = || assign(VarOffset::Comb(12), 0);
+            let mut ff = [0u8; 8];
+            let mut comb = [0u8; 16];
+            comb[0] = 7;
+            let (dirty, _) = run_event(stmt(), marks(), &mut comb, &mut ff, true);
+            assert_eq!((comb[12], dirty), (7, [0, 0b10]), "a change must mark");
+            let (dirty, _) = run_event(stmt(), marks(), &mut comb, &mut ff, true);
+            assert_eq!(dirty, [0, 0], "rewriting the same value marks nothing");
+            comb[0] = 9;
+            let (dirty, _) = run_event(stmt(), marks(), &mut comb, &mut ff, false);
+            assert_eq!((comb[12], dirty), (9, [0, 0]), "no dirty words, no marks");
+        }
+
+        /// A logged FF write marks the FF readers when the pushed value
+        /// differs from the current slot, and still pushes either way.
+        #[test]
+        fn an_event_ff_push_marks_readers_when_the_value_differs() {
+            let marks = || event_marks(Vec::new(), vec![(0, 1, vec![(0, 0b1000)])]);
+            let stmt = || assign(VarOffset::Ff(0), 0);
+            let mut ff = [3u8; 8];
+            let mut comb = [0u8; 16];
+            comb[0] = 4;
+            let (dirty, log) = run_event(stmt(), marks(), &mut comb, &mut ff, true);
+            assert_eq!(dirty, [0b1000, 0], "a differing push must mark");
+            assert_eq!(log.narrow_count, 1);
+            comb[0] = 3;
+            let (dirty, log) = run_event(stmt(), marks(), &mut comb, &mut ff, true);
+            assert_eq!(dirty, [0, 0], "pushing the current value marks nothing");
+            assert_eq!(log.narrow_count, 1);
         }
     }
 }

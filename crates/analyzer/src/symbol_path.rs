@@ -349,20 +349,15 @@ impl GenericSymbol {
         if self.arguments.is_empty() {
             self.base()
         } else {
-            // If arguments have unresolved generic parameter, return base path
-            for arg in &self.arguments {
-                if !arg.is_resolvable() {
-                    continue;
-                }
-                let head = &arg.paths[0];
-                if let Ok(symbol) = symbol_table::resolve(&head.base)
-                    && matches!(
-                        symbol.found.kind,
-                        SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_)
-                    )
-                {
-                    return self.base();
-                }
+            // A nested argument can still depend on a template parameter,
+            // e.g. Bound::<Geometry::<N>::ROWS>. It has no concrete instance
+            // name until all of those arguments have been substituted.
+            if self
+                .arguments
+                .iter()
+                .any(GenericSymbolPath::is_generic_reference)
+            {
+                return self.base();
             }
 
             let mut text = format!("__{}", self.base);
@@ -527,11 +522,32 @@ impl GenericSymbolPath {
                 }
                 visited.push(symbol.found.id);
 
-                alias_target.resolve_imported(scope, &define_context, Some(&generic_maps));
+                // A `gen` const of the declaring package is substituted by the
+                // package's map, which a qualified path pushes at its package
+                // segment. An imported alias has no such segment, and the const
+                // is not visible from the referring scope.
+                if i == 0
+                    && let Some(package) = symbol.found.get_parent_package()
+                    && package.has_generic_consts()
+                    && !package.has_generic_paramters()
+                {
+                    generic_maps.push(package.generic_map(Some(package.id), &[]));
+                }
+
+                // Imports used by the target are declared around the alias
+                // declaration, not around the referring site.
+                let (alias_scope, alias_define_context) =
+                    scope::token_scope(alias_target.paths[0].base.id)
+                        .unwrap_or((scope, define_context.clone()));
+                alias_target.resolve_imported(
+                    alias_scope,
+                    &alias_define_context,
+                    Some(&generic_maps),
+                );
                 alias_target.apply_map(&generic_maps);
                 if (i + 1) < self.len() {
-                    for j in (i + 1)..self.len() {
-                        alias_target.paths.push(self.paths[j].clone());
+                    for path in self.paths.iter().skip(i + 1) {
+                        alias_target.paths.push(path.clone());
                     }
                 }
                 alias_target.unalias_inner(Some(&generic_maps), visited);
@@ -583,7 +599,10 @@ impl GenericSymbolPath {
         for path in &self.paths {
             full_path.push(path.base);
             if let Ok(symbol) = symbol_table::resolve(&full_path) {
-                let mut map = GenericMap::default();
+                let mut map = GenericMap {
+                    parameter_owner: Some(symbol.found.id),
+                    ..Default::default()
+                };
 
                 if let SymbolKind::GenericInstance(inst) = &symbol.found.kind {
                     let params = inst.base_symbol().generic_parameters();
@@ -664,7 +683,7 @@ impl GenericSymbolPath {
     pub fn apply_map(&mut self, maps: &[GenericMap]) {
         for map in maps.iter().rev() {
             let head = &self.paths[0];
-            if let Some(x) = map.map.get(&head.base()) {
+            if let Some(x) = map.argument(&head.base) {
                 let mut paths: Vec<_> = self.paths.drain(1..).collect();
                 self.paths.clone_from(&x.paths);
                 self.paths.append(&mut paths);
@@ -673,7 +692,6 @@ impl GenericSymbolPath {
                 break;
             }
         }
-
         for path in &mut self.paths {
             for arg in &mut path.arguments {
                 arg.apply_map(maps);
@@ -761,9 +779,8 @@ impl GenericSymbolPath {
                 }
 
                 for (i, path) in package_path.paths.iter().enumerate() {
-                    let token = Token::generate(path.base.text, self_file_path);
-                    scope::insert_token_scope(
-                        token.id,
+                    let token = scope::path_token(
+                        path.base.text,
                         self_file_path,
                         self_scope,
                         &self_define_context,
@@ -833,8 +850,12 @@ impl GenericSymbolPath {
                 // The given path is referened from the `target_namespace`
                 // but it is not visible because it has no package paths.
                 for i in 1..namespace.depth() {
-                    let token = Token::generate(namespace.paths[i], file_path);
-                    scope::insert_token(token.id, file_path, &namespace);
+                    let token = scope::path_token(
+                        namespace.paths[i],
+                        file_path,
+                        scope::intern_namespace(&namespace),
+                        &namespace.define_context,
+                    );
 
                     let symbol_path = GenericSymbol {
                         base: token,
@@ -860,8 +881,12 @@ impl GenericSymbolPath {
                 && is_head_component
             {
                 // Append the project prefix to the path.
-                let token = Token::generate(head_project, file_path);
-                scope::insert_token(token.id, file_path, &namespace);
+                let token = scope::path_token(
+                    head_project,
+                    file_path,
+                    scope::intern_namespace(&namespace),
+                    &namespace.define_context,
+                );
 
                 let symbol_path = GenericSymbol {
                     base: token,

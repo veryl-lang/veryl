@@ -3,8 +3,8 @@ use crate::conv::Context;
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::FfTable;
 use crate::ir::{
-    AssignDestination, Comptime, Expression, Factor, HierVarRef, IrResult, Shape, Type, TypeKind,
-    ValueVariant, VarPathSelect,
+    AssignDestination, Comptime, Expression, Factor, HierVarRef, InstanceIndex, IrResult, Shape,
+    Type, TypeKind, ValueVariant, VarPathSelect,
 };
 use crate::symbol::Affiliation;
 use crate::value::Value;
@@ -93,6 +93,7 @@ pub enum SystemFunctionKind {
     Size(Input, Option<Input>),
     Clog2(Input),
     Onehot(Input),
+    IsUnknown(Input),
     Readmemh(Input, Output),
     Display(Vec<Input>),
     Write(Vec<Input>),
@@ -107,6 +108,27 @@ pub enum SystemFunctionKind {
 }
 
 impl SystemFunctionKind {
+    pub fn eval_elaboration_const(&mut self, context: &Context) -> bool {
+        match self {
+            // IEEE 1800-2023 20.6.2/20.7: fixed-size type queries do not
+            // evaluate their first argument. The optional dimension does.
+            Self::Bits(_) => true,
+            Self::Size(_, dimension) => dimension
+                .as_mut()
+                .is_none_or(|x| x.0.eval_elaboration_const(context)),
+            Self::Clog2(x)
+            | Self::Onehot(x)
+            | Self::IsUnknown(x)
+            | Self::Signed(x)
+            | Self::Unsigned(x) => x.0.eval_elaboration_const(context),
+            Self::Readmemh(..)
+            | Self::Display(_)
+            | Self::Write(_)
+            | Self::Assert { .. }
+            | Self::Finish => false,
+        }
+    }
+
     fn return_type(&self) -> Type {
         match self {
             Self::Bits(_) | Self::Size(..) | Self::Clog2(_) => {
@@ -118,7 +140,7 @@ impl SystemFunctionKind {
                 ret.signed = true;
                 ret
             }
-            Self::Onehot(_) => Type::new(TypeKind::Bit),
+            Self::Onehot(_) | Self::IsUnknown(_) => Type::new(TypeKind::Bit),
             Self::Signed(x) | Self::Unsigned(x) => {
                 // Sign casts preserve the operand's width and state type.
                 let mut ret = x.0.comptime().r#type.clone();
@@ -187,7 +209,7 @@ fn create_output(
     if dst.is_empty()
         && let Expression::Term(factor) = &expr
         && let Factor::HierVariable(hier) = factor.as_ref()
-        && hier.index.0.is_empty()
+        && hier.index.indices.is_empty()
         && hier.select.is_empty()
     {
         return Output::Hier(hier.clone());
@@ -289,6 +311,21 @@ impl SystemFunctionCall {
                 }
                 comptime.is_const = true;
                 SystemFunctionKind::Onehot(arg0)
+            }
+            "$isunknown" => {
+                if args.len() != 1 {
+                    context.insert_error(AnalyzerError::mismatch_function_arity(
+                        "$isunknown",
+                        1,
+                        args.len(),
+                        &token,
+                    ));
+                    return Err(ir_error!(token));
+                }
+                // Not folded here: whether an x/z literal survives depends on
+                // the 2-state or 4-state simulation that evaluates it.
+                let arg0 = create_input(context, name, None, args.remove(0));
+                SystemFunctionKind::IsUnknown(arg0)
             }
             "$readmemh" => {
                 if args.len() != 2 {
@@ -437,6 +474,10 @@ impl SystemFunctionCall {
                 let ret = value.payload().count_ones() == 1;
                 Some(Value::new(ret.into(), 1, false))
             }
+            SystemFunctionKind::IsUnknown(x) => {
+                let value = x.0.eval_value(context)?;
+                Some(Value::new(value.is_xz().into(), 1, false))
+            }
             SystemFunctionKind::Readmemh(_, _) => None,
             SystemFunctionKind::Display(_) => None,
             SystemFunctionKind::Write(_) => None,
@@ -456,7 +497,8 @@ impl SystemFunctionCall {
             SystemFunctionKind::Bits(_)
             | SystemFunctionKind::Size(..)
             | SystemFunctionKind::Clog2(_)
-            | SystemFunctionKind::Onehot(_) => {
+            | SystemFunctionKind::Onehot(_)
+            | SystemFunctionKind::IsUnknown(_) => {
                 let mut ret = self.comptime.clone();
                 if let Some(x) = value {
                     ret.value = ValueVariant::Numeric(x);
@@ -500,6 +542,7 @@ impl fmt::Display for SystemFunctionCall {
             SystemFunctionKind::Size(x, Some(y)) => format!("$size({x}, {y})").fmt(f),
             SystemFunctionKind::Clog2(x) => format!("$clog2({x})").fmt(f),
             SystemFunctionKind::Onehot(x) => format!("$onehot({x})").fmt(f),
+            SystemFunctionKind::IsUnknown(x) => format!("$isunknown({x})").fmt(f),
             SystemFunctionKind::Readmemh(x, y) => format!("$readmemh({x}, {y})").fmt(f),
             SystemFunctionKind::Display(args) => {
                 let args_str: Vec<_> = args.iter().map(|a| format!("{a}")).collect();
@@ -526,6 +569,43 @@ impl fmt::Display for SystemFunctionCall {
 }
 
 impl SystemFunctionCall {
+    pub fn set_instance(&mut self, instance: &InstanceIndex) {
+        match &mut self.kind {
+            SystemFunctionKind::Bits(x)
+            | SystemFunctionKind::Clog2(x)
+            | SystemFunctionKind::Onehot(x)
+            | SystemFunctionKind::IsUnknown(x)
+            | SystemFunctionKind::Signed(x)
+            | SystemFunctionKind::Unsigned(x) => x.0.set_instance(instance),
+            SystemFunctionKind::Size(x, dimension) => {
+                x.0.set_instance(instance);
+                if let Some(dimension) = dimension {
+                    dimension.0.set_instance(instance);
+                }
+            }
+            SystemFunctionKind::Readmemh(x, output) => {
+                x.0.set_instance(instance);
+                if let Output::Local(destinations) = output {
+                    for destination in destinations {
+                        destination.set_instance(instance);
+                    }
+                }
+            }
+            SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+                for arg in args {
+                    arg.0.set_instance(instance);
+                }
+            }
+            SystemFunctionKind::Assert { cond, args, .. } => {
+                cond.0.set_instance(instance);
+                for arg in args {
+                    arg.0.set_instance(instance);
+                }
+            }
+            SystemFunctionKind::Finish => {}
+        }
+    }
+
     pub fn gather_ff(
         &self,
         context: &mut Context,
@@ -541,6 +621,7 @@ impl SystemFunctionCall {
             | SystemFunctionKind::Size(x, _)
             | SystemFunctionKind::Clog2(x)
             | SystemFunctionKind::Onehot(x)
+            | SystemFunctionKind::IsUnknown(x)
             | SystemFunctionKind::Signed(x)
             | SystemFunctionKind::Unsigned(x) => {
                 process_input(x, context, table);

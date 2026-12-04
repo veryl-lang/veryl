@@ -5,8 +5,9 @@ use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
 use crate::ir::utils::convert_cast;
 use crate::ir::{
-    Comptime, ExpressionContext, FfTable, FunctionCall, Op, Signature, SystemFunctionCall,
-    SystemFunctionKind, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath, VarSelect,
+    Comptime, ExpressionContext, FfTable, FunctionCall, InstanceIndex, Op, Signature,
+    SystemFunctionCall, SystemFunctionKind, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath,
+    VarSelect,
 };
 use crate::symbol::{ClockDomain, Symbol, SymbolKind};
 use crate::value::{Value, ValueBigUint};
@@ -31,9 +32,62 @@ pub enum Expression {
     StructConstructor(Box<Type>, Vec<(StrId, Expression)>, Box<Comptime>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ELABORATION_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Expression {
     pub fn create_value(value: Value, token: TokenRange) -> Self {
         Self::Term(Box::new(Factor::create_value(value, token)))
+    }
+
+    /// Classify the source expression before value evaluation or folding can
+    /// erase operands. This tracks elaboration constness independently of
+    /// facts learned by unrolling a procedural loop.
+    pub fn eval_elaboration_const(&mut self, context: &Context) -> bool {
+        if self.comptime().runtime_dependent {
+            return false;
+        }
+        if let Some(result) = self.comptime().elaboration_const {
+            return result;
+        }
+        #[cfg(test)]
+        ELABORATION_CLASSIFICATIONS.set(ELABORATION_CLASSIFICATIONS.get() + 1);
+        let result = match self {
+            Self::Term(x) => x.eval_elaboration_const(context),
+            Self::Unary(_, x, _) => x.eval_elaboration_const(context),
+            Self::Binary(x, _, y, _) => {
+                x.eval_elaboration_const(context) && y.eval_elaboration_const(context)
+            }
+            Self::Ternary(x, y, z, _) => {
+                x.eval_elaboration_const(context)
+                    && y.eval_elaboration_const(context)
+                    && z.eval_elaboration_const(context)
+            }
+            Self::Concatenation(items, _) => items.iter_mut().all(|(expr, repeat)| {
+                expr.eval_elaboration_const(context)
+                    && repeat
+                        .as_mut()
+                        .is_none_or(|x| x.eval_elaboration_const(context))
+            }),
+            Self::ArrayLiteral(items, _) => items.iter_mut().all(|item| match item {
+                ArrayLiteralItem::Value(expr, repeat) => {
+                    expr.eval_elaboration_const(context)
+                        && repeat
+                            .as_mut()
+                            .is_none_or(|x| x.eval_elaboration_const(context))
+                }
+                ArrayLiteralItem::Defaul(expr) => expr.eval_elaboration_const(context),
+            }),
+            Self::StructConstructor(_, items, _) => items
+                .iter_mut()
+                .all(|(_, x)| x.eval_elaboration_const(context)),
+        };
+        let comptime = self.comptime_mut();
+        comptime.runtime_dependent |= !result;
+        comptime.elaboration_const = Some(result);
+        result
     }
 }
 
@@ -166,13 +220,10 @@ impl Expression {
                             .comptime()
                             .get_value()
                             .ok()
-                            .and_then(|v| v.to_usize())
+                            .and_then(|v| v.to_usize_saturating())
                             .unwrap_or(0),
                     };
-                    let inner = ExpressionContext {
-                        width: xc.width.max(cast_width),
-                        ..xc
-                    };
+                    let inner = xc.cast_operand(cast_width);
                     x.apply_context(context, inner);
                     (
                         x.comptime().expr_context,
@@ -214,14 +265,14 @@ impl Expression {
                 comptime.is_const = xc.is_const & yc.is_const;
                 comptime.is_global = xc.is_global & yc.is_global;
 
-                let mut ctx = op.eval_context_binary(xc, yc);
                 // A numeric width cast (`x as N`, emitted as `N'(x)`) keeps
                 // the operand's signedness. The width literal's signedness
                 // determines neither sign extension nor arithmetic shifting.
-                if *op == Op::As && !as_target_is_type {
-                    ctx.signed = xc.signed;
+                if *op == Op::As {
+                    Op::eval_context_cast(xc, yc, as_target_is_type)
+                } else {
+                    op.eval_context_binary(xc, yc)
                 }
-                ctx
             }
             Expression::Ternary(x, y, z, comptime) => {
                 // x is self-determined
@@ -479,19 +530,38 @@ impl Expression {
                 }
             }
             Expression::Ternary(x, y, z, _) => {
+                let non_integral = y.comptime().r#type.kind.is_float()
+                    || z.comptime().r#type.kind.is_float()
+                    || y.comptime().r#type.is_string()
+                    || z.comptime().r#type.is_string();
                 let x = x.eval_value(context)?;
+                if let Some(cond) = x.truth() {
+                    let (taken, untaken) = if cond { (y, z) } else { (z, y) };
+
+                    // Only the taken arm has to be evaluable: the other one may be
+                    // what the condition guards against, e.g. `i <: N ? a[i] : 0`.
+                    let ret = taken.eval_value(context)?;
+                    // An unevaluable untaken arm still sizes the result by its type.
+                    let untaken_width = untaken.eval_value(context).map_or_else(
+                        || untaken.comptime().r#type.total_width().unwrap_or(0),
+                        |x| x.width(),
+                    );
+                    let width = ret.width().max(untaken_width).max(context_width);
+                    let mut ret = ret.expand(width, signed).into_owned();
+                    ret.set_signed(signed);
+                    return Some(ret);
+                }
                 let y = y.eval_value(context)?;
                 let z = z.eval_value(context)?;
-
-                // The outer expression's signedness propagates into both
-                // branches (LRM 11.8.2), so an unsigned context must suppress
-                // sign extension even when both branches are signed.
-                let width = y.width().max(z.width()).max(context_width);
-
-                let ret = if x.to_usize().unwrap_or(0) == 0 { z } else { y };
-                let mut ret = ret.expand(width, signed).into_owned();
-                ret.set_signed(signed);
-                Some(ret)
+                if non_integral {
+                    let width = y.width().max(z.width()).max(context_width);
+                    let selected = if x.is_true() { y } else { z };
+                    let mut ret = selected.expand(width, signed).into_owned();
+                    ret.set_signed(signed);
+                    Some(ret)
+                } else {
+                    Some(x.conditional(&y, &z, context_width, signed))
+                }
             }
             Expression::Concatenation(x, _) => {
                 let mut ret = Value::new(0, 0, false);
@@ -501,7 +571,7 @@ impl Expression {
                     let rep = if let Some(rep) = rep {
                         let token = rep.token_range();
                         let rep = rep.eval_value(context)?;
-                        let rep = rep.to_usize()?;
+                        let rep = rep.to_usize_saturating()?;
                         context.check_size(rep, token)?
                     } else {
                         1
@@ -533,11 +603,28 @@ impl Expression {
         }
     }
 
+    /// Whether it has a value of its own width whatever the context.
+    pub fn is_self_determined(&self) -> bool {
+        match self {
+            Expression::Term(x) => !matches!(x.as_ref(), Factor::Unknown(_)),
+            Expression::Concatenation(..) => true,
+            Expression::Unary(op, ..) => op.unary_x_self_determined(),
+            Expression::Binary(_, op, ..) => {
+                *op == Op::As || op.binary_op_self_determined() || op.binary_x_self_determined()
+            }
+            _ => false,
+        }
+    }
+
     pub fn eval_comptime(
         &mut self,
         context: &mut Context,
         context_width: Option<usize>,
     ) -> &Comptime {
+        // Record source legality before replacing the tree with a literal.
+        // This is monotonic: later evaluation must not promote a runtime
+        // expression to an elaboration constant.
+        let elaboration_const = self.eval_elaboration_const(context);
         if !self.comptime().evaluated {
             let mut expr_context = self.gather_context(context);
             expr_context.width = expr_context.width.max(context_width.unwrap_or(0));
@@ -558,18 +645,23 @@ impl Expression {
                 && !value.is_xz()
             {
                 let is_global = comptime.is_global;
+                let runtime_dependent = comptime.runtime_dependent;
                 let r#type = comptime.r#type.clone();
+                let expr_context = comptime.expr_context;
                 let mut expr = Expression::create_value(value.clone(), self.token_range());
 
                 let expr_comptime = expr.comptime_mut();
                 expr_comptime.is_global = is_global;
+                expr_comptime.runtime_dependent = runtime_dependent;
                 expr_comptime.r#type = r#type;
+                expr_comptime.expr_context = expr_context;
                 expr_comptime.evaluated = true;
 
                 *self = expr;
             }
         }
 
+        self.comptime_mut().elaboration_const = Some(elaboration_const);
         self.comptime()
     }
 
@@ -647,30 +739,30 @@ impl Expression {
         }
     }
 
-    pub fn set_index(&mut self, index: &VarIndex) {
+    pub fn set_instance(&mut self, instance: &InstanceIndex) {
         match self {
-            Expression::Term(x) => x.set_index(index),
-            Expression::Unary(_, x, _) => x.set_index(index),
+            Expression::Term(x) => x.set_instance(instance),
+            Expression::Unary(_, x, _) => x.set_instance(instance),
             Expression::Binary(x, _, y, _) => {
-                x.set_index(index);
-                y.set_index(index);
+                x.set_instance(instance);
+                y.set_instance(instance);
             }
             Expression::Ternary(x, y, z, _) => {
-                x.set_index(index);
-                y.set_index(index);
-                z.set_index(index);
+                x.set_instance(instance);
+                y.set_instance(instance);
+                z.set_instance(instance);
             }
             Expression::Concatenation(x, _) => {
                 for (x, y) in x {
-                    x.set_index(index);
+                    x.set_instance(instance);
                     if let Some(y) = y {
-                        y.set_index(index);
+                        y.set_instance(instance);
                     }
                 }
             }
             Expression::StructConstructor(_, exprs, _) => {
                 for (_, expr) in exprs {
-                    expr.set_index(index);
+                    expr.set_instance(instance);
                 }
             }
             // ArrayLiteral doesn't require evaluation because it is expanded in conv phase
@@ -691,7 +783,7 @@ impl Expression {
     }
 
     pub fn comptime_mut(&mut self) -> &mut Comptime {
-        match self {
+        let comptime = match self {
             Expression::Term(x) => x.comptime_mut(),
             Expression::Unary(_, _, x) => x,
             Expression::Binary(_, _, _, x) => x,
@@ -699,7 +791,9 @@ impl Expression {
             Expression::Concatenation(_, x) => x,
             Expression::ArrayLiteral(_, x) => x,
             Expression::StructConstructor(_, _, x) => x,
-        }
+        };
+        comptime.elaboration_const = None;
+        comptime
     }
 
     pub fn token_range(&self) -> TokenRange {
@@ -726,7 +820,34 @@ pub enum Factor {
     SystemFunctionCall(SystemFunctionCall),
     FunctionCall(FunctionCall),
     Anonymous(Comptime),
+    /// Reset value literal (`reset_active` / `reset_inactive`) with the polarity
+    /// of its counterpart reset type. Its type is left unknown, and the value
+    /// is resolved by each backend.
+    ResetValue(ResetValueKind, ResetPolarity, Comptime),
     Unknown(Comptime),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetValueKind {
+    Active,
+    Inactive,
+}
+
+impl fmt::Display for ResetValueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResetValueKind::Active => "reset_active".fmt(f),
+            ResetValueKind::Inactive => "reset_inactive".fmt(f),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetPolarity {
+    High,
+    Low,
+    /// `reset` type which follows the configuration of each backend
+    Default,
 }
 
 #[derive(Clone, Debug)]
@@ -737,10 +858,31 @@ pub struct HierVarRef {
     pub var_path: VarPath,
     pub index: VarIndex,
     pub select: VarSelect,
+    pub array: crate::ir::Shape,
     pub comptime: Comptime,
 }
 
 impl Factor {
+    fn eval_elaboration_const(&mut self, context: &Context) -> bool {
+        match self {
+            Self::Variable(_, index, select, comptime) => {
+                comptime.is_elaboration_const()
+                    && index
+                        .expressions_mut()
+                        .all(|x| x.eval_elaboration_const(context))
+                    && select.eval_elaboration_const(context)
+            }
+            Self::Value(x) | Self::ResetValue(_, _, x) | Self::Anonymous(x) => {
+                x.is_elaboration_const()
+            }
+            Self::FunctionCall(x) => x.eval_elaboration_const(context),
+            Self::SystemFunctionCall(x) => {
+                !x.comptime.runtime_dependent && x.kind.eval_elaboration_const(context)
+            }
+            Self::HierVariable(_) | Self::Unknown(_) => false,
+        }
+    }
+
     pub fn create_value(value: Value, token: TokenRange) -> Self {
         let comptime = Comptime::create_value(value, token);
         Factor::Value(comptime)
@@ -769,7 +911,9 @@ impl Factor {
         match self {
             // SystemVerilog member is interpreted as Factor::Value, but it may be assignable.
             Factor::Value(x) => x.r#type.is_systemverilog(),
-            Factor::FunctionCall(_) | Factor::SystemFunctionCall(_) => false,
+            Factor::FunctionCall(_) | Factor::SystemFunctionCall(_) | Factor::ResetValue(..) => {
+                false
+            }
             _ => true,
         }
     }
@@ -777,10 +921,17 @@ impl Factor {
     pub fn gather_context(&mut self, context: &mut Context) -> ExpressionContext {
         match self {
             Factor::Variable(_, index, select, comptime) => {
-                // Array dimensions are already drained at Factor construction time
-                // (in VarPathSelect::to_expression and eval_factor).
+                // The result shape of the array selection is computed when
+                // constructing the reference.
 
                 if !comptime.evaluated {
+                    let clock_reset = comptime.select_clock_reset();
+                    let enum_elem = if comptime.part_select.is_none() {
+                        comptime.r#type.selected_packed_enum(select)
+                    } else {
+                        None
+                    };
+
                     // Struct/Union/Enum should be treated as flatten bit/logic when it is bit-selected
                     if !select.is_empty() {
                         comptime.r#type.flatten_struct_union_enum();
@@ -793,6 +944,17 @@ impl Factor {
                         comptime.r#type.set_concrete_width(width);
                     }
 
+                    // A part-select is unsigned (IEEE 1800-2023 11.8.1); a
+                    // member read rebased to a select keeps the member's sign.
+                    if !select.is_empty() {
+                        comptime
+                            .r#type
+                            .restore_member(comptime.member_signed, clock_reset.as_ref());
+                        comptime
+                            .r#type
+                            .restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
+                    }
+
                     // A select/index expression is a data-dependent read: an
                     // 'a-domain index into 'b-domain data is a real CDC, so
                     // check + merge each index/select domain into the factor.
@@ -800,7 +962,7 @@ impl Factor {
                         .0
                         .iter_mut()
                         .chain(select.1.as_mut().map(|(_, expr)| expr));
-                    for expr in index.0.iter_mut().chain(select_exprs) {
+                    for expr in index.expressions_mut().chain(select_exprs) {
                         let x = expr.eval_comptime(context, None);
                         check_clock_domain(context, comptime, x, &comptime.token.beg);
                         comptime.clock_domain = comptime.clock_domain.merge(&x.clock_domain);
@@ -844,6 +1006,12 @@ impl Factor {
                 is_const: x.comptime.is_const,
                 is_global: x.comptime.is_global,
             },
+            Factor::ResetValue(_, _, x) => ExpressionContext {
+                width: 1,
+                signed: false,
+                is_const: x.is_const,
+                is_global: x.is_global,
+            },
             Factor::Anonymous(_) | Factor::Unknown(_) => ExpressionContext::default(),
         }
     }
@@ -884,6 +1052,10 @@ impl Factor {
             Factor::Anonymous(x) => {
                 x.expr_context = expr_context;
                 x.evaluated = true
+            }
+            Factor::ResetValue(_, _, x) => {
+                x.expr_context = expr_context;
+                x.evaluated = true;
             }
             Factor::Unknown(x) => {
                 x.expr_context = expr_context;
@@ -934,9 +1106,9 @@ impl Factor {
         match self {
             Factor::Variable(id, index, select, comptime) => {
                 let idx = index.eval_value(context)?;
-                let (value, r#type) = if let Some(variable) = context.variables.get(id) {
+                let (mut value, r#type) = if let Some(variable) = context.variables.get(id) {
                     (variable.get_value(&idx)?.clone(), variable.r#type.clone())
-                } else if index.0.is_empty() && select.is_empty() && comptime.is_const {
+                } else if index.indices.is_empty() && select.is_empty() && comptime.is_const {
                     // Const/param scalar refs keep their folded value in comptime;
                     // use it when the Context has no variable table — synth's
                     // `try_constant` runs tableless, so `2 ** (AW - 2)` folds here
@@ -951,8 +1123,41 @@ impl Factor {
                     // into `comptime.r#type`, whose width dimensions
                     // `gather_context` has already replaced by the selected
                     // width (mirrors `eval_assign` / `gather_ff`).
-                    let (beg, end) = select.eval_value(context, &r#type, false)?;
-                    Some(value.select(beg, end))
+                    let mut evaluated = select.clone();
+                    let mut unknown = false;
+                    for expression in evaluated
+                        .0
+                        .iter_mut()
+                        .chain(evaluated.1.iter_mut().map(|(_, end)| end))
+                    {
+                        let value = expression.eval_value(context)?;
+                        unknown |= value.is_xz();
+                        let is_const = expression.comptime().is_const;
+                        *expression = Expression::create_value(value, expression.token_range());
+                        expression.comptime_mut().is_const = is_const;
+                    }
+                    if unknown {
+                        return Some(Value::new_x(
+                            comptime.r#type.total_width()?,
+                            comptime.r#type.signed,
+                        ));
+                    }
+                    let (beg, end) = evaluated.eval_value(context, &r#type, false)?;
+                    // Rebased dynamic members may extend past their static prefix
+                    // into another field. Bound the data, without re-evaluating
+                    // side-effecting coordinates to construct another guard.
+                    if let Some(domain) = comptime.member_select_domain {
+                        let width = value.width();
+                        if domain.low > 0 && end < domain.low {
+                            value.assign(Value::new_x(width, false), domain.low - 1, 0);
+                        }
+                        if domain.high < width.saturating_sub(1) && beg > domain.high {
+                            value.assign(Value::new_x(width, false), width - 1, domain.high + 1);
+                        }
+                    }
+                    let mut value = value.select(beg, end);
+                    value.set_signed(comptime.r#type.signed);
+                    Some(value)
                 } else {
                     Some(value)
                 }
@@ -962,6 +1167,7 @@ impl Factor {
             Factor::SystemFunctionCall(x) => x.eval_value(context),
             Factor::FunctionCall(x) => x.eval_value(context),
             Factor::Anonymous(_) => None,
+            Factor::ResetValue(..) => None,
             Factor::Unknown(_) => None,
         }
     }
@@ -985,8 +1191,7 @@ impl Factor {
                 if total_array > assign_table.array_limit {
                     return;
                 }
-                if let Some(index) = index.eval_value(context)
-                    && let Some(variable) = context.variables.get(id).cloned()
+                if let Some(variable) = context.variables.get(id).cloned()
                     && let Some((beg, end)) = select.conservative_packed_range(
                         context,
                         &variable.r#type,
@@ -994,7 +1199,22 @@ impl Factor {
                     )
                 {
                     let mask = ValueBigUint::gen_mask_range(beg, end);
-                    assign_table.insert_reference(&variable, index, mask);
+                    if let Some(coordinates) = index.eval_value(context) {
+                        assign_table.insert_reference(&variable, coordinates, mask);
+                    } else if index.is_range()
+                        && let Some((start, end)) =
+                            index.read_range(context, &variable.r#type.array)
+                    {
+                        for i in start..=end {
+                            let coordinates = VarIndex::from_index(i, &variable.r#type.array)
+                                .eval_value(context)
+                                .unwrap();
+                            assign_table.insert_reference(&variable, coordinates, mask.clone());
+                        }
+                    }
+                }
+                for expression in index.expressions() {
+                    expression.eval_assign(context, assign_table, assign_context);
                 }
             }
             Factor::FunctionCall(x) => {
@@ -1026,25 +1246,29 @@ impl Factor {
                         )
                         .map(|(beg, end)| ValueBigUint::gen_mask_range(beg, end))
                         .unwrap_or_default();
-                    if let Some(index) = index.eval_value(context) {
-                        if let Some(index) = variable.r#type.array.calc_index(&index) {
+                    let range = if !index.is_range() {
+                        index.eval_range(context, &variable.r#type.array)
+                    } else {
+                        None
+                    }
+                    .or_else(|| index.read_range(context, &variable.r#type.array));
+                    if let Some((start, end)) = range {
+                        if start == end {
                             table.insert_refered(
                                 *id,
-                                index,
+                                start,
                                 decl,
                                 assign_target.cloned(),
                                 src_read_mask,
                                 from_ff,
                             );
-                        }
-                    } else if let Some(total_array) = variable.r#type.total_array() {
-                        for i in 0..total_array {
-                            table.insert_refered(
+                        } else {
+                            table.insert_refered_range(
                                 *id,
-                                i,
+                                start..end + 1,
                                 decl,
                                 assign_target.cloned(),
-                                src_read_mask.clone(),
+                                src_read_mask,
                                 from_ff,
                             );
                         }
@@ -1052,6 +1276,12 @@ impl Factor {
                 }
                 index.gather_ff(context, table, decl, assign_target, from_ff);
                 select.gather_ff(context, table, decl, assign_target, from_ff);
+            }
+            Factor::HierVariable(x) => {
+                x.index
+                    .gather_ff(context, table, decl, assign_target, from_ff);
+                x.select
+                    .gather_ff(context, table, decl, assign_target, from_ff);
             }
             Factor::FunctionCall(x) => {
                 x.gather_ff(context, table, decl, assign_target, from_ff);
@@ -1063,13 +1293,22 @@ impl Factor {
         }
     }
 
-    pub fn set_index(&mut self, index: &VarIndex) {
+    pub fn set_instance(&mut self, instance: &InstanceIndex) {
         match self {
-            Factor::Variable(_, i, _, _) => {
-                *i = index.clone();
+            Factor::Variable(id, i, select, _) => {
+                for expression in i.expressions_mut() {
+                    expression.set_instance(instance);
+                }
+                select.set_instance(instance);
+                if !instance.shared.contains(id) {
+                    i.add_prelude(&instance.index);
+                }
             }
             Factor::FunctionCall(x) => {
-                x.set_index(index);
+                x.set_instance(instance);
+            }
+            Factor::SystemFunctionCall(x) => {
+                x.set_instance(instance);
             }
             _ => (),
         }
@@ -1083,20 +1322,24 @@ impl Factor {
             Factor::SystemFunctionCall(x) => &x.comptime,
             Factor::FunctionCall(x) => &x.comptime,
             Factor::Anonymous(x) => x,
+            Factor::ResetValue(_, _, x) => x,
             Factor::Unknown(x) => x,
         }
     }
 
     pub fn comptime_mut(&mut self) -> &mut Comptime {
-        match self {
+        let comptime = match self {
             Factor::Variable(_, _, _, x) => x,
             Factor::HierVariable(x) => &mut x.comptime,
             Factor::Value(x) => x,
             Factor::SystemFunctionCall(x) => &mut x.comptime,
             Factor::FunctionCall(x) => &mut x.comptime,
             Factor::Anonymous(x) => x,
+            Factor::ResetValue(_, _, x) => x,
             Factor::Unknown(x) => x,
-        }
+        };
+        comptime.elaboration_const = None;
+        comptime
     }
 
     pub fn token_range(&self) -> TokenRange {
@@ -1107,8 +1350,154 @@ impl Factor {
             Factor::SystemFunctionCall(x) => x.comptime.token,
             Factor::FunctionCall(x) => x.comptime.token,
             Factor::Anonymous(x) => x.token,
+            Factor::ResetValue(_, _, x) => x.token,
             Factor::Unknown(x) => x.token,
         }
+    }
+
+    pub fn array_index(&self) -> Option<&VarIndex> {
+        match self {
+            Self::Variable(_, index, _, _) => Some(index),
+            Self::HierVariable(reference) => Some(&reference.index),
+            _ => None,
+        }
+    }
+
+    pub fn array_index_mut(&mut self) -> Option<&mut VarIndex> {
+        match self {
+            Self::Variable(_, index, _, _) => Some(index),
+            Self::HierVariable(reference) => Some(&mut reference.index),
+            _ => None,
+        }
+    }
+
+    /// Project an aggregate reference only when a consumer needs an element.
+    /// Source coordinates remain separate until each dimension is bounds-checked.
+    pub fn array_element(
+        &self,
+        context: &mut Context,
+        shape: &crate::ir::ShapeRef,
+        element: usize,
+    ) -> Option<Expression> {
+        let index =
+            self.array_index()?
+                .element_index(context, shape, element, self.comptime().token);
+        let mut valid = None;
+        for (position, size) in index.indices.iter().zip(shape.iter()) {
+            let Some(size) = size else { continue };
+            let width = position.comptime().expr_context.width.max(64);
+            let mut check = Expression::Binary(
+                Box::new(position.clone()),
+                Op::Less,
+                Box::new(Expression::create_value(
+                    Value::new(*size as u64, width, false),
+                    self.comptime().token,
+                )),
+                Box::new(Comptime::create_unknown(self.comptime().token)),
+            );
+            if position.comptime().r#type.signed {
+                // The unsigned upper bound zero-extends a narrow negative
+                // coordinate (e.g. 4'shF becomes 15). Check its sign in a
+                // separate signed comparison before accepting that bound.
+                let mut zero = Expression::create_value(
+                    Value::new(0, position.comptime().expr_context.width, true),
+                    self.comptime().token,
+                );
+                zero.comptime_mut().r#type.signed = true;
+                let nonnegative = Expression::Binary(
+                    Box::new(position.clone()),
+                    Op::GreaterEq,
+                    Box::new(zero),
+                    Box::new(Comptime::create_unknown(self.comptime().token)),
+                );
+                check = Expression::Binary(
+                    Box::new(nonnegative),
+                    Op::LogicAnd,
+                    Box::new(check),
+                    Box::new(Comptime::create_unknown(self.comptime().token)),
+                );
+            }
+            valid = Some(match valid {
+                Some(previous) => Expression::Binary(
+                    Box::new(previous),
+                    Op::LogicAnd,
+                    Box::new(check),
+                    Box::new(Comptime::create_unknown(self.comptime().token)),
+                ),
+                None => check,
+            });
+        }
+        let width = self.comptime().r#type.total_width().unwrap_or(1);
+        let is_string = self.comptime().r#type.is_string();
+        let invalid = if self.comptime().r#type.is_2state() {
+            Value::new(0, width, self.comptime().r#type.signed)
+        } else {
+            Value::new_x(width, self.comptime().r#type.signed)
+        };
+        let mut invalid = Expression::create_value(invalid, self.comptime().token);
+        if is_string {
+            // Keep a string slice's bounds check typed as a string expression.
+            invalid.comptime_mut().r#type.kind = TypeKind::String;
+        } else if let TypeKind::Enum(x) = &self.comptime().r#type.kind {
+            // Keep an enum slice's bounds check typed as the same enum.
+            let invalid_type = &mut invalid.comptime_mut().r#type;
+            invalid_type.kind = TypeKind::Enum(x.clone());
+            invalid_type.set_concrete_width(self.comptime().r#type.width().clone());
+        }
+        if let Some(valid) = &mut valid {
+            valid.eval_comptime(context, None);
+            // Do not flatten invalid coordinates: a negative outer index could
+            // overflow while computing its byte/element offset.
+            if valid.comptime().is_const
+                && valid
+                    .eval_value(context)
+                    .is_none_or(|v| v.to_usize_saturating() != Some(1))
+            {
+                return Some(invalid);
+            }
+        }
+        let mut source = self.clone();
+        *source.array_index_mut()? = index;
+        let comptime = source.comptime_mut();
+        comptime.r#type.array.clear();
+        comptime.is_const = self.comptime().is_const;
+        comptime.expr_context.is_const = comptime.is_const;
+        comptime.token = self.comptime().token;
+        let mut expression = Expression::Term(Box::new(source));
+        expression.eval_comptime(context, None);
+        if let Some(mut valid) = valid {
+            valid.eval_comptime(context, None);
+            if valid.comptime().is_const
+                && valid
+                    .eval_value(context)
+                    .is_some_and(|x| x.to_usize_saturating() == Some(1))
+            {
+                return Some(expression);
+            }
+            let mut comptime = expression.comptime().clone();
+            comptime.evaluated = false;
+            let mut ret = Expression::Ternary(
+                Box::new(valid),
+                Box::new(expression),
+                Box::new(invalid),
+                Box::new(comptime),
+            );
+            ret.eval_comptime(context, None);
+            Some(ret)
+        } else {
+            Some(expression)
+        }
+    }
+
+    pub fn array_values(&self, context: &mut Context) -> Option<Vec<Value>> {
+        let shape = match self {
+            Self::Variable(id, _, _, _) => context.variables.get(id)?.r#type.array.clone(),
+            Self::HierVariable(reference) => reference.array.clone(),
+            _ => return None,
+        };
+        (0..self.comptime().r#type.total_array()?)
+            .map(|i| self.array_element(context, &shape, i)?.eval_value(context))
+            .collect()
     }
 }
 
@@ -1135,6 +1524,7 @@ impl fmt::Display for Factor {
             Factor::SystemFunctionCall(x) => x.to_string(),
             Factor::FunctionCall(x) => x.to_string(),
             Factor::Anonymous(_) => String::from("_"),
+            Factor::ResetValue(x, _, _) => x.to_string(),
             Factor::Unknown(_) => String::from("unknown"),
         };
 

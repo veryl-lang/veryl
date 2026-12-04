@@ -3,7 +3,9 @@ use crate::runner::{Cocotb, CocotbSource, Dsim, Vcs, Verilator, Vivado};
 use crate::{Format, OptBuild, OptTest, check_format_version};
 use log::{error, info, warn};
 use miette::Result;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use veryl_analyzer::symbol::TestType;
 use veryl_analyzer::symbol_table;
 use veryl_metadata::WaveFormFormat;
@@ -15,6 +17,7 @@ use veryl_simulator::ir::{
     BuildSession, ComponentLibrary, Config, Ir, ProtoModuleCache, build_ir_cached,
 };
 use veryl_simulator::output_buffer;
+use veryl_simulator::runtime_arg::{self, RuntimeArg};
 use veryl_simulator::simulator::Simulator;
 use veryl_simulator::simulator_error::SimulatorError;
 use veryl_simulator::testbench::{TestResult, run_native_testbench_timed};
@@ -24,6 +27,35 @@ use veryl_simulator::wavedrom::{self, SignalKind, classify_signals, parse_wavedr
 /// A fresh random base seed for a test run, used when neither `--seed` nor
 /// `[test].seed` pins one. A new `RandomState` draws OS entropy at process
 /// start, so this avoids pulling in an RNG dependency.
+fn parse_runtime_args(args: &[String]) -> Result<Vec<RuntimeArg>> {
+    args.iter()
+        .map(|x| {
+            let arg = RuntimeArg::parse(x);
+            if arg.name.is_empty() {
+                miette::bail!("--runtime-arg `{x}`: the name is empty");
+            }
+            Ok(arg)
+        })
+        .collect()
+}
+
+/// Appends the winning runtime arguments to every SystemVerilog simulator's
+/// simulate args: `+NAME` / `+NAME=VALUE` (`-testplusarg` for xsim).
+fn add_runtime_plusargs(metadata: &mut Metadata, args: &[RuntimeArg]) {
+    for arg in runtime_arg::winners(args) {
+        let plusarg = match &arg.value {
+            Some(value) => format!("{}={}", arg.name, value),
+            None => arg.name.clone(),
+        };
+        let test = &mut metadata.test;
+        test.vcs.simulate_args.push(format!("+{plusarg}"));
+        test.verilator.simulate_args.push(format!("+{plusarg}"));
+        test.dsim.simulate_args.push(format!("+{plusarg}"));
+        test.vivado.simulate_args.push("-testplusarg".to_string());
+        test.vivado.simulate_args.push(plusarg);
+    }
+}
+
 fn random_seed() -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
@@ -41,7 +73,7 @@ struct TestSuiteReport {
     /// exact; non-empty is not a measure -- compare timings on `dispatch`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     degraded_modules: Vec<String>,
-    /// Per-module dispatch tallies for the whole-comb / whole-event handles:
+    /// Per-module dispatch tallies for the dataflow / whole-event handles:
     /// how many dispatches ran the requested artifact vs fell back.  Present
     /// only for modules that held such a handle.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -52,7 +84,7 @@ struct TestSuiteReport {
     tests: Vec<TestReport>,
 }
 
-/// One module's whole-* dispatch tally; see `TestSuiteReport::dispatch`.
+/// One module's AOT-C dispatch tally; see `TestSuiteReport::dispatch`.
 #[derive(serde::Serialize)]
 struct DispatchReport {
     /// `kind:module`, matching the `degraded_modules` spelling.
@@ -133,6 +165,45 @@ fn save_test_timings(
 
 pub struct CmdTest {
     opt: OptTest,
+    /// The process exits right after the command: the IR and the builds are
+    /// left to the OS instead of freed one node at a time.
+    leave_builds_to_os: bool,
+}
+
+/// `value`, freed on the way out unless the run leaves it to the OS.
+struct Teardown<T> {
+    value: Option<T>,
+    leave: bool,
+}
+
+impl<T> Teardown<T> {
+    fn new(value: T, leave: bool) -> Self {
+        Self {
+            value: Some(value),
+            leave,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Teardown<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().unwrap()
+    }
+}
+
+impl<T> std::ops::DerefMut for Teardown<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for Teardown<T> {
+    fn drop(&mut self) {
+        if self.leave {
+            std::mem::forget(self.value.take());
+        }
+    }
 }
 
 struct NativeTestJob {
@@ -195,12 +266,31 @@ fn create_wave_dumper(
     Ok(dumper.with_path(path))
 }
 
+/// A guard, so the handoff also runs when `exec` fails or panics.
+struct DetachPendingCompiles;
+
+impl Drop for DetachPendingCompiles {
+    fn drop(&mut self) {
+        veryl_simulator::backend::aot_c::detach_pending_compiles();
+    }
+}
+
 impl CmdTest {
     pub fn new(opt: OptTest) -> Self {
-        Self { opt }
+        Self {
+            opt,
+            leave_builds_to_os: false,
+        }
+    }
+
+    /// For a process that exits once the command returns.
+    pub fn leave_builds_to_os(mut self) -> Self {
+        self.leave_builds_to_os = true;
+        self
     }
 
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
+        let _detach = DetachPendingCompiles;
         // A dump wants every comb word.  These passes leave the words no later
         // reader needs holding stale or initial values, so waveforms would
         // disagree with a full settle while the run still passes.  Before
@@ -231,10 +321,18 @@ impl CmdTest {
         }
         let combined_defines = metadata.test.defines.clone();
 
-        // `[[components]]` cargo packages build before analysis: the analyzer
-        // reads their interface manifests, so building afterwards would
-        // leave the checks one edit behind — and a stale-manifest error
-        // would then block the very run that refreshes the manifest.
+        let runtime_args = parse_runtime_args(&self.opt.runtime_arg)?;
+        // External simulator runners read their simulate args from
+        // metadata, so the winning runtime arguments ride along as plusargs.
+        add_runtime_plusargs(metadata, &runtime_args);
+
+        // `[[components]]` cargo packages build during the analysis, before
+        // the references to them are resolved: the analyzer reads their
+        // interface manifests, so building afterwards would leave the checks
+        // one edit behind — and a stale-manifest error would then block the
+        // very run that refreshes the manifest. They build after the
+        // packages and interfaces marked `#[export]` are analyzed,
+        // whose description (`veryl.types.json`) they may import.
         // Dependency components live behind the lockfile, which `Metadata`
         // loads lazily; resolve it now (the later build reuses the result).
         if let Err(e) = metadata.update_lockfile() {
@@ -247,23 +345,35 @@ impl CmdTest {
                 vec![]
             }
         };
-        let component_libraries =
-            if !metadata.components.is_empty() || !dependency_components.is_empty() {
-                Some(build_component_libraries(metadata, &dependency_components))
-            } else {
-                None
-            };
+        let built_libraries = Rc::new(RefCell::new(None));
+        let build = if !metadata.components.is_empty() || !dependency_components.is_empty() {
+            let built_libraries = built_libraries.clone();
+            build.with_component_build(move |metadata| {
+                // The analysis may start over; the components build once.
+                if built_libraries.borrow().is_none() {
+                    *built_libraries.borrow_mut() =
+                        Some(build_component_libraries(metadata, &dependency_components));
+                }
+            })
+        } else {
+            build
+        };
 
-        let mut ir = veryl_analyzer::ir::Ir::default();
+        // Freeing the design's IR and the simulation builds one node at a
+        // time takes seconds on a large design.
+        let leave = self.leave_builds_to_os;
+        let mut ir = Teardown::new(veryl_analyzer::ir::Ir::default(), leave);
         build.exec(
             metadata,
             true,
             false,
-            Some(&mut ir),
+            Some(&mut *ir),
             self.opt.test.as_deref(),
             &combined_defines,
             EmitPolicy::SkipIfNativeOnly,
         )?;
+
+        let component_libraries = built_libraries.borrow_mut().take();
 
         let tests = symbol_table::get_tests(&metadata.project.name);
         let doc_tests = symbol_table::get_doc_tests(&metadata.project.name);
@@ -333,6 +443,7 @@ impl CmdTest {
         let mut config = Config {
             use_jit,
             disable_ff_opt: self.opt.disable_ff_opt,
+            allow_multi_pass: self.opt.allow_multi_pass,
             aot_c,
             aot_c_event: aot_c,
             aot_c_async: aot_c && !validate,
@@ -349,6 +460,7 @@ impl CmdTest {
                 .or(metadata.test.seed)
                 .unwrap_or_else(random_seed),
             use_4state: self.opt.four_state || metadata.test.four_state,
+            shared_modules: metadata.test.shared_modules.clone(),
             abstract_reset_active_high: matches!(
                 metadata.build.reset_type,
                 veryl_metadata::ResetType::AsyncHigh | veryl_metadata::ResetType::SyncHigh
@@ -357,6 +469,7 @@ impl CmdTest {
                 metadata.build.reset_type,
                 veryl_metadata::ResetType::SyncHigh | veryl_metadata::ResetType::SyncLow
             ),
+            runtime_args: std::sync::Arc::new(runtime_args),
             ..Config::default()
         };
         config.apply_env();
@@ -368,11 +481,13 @@ impl CmdTest {
                 "--backend cc: {}; falling back to the Cranelift JIT backend",
                 static_build_reason()
             );
+            config.fall_back_to_cranelift();
         } else if config.aot_c && !veryl_simulator::backend::aot_c::cc_available() {
             warn!(
                 "--backend cc: no C compiler found (set VERYL_AOT_CC, or install cc/gcc); \
                  falling back to the Cranelift JIT backend"
             );
+            config.fall_back_to_cranelift();
         }
         check_format_version(self.opt.format, self.opt.format_version)?;
         let json = matches!(self.opt.format, Format::Json);
@@ -407,6 +522,10 @@ impl CmdTest {
 
         if !pending_native.is_empty() {
             info!("Test seed: {} (reproduce with --seed)", config.seed);
+            if !config.runtime_args.is_empty() {
+                let args: Vec<_> = self.opt.runtime_arg.iter().map(String::as_str).collect();
+                info!("Runtime args: {}", args.join(" "));
+            }
             if let Some(libraries) = component_libraries {
                 config.component_libraries = libraries;
                 config.component_file_base = Some(metadata.project_path());
@@ -449,6 +568,19 @@ impl CmdTest {
                 })
                 .collect();
             let session = BuildSession::new(&ir, &config, &tops);
+            for name in session.unmatched_shared_modules() {
+                warn!("[test] shared_modules: no test instantiates {name} more than once");
+            }
+            // Tests left to build per top: a worker keeps a converted top only
+            // while another test still needs it, so a run's memory follows the
+            // tests in flight rather than every top it has seen.
+            let mut tops_left: std::collections::HashMap<
+                resource_table::StrId,
+                std::sync::atomic::AtomicUsize,
+            > = Default::default();
+            for &top in &tops {
+                *tops_left.entry(top).or_default().get_mut() += 1;
+            }
             let pending_queue = std::sync::Mutex::new(pending_native.into_iter());
             let resource_snapshot = resource_table::export_tables();
             // `SimulatorError` snapshots source text from `text_table` eagerly
@@ -468,6 +600,7 @@ impl CmdTest {
                 let text_snap = &text_snapshot;
                 let print_lock = &print_lock;
                 let reports = &reports;
+                let tops_left = &tops_left;
                 let handles: Vec<_> = (0..num_threads)
                     .map(|_| {
                         // Workers conv and emit user designs (see
@@ -506,6 +639,17 @@ impl CmdTest {
                                         metadata_ref,
                                         &mut thread_cache,
                                     );
+                                    let top = pending.top.or_else(|| {
+                                        resource_table::get_str_id(pending.test_name.clone())
+                                    });
+                                    if let Some(top) = top
+                                        && tops_left.get(&top).is_some_and(|n| {
+                                            n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                                                == 1
+                                        })
+                                    {
+                                        thread_cache.release(top);
+                                    }
                                     #[cfg(feature = "profile")]
                                     let build_el = t_build.elapsed();
                                     #[cfg(feature = "profile")]
@@ -528,7 +672,6 @@ impl CmdTest {
                                                 job.sim_ir,
                                                 job.dump,
                                                 job.module_name,
-                                                None,
                                             );
                                             run_secs = Some(t_run_sched.elapsed().as_secs_f64());
                                             let result = timed.map(|(r, derive)| {
@@ -559,7 +702,7 @@ impl CmdTest {
                                     let output = output_buffer::take();
                                     let test_name = &pending.test_name;
                                     let _print = print_lock.lock().unwrap();
-                                    let mut rep_status: &'static str = "error";
+                                    let rep_status: &'static str;
                                     let mut rep_message: Option<String> = None;
                                     match outcome {
                                         NativeOutcome::ElaborateFailed(e) => {
@@ -626,6 +769,9 @@ impl CmdTest {
                                     use std::io::Write;
                                     let _ = std::io::stdout().flush();
                                 }
+                                if leave {
+                                    std::mem::forget(thread_cache);
+                                }
                                 (tally_pass, tally_fail, tally_waves, tally_timings)
                             })
                             .expect("spawn test worker")
@@ -634,6 +780,9 @@ impl CmdTest {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
+            if leave {
+                std::mem::forget(session);
+            }
             // Workers already printed each result as it finished; fold their
             // tallies and register generated waveforms (needs `&mut metadata`).
             let mut fresh_timings: Vec<(String, f64)> = Vec::new();
@@ -789,33 +938,52 @@ impl CmdTest {
     }
 }
 
-/// Freshens the project's own `[[components]]` interface manifests before
-/// analysis, so `$comp` names resolve on the first run of any analyzing
-/// command. Dependencies are left to their committed manifests, which
-/// match the locked sources by construction. A failed build drops the
-/// package's stale sidecar, so analysis falls back to the committed
-/// manifest rather than pre-edit interface data.
+/// Freshens the `[[components]]` interface manifests before analysis, so
+/// `$comp` names resolve on the first run of any analyzing command: the
+/// project's own, and those of the dependencies given by a path, which are
+/// local projects edited together with it. Dependencies from a repository
+/// are left to their committed manifests, which match the locked sources by
+/// construction. A failed build drops the package's stale sidecar, so
+/// analysis falls back to the committed manifest rather than pre-edit
+/// interface data.
 pub fn build_component_manifests(metadata: &Metadata) {
-    if metadata.components.is_empty()
-        || metadata.test.component_backend == Some(ComponentBackendKind::Wasm)
-    {
+    if metadata.test.component_backend == Some(ComponentBackendKind::Wasm) {
         return;
     }
-    let project_root = metadata.project_path();
+    let mut projects = vec![(None, metadata.clone())];
+    match metadata.collect_path_dependencies() {
+        Ok(dependencies) => {
+            projects.extend(dependencies.into_iter().map(|(name, x)| (Some(name), x)));
+        }
+        Err(e) => warn!("Failed to collect path dependencies: {e}"),
+    }
+    projects.retain(|(_, x)| !x.components.is_empty());
+    if projects.is_empty() {
+        return;
+    }
+    let label = |project: &Option<String>, def: &veryl_metadata::Component| match project {
+        Some(project) => format!("{project}::{}", def.path.display()),
+        None => def.path.display().to_string(),
+    };
+
     // With no way to read the interface out of a freshly built library, the
     // committed manifest and the prebuilt wasm are the only sources left.
     // Reporting anything wider would fire on every command of a project that
     // works fine.
     if !native_loading_supported() {
-        for def in &metadata.components {
-            let crate_dir = project_root.join(&def.path);
-            if def.wasm.is_none() && veryl_metadata::read_committed_manifests(&crate_dir).is_none()
-            {
-                warn!(
-                    "Component package ({}): {}; its components are unavailable",
-                    def.path.display(),
-                    static_build_reason()
-                );
+        for (project, metadata) in &projects {
+            let project_root = metadata.project_path();
+            for def in &metadata.components {
+                let crate_dir = project_root.join(&def.path);
+                if def.wasm.is_none()
+                    && veryl_metadata::read_committed_manifests(&crate_dir).is_none()
+                {
+                    warn!(
+                        "Component package ({}): {}; its components are unavailable",
+                        label(project, def),
+                        static_build_reason()
+                    );
+                }
             }
         }
         return;
@@ -823,18 +991,23 @@ pub fn build_component_manifests(metadata: &Metadata) {
     if !cargo_available() {
         return;
     }
-    let target_dir = project_root.join("target/veryl-components");
-    for def in &metadata.components {
-        let crate_dir = project_root.join(&def.path);
-        if !crate_dir.is_dir() {
-            continue;
-        }
-        let label = def.path.display().to_string();
-        if build_component_artifact(&label, &crate_dir, &target_dir, false).is_none()
-            && let Some(sidecar) = veryl_metadata::component_crate_name(&crate_dir)
-                .map(|n| veryl_metadata::sidecar_manifest_path(&target_dir, &n))
-        {
-            let _ = std::fs::remove_file(&sidecar);
+    for (project, metadata) in &projects {
+        let project_root = metadata.project_path();
+        // A path dependency's sidecars live in its own target directory, where
+        // the manifest collection reads them.
+        let target_dir = project_root.join("target/veryl-components");
+        for def in &metadata.components {
+            let crate_dir = project_root.join(&def.path);
+            if !crate_dir.is_dir() {
+                continue;
+            }
+            if build_component_artifact(&label(project, def), &crate_dir, &target_dir, false)
+                .is_none()
+                && let Some(sidecar) = veryl_metadata::component_crate_name(&crate_dir)
+                    .map(|n| veryl_metadata::sidecar_manifest_path(&target_dir, &n))
+            {
+                let _ = std::fs::remove_file(&sidecar);
+            }
         }
     }
 }
@@ -1324,7 +1497,7 @@ fn run_doc_test(
         sim.ir
             .event_statements
             .keys()
-            .find(|e| matches!(e, veryl_simulator::ir::Event::Clock(_)))
+            .find(|e| matches!(e, veryl_simulator::ir::Event::Clock(..)))
             .cloned()
             .unwrap_or(veryl_simulator::ir::Event::Initial)
     };
@@ -1352,7 +1525,7 @@ fn run_doc_test(
             sim.ir
                 .reset_ports()
                 .first()
-                .map(|id| veryl_simulator::ir::Event::Reset(*id))
+                .map(|id| veryl_simulator::ir::Event::reset(*id))
         });
 
     remap_signal_names(&mut scenario, ports);

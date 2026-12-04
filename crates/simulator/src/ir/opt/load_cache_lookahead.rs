@@ -5,7 +5,9 @@
 // chunk's top-level ProtoStatement sequence, so that
 // `cranelift::build_binary_inner` can apply Belady-optimal eviction
 // (evict the entry whose next read is farthest in the future) after
-// each statement when the live cache exceeds a fixed capacity.
+// each statement when the live cache exceeds a fixed capacity.  It acts
+// wherever the load_cache is on: event chunks and the Cranelift dataflow
+// cells.  The per-chunk comb settle compiles with the cache off.
 //
 // Mechanism: the load_cache holds Cranelift Values across statements.
 // Each cache hit emits a `use_var`-equivalent IR reference, extending
@@ -115,6 +117,9 @@ fn walk_stmt(s: &ProtoStatement, idx: usize, reads: &mut FutureReads) {
         &ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
+        &ProtoStatement::HierEvents(_) => {
+            unreachable!("template events are expanded by expand_hier_events")
+        }
     }
 }
 
@@ -152,6 +157,19 @@ fn walk_expr(expr: &ProtoExpression, idx: usize, reads: &mut FutureReads) {
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             walk_expr(x, idx, reads)
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            walk_expr(x, idx, reads);
+            if let Some(d) = dynamic_select {
+                walk_expr(&d.index_expr, idx, reads);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                walk_expr(x, idx, reads);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             walk_expr(x, idx, reads);

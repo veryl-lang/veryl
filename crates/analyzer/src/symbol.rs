@@ -100,7 +100,6 @@ impl DocComment {
         let mut in_wavedrom = false;
         let mut json_lines = Vec::new();
         let mut fence_line = 0u32;
-        let mut end_line = 0u32;
         let mut content_lines: Vec<(String, u32)> = Vec::new();
 
         for entry in &self.0 {
@@ -125,7 +124,7 @@ impl DocComment {
                     fence_line = entry.line;
                 }
             } else if trimmed == "```" {
-                end_line = entry.line;
+                let end_line = entry.line;
                 let json = json_lines.join("\n");
                 if !json.trim().is_empty() {
                     return Some(WavedromBlock {
@@ -173,18 +172,55 @@ pub type GenericTables = HashMap<(ScopeId, DefineContext), GenericTable>;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GenericMap {
     pub id: Option<SymbolId>,
+    /// Definition whose parameters this map binds, not the emitted instance.
+    pub parameter_owner: Option<SymbolId>,
     pub map: GenericTable,
 }
 
 impl GenericMap {
+    pub fn argument(&self, token: &Token) -> Option<&GenericSymbolPath> {
+        let argument = self.map.get(&token.text)?;
+        if let Some(owner) = self.parameter_owner {
+            let parameter = symbol_table::resolve(token).ok()?;
+            if !matches!(
+                parameter.found.kind,
+                SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_)
+            ) {
+                return None;
+            }
+            let mut owner = symbol_table::get_rc(owner)?;
+            if let SymbolKind::GenericInstance(instance) = &owner.kind {
+                owner = symbol_table::get_rc(instance.base)?;
+            }
+            let namespace = owner.inner_namespace();
+            let matches = match &parameter.found.kind {
+                // A function's signature can also bind parameters inherited
+                // from its enclosing package. Resolve in its lexical scope.
+                SymbolKind::GenericParameter(_) => {
+                    let path = SymbolPath::new(&[token.text]);
+                    symbol_table::resolve((&path, &namespace))
+                        .is_ok_and(|bound| bound.found.id == parameter.found.id)
+                }
+                // A component collects gen declarations in generate blocks
+                // too; those declarations need not be its immediate children.
+                SymbolKind::GenericConst(_) => parameter.found.namespace.included(&namespace),
+                _ => false,
+            };
+            if !matches {
+                return None;
+            }
+        }
+        Some(argument)
+    }
+
     pub fn generic(&self) -> bool {
         !self.map.is_empty()
     }
 
     pub fn name(&self, include_namspace_prefix: bool, hashed_name: bool) -> String {
-        let symbol = symbol_table::get(self.id.unwrap()).unwrap();
-        if let SymbolKind::GenericInstance(x) = symbol.kind {
-            let base = symbol_table::get(x.base).unwrap();
+        let symbol = symbol_table::get_rc(self.id.unwrap()).unwrap();
+        if let SymbolKind::GenericInstance(x) = &symbol.kind {
+            let base = symbol_table::get_rc(x.base).unwrap();
             if hashed_name {
                 format!(
                     "{}__{}__{:x}",
@@ -260,6 +296,10 @@ pub struct Symbol {
     pub allow_unused: bool,
     pub public: bool,
     pub doc_comment: DocComment,
+    /// Declared in a package or an interface marked `#[export]`, or
+    /// that package or interface itself. Exported ones refer to nothing but
+    /// symbols so marked.
+    pub exported: bool,
 }
 
 impl Symbol {
@@ -280,19 +320,20 @@ impl Symbol {
             allow_unused: false,
             public,
             doc_comment,
+            exported: false,
         }
     }
 
-    pub fn get_parent(&self) -> Option<Symbol> {
+    pub fn get_parent(&self) -> Option<std::rc::Rc<Symbol>> {
         symbol_table::get_namespace_symbol(&self.namespace)
     }
 
-    pub fn get_parent_component(&self) -> Option<Symbol> {
+    pub fn get_parent_component(&self) -> Option<std::rc::Rc<Symbol>> {
         let parent = self.get_parent()?;
         Symbol::trace_component_symbol(&parent)
     }
 
-    fn trace_component_symbol(symbol: &Symbol) -> Option<Symbol> {
+    fn trace_component_symbol(symbol: &std::rc::Rc<Symbol>) -> Option<std::rc::Rc<Symbol>> {
         match &symbol.kind {
             SymbolKind::Module(_)
             | SymbolKind::Interface(_)
@@ -314,14 +355,14 @@ impl Symbol {
                 Symbol::trace_component_symbol(&symbol.found)
             }
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base)?;
+                let symbol = symbol_table::get_rc(x.base)?;
                 Symbol::trace_component_symbol(&symbol)
             }
             SymbolKind::GenericParameter(x) => {
                 if let Ok(ProtoBound::ProtoPackage(x)) =
                     x.bound.resolve_proto_bound(&symbol.namespace)
                 {
-                    Symbol::trace_component_symbol(&x)
+                    Symbol::trace_component_symbol(&std::rc::Rc::new(x))
                 } else {
                     None
                 }
@@ -331,7 +372,7 @@ impl Symbol {
         }
     }
 
-    pub fn get_parent_package(&self) -> Option<Symbol> {
+    pub fn get_parent_package(&self) -> Option<std::rc::Rc<Symbol>> {
         let parent = self.get_parent_component()?;
         if parent.is_package(true) {
             Some(parent)
@@ -357,7 +398,7 @@ impl Symbol {
             &self.generic_instances
         };
         for i in generic_instances {
-            let symbol = symbol_table::get(*i).unwrap();
+            let symbol = symbol_table::get_rc(*i).unwrap();
             let map = if let SymbolKind::GenericInstance(ref x) = symbol.kind {
                 self.generic_map(Some(symbol.id), &x.arguments)
             } else {
@@ -368,7 +409,10 @@ impl Symbol {
 
         // empty map for non-generic
         if ret.is_empty() && !self.kind.is_generic() {
-            ret.push(GenericMap::default());
+            ret.push(GenericMap {
+                parameter_owner: Some(self.id),
+                ..Default::default()
+            });
         }
         ret
     }
@@ -379,7 +423,11 @@ impl Symbol {
         } else {
             self.generic_table(arguments)
         };
-        GenericMap { id, map }
+        GenericMap {
+            id,
+            parameter_owner: Some(self.id),
+            map,
+        }
     }
 
     pub fn generic_table(&self, arguments: &[GenericSymbolPath]) -> GenericTable {
@@ -516,9 +564,9 @@ impl Symbol {
 
     pub fn generic_parameters(&self) -> Vec<(StrId, GenericParameterProperty)> {
         fn get_generic_parameter(id: SymbolId) -> (StrId, GenericParameterProperty) {
-            let symbol = symbol_table::get(id).unwrap();
-            if let SymbolKind::GenericParameter(x) = symbol.kind {
-                (symbol.token.text, x)
+            let symbol = symbol_table::get_rc(id).unwrap();
+            if let SymbolKind::GenericParameter(x) = &symbol.kind {
+                (symbol.token.text, x.clone())
             } else {
                 unreachable!()
             }
@@ -556,7 +604,7 @@ impl Symbol {
                 .map(|x| get_generic_parameter(*x))
                 .collect(),
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 symbol.generic_parameters()
             }
             SymbolKind::TbComponent(x) => x
@@ -577,7 +625,7 @@ impl Symbol {
             SymbolKind::Struct(x) => !x.generic_parameters.is_empty(),
             SymbolKind::Union(x) => !x.generic_parameters.is_empty(),
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 symbol.has_generic_paramters()
             }
             SymbolKind::TbComponent(x) => !x.generic_parameters.is_empty(),
@@ -587,9 +635,9 @@ impl Symbol {
 
     pub fn generic_consts(&self) -> Vec<(StrId, GenericConstProperty)> {
         fn get_generic_const(id: SymbolId) -> (StrId, GenericConstProperty) {
-            let symbol = symbol_table::get(id).unwrap();
-            if let SymbolKind::GenericConst(x) = symbol.kind {
-                (symbol.token.text, x)
+            let symbol = symbol_table::get_rc(id).unwrap();
+            if let SymbolKind::GenericConst(x) = &symbol.kind {
+                (symbol.token.text, x.clone())
             } else {
                 unreachable!()
             }
@@ -617,7 +665,7 @@ impl Symbol {
                 .map(|x| get_generic_const(*x))
                 .collect(),
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 symbol.generic_consts()
             }
             _ => Vec::new(),
@@ -631,7 +679,7 @@ impl Symbol {
             SymbolKind::Interface(x) => !x.generic_consts.is_empty(),
             SymbolKind::Package(x) => !x.generic_consts.is_empty(),
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 symbol.has_generic_consts()
             }
             _ => false,
@@ -731,7 +779,7 @@ impl Symbol {
             SymbolKind::Module(x) if x.is_proto => return include_proto,
             SymbolKind::Module(_) | SymbolKind::AliasModule(_) => return true,
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 return symbol.is_module(false);
             }
             SymbolKind::GenericParameter(x) => {
@@ -764,7 +812,7 @@ impl Symbol {
             SymbolKind::Interface(x) if x.is_proto => return include_proto,
             SymbolKind::Interface(_) | SymbolKind::AliasInterface(_) => return true,
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 return symbol.is_interface(false);
             }
             SymbolKind::GenericParameter(x) => {
@@ -808,7 +856,7 @@ impl Symbol {
             SymbolKind::Package(_) => return true,
             SymbolKind::AliasPackage(x) => return !x.is_proto || include_proto,
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 return symbol.is_package(false);
             }
             SymbolKind::GenericParameter(x) => {
@@ -835,7 +883,7 @@ impl Symbol {
             SymbolKind::AliasInterface(x) if !x.is_proto => return true,
             SymbolKind::AliasPackage(x) if !x.is_proto => return true,
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 return symbol.is_component(false);
             }
             SymbolKind::GenericParameter(x) => {
@@ -910,16 +958,10 @@ impl Symbol {
             SymbolKind::Parameter(x) => matches!(x.r#type.kind, TypeKind::Type),
             SymbolKind::GenericParameter(x) => matches!(x.bound, GenericBoundKind::Type),
             SymbolKind::GenericConst(x) => matches!(x.bound, GenericBoundKind::Type),
-            SymbolKind::GenericInstance(x) => symbol_table::get(x.base)
+            SymbolKind::GenericInstance(x) => symbol_table::get_rc(x.base)
                 .map(|x| x.is_variable_type())
                 .unwrap_or(false),
-            // `$tb::file` and `$tb::random` are testbench resources declared as `var`.
-            SymbolKind::TbComponent(x) => {
-                matches!(
-                    x.kind,
-                    TbComponentKind::File | TbComponentKind::Random | TbComponentKind::External(_)
-                )
-            }
+            SymbolKind::TbComponent(x) => x.kind.is_variable(),
             _ => false,
         }
     }
@@ -1004,7 +1046,7 @@ impl Symbol {
         match &self.kind {
             SymbolKind::Function(x) if !x.is_proto => x.is_global(),
             SymbolKind::GenericInstance(x) => {
-                let symbol = symbol_table::get(x.base).unwrap();
+                let symbol = symbol_table::get_rc(x.base).unwrap();
                 symbol.is_global_function()
             }
             _ => false,
@@ -1020,7 +1062,7 @@ pub enum SymbolKind {
     AliasModule(AliasModuleProperty),
     Interface(InterfaceProperty),
     AliasInterface(AliasInterfaceProperty),
-    Function(FunctionProperty),
+    Function(Box<FunctionProperty>),
     Parameter(ParameterProperty),
     Instance(InstanceProperty),
     Block,
@@ -1206,7 +1248,7 @@ impl SymbolKind {
             | SymbolKind::ModportFunctionMember(..)
             | SymbolKind::SystemFunction(_) => true,
             SymbolKind::GenericInstance(x) => {
-                let base = symbol_table::get(x.base).unwrap();
+                let base = symbol_table::get_rc(x.base).unwrap();
                 matches!(
                     base.kind,
                     SymbolKind::Function(_)
@@ -1534,7 +1576,25 @@ impl Type {
     }
 
     pub fn is_compatible(&self, other: &Type) -> bool {
-        self.to_string() == other.to_string()
+        // The same user-defined type can be spelled through different paths,
+        // e.g. `T` brought in by `import pkg::*` and `pkg::T`, and the same
+        // spelling can name different symbols, so names are compared by what
+        // they resolve to in their own scopes.
+        let is_same_kind = match (&self.kind, &other.kind) {
+            (TypeKind::UserDefined(x), TypeKind::UserDefined(y)) => {
+                is_same_generic_path(&x.path, &y.path)
+            }
+            (x, y) => x.to_string() == y.to_string(),
+        };
+        is_same_kind
+            && self.modifier.len() == other.modifier.len()
+            && self
+                .modifier
+                .iter()
+                .zip(&other.modifier)
+                .all(|(x, y)| x.to_string() == y.to_string())
+            && is_same_expressions(&self.width, &other.width)
+            && is_same_expressions(&self.array, &other.array)
     }
 
     pub fn has_modifier(&self, kind: &TypeModifierKind) -> bool {
@@ -2003,6 +2063,71 @@ impl From<&syntax_tree::TypeModifier> for TypeModifier {
     }
 }
 
+fn is_same_generic_path(x: &GenericSymbolPath, y: &GenericSymbolPath) -> bool {
+    if x.kind != y.kind {
+        return false;
+    }
+    if !x.is_resolvable() {
+        return match (x.to_literal(), y.to_literal()) {
+            (Some(x), Some(y)) => x == y,
+            _ => x.to_string() == y.to_string(),
+        };
+    }
+
+    let resolve = |x: &GenericSymbolPath| {
+        let head = x.paths.first()?;
+        let path = SymbolPathNamespace::from_token(x.generic_path(), head.base.id);
+        symbol_table::resolve(path).ok().map(|x| x.found.clone())
+    };
+    let (Some(a), Some(b)) = (resolve(x), resolve(y)) else {
+        return false;
+    };
+    let is_generic = |x: &Symbol| {
+        matches!(
+            x.kind,
+            SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_)
+        )
+    };
+    // A generic parameter is local to each declaration, so only its spelling
+    // can be compared.
+    if is_generic(&a) || is_generic(&b) {
+        return is_generic(&a) && is_generic(&b) && x.to_string() == y.to_string();
+    }
+    if a.id != b.id && !is_proto_member_pair(&a, &b) && !is_proto_member_pair(&b, &a) {
+        return false;
+    }
+
+    let x_args: Vec<_> = x.paths.iter().flat_map(|x| &x.arguments).collect();
+    let y_args: Vec<_> = y.paths.iter().flat_map(|x| &x.arguments).collect();
+    x_args.len() == y_args.len()
+        && x_args
+            .iter()
+            .zip(&y_args)
+            .all(|(x, y)| is_same_generic_path(x, y))
+}
+
+// A member of a proto package (or a parameter of a proto module/interface)
+// stands for the same-named one of the component implementing it.
+fn is_proto_member_pair(proto_member: &Symbol, member: &Symbol) -> bool {
+    if proto_member.token.text != member.token.text {
+        return false;
+    }
+    let (Some(proto), Some(actual)) = (proto_member.get_parent(), member.get_parent()) else {
+        return false;
+    };
+    let implemented = match (&proto.kind, &actual.kind) {
+        (SymbolKind::Package(x), SymbolKind::Package(y)) if x.is_proto => &y.proto,
+        (SymbolKind::Module(x), SymbolKind::Module(y)) if x.is_proto => &y.proto,
+        (SymbolKind::Interface(x), SymbolKind::Interface(y)) if x.is_proto => &y.proto,
+        _ => return false,
+    };
+    let Some(implemented) = implemented else {
+        return false;
+    };
+    symbol_table::resolve((&implemented.generic_path(), &actual.namespace))
+        .is_ok_and(|x| x.found.id == proto.id)
+}
+
 impl fmt::Display for TypeModifier {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.kind {
@@ -2013,13 +2138,66 @@ impl fmt::Display for TypeModifier {
     }
 }
 
-impl fmt::Display for Type {
+fn is_same_expressions(x: &[syntax_tree::Expression], y: &[syntax_tree::Expression]) -> bool {
+    x.len() == y.len()
+        && x.iter().zip(y).all(|(x, y)| {
+            let x = ExpressionItemCollector::collect(x);
+            let y = ExpressionItemCollector::collect(y);
+            x.len() == y.len()
+                && x.iter().zip(&y).all(|(x, y)| match (x, y) {
+                    (ExpressionItem::Token(x), ExpressionItem::Token(y)) => x == y,
+                    (ExpressionItem::Path(x), ExpressionItem::Path(y)) => {
+                        is_same_generic_path(x, y)
+                    }
+                    _ => false,
+                })
+        })
+}
+
+enum ExpressionItem {
+    Token(StrId),
+    Path(GenericSymbolPath),
+}
+
+/// Collects tokens and paths of an expression in order
+/// so that paths can be compared by what they resolve to.
+#[derive(Default)]
+struct ExpressionItemCollector {
+    items: Vec<ExpressionItem>,
+}
+
+impl ExpressionItemCollector {
+    fn collect(expression: &syntax_tree::Expression) -> Vec<ExpressionItem> {
+        let mut collector = Self::default();
+        collector.expression(expression);
+        collector.items
+    }
+}
+
+impl VerylWalker for ExpressionItemCollector {
+    fn veryl_token(&mut self, arg: &VerylToken) {
+        self.items.push(ExpressionItem::Token(arg.token.text));
+    }
+
+    fn scoped_identifier(&mut self, arg: &syntax_tree::ScopedIdentifier) {
+        if symbol_table::resolve(arg).is_ok() {
+            self.items.push(ExpressionItem::Path(arg.into()));
+        } else {
+            // A path not found in the symbol table (e.g. system functions)
+            // is compared as written.
+            let mut stringifier = Stringifier::new();
+            stringifier.scoped_identifier(arg);
+            for x in stringifier.ids() {
+                self.items.push(ExpressionItem::Token(*x));
+            }
+        }
+    }
+}
+
+impl fmt::Display for TypeKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut text = String::new();
-        for x in &self.modifier {
-            text.push_str(&x.to_string());
-        }
-        match &self.kind {
+        match self {
             TypeKind::Clock => text.push_str("clock"),
             TypeKind::ClockPosedge => text.push_str("clock posedge"),
             TypeKind::ClockNegedge => text.push_str("clock negedge"),
@@ -2061,6 +2239,17 @@ impl fmt::Display for Type {
             TypeKind::Any => text.push_str("any"),
             TypeKind::Inferred => text.push('_'),
         }
+        text.fmt(f)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut text = String::new();
+        for x in &self.modifier {
+            text.push_str(&x.to_string());
+        }
+        text.push_str(&self.kind.to_string());
         if !self.width.is_empty() {
             text.push('<');
             for (i, x) in self.width.iter().enumerate() {
@@ -2363,7 +2552,11 @@ impl From<&syntax_tree::GenericProtoBound> for Type {
 pub enum ClockDomain {
     Explicit(SymbolId),
     Inferred(SymbolId),
+    /// The module's default domain: `'_`, or a port without annotation
     Implicit,
+    /// A variable, `let` or instance without annotation: the default domain
+    /// until an assignment infers a named one
+    Inferable,
     #[default]
     None,
 }
@@ -2407,9 +2600,9 @@ impl fmt::Display for ClockDomain {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             ClockDomain::Explicit(x) | ClockDomain::Inferred(x) => {
-                format!("'{}", symbol_table::get(*x).unwrap().token)
+                format!("'{}", symbol_table::get_rc(*x).unwrap().token)
             }
-            ClockDomain::Implicit => "'_".to_string(),
+            ClockDomain::Implicit | ClockDomain::Inferable => "'_".to_string(),
             ClockDomain::None => "".to_string(),
         };
         text.fmt(f)
@@ -2420,8 +2613,6 @@ impl fmt::Display for ClockDomain {
 pub struct VariableProperty {
     pub r#type: Type,
     pub affiliation: Affiliation,
-    pub prefix: Option<String>,
-    pub suffix: Option<String>,
     pub clock_domain: ClockDomain,
     pub loop_variable: bool,
 }
@@ -2447,8 +2638,6 @@ pub struct PortProperty {
     pub token: Token,
     pub r#type: Type,
     pub direction: Direction,
-    pub prefix: Option<String>,
-    pub suffix: Option<String>,
     pub clock_domain: ClockDomain,
     pub default_value: Option<syntax_tree::Expression>,
     pub is_proto: bool,
@@ -2539,7 +2728,7 @@ impl fmt::Display for Parameter {
 
 impl Parameter {
     pub fn property(&self) -> ParameterProperty {
-        if let SymbolKind::Parameter(x) = symbol_table::get(self.symbol).unwrap().kind {
+        if let SymbolKind::Parameter(x) = &symbol_table::get_rc(self.symbol).unwrap().kind {
             x.clone()
         } else {
             unreachable!()
@@ -2754,6 +2943,42 @@ pub struct StructProperty {
     pub members: Vec<SymbolId>,
     pub generic_parameters: Vec<SymbolId>,
     pub generic_references: Vec<GenericSymbolPath>,
+}
+
+impl StructProperty {
+    /// The clock/reset kind of a struct made of clock/reset only.
+    /// It is given by the first leaf member, since a struct mixing
+    /// clock/reset with other kinds is an error.
+    /// User-defined types have to be resolved before calling it.
+    pub fn clock_reset_kind(&self) -> Option<TypeKind> {
+        let first_member_type = |members: &[SymbolId]| {
+            if let SymbolKind::StructMember(x) = &symbol_table::get_rc(*members.first()?)?.kind {
+                Some(x.r#type.clone())
+            } else {
+                None
+            }
+        };
+
+        let mut r#type = first_member_type(&self.members)?;
+        let mut visited = Vec::new();
+        loop {
+            let TypeKind::UserDefined(x) = &r#type.kind else {
+                let kind = r#type.kind;
+                return (kind.is_clock() || kind.is_reset()).then_some(kind);
+            };
+            let id = x.symbol?;
+            // Recursive types are reported by other checks.
+            if visited.contains(&id) {
+                return None;
+            }
+            visited.push(id);
+            r#type = match &symbol_table::get_rc(id)?.kind {
+                SymbolKind::Struct(x) => first_member_type(&x.members)?,
+                SymbolKind::TypeDef(x) => x.r#type.clone()?,
+                _ => return None,
+            };
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2996,9 +3221,34 @@ pub enum TbComponentKind {
     /// element type is a generic argument (see `TbComponentProperty`), so it
     /// is resolved through the normal generic pipeline.
     Random,
+    /// Queue declared as `var q: $tb::queue::<T, N>;`. `T` is the element
+    /// type and `N` the capacity (`0` for unbounded).
+    Queue,
+    /// Runtime arguments (`veryl test --runtime-arg`), declared as
+    /// `var a: $tb::runtime_args;`.
+    RuntimeArgs,
     /// User-defined verification component declared in `[[components]]` of
     /// Veryl.toml; the payload is the component name.
     External(StrId),
+}
+
+impl TbComponentKind {
+    /// Whether the component can be declared with `var`.
+    pub fn is_variable(&self) -> bool {
+        matches!(
+            self,
+            TbComponentKind::File
+                | TbComponentKind::Random
+                | TbComponentKind::Queue
+                | TbComponentKind::RuntimeArgs
+                | TbComponentKind::External(_)
+        )
+    }
+
+    /// Whether the component takes generic arguments.
+    pub fn is_generic(&self) -> bool {
+        matches!(self, TbComponentKind::Random | TbComponentKind::Queue)
+    }
 }
 
 impl std::fmt::Display for TbComponentKind {
@@ -3008,6 +3258,8 @@ impl std::fmt::Display for TbComponentKind {
             TbComponentKind::ResetGen => write!(f, "reset_gen"),
             TbComponentKind::File => write!(f, "file"),
             TbComponentKind::Random => write!(f, "random"),
+            TbComponentKind::Queue => write!(f, "queue"),
+            TbComponentKind::RuntimeArgs => write!(f, "runtime_args"),
             TbComponentKind::External(name) => write!(f, "{name}"),
         }
     }
@@ -3017,8 +3269,8 @@ impl std::fmt::Display for TbComponentKind {
 pub struct TbComponentProperty {
     pub kind: TbComponentKind,
     /// Generic type parameters, held like other symbols' `generic_parameters`.
-    /// Only `$tb::random::<T>` carries one (the synthesized `T`); the other
-    /// builtins and external components leave this empty.
+    /// Only `$tb::random::<T>` and `$tb::queue::<T, N>` carry them (synthesized
+    /// parameters); the other builtins and external components leave this empty.
     pub generic_parameters: Vec<SymbolId>,
 }
 

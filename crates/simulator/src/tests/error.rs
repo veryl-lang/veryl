@@ -148,6 +148,56 @@ fn combinational_loop_closed_by_a_later_writer_of_the_bits_read() {
 }
 
 #[test]
+fn combinational_loop_through_one_element_of_a_concat() {
+    // The ring runs through the element `x` alone, and each spelling must
+    // keep it once the concatenation is scheduled per element, in either
+    // order and whether the read takes that element alone or others too.
+    let writes = [
+        "assign v[3:0] = {x, a};",
+        "assign v = {x, a};",
+        "assign v[3] = x; assign v[2:0] = a;",
+    ];
+    let reads = [
+        "assign x = v[3] ^ a[0];",
+        "assign x = v[3] ^ v[0];",
+        "assign x = ^v;",
+    ];
+    for (write, read) in writes
+        .iter()
+        .flat_map(|w| reads.iter().map(move |r| (*w, *r)))
+    {
+        for read_first in [true, false] {
+            let (first, second) = if read_first {
+                (read, write)
+            } else {
+                (write, read)
+            };
+            let code = format!(
+                r#"
+    module Top (
+        a: input  logic<3>,
+        o: output logic<4>,
+    ) {{
+        var v: logic<4>;
+        var x: logic;
+
+        {first}
+        {second}
+        assign o = v;
+    }}
+    "#
+            );
+
+            let result = analyze_top_allowing_comb_loop(&code, &Config::default(), "Top");
+            assert!(
+                matches!(result, Err(SimulatorError::CombinationalLoop { .. })),
+                "{first} {second}",
+            );
+        }
+    }
+}
+
+#[test]
 fn combinational_loop_closed_inside_one_arm_of_a_case() {
     // The ring runs through `2'd0` alone.  Per-arm keying makes `a` several
     // writers where it was one, so WHICH writer binds must stay the
@@ -507,4 +557,211 @@ fn parent_array_shorter_than_the_port_it_is_wired_to() {
          o[2] = pk::e3_t::HIGH; o[3] = pk::e3_t::LOW;",
         "pk::e3_t [2]",
     );
+}
+
+#[test]
+fn a_loop_diagnostic_carries_its_file_once() {
+    // Every label points into one file; the report must not copy it per label.
+    let code = r#"
+    module Top (
+        a: input  logic<32>,
+        b: output logic<32>,
+    ) {
+        var x: logic<32>;
+        assign x = b + a;
+        assign b = x;
+    }
+    "#;
+
+    let result = analyze_top_allowing_comb_loop(code, &Config::default(), "Top");
+    let Err(SimulatorError::CombinationalLoop {
+        input,
+        loop_participants,
+        ..
+    }) = result
+    else {
+        panic!("a combinational loop is reported");
+    };
+    assert!(!loop_participants.is_empty());
+    assert_eq!(input.sources.len(), 1);
+}
+
+#[test]
+fn comb_logic_without_a_one_pass_order_is_rejected() {
+    // The arm writing the selector keeps the `case` whole, and the whole case
+    // both reads `valid` and writes what `valid` reads.  No bit feeds itself,
+    // but no granularity orders it either.
+    let code = r#"
+    module Top (
+        st   : input  logic<2>,
+        hold : input  logic   ,
+        ready: input  logic   ,
+        valid: output logic   ,
+        en   : output logic   ,
+        sel  : output logic<2>,
+    ) {
+        var valid_pre: logic   ;
+        var en_i     : logic   ;
+        var s        : logic<2>;
+
+        assign valid = valid_pre;
+        assign en    = en_i;
+        assign sel   = s;
+
+        always_comb {
+            s         = st;
+            en_i      = 1'b0;
+            valid_pre = 1'b0;
+            case s {
+                2'd0: {
+                    s = 2'd1;
+                }
+                2'd1: {
+                    en_i      = hold;
+                    valid_pre = en_i;
+                }
+                2'd2: {
+                    en_i      = valid & ready;
+                    valid_pre = 1'b1;
+                }
+                default: {
+                    en_i = 1'b1;
+                }
+            }
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        match analyze_top(code, &config, "Top") {
+            Err(SimulatorError::UnorderedCombinationalLogic { participants, .. }) => {
+                assert!(!participants.is_empty(), "{config:?}");
+            }
+            Err(other) => panic!("{config:?}: {other:?}"),
+            Ok(_) => panic!("{config:?}: accepted"),
+        }
+        let allowed = Config {
+            allow_multi_pass: true,
+            ..config.clone()
+        };
+        assert!(analyze_top(code, &allowed, "Top").is_ok(), "{config:?}");
+    }
+}
+
+#[test]
+fn string_operation_the_simulator_cannot_perform() {
+    // A `string` stores a handle of its text, read as bits at the width of
+    // its longest text. That width is not known for a text from outside the
+    // module (a port, a function argument, a hierarchical reference, a
+    // runtime argument) or from a concatenation of strings, and a
+    // concatenation destination has no window for a text.
+    let cases = [
+        (
+            "concatenation destination",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    {s, x} = {"hi", 8'h01};
+                }
+            }
+            "#,
+            true,
+        ),
+        (
+            "bits of an input port",
+            r#"
+            module Sub (s: input string) {
+                var x: logic<8>;
+                initial {
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            #[test(Top)]
+            module Top {
+                inst u: Sub (s: "hello");
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a concatenation of strings",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var t: string;
+                var x: logic<8>;
+                initial {
+                    t = "a";
+                    s = {t, "b"};
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a runtime argument",
+            r#"
+            #[test(Top)]
+            module Top {
+                var args: $tb::runtime_args;
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = args.get_string("NAME", "a");
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a hierarchical reference",
+            r#"
+            module Sub {
+                var m: string;
+                initial {
+                    m = "hello";
+                }
+            }
+            #[test(Top)]
+            module Top {
+                inst u: Sub;
+                var x: logic<8>;
+                initial {
+                    x = u.m[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+    ];
+
+    for (name, code, storage) in cases {
+        let result = analyze_top(code, &Config::default(), "Top");
+        if storage {
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedString { .. })),
+                "{name}: expected UnsupportedString, got {:?}",
+                result.err()
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SimulatorError::UnsupportedStringOperation { .. })
+                ),
+                "{name}: expected UnsupportedStringOperation, got {:?}",
+                result.err()
+            );
+        }
+    }
 }

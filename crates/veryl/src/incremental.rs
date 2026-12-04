@@ -2,7 +2,7 @@
 //! fragment instead of parse + pass1, and maintains the on-disk store.
 //!
 //! A file misses (needs full parse + pass1, maybe pass2/emit) if its hash
-//! changed, it produced diagnostics, its output is stale (`dst_is_stale`, only
+//! changed, it produced diagnostics, its output is stale (`output_is_stale`, only
 //! when the caller emits), or anything it depends on missed (transitive, from
 //! the previous build's dependency map). The miss set is a superset of the
 //! files needing pass2/emit, so a restored file is never asked for its AST.
@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use veryl_analyzer::conv::unit_cache;
 use veryl_analyzer::fragment_cache::{self, Fragment, FragmentWatermark};
 use veryl_analyzer::symbol::TestType;
 use veryl_analyzer::{Analyzer, CachedDiagnostic, scope, symbol_table, type_dag};
 use veryl_cache::Store;
-use veryl_metadata::Metadata;
+use veryl_metadata::{Metadata, SourceMapTarget};
 use veryl_parser::resource_table;
 use veryl_parser::resource_table::StrId;
 use veryl_path::PathSet;
@@ -45,6 +46,12 @@ pub struct Incremental {
     /// needs an external simulator. The caller must re-check that against the
     /// symbol table: a file re-analyzed this run may have introduced one.
     pub predicted_no_emit: bool,
+    /// When this run started, which precedes everything it emits.
+    started_at: SystemTime,
+    /// Files restored from a fragment this build.
+    restored_paths: HashSet<PathBuf>,
+    /// Per-file generic instances hash, computed after post_pass1.
+    generic_instance_hashes: Option<HashMap<PathBuf, String>>,
 }
 
 /// What a run will do with the emitted SystemVerilog, which decides whether a
@@ -53,6 +60,10 @@ pub struct Incremental {
 pub enum OutputIntent {
     /// The run emits (`build`), so a stale output must be regenerated.
     Emit,
+    /// The run emits only to compare against the existing output
+    /// (`build --check`), so a stale output must be compared again. No
+    /// sourcemap is written or needed.
+    Compare,
     /// The run never emits (`check`, `doc`, `dump`, `synth`, `publish`).
     Never,
     /// The run emits only if a test needs an external simulator (`test`).
@@ -72,18 +83,22 @@ impl Incremental {
     /// `selected_tests`: `None` for a plain build, `Some(filter)` when the
     /// caller simulates the matching tests (`None` filter = all). Files with
     /// a selected test are forced to miss so their pass2 IR is available.
+    ///
+    /// `forced_miss`: files that must miss regardless of the store, e.g. the
+    /// ones whose generic instances changed in a previous attempt.
     pub fn open(
         metadata: &Metadata,
         paths: &[PathSet],
         defines: &[String],
         selected_tests: Option<Option<&str>>,
         intent: OutputIntent,
+        forced_miss: &HashSet<PathBuf>,
     ) -> Option<Incremental> {
         if !metadata.build.incremental {
             return None;
         }
 
-        // The global key hashes `binary_fingerprint()`, so a compiler/binary
+        // The global key includes `binary_fingerprint()`, so a compiler/binary
         // change discards every entry — no separate version check needed.
         let key = global_key(metadata, defines)?;
         let store = Store::open(&metadata.project_dot_build_path().join("cache"), &key);
@@ -98,11 +113,15 @@ impl Incremental {
                     .is_some_and(|x| x.has_non_native_test)
             });
         let consider_output = match intent {
-            OutputIntent::Emit => true,
+            OutputIntent::Emit | OutputIntent::Compare => true,
             OutputIntent::Never => false,
             OutputIntent::SkipIfNativeOnly => !predicted_no_emit,
         };
+        let consider_map = consider_output
+            && intent != OutputIntent::Compare
+            && metadata.build.sourcemap_target != SourceMapTarget::None;
 
+        let started_at = SystemTime::now();
         let mut miss = HashSet::new();
         let mut inputs = HashMap::new();
         let mut hashes = HashMap::new();
@@ -125,9 +144,17 @@ impl Incremental {
 
             // examples/ files are never emitted, so output staleness does not
             // apply to them.
-            let hit = entry.is_some_and(|x| x.hash == hash && x.fragment.is_some())
-                && (!consider_output || path.example || !Self::dst_is_stale(metadata, path))
-                && !has_selected_test;
+            let hit = entry.is_some_and(|x| x.file_hash == hash && x.fragment.is_some())
+                && (!consider_output
+                    || path.example
+                    || !Self::output_is_stale(
+                        metadata,
+                        path,
+                        entry.and_then(|x| x.updated_time),
+                        consider_map,
+                    ))
+                && !has_selected_test
+                && !forced_miss.contains(&path.src);
             if !hit {
                 miss.insert(path.src.clone());
             }
@@ -161,22 +188,54 @@ impl Incremental {
             restored: 0,
             restored_diagnostics: Vec::new(),
             predicted_no_emit,
+            started_at,
+            restored_paths: HashSet::new(),
+            generic_instance_hashes: None,
         })
     }
 
-    /// Checked only when emitting and on a key-matched store, so
+    /// Checked only when emitting or comparing, and on a key-matched store, so
     /// `generated_files` is always from the same build environment.
-    fn dst_is_stale(metadata: &Metadata, path: &PathSet) -> bool {
-        let Some(generated) = metadata.build_info.generated_files.get(&path.dst) else {
+    /// `updated_time` is when something the output depends on but the source
+    /// does not (its generic instances) last changed.
+    fn output_is_stale(
+        metadata: &Metadata,
+        path: &PathSet,
+        updated_time: Option<SystemTime>,
+        consider_map: bool,
+    ) -> bool {
+        let info = &metadata.build_info;
+        let mut outputs = vec![&path.dst];
+        if consider_map {
+            outputs.push(&path.map);
+        }
+        let Some(outputs) = outputs
+            .into_iter()
+            .map(|x| {
+                Some((
+                    x,
+                    *info.generated_files.get(x)?,
+                    *info.generated_mtimes.get(x)?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
             return true;
         };
-        if !path.dst.exists() {
-            return true;
-        }
         let modified = fs::metadata(&path.src)
             .and_then(|x| x.modified())
             .unwrap_or(SystemTime::now());
-        modified > *generated
+        let modified = modified.max(updated_time.unwrap_or(modified));
+        outputs
+            .into_iter()
+            .any(|(output, generated, recorded_mtime)| {
+                // An output rewritten since it was recorded (edited, or reverted by
+                // a checkout) may no longer match, and `build --check` must compare it.
+                let Ok(output_modified) = fs::metadata(output).and_then(|x| x.modified()) else {
+                    return true;
+                };
+                output_modified != recorded_mtime || modified > generated
+            })
     }
 
     /// Takes the already-read source contents for a file.
@@ -201,8 +260,24 @@ impl Incremental {
             self.miss.insert(path.src.clone());
             return false;
         };
-        // Loaded now while `entry` is borrowed; replayed only on success.
-        let diag_bytes = self.store.load_diagnostics(entry);
+        // Diagnostics need no ID codec, so validate before restoring analyzer state.
+        let diagnostics = if entry.diagnostics.is_some() {
+            let Some(bytes) = self.store.load_diagnostics(entry) else {
+                debug!("Failed to load diagnostics ({src})");
+                self.miss.insert(path.src.clone());
+                return false;
+            };
+            match fragment_cache::restore_diagnostics(&bytes) {
+                Ok(diagnostics) => diagnostics,
+                Err(x) => {
+                    debug!("Failed to decode diagnostics ({src}): {x}");
+                    self.miss.insert(path.src.clone());
+                    return false;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let Ok(fragment) = Fragment::from_bytes(&bytes) else {
             debug!("Failed to decode fragment ({src})");
             self.miss.insert(path.src.clone());
@@ -215,16 +290,17 @@ impl Incremental {
         scope::set_project(prj, is_root);
 
         match fragment_cache::restore(&fragment, prj) {
-            Ok(()) => {
+            Ok(window) => {
+                let path_id = resource_table::insert_path(&path.src);
+                unit_cache::set_file_window(path_id, window);
+                if let Some(bytes) = self.store.load_units(entry) {
+                    unit_cache::decode_file(path_id, &bytes);
+                }
                 self.store.keep(&src);
                 self.restored += 1;
+                self.restored_paths.insert(path.src.clone());
                 self.inputs.remove(&path.src);
-                if let Some(diag_bytes) = diag_bytes {
-                    match fragment_cache::restore_diagnostics(&diag_bytes) {
-                        Ok(diags) => self.restored_diagnostics.extend(diags),
-                        Err(x) => debug!("Failed to restore diagnostics ({src}): {x}"),
-                    }
-                }
+                self.restored_diagnostics.extend(diagnostics);
                 true
             }
             Err(x) => {
@@ -237,8 +313,8 @@ impl Incremental {
     }
 
     /// Captures the file's pass1 output into the store. `cacheable` must
-    /// be false when pass1 produced any diagnostics (they would be lost on
-    /// restore).
+    /// be false when pass1 produced an error. Its warnings are kept with the
+    /// file's other diagnostics by `save`.
     pub fn capture(
         &mut self,
         path: &PathSet,
@@ -250,6 +326,10 @@ impl Incremental {
         let Some(hash) = self.hashes.get(&path.src).cloned() else {
             return;
         };
+        unit_cache::set_file_window(
+            resource_table::insert_path(&path.src),
+            fragment_cache::window_since(watermark),
+        );
 
         let blob = if cacheable {
             match fragment_cache::capture(&path.src, input, watermark) {
@@ -266,10 +346,42 @@ impl Incremental {
         self.store.put(src, hash, blob.as_deref());
     }
 
+    /// The files restored this build, whose components may be replayed.
+    pub fn restored_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.restored_paths.iter()
+    }
+
     /// Drains the diagnostics of files restored this build, for the caller to
     /// re-report. Call once, after the restore pass.
     pub fn take_restored_diagnostics(&mut self) -> Vec<CachedDiagnostic> {
         std::mem::take(&mut self.restored_diagnostics)
+    }
+
+    /// Returns the restored files whose generic instances differ from the last
+    /// analysis. Call after post_pass1, which registers the instances.
+    ///
+    /// The instances of a declaration are registered by the referencing
+    /// files, so a restored file may need analyzing (and emitting) for them
+    /// even though neither it nor anything it depends on changed. A run that
+    /// doesn't emit records the change in `updated_time` for `output_is_stale`,
+    /// so the next run doesn't analyze it again but the next build emits it.
+    pub fn generic_instance_changes(&mut self) -> HashSet<PathBuf> {
+        let current = self
+            .generic_instance_hashes
+            .get_or_insert_with(generic_instance_hashes);
+        let empty = veryl_cache::content_hash(&[]);
+        self.restored_paths
+            .iter()
+            .filter(|path| {
+                let previous = self
+                    .store
+                    .entry(&path.to_string_lossy())
+                    .map(|x| x.generic_instance_hash.as_str());
+                let current = current.get(*path).unwrap_or(&empty);
+                previous != Some(current.as_str())
+            })
+            .cloned()
+            .collect()
     }
 
     /// Persists the manifest (dependents + per-file tests); call only after a
@@ -290,6 +402,22 @@ impl Incremental {
                 .set_dependents(&src.to_string_lossy(), dependents);
         }
 
+        let generic_instances = self
+            .generic_instance_hashes
+            .take()
+            .unwrap_or_else(generic_instance_hashes);
+        let empty = veryl_cache::content_hash(&[]);
+        for path in self.hashes.keys() {
+            let src = path.to_string_lossy();
+            let hash = generic_instances.get(path).unwrap_or(&empty).clone();
+            let updated_time = match self.store.entry(&src) {
+                Some(x) if x.generic_instance_hash == hash => x.updated_time,
+                _ => Some(self.started_at),
+            };
+            self.store.set_generic_instance_hash(&src, hash);
+            self.store.set_updated_time(&src, updated_time);
+        }
+
         // Only the root project's tests are ever simulated.
         let mut tests: HashMap<PathBuf, (Vec<String>, bool)> = HashMap::new();
         for (name, property) in symbol_table::get_tests(&self.root_project) {
@@ -302,6 +430,12 @@ impl Incremental {
         for (src, (names, has_non_native_test)) in tests {
             self.store
                 .set_tests(&src.to_string_lossy(), names, has_non_native_test);
+        }
+
+        for path in self.hashes.keys() {
+            if let Some(blob) = unit_cache::encode_file(resource_table::insert_path(path)) {
+                self.store.set_units(&path.to_string_lossy(), &blob);
+            }
         }
 
         // Restored files' diagnostics are already preserved by `Store::keep`,
@@ -317,11 +451,42 @@ impl Incremental {
     }
 }
 
+/// Hashes, per file, the mangled names of the generic instances of the
+/// declarations in it.
+fn generic_instance_hashes() -> HashMap<PathBuf, String> {
+    let mut names: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for symbol in symbol_table::get_generic_instance_owners() {
+        let Some(path) = symbol
+            .token
+            .source
+            .get_path()
+            .and_then(resource_table::get_path_value)
+        else {
+            continue;
+        };
+        let entry = names.entry(path).or_default();
+        for map in symbol.generic_maps() {
+            entry.push(map.name(true, true));
+        }
+    }
+
+    names
+        .into_iter()
+        .map(|(path, mut names)| {
+            names.sort();
+            let hash = veryl_cache::content_hash(names.join("\n").as_bytes());
+            (path, hash)
+        })
+        .collect()
+}
+
 /// Builds the global invalidation key from everything that influences
 /// pass1 output but is not per-file.
 fn global_key(metadata: &Metadata, defines: &[String]) -> Option<String> {
     let build = toml::to_string(&metadata.build).ok()?;
     let lint = toml::to_string(&metadata.lint).ok()?;
+    // Whether `#[export]` has somewhere to be written is checked in pass1.
+    let exports = (!metadata.exports.is_empty()).to_string();
     let lockfile = fs::read_to_string(&metadata.lockfile_path).unwrap_or_default();
     let defines = defines.join("\x1f");
     // Keyed on the binary itself, not just the version (see binary_fingerprint).
@@ -332,7 +497,11 @@ fn global_key(metadata: &Metadata, defines: &[String]) -> Option<String> {
         &metadata.project.name,
         &build,
         &lint,
+        &exports,
         &lockfile,
         &defines,
     ]))
 }
+
+#[cfg(test)]
+mod tests;

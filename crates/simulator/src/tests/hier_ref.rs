@@ -90,7 +90,7 @@ fn run_hier_test_named(code: &str, top: &str) -> Vec<(Config, TestResult, Simula
             .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let stmts = sim.ir.event_statements.get(&Event::Initial).unwrap();
         let tb_stmts = convert_initial_to_testbench(stmts, &event_map, &clock_periods, 3);
@@ -519,6 +519,225 @@ fn hier_ref_generate_block_through_inst() {
             $assert(dut.u_mid.g_leaf[0].u_leaf.mem == 32'hcafe_0000, "g0");
             $assert(dut.u_mid.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "g1");
         "#,
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_generate_block_through_if_generate() {
+    // An `if` generate block (`g`) has no index, but the hop must still
+    // descend into it so the generate labels below its instance fold.
+    // The genvar of a testbench generate block is a constant index.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GEmpty (
+        clk: input clock,
+    ) {{
+        #[allow(unused_variable)]
+        var mem: logic<32>;
+        assign mem = 32'hdead_beef;
+    }}
+
+    module GIfTop (
+        clk: input clock,
+    ) {{
+        for v in 0..2 :g_v {{
+            if v == 0 :g {{
+                inst u: GMid (clk);
+            }} else {{
+                inst u: GEmpty (clk);
+            }}
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GIfTop (clk);
+
+        for p in 0..2 :g_p {{
+            initial {{
+                clk.next();
+                $assert(dut.g_v[0].g.u.g_leaf[p].u_leaf.mem == 32'hcafe_0000 + p, "if");
+            }}
+        }}
+
+        initial {{
+            clk.next();
+            $assert(dut.g_v[1].g.u.mem == 32'hdead_beef, "else");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_generate_block_through_else_branch() {
+    // Every branch of an `if` generate is addressed by the first branch's
+    // label; the generate block below must fold whichever branch is live.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GEmpty (
+        clk: input clock,
+    ) {{
+        #[allow(unused_variable)]
+        var mem: logic<32>;
+        assign mem = 32'hdead_beef;
+    }}
+
+    module GElseTop (
+        clk: input clock,
+    ) {{
+        for v in 0..3 :g_v {{
+            if v == 2 :g {{
+                inst u: GEmpty (clk);
+            }} else if v == 1 {{
+                inst u: GMid (clk);
+            }} else {{
+                inst u: GMid (clk);
+            }}
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GElseTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else");
+            $assert(dut.g_v[1].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else if");
+            $assert(dut.g_v[2].g.u.mem == 32'hdead_beef, "if");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_below_else_branch_ignores_first_branch_symbols() {
+    // The first branch declares a generate block and a scalar under the names
+    // the live branch uses for an array and a vector; the references must
+    // follow the live branch.
+    let code = r#"
+    module FirstBranch (
+        clk: input clock,
+    ) {
+        for i in 0..2 :g_mem {
+            #[allow(unused_variable)]
+            var x: logic<8>;
+            assign x = i;
+        }
+        #[allow(unused_variable)]
+        var flag: logic;
+        assign flag = 1;
+    }
+
+    module LiveBranch (
+        clk: input clock,
+    ) {
+        #[allow(unused_variable)]
+        var g_mem: logic<8> [2];
+        assign g_mem[0] = 8'h10;
+        assign g_mem[1] = 8'h11;
+        #[allow(unused_variable)]
+        var flag: logic<8>;
+        assign flag = 8'h02;
+    }
+
+    module ElseTop (
+        clk: input clock,
+    ) {
+        for v in 0..1 :g_v {
+            if v == 1 :g {
+                inst u: FirstBranch (clk);
+            } else {
+                inst u: LiveBranch (clk);
+            }
+        }
+    }
+
+    #[test(hier_test)]
+    module hier_test {
+        inst clk: $tb::clock_gen;
+        inst dut: ElseTop (clk);
+
+        initial {
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_mem[1] == 8'h11, "array");
+            $assert(dut.g_v[0].g.u.flag[1] == 1'b1, "vector");
+            $finish();
+        }
+    }
+    "#;
+    let results = run_hier_test(code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_named_generate_block() {
+    // A plain named block is a scope of its own, as in SystemVerilog: two
+    // blocks may declare the same names, reached as `dut.g_a.x`/`dut.g_b.x`.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GNamedTop (
+        clk: input clock,
+    ) {{
+        :g_a {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00aa;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00aa);
+        }}
+        :g_b {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00bb;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00bb);
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GNamedTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_a.x == 32'h0000_00aa, "a.x");
+            $assert(dut.g_b.x == 32'h0000_00bb, "b.x");
+            $assert(dut.g_a.u_leaf.mem == 32'hcafe_00aa, "a.mem");
+            $assert(dut.g_b.u_leaf.mem == 32'hcafe_00bb, "b.mem");
+            $finish();
+        }}
+    }}
+    "#
     );
     let results = run_hier_test(&code);
     assert!(!results.is_empty());
@@ -1144,6 +1363,171 @@ fn hier_assign_reaches_both_slots_of_a_dual_slot_ff() {
     "#
     );
     for (config, result, _) in run_hier_test_named(&code, "rmw_test") {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_array_slice_in_testbench_assignment() {
+    let code = format!(
+        r#"
+    {DYN_IDX_DUT}
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: DTop(clk);
+        initial {{
+            clk.next();
+            var selected: logic<32>[2];
+            for k in 0..3 {{
+                selected = dut.u_plain.u_leaf.mem[k+:2];
+                $assert(selected[0] == 32'hcafe_0000 + k, "first element");
+                $assert(selected[1] == 32'hcafe_0001 + k, "second element");
+            }}
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "{config:?}");
+    }
+}
+
+/// A testbench `for` is a runtime loop, so a select built from its variable
+/// reaches the hierarchical build sites as a RUNTIME select; the constant arm
+/// is pinned by `storage_bounded_read_clips_to_the_variable` instead.
+#[test]
+fn hier_ref_runtime_select_past_the_variable() {
+    // `extra` holds what only 2-state can check: `==` against an x operand
+    // is x, so a 4-state run could not assert on those bits.
+    let code = |extra: &str| {
+        format!(
+            r#"
+    module Sub (
+        clk: input clock,
+        rst: input reset,
+        din: input logic<4>,
+    ) {{
+        #[allow(unused_variable)]
+        var wide: logic<80>;
+        #[allow(unused_variable)]
+        var arr : logic<32> [4];
+        #[allow(unused_variable)]
+        var sel : logic<2>;
+        always_ff {{
+            if_reset {{
+                wide = 0;
+                arr  = '{{0, 0, 0, 0}};
+                sel  = 0;
+            }} else {{
+                sel  = din[1:0];
+                wide = {{8'hab, 72'h0}} | {{76'h0, din}};
+                arr  = '{{32'h1122_3344, 32'h5566_7788, 32'h99aa_bbcc, 32'hddee_ff00}};
+            }}
+        }}
+    }}
+
+    module Top (
+        clk: input clock,
+        rst: input reset,
+        din: input logic<4>,
+    ) {{
+        inst u_sub: Sub (clk, rst, din);
+    }}
+
+    #[test(hier_select)]
+    module hier_select {{
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var din: logic<4>;
+        var idx: logic<2>;
+        var g  : logic<24> [8];
+        var e  : logic<24> [4];
+
+        inst dut: Top (clk, rst, din);
+
+        initial {{
+            rst.assert();
+            din = 4'b0001;
+            clk.next();
+            // Read out of the DUT so the index is not comptime: that is what
+            // puts the select on the runtime-index build site.
+            idx = dut.u_sub.sel;
+            for i in 0..8 {{
+                g[i] = dut.u_sub.wide[24 * i+:24];
+            }}
+            for i in 0..4 {{
+                e[i] = dut.u_sub.arr[idx][24 * i+:24];
+            }}
+            $assert(g[2] == 24'h0, "in range");
+            // Masking the lost bits away keeps the comparison defined in
+            // 4-state, where they read x.
+            $assert((g[3] & 24'h0000ff) == 24'h0000ab, "overhang keeps the low bits");
+            $assert((e[1] & 24'h0000ff) == 24'h000055, "element overhang keeps them too");
+            {extra}
+            $finish();
+        }}
+    }}
+    "#
+        )
+    };
+
+    // Compared straight out of the read: a stored copy would already have
+    // dropped the x that tells a clipped read from an unbounded one.
+    let exact = r#"for i in 4..8 {
+                $assert(dut.u_sub.wide[24 * i+:24] == 24'h0, "wholly past");
+            }
+            for i in 2..4 {
+                $assert(dut.u_sub.arr[idx][24 * i+:24] == 24'h0, "element wholly past");
+            }"#;
+
+    let mut ran = (0, 0);
+    for (source, only_2state) in [(code(""), false), (code(exact), true)] {
+        for config in Config::all() {
+            if only_2state && config.use_4state {
+                continue;
+            }
+            let ir = analyze_top(&source, &config, "hier_select")
+                .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+            let mut sim = Simulator::new(ir, None);
+            let event_map = build_event_map(&sim.ir);
+            let clock_periods = build_clock_periods(&sim.ir.event_statements);
+            let stmts = sim.ir.event_statements.get(&Event::Initial).unwrap();
+            let tb_stmts = convert_initial_to_testbench(stmts, &event_map, &clock_periods, 3);
+            assert_eq!(
+                run_testbench(&mut sim, &tb_stmts),
+                TestResult::Pass,
+                "config: {config:?}"
+            );
+            if config.use_4state {
+                ran.1 += 1;
+            } else {
+                ran.0 += 1;
+            }
+        }
+    }
+    assert!(ran.0 > 0 && ran.1 > 0, "both states must be covered");
+}
+
+#[test]
+fn hier_ref_call_argument_under_short_circuit() {
+    let code = hier_testbench(
+        r#"$assert(!(din == 4'h0 && g(dut.u_sub.internal_reg)), "and");
+           $assert(din == 4'h1 || g(dut.u_sub.internal_reg), "or");
+           $assert((if din == 4'h0 ? g(dut.u_sub.internal_reg) : 1'b1), "tern");"#,
+    )
+    .replace(
+        "initial {",
+        r#"function g (a: input logic<4>) -> logic {
+            return a == 4'h2;
+        }
+        initial {"#,
+    );
+    for (config, result, _) in run_hier_test(&code) {
         assert_eq!(result, TestResult::Pass, "config: {config:?}");
     }
 }

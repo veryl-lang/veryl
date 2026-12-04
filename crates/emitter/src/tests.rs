@@ -292,6 +292,171 @@ endmodule
 }
 
 #[test]
+fn struct_clock_reset_prefix_suffix() {
+    let code = r#"package PackageA {
+    struct Clocks {
+        clk_a: clock,
+        clk_b: clock,
+    }
+    struct Resets {
+        rst_a: reset,
+        rst_b: reset,
+    }
+    type ResetsAlias = Resets;
+    struct NestedResets {
+        rsts: Resets,
+    }
+}
+module ModuleA (
+    i_clks: input  PackageA::Clocks     ,
+    i_rsts: input  PackageA::ResetsAlias,
+    o_rsts: output PackageA::NestedResets,
+) {
+    var clks: PackageA::Clocks;
+    var rsts: PackageA::Resets;
+    assign clks = i_clks;
+    assign rsts = i_rsts;
+    assign o_rsts.rsts = rsts;
+
+    var _a: logic;
+    always_ff (clks.clk_a, rsts.rst_a) {
+        if_reset {
+            _a = 0;
+        } else {
+            _a = 1;
+        }
+    }
+
+    var _b: logic;
+    always_ff (i_clks.clk_b, o_rsts.rsts.rst_b) {
+        if_reset {
+            _b = 0;
+        } else {
+            _b = 1;
+        }
+    }
+
+    inst u: ModuleB (
+        i_clks,
+        i_rsts: rsts,
+    );
+}
+module ModuleB (
+    i_clks: input PackageA::Clocks,
+    i_rsts: input PackageA::Resets,
+) {}
+"#;
+
+    let expect = r#"package prj_PackageA;
+    typedef struct packed {
+        logic clk_a;
+        logic clk_b;
+    } Clocks;
+    typedef struct packed {
+        logic rst_a;
+        logic rst_b;
+    } Resets;
+    typedef Resets ResetsAlias;
+    typedef struct packed {
+        Resets rsts;
+    } NestedResets;
+endpackage
+module prj_ModuleA (
+    input  var prj_PackageA::Clocks       i_clks_p,
+    input  var prj_PackageA::ResetsAlias  i_rsts_x,
+    output var prj_PackageA::NestedResets o_rsts_x
+);
+    prj_PackageA::Clocks clks_p       ;
+    prj_PackageA::Resets rsts_x       ;
+    always_comb clks_p        = i_clks_p;
+    always_comb rsts_x        = i_rsts_x;
+    always_comb o_rsts_x.rsts = rsts_x;
+
+    logic _a;
+    always_ff @ (posedge clks_p.clk_a, negedge rsts_x.rst_a) begin
+        if (!rsts_x.rst_a) begin
+            _a <= 0;
+        end else begin
+            _a <= 1;
+        end
+    end
+
+    logic _b;
+    always_ff @ (posedge i_clks_p.clk_b, negedge o_rsts_x.rsts.rst_b) begin
+        if (!o_rsts_x.rsts.rst_b) begin
+            _b <= 0;
+        end else begin
+            _b <= 1;
+        end
+    end
+
+    prj_ModuleB u (
+        .i_clks_p (i_clks_p),
+        .i_rsts_x (rsts_x  )
+    );
+endmodule
+module prj_ModuleB (
+    input var prj_PackageA::Clocks i_clks_p,
+    input var prj_PackageA::Resets i_rsts_x
+);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata.build.clock_posedge_suffix = Some("_p".to_string());
+    metadata.build.reset_low_suffix = Some("_x".to_string());
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn reset_array_element_prefix_suffix() {
+    let code = r#"module ModuleA (
+    i_clk: input clock   ,
+    i_rst: input reset[2],
+) {
+    var _a: logic;
+    always_ff (i_clk, i_rst[1]) {
+        if_reset {
+            _a = 0;
+        } else {
+            _a = 1;
+        }
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input var logic i_clk_p    ,
+    input var logic i_rst_x [2]
+);
+    logic _a;
+    always_ff @ (posedge i_clk_p, negedge i_rst_x[1]) begin
+        if (!i_rst_x[1]) begin
+            _a <= 0;
+        end else begin
+            _a <= 1;
+        end
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata.build.clock_posedge_suffix = Some("_p".to_string());
+    metadata.build.reset_low_suffix = Some("_x".to_string());
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn omit_prject_prefix() {
     let code = r#"module ModuleA {
     inst u: InterfaceB::<10>;
@@ -768,6 +933,101 @@ endmodule
     let mut metadata = Metadata::create_default("prj").unwrap();
 
     metadata.build.emit_cond_type = true;
+
+    let ret = emit(&metadata, code);
+
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn declaration_before_if_reset() {
+    let code = r#"module ModuleA (
+    i_clk: input clock,
+    i_rst: input reset,
+    i_dat: input logic,
+) {
+    var a: logic;
+    var b: logic;
+    var c: logic;
+
+    always_ff {
+        var x: logic;
+        if_reset {
+            a = 0;
+        } else {
+            x = i_dat;
+            a = x;
+        }
+    }
+
+    always_ff (i_clk, i_rst) {
+        var y: logic;
+        if_reset {
+            b = 0;
+        } else {
+            y = i_dat;
+            b = y;
+        }
+    }
+
+    always_ff {
+        const C: u32 = 1;
+        block {
+            var _z: logic;
+        }
+        if_reset {
+            c = 0;
+        } else {
+            c = C;
+        }
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input var logic i_clk,
+    input var logic i_rst,
+    input var logic i_dat
+);
+    logic a;
+    logic b;
+    logic c;
+
+    always_ff @ (posedge i_clk, negedge i_rst) begin
+        logic x;
+        if (!i_rst) begin
+            a <= 0;
+        end else begin
+            x =  i_dat;
+            a <= x;
+        end
+    end
+
+    always_ff @ (posedge i_clk, negedge i_rst) begin
+        logic y;
+        if (!i_rst) begin
+            b <= 0;
+        end else begin
+            y =  i_dat;
+            b <= y;
+        end
+    end
+
+    always_ff @ (posedge i_clk, negedge i_rst) begin
+        localparam int unsigned C = 1;
+        logic _z;
+
+        if (!i_rst) begin
+            c <= 0;
+        end else begin
+            c <= C;
+        end
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
 
     let ret = emit(&metadata, code);
 
@@ -2073,6 +2333,9 @@ module ModuleD (
 module ModuleE (
     if_a: modport InterfaceA::mp[2]
 ) {}
+module ModuleG (
+    if_a: modport InterfaceA::mp[2, 4]
+) {}
 module ModuleF {
     inst if_a: InterfaceA[2, 3, 4];
 
@@ -2099,6 +2362,24 @@ module ModuleF {
     );
     inst u_e3: ModuleE (
         if_a: if_a[1][2][1 step 2]
+    );
+    inst u_g0: ModuleG (
+        if_a: if_a[1][0:1]
+    );
+    inst u_g1: ModuleG (
+        if_a: if_a[1][0+:2]
+    );
+    inst u_g2: ModuleG (
+        if_a: if_a[1][2-:2]
+    );
+    inst u_g3: ModuleG (
+        if_a: if_a[1][0 step 2]
+    );
+    inst u_c0: ModuleC (
+        if_a: if_a[1+:1]
+    );
+    inst u_c1: ModuleC (
+        if_a: if_a[1 step 1]
     );
 }
 "#;
@@ -2129,6 +2410,10 @@ module prj_ModuleE (
     prj_InterfaceA.mp if_a [2]
 );
 endmodule
+module prj_ModuleG (
+    prj_InterfaceA.mp if_a [2*4]
+);
+endmodule
 module prj_ModuleF;
     prj_InterfaceA if_a [2*3*4] ();
 
@@ -2151,10 +2436,28 @@ module prj_ModuleF;
         .if_a (if_a[(1)*(3)*(4)+(2)*(4)+(2):(1)*(3)*(4)+(2)*(4)+(2)+(2)-1])
     );
     prj_ModuleE u_e2 (
-        .if_a (if_a[(1)*(3)*(4)+(2)*(4)+(3):(1)*(3)*(4)+(2)*(4)+(3)-(2)+1])
+        .if_a (if_a[(1)*(3)*(4)+(2)*(4)+(3)-(2)+1:(1)*(3)*(4)+(2)*(4)+(3)])
     );
     prj_ModuleE u_e3 (
         .if_a (if_a[(1)*(3)*(4)+(2)*(4)+(1)*(2):(1)*(3)*(4)+(2)*(4)+((1)+1)*(2)-1])
+    );
+    prj_ModuleG u_g0 (
+        .if_a (if_a[(1)*(3)*(4)+(0)*(4):(1)*(3)*(4)+((1)+1)*(4)-1])
+    );
+    prj_ModuleG u_g1 (
+        .if_a (if_a[(1)*(3)*(4)+(0)*(4):(1)*(3)*(4)+((0)+(2))*(4)-1])
+    );
+    prj_ModuleG u_g2 (
+        .if_a (if_a[(1)*(3)*(4)+((2)-(2)+1)*(4):(1)*(3)*(4)+((2)+1)*(4)-1])
+    );
+    prj_ModuleG u_g3 (
+        .if_a (if_a[(1)*(3)*(4)+(0)*(2)*(4):(1)*(3)*(4)+((0)+1)*(2)*(4)-1])
+    );
+    prj_ModuleC u_c0 (
+        .if_a (if_a[(1)*(3)*(4):((1)+(1))*(3)*(4)-1])
+    );
+    prj_ModuleC u_c1 (
+        .if_a (if_a[(1)*(1)*(3)*(4):((1)+1)*(1)*(3)*(4)-1])
     );
 endmodule
 //# sourceMappingURL=test.sv.map
@@ -2206,6 +2509,447 @@ module prj___ModuleA____Pkg__8;
 endmodule
 module prj_ModuleB;
     prj___ModuleA____Pkg__8 u ();
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn generic_function_with_fixed_args_in_generic_module() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+package PkgB for ProtoPkg {
+    const W: u32 = 8;
+}
+module ModuleA::<PKG: ProtoPkg> (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + PKG::W;
+    }
+    assign o_y = FuncA::<8>(i_a);
+}
+module ModuleB (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+    o_b: output logic<8>,
+) {
+    inst u_a: ModuleA::<PkgA> (i_a, o_y: o_a);
+    inst u_b: ModuleA::<PkgB> (i_a, o_y: o_b);
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+package prj_PkgB;
+    localparam int unsigned W = 8;
+endpackage
+module prj___ModuleA__PkgA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgA::W;
+    endfunction
+    always_comb o_y = __FuncA__8(i_a);
+endmodule
+module prj___ModuleA__PkgB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgB::W;
+    endfunction
+    always_comb o_y = __FuncA__8(i_a);
+endmodule
+module prj_ModuleB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a,
+    output var logic [8-1:0] o_b
+);
+    prj___ModuleA__PkgA u_a (
+        .i_a (i_a),
+        .o_y (o_a)
+    );
+    prj___ModuleA__PkgB u_b (
+        .i_a (i_a),
+        .o_y (o_b)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_in_generic_module() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+module ModuleA::<PKG: ProtoPkg> (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + PKG::W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+    assign o_y = FuncB::<8>(i_a);
+}
+module ModuleB (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+) {
+    inst u_a: ModuleA::<PkgA> (i_a, o_y: o_a);
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+module prj___ModuleA__PkgA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgA::W;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+    always_comb o_y = __FuncB__8(i_a);
+endmodule
+module prj_ModuleB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a
+);
+    prj___ModuleA__PkgA u_a (
+        .i_a (i_a),
+        .o_y (o_a)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_three_deep_in_generic_module() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+module ModuleA::<PKG: ProtoPkg> (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + PKG::W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+    function FuncC::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncB::<N>(a) | a;
+    }
+    assign o_y = FuncC::<8>(i_a);
+}
+module ModuleB (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+) {
+    inst u_a: ModuleA::<PkgA> (i_a, o_y: o_a);
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+module prj___ModuleA__PkgA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgA::W;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+    function automatic logic [8-1:0] __FuncC__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncB__8(a) | a;
+    endfunction
+    always_comb o_y = __FuncC__8(i_a);
+endmodule
+module prj_ModuleB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a
+);
+    prj___ModuleA__PkgA u_a (
+        .i_a (i_a),
+        .o_y (o_a)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_in_generic_package() {
+    let code = r#"
+package PkgA::<W: u32> {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+}
+module ModuleA (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    assign o_y = PkgA::<3>::FuncB::<8>(i_a);
+}
+"#;
+
+    let expect = r#"package prj___PkgA__3;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + 3;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+endpackage
+module prj_ModuleA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    always_comb o_y = prj___PkgA__3::__FuncB__8(i_a);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn generic_function_with_fixed_args_in_generic_package() {
+    let code = r#"
+package PkgA::<W: u32> {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + W;
+    }
+    function FuncB (
+        a: input logic<8>,
+    ) -> logic<8> {
+        return FuncA::<8>(a);
+    }
+}
+module ModuleA (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+    o_b: output logic<8>,
+) {
+    assign o_a = PkgA::<4>::FuncB(i_a);
+    assign o_b = PkgA::<8>::FuncB(i_a);
+}
+"#;
+
+    let expect = r#"package prj___PkgA__4;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + 4;
+    endfunction
+    function automatic logic [8-1:0] FuncB(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a);
+    endfunction
+endpackage
+package prj___PkgA__8;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + 8;
+    endfunction
+    function automatic logic [8-1:0] FuncB(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a);
+    endfunction
+endpackage
+module prj_ModuleA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a,
+    output var logic [8-1:0] o_b
+);
+    always_comb o_a = prj___PkgA__4::FuncB(i_a);
+    always_comb o_b = prj___PkgA__8::FuncB(i_a);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn generic_function_with_fixed_args_in_generic_interface() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+package PkgB for ProtoPkg {
+    const W: u32 = 8;
+}
+interface InterfaceA::<PKG: ProtoPkg> {
+    var a: logic<8>;
+    var y: logic<8>;
+    function FuncA::<N: u32> (
+        x: input logic<N>,
+    ) -> logic<N> {
+        return x + PKG::W;
+    }
+    assign y = FuncA::<8>(a);
+}
+module ModuleA {
+    inst u_a: InterfaceA::<PkgA>;
+    inst u_b: InterfaceA::<PkgB>;
+    assign u_a.a = 1;
+    assign u_b.a = 2;
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+package prj_PkgB;
+    localparam int unsigned W = 8;
+endpackage
+interface prj___InterfaceA__PkgA;
+    logic [8-1:0] a;
+    logic [8-1:0] y;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] x
+    ) ;
+        return x + prj_PkgA::W;
+    endfunction
+    always_comb y = __FuncA__8(a);
+endinterface
+interface prj___InterfaceA__PkgB;
+    logic [8-1:0] a;
+    logic [8-1:0] y;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] x
+    ) ;
+        return x + prj_PkgB::W;
+    endfunction
+    always_comb y = __FuncA__8(a);
+endinterface
+module prj_ModuleA;
+    prj___InterfaceA__PkgA u_a   ();
+    prj___InterfaceA__PkgB u_b   ();
+    always_comb u_a.a = 1;
+    always_comb u_b.a = 2;
 endmodule
 //# sourceMappingURL=test.sv.map
 "#;
@@ -2553,6 +3297,71 @@ endmodule
 module prj_ModuleB;
     prj___ModuleA____PkgA__16 u_a ();
     prj___ModuleA____PkgA__32 u_b ();
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn generic_package_global_function_reached_only_by_import() {
+    // The package instance is reached only through an import, whose scope
+    // also sees `W`.
+    let code = r#"function FuncA::<W: u32, N: u32> (
+    a: input logic<W>,
+) -> logic<W> {
+    return a + N;
+}
+proto package ProtoPkgA {
+    const N: u32;
+}
+package PkgA for ProtoPkgA {
+    const N: u32 = 3;
+}
+package PkgB::<P: ProtoPkgA> {
+    const W: u32 = 4;
+    function FuncB (
+        a: input logic<W>,
+    ) -> logic<W> {
+        return FuncA::<W, P::N>(a);
+    }
+}
+module ModuleA {
+    import PkgB::<PkgA>::*;
+    let _a: logic<W> = 0;
+}
+"#;
+
+    let expect = r#"
+
+
+package prj_PkgA;
+    localparam int unsigned N = 3;
+endpackage
+package prj___PkgB__PkgA;
+    localparam int unsigned W = 4;
+    function automatic logic [W-1:0] FuncB(
+        input var logic [W-1:0] a
+    ) ;
+        return __FuncA__W__PkgA_N(a);
+    endfunction
+
+    function automatic logic [W-1:0] __FuncA__W__PkgA_N(
+        input var logic [W-1:0] a
+    ) ;
+        return a + prj_PkgA::N;
+    endfunction
+endpackage
+module prj_ModuleA;
+    import prj___PkgB__PkgA::*;
+
+    logic [W-1:0] _a; always_comb _a = 0;
 endmodule
 //# sourceMappingURL=test.sv.map
 "#;
@@ -3138,6 +3947,132 @@ endmodule
 }
 
 #[test]
+fn local_concatenation_assignment_in_always_ff() {
+    let code = r#"module ModuleA (
+    clk: input clock,
+    data: input logic<8>,
+    result: output logic<8>,
+) {
+    struct Nibbles {
+        hi: logic<4>,
+        lo: logic<4>,
+    }
+
+    var reg_hi: logic<4>;
+    var reg_lo: logic<4>;
+
+    always_ff {
+        var hi: logic<4>;
+        var lo: logic<4>;
+        var parts: logic<4>[2];
+        var nibbles: Nibbles;
+        {hi, lo} = data;
+        {parts[0], parts[1]} = data;
+        {nibbles.hi, nibbles.lo} = data;
+        {reg_hi, reg_lo} = data;
+        result = {lo, hi};
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input  var logic         clk   ,
+    input  var logic [8-1:0] data  ,
+    output var logic [8-1:0] result
+);
+    typedef struct packed {
+        logic [4-1:0] hi;
+        logic [4-1:0] lo;
+    } Nibbles;
+
+    logic [4-1:0] reg_hi;
+    logic [4-1:0] reg_lo;
+
+    always_ff @ (posedge clk) begin
+        logic   [4-1:0] hi                          ;
+        logic   [4-1:0] lo                          ;
+        logic   [4-1:0] parts                    [2];
+        Nibbles         nibbles                     ;
+        {hi, lo}                 =  data;
+        {parts[0], parts[1]}     =  data;
+        {nibbles.hi, nibbles.lo} =  data;
+        {reg_hi, reg_lo}         <= data;
+        result                   <= {lo, hi};
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn local_concatenation_assignment_in_nested_statement_block() {
+    let code = r#"module ModuleA (
+    clk: input clock,
+    data: input logic<8>,
+    result: output logic<8>,
+) {
+    var reg_hi: logic<4>;
+    var reg_lo: logic<4>;
+
+    always_ff {
+        if data[0] {
+            var hi: logic<4>;
+            var lo: logic<4>;
+            {hi, lo} = data;
+            {reg_hi, reg_lo} = {lo, hi};
+        } else {
+            for _i in 0..2 {
+                var hi: logic<4>;
+                var lo: logic<4>;
+                {hi, lo} = data;
+                result = {hi, lo};
+            }
+        }
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input  var logic         clk   ,
+    input  var logic [8-1:0] data  ,
+    output var logic [8-1:0] result
+);
+    logic [4-1:0] reg_hi;
+    logic [4-1:0] reg_lo;
+
+    always_ff @ (posedge clk) begin
+        if (data[0]) begin
+            logic [4-1:0] hi              ;
+            logic [4-1:0] lo              ;
+            {hi, lo}         =  data;
+            {reg_hi, reg_lo} <= {lo, hi};
+        end else begin
+            for (int _i = 0; _i < 2; _i++) begin
+                logic [4-1:0] hi      ;
+                logic [4-1:0] lo      ;
+                {hi, lo} =  data;
+                result   <= {hi, lo};
+            end
+        end
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn nested_concatenation() {
     let code = r#"module ModuleA {
     let _a: u32 = {1'b1};
@@ -3306,6 +4241,105 @@ module ModuleA {
             default: _c = 4;
         endcase
     end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn case_expression() {
+    let code = r#"
+module ModuleA {
+    const A: bit   = 0;
+    const B: u32   = 1;
+    const C: logic = 2;
+
+    var x: logic<2>;
+
+    let _a: u32 = case x {
+        A      : 0,
+        B, 2   : 1,
+        A + 1  : 2,
+        default: 3,
+    };
+
+    let _b: u32 = case x {
+        A      : 0,
+        B, C   : 1,
+        3      : 2,
+        default: 3,
+    };
+
+    let _c: u32 = case x {
+        A      : 0,
+        2'b1x  : 1,
+        default: 2,
+    };
+
+    let _d: u32 = case x {
+        A      : 0,
+        B      : 1,
+        2..=3  : 2,
+        default: 3,
+    };
+}
+"#;
+
+    let expect = r#"module prj_ModuleA;
+    localparam bit          A = 0;
+    localparam int unsigned B = 1;
+    localparam logic        C = 2;
+
+    logic [2-1:0] x;
+
+    int unsigned _a; always_comb _a = (((x) == (A)) ? (
+        0
+    ) : ((x) == (B)) ? (
+        1
+    ) : ((x) == (2)) ? (
+        1
+    ) : ((x) == (A + 1)) ? (
+        2
+    ) : (
+        3
+    ));
+
+    int unsigned _b; always_comb _b = (((x) ==? (A)) ? (
+        0
+    ) : ((x) ==? (B)) ? (
+        1
+    ) : ((x) ==? (C)) ? (
+        1
+    ) : ((x) ==? (3)) ? (
+        2
+    ) : (
+        3
+    ));
+
+    int unsigned _c; always_comb _c = (((x) ==? (A)) ? (
+        0
+    ) : ((x) ==? (2'b1x)) ? (
+        1
+    ) : (
+        2
+    ));
+
+    int unsigned _d; always_comb _d = (((x) ==? (A)) ? (
+        0
+    ) : ((x) ==? (B)) ? (
+        1
+    ) : ((x) inside {[2:3]}) ? (
+        2
+    ) : (
+        3
+    ));
 endmodule
 //# sourceMappingURL=test.sv.map
 "#;
@@ -5153,6 +6187,333 @@ endinterface
 }
 
 #[test]
+fn mixin_interface_member_types() {
+    // A member mixed in from a generic interface names that interface's
+    // parameter, bound by the `mixin` arguments.
+    let code = r#"
+proto package ProtoPkg {
+    type data_t;
+}
+package PkgA for ProtoPkg {
+    type data_t = logic<8>;
+}
+interface ReqIf::<PKG: ProtoPkg> {
+    var data: PKG::data_t;
+    modport master {
+        data: output,
+    }
+    modport slave {
+        data: input,
+    }
+}
+interface BusIf::<PKG: ProtoPkg> {
+    mixin ReqIf::<PKG>;
+}
+#[expand(modport)]
+module ModuleA (
+    a_if: modport BusIf::<PkgA>::master,
+) {
+    assign a_if.data = 0;
+}
+module ModuleB (
+    s_if: modport ReqIf::<PkgA>::slave [2],
+) {
+    inst b_if: BusIf::<PkgA> [2];
+    for i in 0..2 :g {
+        connect b_if[i].master <> s_if[i];
+    }
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    typedef logic [8-1:0] data_t;
+endpackage
+interface prj___ReqIf__PkgA;
+    prj_PkgA::data_t data;
+    modport master (
+        output data
+    );
+    modport slave (
+        input data
+    );
+endinterface
+interface prj___BusIf__PkgA;
+    prj_PkgA::data_t data;
+    modport master (
+        output data
+    );
+    modport slave (
+        input data
+    );
+
+endinterface
+
+module prj_ModuleA (
+    output var prj_PkgA::data_t __a_if_data
+);
+    prj___BusIf__PkgA a_if ();
+    always_comb begin
+        __a_if_data = a_if.data;
+    end
+    always_comb a_if.data = 0;
+endmodule
+module prj_ModuleB (
+    prj___ReqIf__PkgA.slave s_if [2]
+);
+    prj___BusIf__PkgA b_if [2] ();
+    for (genvar i = 0; i < 2; i++) begin :g
+        always_comb begin
+            b_if[i].data = s_if[i].data;
+        end
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn mixin_interface_member_casts_and_dims() {
+    // A non-generic host binds the mixin parameters by the `mixin` arguments;
+    // a member's dimensions name them too, and a cast to a mixed-in member's
+    // type is spelled by the same binding.
+    let code = r#"
+proto package ProtoPkg {
+    const N: u32;
+    type data_t;
+}
+package PkgA for ProtoPkg {
+    const N: u32 = 3;
+    type data_t = logic<8>;
+}
+package PkgB for ProtoPkg {
+    const N: u32 = 3;
+    type data_t = logic<8>;
+}
+interface ReqIf::<PKG: ProtoPkg> {
+    var data: PKG::data_t;
+    var arr : logic       [PKG::N];
+    modport master {
+        data: output,
+        arr : output,
+    }
+    modport slave {
+        data: input,
+        arr : input,
+    }
+}
+interface FixIf {
+    mixin ReqIf::<PkgB>;
+}
+#[expand(modport)]
+module ModuleA (
+    f_if: modport FixIf::master,
+) {
+    assign f_if.data = 0;
+    assign f_if.arr  = '{0, 0, 0};
+}
+module ModuleB (
+    p_if: modport ReqIf::<PkgA>::slave,
+) {
+    inst f_if: FixIf;
+    connect f_if.master <> p_if;
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned         N      = 3;
+    typedef logic        [8-1:0] data_t;
+endpackage
+package prj_PkgB;
+    localparam int unsigned         N      = 3;
+    typedef logic        [8-1:0] data_t;
+endpackage
+interface prj___ReqIf__PkgB;
+    prj_PkgB::data_t data              ;
+    logic            arr  [prj_PkgB::N];
+    modport master (
+        output data,
+        output arr 
+    );
+    modport slave (
+        input data,
+        input arr 
+    );
+endinterface
+interface prj___ReqIf__PkgA;
+    prj_PkgA::data_t data              ;
+    logic            arr  [prj_PkgA::N];
+    modport master (
+        output data,
+        output arr 
+    );
+    modport slave (
+        input data,
+        input arr 
+    );
+endinterface
+interface prj_FixIf;
+    prj_PkgB::data_t data              ;
+    logic            arr  [prj_PkgB::N];
+    modport master (
+        output data,
+        output arr 
+    );
+    modport slave (
+        input data,
+        input arr 
+    );
+
+endinterface
+
+module prj_ModuleA (
+    output var prj_PkgB::data_t __f_if_data,
+    output var logic            __f_if_arr  [prj_PkgB::N]
+);
+    prj_FixIf f_if ();
+    always_comb begin
+        __f_if_data = f_if.data;
+        __f_if_arr  = f_if.arr ;
+    end
+    always_comb f_if.data = 0;
+    always_comb f_if.arr  = '{0, 0, 0};
+endmodule
+module prj_ModuleB (
+    prj___ReqIf__PkgA.slave p_if
+);
+    prj_FixIf f_if      ();
+    always_comb begin
+        f_if.data = prj_PkgB::data_t'(p_if.data);
+        f_if.arr  = p_if.arr;
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn mixin_interface_default_args_and_array_connect() {
+    // An omitted `mixin` argument takes its default, and an array member is
+    // connected without a cast to its element type.
+    let code = r#"
+proto package ProtoPkg {
+    type data_t;
+}
+package PkgA for ProtoPkg {
+    type data_t = logic<8>;
+}
+package PkgB for ProtoPkg {
+    type data_t = logic<8>;
+}
+interface ReqIf::<PKG: ProtoPkg = PkgB> {
+    var data: PKG::data_t [2];
+    modport master {
+        data: output,
+    }
+    modport slave {
+        data: input,
+    }
+}
+interface FixIf {
+    mixin ReqIf;
+}
+#[expand(modport)]
+module ModuleA (
+    f_if: modport FixIf::master,
+) {
+    assign f_if.data = '{0, 0};
+}
+module ModuleB (
+    p_if: modport ReqIf::<PkgA>::slave,
+) {
+    inst f_if: FixIf;
+    connect f_if.master <> p_if;
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    typedef logic [8-1:0] data_t;
+endpackage
+package prj_PkgB;
+    typedef logic [8-1:0] data_t;
+endpackage
+interface prj___ReqIf__PkgB;
+    prj_PkgB::data_t data [2];
+    modport master (
+        output data
+    );
+    modport slave (
+        input data
+    );
+endinterface
+interface prj___ReqIf__PkgA;
+    prj_PkgA::data_t data [2];
+    modport master (
+        output data
+    );
+    modport slave (
+        input data
+    );
+endinterface
+interface prj_FixIf;
+    prj_PkgB::data_t data [2];
+    modport master (
+        output data
+    );
+    modport slave (
+        input data
+    );
+
+endinterface
+
+module prj_ModuleA (
+    output var prj_PkgB::data_t __f_if_data [2]
+);
+    prj_FixIf f_if ();
+    always_comb begin
+        __f_if_data = f_if.data;
+    end
+    always_comb f_if.data = '{0, 0};
+endmodule
+module prj_ModuleB (
+    prj___ReqIf__PkgA.slave p_if
+);
+    prj_FixIf f_if      ();
+    always_comb begin
+        f_if.data = p_if.data;
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn hoisted_declaration_keeps_ifdef_guard() {
     // Statement-block declarations are hoisted to the top of the begin/end
     // block; the hoist used to flatten the groups and drop their
@@ -5218,6 +6579,130 @@ fn struct_member_ifdef_keeps_semicolon_inside_guard() {
         !ret.contains("`endif;"),
         "no stray ';' after `endif:\n{ret}"
     );
+}
+
+#[test]
+fn attribute_in_ifdef_blocks() {
+    let code = r#"
+module ByteWriteDualPortRAM(
+    i_clk  : input  clock             ,
+    i_rst  : input  reset             ,
+    i_wen0 : input  logic<4>          ,
+    i_din0 : input  logic<4, 8>       ,
+    i_addr0: input  logic<$clog2(128)>,
+    o_dout0: output logic<4, 8>       ,
+    i_wen1 : input  logic<4>          ,
+    i_din1 : input  logic<4, 8>       ,
+    i_addr1: input  logic<$clog2(128)>,
+    o_dout1: output logic<4, 8>       ,
+) {
+    #[ifdef(FOO)]
+    {
+        for b in 0..4 :BYTE_MEMORY {
+            #[allow(multiple_assign)]
+            var memory: logic<8> [128];
+
+            always_ff {
+                if (i_wen0[b]) {
+                    memory[i_addr0] = i_din0[b];
+                }
+                o_dout0[b] = memory[i_addr0];
+            }
+            always_ff {
+                if (i_wen1[b]) {
+                    memory[i_addr1] = i_din1[b];
+                }
+                o_dout1[b] = memory[i_addr1];
+            }
+        }
+    }
+    #[else]
+    {
+        #[allow(multiple_assign)]
+        var memory: logic<4 * 8> [128];
+
+        always_ff {
+            for b in 0..4 {
+                if (i_wen0[b]) {
+                    memory[i_addr0][b * 8+:8] = i_din0[b];
+                }
+            }
+            o_dout0 = memory[i_addr0];
+        }
+        always_ff {
+            for b in 0..4 {
+                if (i_wen1[b]) {
+                    memory[i_addr1][b * 8+:8] = i_din1[b];
+                }
+            }
+            o_dout1 = memory[i_addr1];
+        }
+    }
+}
+"#;
+
+    let expect = r#"module prj_ByteWriteDualPortRAM (
+    input  var logic                   i_clk  ,
+    input  var logic                   i_rst  ,
+    input  var logic [4-1:0]           i_wen0 ,
+    input  var logic [4-1:0][8-1:0]    i_din0 ,
+    input  var logic [$clog2(128)-1:0] i_addr0,
+    output var logic [4-1:0][8-1:0]    o_dout0,
+    input  var logic [4-1:0]           i_wen1 ,
+    input  var logic [4-1:0][8-1:0]    i_din1 ,
+    input  var logic [$clog2(128)-1:0] i_addr1,
+    output var logic [4-1:0][8-1:0]    o_dout1
+);
+    `ifdef FOO
+    for (genvar b = 0; b < 4; b++) begin :BYTE_MEMORY
+
+        logic [8-1:0] memory [128];
+
+        always @ (posedge i_clk) begin
+            if ((i_wen0[b])) begin
+                memory[i_addr0] <= i_din0[b];
+            end
+            o_dout0[b] <= memory[i_addr0];
+        end
+        always @ (posedge i_clk) begin
+            if ((i_wen1[b])) begin
+                memory[i_addr1] <= i_din1[b];
+            end
+            o_dout1[b] <= memory[i_addr1];
+        end
+    end
+
+    `else
+    logic [(4 * 8)-1:0] memory [128];
+
+    always @ (posedge i_clk) begin
+        for (int b = 0; b < 4; b++) begin
+            if ((i_wen0[b])) begin
+                memory[i_addr0][b * 8+:8] <= i_din0[b];
+            end
+        end
+        o_dout0 <= memory[i_addr0];
+    end
+    always @ (posedge i_clk) begin
+        for (int b = 0; b < 4; b++) begin
+            if ((i_wen1[b])) begin
+                memory[i_addr1][b * 8+:8] <= i_din1[b];
+            end
+        end
+        o_dout1 <= memory[i_addr1];
+    end
+    `endif
+
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
 }
 
 #[test]
@@ -5318,6 +6803,56 @@ endmodule
 
     let metadata = Metadata::create_default("prj").unwrap();
 
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn unlabeled_else_generate_takes_if_label() {
+    // A block nested in an earlier branch must not lend its label to a later
+    // unlabeled branch; only an explicit label overrides the `if` label.
+    let code = r#"module ModuleA #(
+    param P: u32 = 0,
+) {
+    if P == 0 :g /* label */ {
+        for i in 0..1 :g_for {
+            let _a: logic = i;
+        }
+    } else if P == 1 {
+        :g_named {
+            let _b: logic = 1;
+        }
+    } else if P == 2 :g_override {
+        let _c: logic = 1;
+    } else {
+        let _d: logic = 1;
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA #(
+    parameter int unsigned P = 0
+);
+    if (P == 0) begin :g /* label */
+        for (genvar i = 0; i < 1; i++) begin :g_for
+            logic _a; always_comb _a = i;
+        end
+    end else if (P == 1) begin :g
+        if (1) begin :g_named
+            logic _b; always_comb _b = 1;
+        end
+    end else if (P == 2) begin :g_override
+        logic _c; always_comb _c = 1;
+    end else begin :g
+        logic _d; always_comb _d = 1;
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
     let ret = emit(&metadata, code);
 
     println!("ret\n{}exp\n{}", ret, expect);
@@ -5502,6 +7037,791 @@ endmodule
 "#;
 
     assert_eq!(emit(&metadata, code), expect);
+}
+
+#[test]
+fn reset_value_literal_polarity() {
+    let code = r#"module ModuleA (
+    i_rst0: input reset_async_high,
+    i_rst1: input reset_async_low,
+    i_rst2: input reset_sync_high,
+    i_rst3: input reset_sync_low,
+) {}
+
+module ModuleB {
+    inst u0: ModuleA (
+        i_rst0: reset_active,
+        i_rst1: reset_active,
+        i_rst2: reset_active,
+        i_rst3: reset_active,
+    );
+    inst u1: ModuleA (
+        i_rst0: reset_inactive,
+        i_rst1: reset_inactive,
+        i_rst2: reset_inactive,
+        i_rst3: reset_inactive,
+    );
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input var logic i_rst0,
+    input var logic i_rst1,
+    input var logic i_rst2,
+    input var logic i_rst3
+);
+endmodule
+
+module prj_ModuleB;
+    prj_ModuleA u0 (
+        .i_rst0 (1'b1),
+        .i_rst1 (1'b0),
+        .i_rst2 (1'b1),
+        .i_rst3 (1'b0)
+    );
+    prj_ModuleA u1 (
+        .i_rst0 (1'b0),
+        .i_rst1 (1'b1),
+        .i_rst2 (1'b0),
+        .i_rst3 (1'b1)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn reset_value_literal_reset_type() {
+    let code = r#"module ModuleA (
+    i_rst0: input reset,
+    i_rst1: input reset,
+) {}
+
+module ModuleB {
+    inst u: ModuleA (
+        i_rst0: reset_active,
+        i_rst1: reset_inactive,
+    );
+}
+"#;
+
+    for (reset_type, hold, release) in [
+        (ResetType::AsyncHigh, "1'b1", "1'b0"),
+        (ResetType::AsyncLow, "1'b0", "1'b1"),
+        (ResetType::SyncHigh, "1'b1", "1'b0"),
+        (ResetType::SyncLow, "1'b0", "1'b1"),
+    ] {
+        let expect = format!(
+            r#"module prj_ModuleA (
+    input var logic i_rst0,
+    input var logic i_rst1
+);
+endmodule
+
+module prj_ModuleB;
+    prj_ModuleA u (
+        .i_rst0 ({hold}),
+        .i_rst1 ({release})
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#
+        );
+
+        let mut metadata = Metadata::create_default("prj").unwrap();
+        metadata.build.reset_type = reset_type;
+        let ret = emit(&metadata, code);
+
+        assert_eq!(ret, expect);
+    }
+}
+
+#[test]
+fn reset_value_literal_context() {
+    let code = r#"interface InterfaceA {
+    var rst: reset_async_low;
+    modport mp {
+        rst: output,
+    }
+}
+
+module ModuleA (
+    i_rst : input  reset_sync_low,
+    i_rsts: input  reset_async_high[2],
+    if_a  : modport InterfaceA::mp,
+    o_rst0: output reset_async_low,
+    o_rst1: output reset_sync_high,
+    o_a   : output logic<4>,
+) {
+    struct StructA {
+        rst: reset_sync_high,
+    }
+
+    let a: reset_async_high = reset_active;
+    var b: StructA;
+
+    assign b.rst    = reset_inactive;
+    assign if_a.rst = (reset_active);
+    assign o_rst0   = reset_inactive;
+
+    always_comb {
+        o_rst1 = reset_active;
+    }
+
+    assign o_a[0] = a == reset_active;
+    assign o_a[1] = reset_inactive != i_rst;
+    assign o_a[2] = i_rsts[1] == reset_inactive;
+    assign o_a[3] = b.rst != reset_active;
+}
+"#;
+
+    let expect = r#"interface prj_InterfaceA;
+    logic rst;
+    modport mp (
+        output rst
+    );
+endinterface
+
+module prj_ModuleA (
+    input var logic                 i_rst     ,
+    input var logic                 i_rsts [2],
+    prj_InterfaceA.mp         if_a      ,
+    output var logic                 o_rst0    ,
+    output var logic                 o_rst1    ,
+    output var logic         [4-1:0] o_a   
+);
+    typedef struct packed {
+        logic rst;
+    } StructA;
+
+    logic   a; always_comb a = 1'b1;
+    StructA b;
+
+    always_comb b.rst    = 1'b0;
+    always_comb if_a.rst = (1'b0);
+    always_comb o_rst0   = 1'b1;
+
+    always_comb begin
+        o_rst1 = 1'b1;
+    end
+
+    always_comb o_a[0] = a == 1'b1;
+    always_comb o_a[1] = 1'b1 != i_rst;
+    always_comb o_a[2] = i_rsts[1] == 1'b0;
+    always_comb o_a[3] = b.rst != 1'b1;
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn inline_function() {
+    let code = r#"package PkgA {
+    const C: u32 = 1;
+}
+
+interface InterfaceA {
+    var ready: logic   ;
+    var valid: logic   ;
+    var data : logic<8>;
+
+    #[inline]
+    function ack() -> logic {
+        return ready && valid;
+    }
+
+    function f() -> logic {
+        return ready;
+    }
+
+    #[inline]
+    function g() -> logic {
+        return ack() && f() && data[0];
+    }
+
+    #[inline]
+    function sum() -> logic<8> {
+        return data + PkgA::C;
+    }
+
+    modport mp {
+        ready: output,
+        valid: input ,
+        data : input ,
+        ack  : import,
+        f    : import,
+        g    : import,
+        sum  : import,
+    }
+
+    let _a: logic = ack();
+}
+
+module ModuleA (
+    a_if: modport InterfaceA::mp,
+) {
+    inst b_if: InterfaceA [2];
+
+    let _a: logic    = a_if.ack();
+    let _b: logic    = a_if.g();
+    let _c: logic<8> = b_if[1].sum() + 1;
+}
+"#;
+
+    let expect = r#"package prj_PkgA;
+    localparam int unsigned C = 1;
+endpackage
+
+package prj___InterfaceA__inline_types;
+    typedef logic ack_ret_t;
+    typedef logic g_ret_t;
+    typedef logic [8-1:0] sum_ret_t;
+endpackage
+interface prj_InterfaceA;
+    logic         ready;
+    logic         valid;
+    logic [8-1:0] data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic logic f() ;
+        return ready;
+    endfunction
+
+    function automatic logic g() ;
+        return prj___InterfaceA__inline_types::ack_ret_t'(ready && valid) && f() && data[0];
+    endfunction
+
+    function automatic logic [8-1:0] sum() ;
+        return data + prj_PkgA::C;
+    endfunction
+
+    modport mp (
+        output ready,
+        input  valid,
+        input  data ,
+        import ack  ,
+        import f    ,
+        import g    ,
+        import sum  
+    );
+
+    logic _a; always_comb _a = prj___InterfaceA__inline_types::ack_ret_t'(ready && valid);
+endinterface
+
+module prj_ModuleA (
+    prj_InterfaceA.mp a_if
+);
+    prj_InterfaceA b_if [2] ();
+
+    logic         _a; always_comb _a = prj___InterfaceA__inline_types::ack_ret_t'(a_if.ready && a_if.valid);
+    logic         _b; always_comb _b = prj___InterfaceA__inline_types::g_ret_t'(prj___InterfaceA__inline_types::ack_ret_t'(a_if.ready
+            && a_if.valid) && a_if.f() && a_if.data[0]);
+    logic [8-1:0] _c; always_comb _c = prj___InterfaceA__inline_types::sum_ret_t'(b_if[1].data + prj_PkgA::C) + 1;
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn inline_function_generic_interface() {
+    let code = r#"proto package ProtoPkgA {
+    type T;
+}
+
+package PkgA::<W: u32> for ProtoPkgA {
+    type T = logic<W>;
+}
+
+alias package PkgA8 = PkgA::<8>;
+
+interface InterfaceA::<PKG: ProtoPkgA> {
+    var ready: logic ;
+    var valid: logic ;
+    var data : PKG::T;
+
+    #[inline]
+    function ack() -> logic {
+        return ready && valid;
+    }
+
+    #[inline]
+    function get() -> PKG::T {
+        return data;
+    }
+
+    #[inline]
+    function ack_get() -> logic {
+        return ack() && get() == 0;
+    }
+
+    modport mp {
+        ready  : output,
+        valid  : input ,
+        data   : input ,
+        ack    : import,
+        get    : import,
+        ack_get: import,
+    }
+}
+
+#[expand(modport)]
+module ModuleA (
+    a_if: modport InterfaceA::<PkgA8>::mp [2],
+) {
+    let _a: logic = a_if[0].ack();
+}
+
+module ModuleB::<P: ProtoPkgA> (
+    a_if: modport InterfaceA::<P>::mp,
+) {
+    let _b: P::T = a_if.get();
+}
+
+module ModuleC {
+    inst a_if: InterfaceA::<PkgA8>;
+    inst u   : ModuleB::<PkgA8> (
+        a_if: a_if,
+    );
+}
+"#;
+
+    let expect = r#"
+
+package prj___PkgA__8;
+    typedef logic [8-1:0] T;
+endpackage
+
+
+package prj___InterfaceA____PkgA__8__inline_types;
+    typedef logic ack_ret_t;
+    typedef prj___PkgA__8::T get_ret_t;
+    typedef logic ack_get_ret_t;
+endpackage
+interface prj___InterfaceA____PkgA__8;
+    logic            ready;
+    logic            valid;
+    prj___PkgA__8::T data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic prj___PkgA__8::T get() ;
+        return data;
+    endfunction
+
+    function automatic logic ack_get() ;
+        return prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(ready && valid)
+            && prj___InterfaceA____PkgA__8__inline_types::get_ret_t'(data) == 0;
+    endfunction
+
+    modport mp (
+        output ready  ,
+        input  valid  ,
+        input  data   ,
+        import ack    ,
+        import get    ,
+        import ack_get
+    );
+endinterface
+
+module prj_ModuleA (
+    output var logic            __a_if_0_ready,
+    input  var logic            __a_if_0_valid,
+    input  var prj___PkgA__8::T __a_if_0_data ,
+    output var logic            __a_if_1_ready,
+    input  var logic            __a_if_1_valid,
+    input  var prj___PkgA__8::T __a_if_1_data 
+);
+    prj___InterfaceA____PkgA__8 a_if [2] ();
+    always_comb begin
+        __a_if_0_ready = a_if[0].ready ;
+        a_if[0].valid  = __a_if_0_valid;
+        a_if[0].data   = __a_if_0_data ;
+    end
+    always_comb begin
+        __a_if_1_ready = a_if[1].ready ;
+        a_if[1].valid  = __a_if_1_valid;
+        a_if[1].data   = __a_if_1_data ;
+    end
+    logic _a; always_comb _a = prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(a_if[0].ready && a_if[0].valid);
+endmodule
+
+module prj___ModuleB____PkgA__8 (
+    prj___InterfaceA____PkgA__8.mp a_if
+);
+    prj___PkgA__8::T _b; always_comb _b = prj___InterfaceA____PkgA__8__inline_types::get_ret_t'(a_if.data);
+endmodule
+
+module prj_ModuleC;
+    prj___InterfaceA____PkgA__8 a_if ();
+    prj___ModuleB____PkgA__8 u (
+        .a_if (a_if)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn inline_function_mixin_interface() {
+    let code = r#"proto package ProtoPkgA {
+    const W: u32;
+}
+
+package PkgA::<V: u32> for ProtoPkgA {
+    const W: u32 = V;
+}
+
+alias package PkgA8 = PkgA::<8>;
+
+interface InterfaceA {
+    var a_ready: logic;
+    var a_valid: logic;
+
+    #[inline]
+    function a_ack() -> logic {
+        return a_ready && a_valid;
+    }
+
+    #[inline]
+    function a_ack_valid() -> logic {
+        return a_ack() && a_valid;
+    }
+}
+
+interface InterfaceB::<PKG: ProtoPkgA> {
+    var ready: logic        ;
+    var valid: logic        ;
+    var data : logic<PKG::W>;
+
+    #[inline]
+    function ack() -> logic {
+        return ready && valid;
+    }
+
+    #[inline]
+    function ack_zero() -> logic {
+        return ack() && data == 0;
+    }
+}
+
+interface InterfaceC::<PKG: ProtoPkgA> {
+    mixin InterfaceA;
+    mixin InterfaceB::<PKG>;
+
+    #[inline]
+    function c_ack() -> logic {
+        return a_ack() && ack_zero();
+    }
+}
+
+module ModuleA {
+    inst b_if: InterfaceB::<PkgA8>;
+    inst c_if: InterfaceC::<PkgA8>;
+
+    let _c: logic = c_if.c_ack();
+}
+"#;
+
+    let expect = r#"
+
+package prj___PkgA__8;
+    localparam int unsigned W = 8;
+endpackage
+
+
+package prj___InterfaceA__inline_types;
+    typedef logic a_ack_ret_t;
+    typedef logic a_ack_valid_ret_t;
+endpackage
+interface prj_InterfaceA;
+    logic a_ready;
+    logic a_valid;
+
+    function automatic logic a_ack() ;
+        return a_ready && a_valid;
+    endfunction
+
+    function automatic logic a_ack_valid() ;
+        return prj___InterfaceA__inline_types::a_ack_ret_t'(a_ready && a_valid) && a_valid;
+    endfunction
+endinterface
+
+package prj___InterfaceB____PkgA__8__inline_types;
+    typedef logic ack_ret_t;
+    typedef logic ack_zero_ret_t;
+endpackage
+interface prj___InterfaceB____PkgA__8;
+    logic                        ready;
+    logic                        valid;
+    logic [prj___PkgA__8::W-1:0] data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic logic ack_zero() ;
+        return prj___InterfaceB____PkgA__8__inline_types::ack_ret_t'(ready && valid) && data == 0;
+    endfunction
+endinterface
+
+package prj___InterfaceC____PkgA__8__inline_types;
+    typedef logic c_ack_ret_t;
+endpackage
+interface prj___InterfaceC____PkgA__8;
+    logic a_ready;
+    logic a_valid;
+
+    function automatic logic a_ack() ;
+        return a_ready && a_valid;
+    endfunction
+
+    function automatic logic a_ack_valid() ;
+        return prj___InterfaceA__inline_types::a_ack_ret_t'(a_ready && a_valid) && a_valid;
+    endfunction
+    logic                        ready;
+    logic                        valid;
+    logic [prj___PkgA__8::W-1:0] data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic logic ack_zero() ;
+        return prj___InterfaceB____PkgA__8__inline_types::ack_ret_t'(ready && valid) && data == 0;
+    endfunction
+
+    function automatic logic c_ack() ;
+        return prj___InterfaceA__inline_types::a_ack_ret_t'(a_ready && a_valid)
+            && prj___InterfaceB____PkgA__8__inline_types::ack_zero_ret_t'(prj___InterfaceB____PkgA__8__inline_types::ack_ret_t'(ready
+                    && valid) && data == 0);
+    endfunction
+endinterface
+
+module prj_ModuleA;
+    prj___InterfaceB____PkgA__8 b_if ();
+    prj___InterfaceC____PkgA__8 c_if ();
+
+    logic _c; always_comb _c = prj___InterfaceC____PkgA__8__inline_types::c_ack_ret_t'(prj___InterfaceA__inline_types::a_ack_ret_t'(c_if.a_ready
+            && c_if.a_valid)
+        && prj___InterfaceB____PkgA__8__inline_types::ack_zero_ret_t'(prj___InterfaceB____PkgA__8__inline_types::ack_ret_t'(c_if.ready
+                && c_if.valid) && c_if.data == 0));
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn inline_function_call_via_mixin_interface() {
+    let code = r#"proto package ProtoPkgA {
+    const W: u32;
+}
+
+package PkgA::<V: u32> for ProtoPkgA {
+    const W: u32 = V;
+}
+
+alias package PkgA8 = PkgA::<8>;
+
+interface InterfaceA::<PKG: ProtoPkgA> {
+    var ready: logic        ;
+    var valid: logic        ;
+    var data : logic<PKG::W>;
+
+    #[inline]
+    function ack() -> logic {
+        return ready && valid;
+    }
+
+    #[inline]
+    function ack_zero() -> logic {
+        return ack() && data == 0;
+    }
+}
+
+interface InterfaceB::<PKG: ProtoPkgA> {
+    mixin InterfaceA::<PKG>;
+
+    modport mp {
+        ready   : input ,
+        valid   : input ,
+        data    : input ,
+        ack     : import,
+        ack_zero: import,
+    }
+}
+
+module ModuleA (
+    b_if: modport InterfaceB::<PkgA8>::mp,
+) {
+    let _a: logic = b_if.ack();
+    let _b: logic = b_if.ack_zero();
+}
+
+module ModuleB {
+    inst b_if: InterfaceB::<PkgA8>;
+
+    let _a: logic = b_if.ack();
+    let _b: logic = b_if.ack_zero();
+}
+"#;
+
+    let expect = r#"
+
+package prj___PkgA__8;
+    localparam int unsigned W = 8;
+endpackage
+
+
+package prj___InterfaceA____PkgA__8__inline_types;
+    typedef logic ack_ret_t;
+    typedef logic ack_zero_ret_t;
+endpackage
+interface prj___InterfaceA____PkgA__8;
+    logic                        ready;
+    logic                        valid;
+    logic [prj___PkgA__8::W-1:0] data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic logic ack_zero() ;
+        return prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(ready && valid) && data == 0;
+    endfunction
+endinterface
+
+interface prj___InterfaceB____PkgA__8;
+    logic                        ready;
+    logic                        valid;
+    logic [prj___PkgA__8::W-1:0] data ;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+
+    function automatic logic ack_zero() ;
+        return prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(ready && valid) && data == 0;
+    endfunction
+
+    modport mp (
+        input  ready   ,
+        input  valid   ,
+        input  data    ,
+        import ack     ,
+        import ack_zero
+    );
+endinterface
+
+module prj_ModuleA (
+    prj___InterfaceB____PkgA__8.mp b_if
+);
+    logic _a; always_comb _a = prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(b_if.ready && b_if.valid);
+    logic _b; always_comb _b = prj___InterfaceA____PkgA__8__inline_types::ack_zero_ret_t'(prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(b_if.ready
+            && b_if.valid) && b_if.data == 0);
+endmodule
+
+module prj_ModuleB;
+    prj___InterfaceB____PkgA__8 b_if ();
+
+    logic _a; always_comb _a = prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(b_if.ready && b_if.valid);
+    logic _b; always_comb _b = prj___InterfaceA____PkgA__8__inline_types::ack_zero_ret_t'(prj___InterfaceA____PkgA__8__inline_types::ack_ret_t'(b_if.ready
+            && b_if.valid) && b_if.data == 0);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn inline_function_flatten_array_interface() {
+    let code = r#"interface InterfaceA {
+    var ready: logic;
+    var valid: logic;
+
+    #[inline]
+    function ack() -> logic {
+        return ready && valid;
+    }
+}
+
+module ModuleA {
+    inst a_if: InterfaceA [2, 3];
+
+    let _a: logic = a_if[1][2].ack();
+}
+"#;
+
+    let expect = r#"package prj___InterfaceA__inline_types;
+    typedef logic ack_ret_t;
+endpackage
+interface prj_InterfaceA;
+    logic ready;
+    logic valid;
+
+    function automatic logic ack() ;
+        return ready && valid;
+    endfunction
+endinterface
+
+module prj_ModuleA;
+    prj_InterfaceA a_if [2*3] ();
+
+    logic _a; always_comb _a = prj___InterfaceA__inline_types::ack_ret_t'(a_if[(1)*(3)+(2)].ready
+        && a_if[(1)*(3)+(2)].valid);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let mut metadata = Metadata::create_default("prj").unwrap();
+
+    metadata.build.flatten_array_interface = true;
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
 }
 
 #[test]

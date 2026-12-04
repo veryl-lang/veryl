@@ -1,4 +1,5 @@
 use super::*;
+use crate::output_buffer;
 
 #[test]
 fn testbench_counter_clock_next() {
@@ -280,7 +281,7 @@ fn tb_integration_counter() {
 
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         // Get initial block statements and convert to testbench
@@ -347,7 +348,7 @@ fn tb_clock_next_zero_count() {
 
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
@@ -424,7 +425,7 @@ fn tb_clock_next_binary_count() {
 
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
@@ -498,7 +499,7 @@ fn tb_reset_assert_binary_duration() {
 
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
@@ -669,7 +670,7 @@ fn tb_readonly_cache_fill() {
         };
 
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial).unwrap();
         let tb_stmts = convert_initial_to_testbench(initial_stmts, &event_map, &clock_periods, 3);
@@ -733,7 +734,7 @@ fn tb_function_inline() {
 
         let mut sim = Simulator::new(ir, None);
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
@@ -1406,6 +1407,96 @@ fn testbench_array_input_port() {
 }
 
 #[test]
+fn testbench_dumps_string_text() {
+    // A `string` stores a handle of its text: VCD dumps the text as a string
+    // value, FST (without string values) the bytes of the text at the width
+    // of its longest text.
+    let code = r#"
+    #[test(test_str)]
+    module test_str {
+        inst clk: $tb::clock_gen;
+        var s: string;
+        initial {
+            s = "hi there";
+            clk.next();
+            s = "bye";
+            clk.next();
+            $finish();
+        }
+    }
+    "#;
+
+    let run = |config: &Config, dumper: crate::wave_dumper::WaveDumper| {
+        let ir = analyze_top(code, config, "test_str").unwrap();
+        let mut sim = Simulator::new(ir, Some(dumper));
+        let event_map = build_event_map(&sim.ir);
+        let clock_periods = build_clock_periods(&sim.ir.event_statements);
+        let stmts = sim.ir.event_statements.get(&Event::Initial).unwrap();
+        let tb_stmts = convert_initial_to_testbench(stmts, &event_map, &clock_periods, 3);
+        assert_eq!(run_testbench(&mut sim, &tb_stmts), TestResult::Pass);
+    };
+
+    for config in Config::all() {
+        use crate::wave_dumper::{SharedVec, WaveDumper};
+        let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        run(
+            &config,
+            WaveDumper::new_vcd(Box::new(SharedVec(dump_buf.clone()))),
+        );
+        let dump = std::sync::Arc::try_unwrap(dump_buf)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        let mut parser = vcd::Parser::new(dump.as_slice());
+        let header = parser.parse_header().unwrap();
+        let var = header
+            .find_var(&["test_str", "s"])
+            .expect("s not found in VCD");
+        assert_eq!(var.var_type, vcd::VarType::String);
+        let code = var.code;
+        let texts: Vec<String> = parser
+            .filter_map(|x| match x.unwrap() {
+                vcd::Command::ChangeString(id, text) if id == code => Some(text),
+                _ => None,
+            })
+            .filter(|x| !x.is_empty())
+            .collect();
+        assert_eq!(texts, ["hi\\x20there", "bye"], "config={config:?}");
+    }
+
+    let fst_path = format!(
+        "{}/fst_string_{}.fst",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+    run(
+        &Config::default(),
+        crate::wave_dumper::WaveDumper::new_fst(&fst_path),
+    );
+    let mut wave = wellen::simple::read(&fst_path).expect("failed to read FST");
+    let sref = {
+        let hier = wave.hierarchy();
+        let var = hier
+            .all_vars()
+            .find(|v| hier[*v].name(hier) == "s")
+            .expect("s not found in FST");
+        hier[var].signal_ref()
+    };
+    wave.load_signals(&[sref]);
+    let signal = wave.get_signal(sref).unwrap();
+    let mut last = None;
+    for t in 0..wave.time_table().len() {
+        if let Some(offset) = signal.get_offset(t as u32)
+            && let wellen::SignalValueRef::BitVec(bv) = signal.get_value_at(&offset, 0)
+        {
+            last = bv.be_bytes().map(|x| x.to_vec());
+        }
+    }
+    assert_eq!(last, Some(b"\0\0\0\0\0bye".to_vec()));
+    std::fs::remove_file(&fst_path).ok();
+}
+
+#[test]
 fn testbench_vcd_comb_only_clock_reset() {
     let code = r#"
     module CombOnly (
@@ -1451,7 +1542,7 @@ fn testbench_vcd_comb_only_clock_reset() {
         let dumper = WaveDumper::new_vcd(Box::new(SharedVec(dump_buf.clone())));
         let mut sim = Simulator::new(ir, Some(dumper));
 
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
@@ -2300,6 +2391,148 @@ fn tb_assert_fatal_stops_execution() {
     }
 }
 
+/// Runs every `initial` block of `top` as the native testbench does, and
+/// keeps the simulator to look at where the run stopped.
+#[track_caller]
+fn run_blocks_keeping_sim(
+    code: &str,
+    top: &str,
+    config: &Config,
+    dump: bool,
+) -> (TestResult, Simulator) {
+    let ir = analyze_top(code, config, top)
+        .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+    let dump = dump.then(|| {
+        use crate::wave_dumper::{SharedVec, WaveDumper};
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        WaveDumper::new_vcd(Box::new(SharedVec(buf)))
+    });
+    let mut sim = Simulator::new(ir, dump);
+    let event_map = build_event_map(&sim.ir);
+    let clock_periods = build_clock_periods(&sim.ir.event_statements);
+    let mut initials: Vec<(u32, Vec<crate::ir::Statement>)> = sim
+        .ir
+        .event_statements
+        .iter()
+        .filter_map(|(event, stmts)| event.initial_index().map(|i| (i, stmts.clone())))
+        .collect();
+    initials.sort_by_key(|(i, _)| *i);
+    let blocks: Vec<Vec<TestbenchStatement>> = initials
+        .iter()
+        .map(|(_, stmts)| convert_initial_to_testbench(stmts, &event_map, &clock_periods, 3))
+        .collect();
+    let slices: Vec<&[TestbenchStatement]> = blocks.iter().map(Vec::as_slice).collect();
+    let result = crate::testbench::run_testbench_blocks(&mut sim, &slices);
+    (result, sim)
+}
+
+/// `$assert` and `$finish` in the design end the run at the end of the
+/// cycle they are evaluated in, whether the testbench is one process stepping
+/// the clock in place or several run by the scheduler, and whether the
+/// statement is in an `always_ff` with other writes, in one with none, or in
+/// an `always_comb`.  Dumping a waveform, which settles the comb after each
+/// edge, does not move the stop, nor does a clock run by `start` instead of
+/// `next`.
+#[test]
+fn design_assert_and_finish_stop_at_their_cycle() {
+    let template = r#"
+    module Counter (
+        i_clk: input  clock   ,
+        i_rst: input  reset   ,
+        o_cnt: output logic<8>,
+    ) {
+        always_ff {
+            if_reset {
+                o_cnt = 0;
+            } else {
+                o_cnt += 1;
+                FF_BODY
+            }
+        }
+        OTHER
+    }
+
+    #[test(test_stop)]
+    module test_stop {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            rst.assert();
+            DRIVE
+        }
+        EXTRA_INITIAL
+    }
+    "#;
+    // (body of the `always_ff`, another item of `Counter`, whether the run
+    // fails, `o_cnt` once it stopped)
+    let cases = [
+        ("$assert(o_cnt != 20);", "", true, 21),
+        ("if o_cnt == 20 { $finish(); }", "", false, 21),
+        ("", "always_ff { if o_cnt == 20 { $finish(); } }", false, 21),
+        // Guarded: before the reset `o_cnt` is X, which fails a bare
+        // `$assert(o_cnt != 20)` in four-state mode.
+        (
+            "",
+            "always_ff { if o_cnt == 20 { $assert(1 == 0); } }",
+            true,
+            21,
+        ),
+        // The comb settles lazily, at the start of the next step, so it sees
+        // `o_cnt == 20` only then, and the run stops after that edge.
+        (
+            "",
+            "always_comb { if o_cnt == 20 { $finish(); } }",
+            false,
+            21,
+        ),
+        // The run stops at the edge that finished it, and the comb's failure
+        // in the state it left is still reported, whether or not a dump
+        // settled the comb before the run ended.
+        (
+            "if o_cnt == 20 { $finish(); }",
+            "always_comb { if o_cnt == 21 { $assert(1 == 0); } }",
+            true,
+            21,
+        ),
+    ];
+    let drives = ["clk.next(100); $finish();", "clk.start();"];
+    let extras = ["", "initial { clk.next(200); }"];
+    for (ff_body, other, fails, cnt) in cases {
+        for (drive, extra) in drives
+            .iter()
+            .flat_map(|d| extras.iter().map(move |e| (d, e)))
+        {
+            let code = template
+                .replace("FF_BODY", ff_body)
+                .replace("OTHER", other)
+                .replace("DRIVE", drive)
+                .replace("EXTRA_INITIAL", extra);
+            for (config, dump) in Config::all()
+                .into_iter()
+                .flat_map(|c| [(c.clone(), false), (c, true)])
+            {
+                let (result, mut sim) = run_blocks_keeping_sim(&code, "test_stop", &config, dump);
+                let label = format!("{ff_body} {other} {drive} {extra} dump={dump} {config:?}");
+                match (&result, fails) {
+                    (TestResult::Fail(msg), true) => {
+                        assert_eq!(msg, "assertion failed", "{label}");
+                    }
+                    (TestResult::Pass, false) => {}
+                    _ => panic!("unexpected {result:?}: {label}"),
+                }
+                assert_eq!(
+                    sim.get_var("o_cnt").unwrap(),
+                    Value::new(cnt, 8, false),
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
 // Regression: a `for ... step <<<= 1` loop (un-unrolled in a test module,
 // JIT-compiled) was lowered with an `i + step` fallback for every step op
 // except Mul/LSL, so the JIT iterated 1,2,3,... instead of 1,2,4,8,16.
@@ -2480,9 +2713,12 @@ fn tb_file_native() {
     #[test(test_file)]
     module test_file {{
         var f: $tb::file;
+        var path: string;
         initial {{
-            f.open("{0}");
+            path = "{0}";
+            f.open(path);
             f.write("hex=%h dec=%d\n", 8'hAB, 8'd42);
+            f.write("sum=%h\n", 8'h10 + 8'h1);
             f.write("plain\n");
             f.close();
             f.append("{0}");
@@ -2503,7 +2739,7 @@ fn tb_file_native() {
             Err(_) => continue,
         };
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
         if let Some(stmts) = initial_stmts {
@@ -2514,7 +2750,7 @@ fn tb_file_native() {
             panic!("No initial block found");
         }
         let content = std::fs::read_to_string(&out_path).unwrap();
-        assert_eq!(content, "hex=ab dec=42\nplain\nappended\n");
+        assert_eq!(content, "hex=ab dec=42\nsum=11\nplain\nappended\n");
     }
     let _ = std::fs::remove_file(&out_path);
 }
@@ -2523,7 +2759,7 @@ fn run_random_tb(code: &str, top: &str) {
     let config = Config::default();
     let ir = analyze_top(code, &config, top).expect("analyze");
     let mut sim = Simulator::new(ir, None);
-    let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+    let event_map = build_event_map(&sim.ir);
     let clock_periods = build_clock_periods(&sim.ir.event_statements);
     let stmts = sim
         .ir
@@ -2643,6 +2879,332 @@ fn tb_random_native() {
     let _ = std::fs::remove_file(&out_path);
 }
 
+fn run_queue_tb(code: &str, top: &str, config: &Config) -> TestResult {
+    let ir = analyze_top(code, config, top).expect("analyze");
+    let module_name = ir.name.to_string();
+    run_native_testbench(ir, None, module_name).unwrap()
+}
+
+#[test]
+fn tb_queue_native() {
+    let code = r#"
+    package pkg {
+        const DEPTH: u32 = 2;
+        struct pair_t {
+            a: bit<4>,
+            b: bit<8>,
+        }
+    }
+    #[test(test_queue)]
+    module test_queue {
+        gen wide_t: type = bit<100>;
+        var q: $tb::queue::<u32>;
+        var b: $tb::queue::<u8, pkg::DEPTH>;
+        var s: $tb::queue::<i8>;
+        var w: $tb::queue::<wide_t>;
+        var p: $tb::queue::<pkg::pair_t>;
+        var x: u32;
+        var n: i8;
+        var z: wide_t;
+        var v: pkg::pair_t;
+        var a: u8;
+        initial {
+            // push/pop at both ends and peek
+            $assert(q.is_empty() == 1);
+            q.push_back(1);
+            q.push_back(2);
+            q.push_front(0);
+            $assert(q.size() == 3);
+            $assert(q.is_full() == 0);
+            $assert(q.front() == 0);
+            $assert(q.back() == 2);
+            x = q.pop_front();
+            $assert(x == 0);
+            $assert(q.pop_back() == 2);
+            q.drop_back();
+            $assert(q.is_empty() == 1);
+
+            // drop and clear
+            q.push_back(3);
+            q.push_back(4);
+            q.drop_front();
+            $assert(q.front() == 4);
+            q.clear();
+            $assert(q.size() == 0);
+
+            // reading an empty queue returns 0 for a 2-state element
+            q.push_back(5);
+            x = q.pop_front();
+            x = q.pop_front();
+            $assert(x == 0);
+            x = 6;
+            x = q.front();
+            $assert(x == 0);
+            q.drop_front();
+            q.drop_back();
+            $assert(q.size() == 0);
+
+            // a bounded queue drops the pushed value when full
+            b.push_back(1);
+            b.push_back(2);
+            $assert(b.is_full() == 1);
+            b.push_back(3);
+            b.push_front(4);
+            $assert(b.size() == 2);
+            $assert(b.pop_front() == 1);
+            $assert(b.pop_front() == 2);
+            $assert(b.is_full() == 0);
+
+            // the pushed value is evaluated in the element width
+            a = 200;
+            b.push_back(a + 100);
+            $assert(b.pop_front() == 44);
+
+            // signed, wide and struct elements
+            s.push_back(-3);
+            n = s.pop_front();
+            $assert(n == -3);
+            w.push_back(100'h8_0000_0000_0000_0000_0000_0001);
+            z = w.pop_front();
+            $assert(z == 100'h8_0000_0000_0000_0000_0000_0001);
+            v.a = 4'ha;
+            v.b = 8'hbc;
+            p.push_back(v);
+            v = 0;
+            v = p.pop_front();
+            $assert(v.a == 4'ha && v.b == 8'hbc);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let result = run_queue_tb(code, "test_queue", &config);
+        assert_eq!(
+            result,
+            TestResult::Pass,
+            "jit={}, 4state={}",
+            config.use_jit,
+            config.use_4state
+        );
+    }
+}
+
+fn runtime_args_config(config: &Config, args: &[&str]) -> Config {
+    let mut config = config.clone();
+    config.runtime_args = std::sync::Arc::new(
+        args.iter()
+            .map(|x| crate::runtime_arg::RuntimeArg::parse(x))
+            .collect(),
+    );
+    config
+}
+
+#[test]
+fn tb_runtime_args_native() {
+    let code = r#"
+    #[test(test_args)]
+    module test_args {
+        var args: $tb::runtime_args;
+        var name: string;
+        var mode: string;
+        var empty: string;
+        var rounds: u32;
+        var mask: logic<100>;
+        var sval: i8;
+        var neg: u8;
+        initial {
+            $assert(args.exists("VERBOSE") == 1);
+            $assert(args.exists("QUIET") == 0);
+
+            rounds = args.get_int("ROUNDS", 2);
+            $assert(rounds == 16);
+            rounds = args.get_int("MISSING", 2);
+            $assert(rounds == 2);
+            mask = args.get_int("MASK", 0);
+            $assert(mask == 100'hf_0000_0000_0000_0000_0000_0001);
+            sval = args.get_int("SMALL", 0);
+            $assert(sval == -3);
+            neg = args.get_int("SMALL", 0);
+            $assert(neg == 8'hfd);
+            $assert(args.get_int("ROUNDS", 0) + 1 == 17);
+
+            name = args.get_string("TESTNAME", "basic_test");
+            $assert(name == "random=test");
+            $assert(name != "basic_test");
+            mode = args.get_string("MODE", "basic_test");
+            $assert(mode == "basic_test");
+            $assert(args.get_string("TESTNAME", "") == "random=test");
+            mode = if name == "random=test" ? "matched" : "other";
+            $assert(mode == "matched");
+            mode = name;
+            $assert(mode == "random=test");
+            empty = args.get_string("EMPTY", "x");
+            $display("[%s][%12s][%-4s]", name, mode, empty);
+            $finish();
+        }
+    }
+    "#;
+    let args = [
+        "VERBOSE",
+        "ROUNDS=1",
+        "ROUNDS=0x10",
+        "MASK=0xf_0000_0000_0000_0000_0000_0001",
+        "SMALL=-3",
+        "TESTNAME=random=test",
+        "EMPTY=",
+    ];
+
+    for config in Config::all() {
+        let config = runtime_args_config(&config, &args);
+        output_buffer::enable();
+        let result = run_queue_tb(code, "test_args", &config);
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(
+            output, "[random=test][ random=test][    ]\n",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_runtime_args_errors() {
+    let cases = [
+        (
+            "x = args.get_int(\"A\", 0);",
+            &["A"][..],
+            "was given as a flag",
+        ),
+        (
+            "x = args.get_int(\"A\", 0);",
+            &["A=abc"][..],
+            "is not an integer",
+        ),
+        (
+            "x = args.get_int(\"A\", 0);",
+            &["A=256"][..],
+            "does not fit 8 bits",
+        ),
+        (
+            "x = args.get_int(\"A\", 0);",
+            &["A=-129"][..],
+            "does not fit 8 bits",
+        ),
+        (
+            "s = args.get_string(\"A\", \"\");",
+            &["A"][..],
+            "was given as a flag",
+        ),
+    ];
+    for (stmt, args, expected) in cases {
+        let code = format!(
+            r#"
+            #[test(test_args)]
+            module test_args {{
+                var args: $tb::runtime_args;
+                var x: u8;
+                var s: string;
+                initial {{
+                    x = 0;
+                    s = "";
+                    {stmt}
+                    $display("%d %s", x, s);
+                    $finish();
+                }}
+            }}
+            "#
+        );
+        let config = runtime_args_config(&Config::default(), args);
+        let result = run_queue_tb(&code, "test_args", &config);
+        match result {
+            TestResult::Fail(msg) => assert!(msg.contains(expected), "{stmt}: {msg}"),
+            x => panic!("{stmt}: expected a failure, got {x:?}"),
+        }
+    }
+}
+
+#[test]
+fn tb_queue_shared_by_initial_blocks() {
+    // A queue is shared by the `initial` blocks of a test module.
+    let code = r#"
+    #[test(test_queue_shared)]
+    module test_queue_shared {
+        inst clk: $tb::clock_gen;
+        var q: $tb::queue::<u32>;
+
+        initial {
+            for i in 0..4 {
+                q.push_back(i);
+                clk.next();
+            }
+        }
+
+        initial {
+            clk.next(8);
+            $assert(q.size() == 4);
+            for i in 0..4 {
+                $assert(q.pop_front() == i);
+            }
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let result = run_queue_tb(code, "test_queue_shared", &config);
+        assert_eq!(
+            result,
+            TestResult::Pass,
+            "jit={}, 4state={}",
+            config.use_jit,
+            config.use_4state
+        );
+    }
+}
+
+#[test]
+fn tb_queue_four_state() {
+    // A 4-state element keeps X/Z, and reading an empty queue returns X.
+    let dir = std::env::temp_dir();
+    let out_path = dir.join("veryl_test_tb_queue_four_state.txt");
+    let out_str = out_path.to_str().unwrap().replace('\\', "\\\\");
+
+    let code = format!(
+        r#"
+    #[test(test_queue_4state)]
+    module test_queue_4state {{
+        gen l4_t: type = logic<4>;
+        var q: $tb::queue::<l4_t>;
+        var f: $tb::file;
+        var y: logic<4>;
+        initial {{
+            f.open("{0}");
+            y = q.pop_front();
+            f.write("%b\n", y);
+            q.push_back(4'b10xz);
+            y = q.front();
+            f.write("%b\n", y);
+            y = q.pop_front() | 4'b0000;
+            f.write("%b\n", y);
+            f.close();
+            $finish();
+        }}
+    }}
+    "#,
+        out_str
+    );
+
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let _ = std::fs::remove_file(&out_path);
+        let result = run_queue_tb(&code, "test_queue_4state", &config);
+        assert_eq!(result, TestResult::Pass);
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(content, "xxxx\n10xz\n10xx\n", "jit={}", config.use_jit);
+    }
+    let _ = std::fs::remove_file(&out_path);
+}
+
 #[test]
 fn tb_file_write_without_open_is_dropped() {
     // write/flush/close on a handle that was never opened are silent no-ops
@@ -2666,7 +3228,7 @@ fn tb_file_write_without_open_is_dropped() {
             Err(_) => continue,
         };
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
         if let Some(stmts) = initial_stmts {
@@ -2732,7 +3294,7 @@ fn tb_file_write_keeps_comb_read_only_by_write() {
             Err(_) => continue,
         };
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let initial_stmts = sim.ir.event_statements.get(&Event::Initial);
         if let Some(stmts) = initial_stmts {
@@ -2844,7 +3406,7 @@ fn if_in_initial_cond_hoist_temp_4state() {
             Err(_) => continue,
         };
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let stmts = sim.ir.event_statements.get(&Event::Initial).unwrap();
         let tb_stmts = convert_initial_to_testbench(stmts, &event_map, &clock_periods, 3);
@@ -3100,13 +3662,50 @@ fn tb_dirty_filter_skips_private_writes() {
     }
 }
 
-/// How many testbench statements the settle filter proves private, or `None`
+#[test]
+fn tb_dirty_filter_bounds_dynamic_write_to_last_element() {
+    // `lm_dump` is laid out right before `w_row`, which the comb writes. A
+    // dynamically indexed write reaches only up to the last element of
+    // `lm_dump`, so the copy must stay clean instead of settling every time.
+    let code = r#"
+    #[test(test_sample)]
+    module test_sample {
+        inst clk: $tb::clock_gen;
+        var r_line : logic<8>;
+        var lm_dump: logic<128> [4, 8];
+        var w_row  : logic<128> [4];
+        assign w_row = '{default: '0};
+        initial {
+            r_line = 0;
+            for k in 0..8 {
+                r_line = k as 8;
+                clk.next(1);
+                for pe in 0..4 {
+                    lm_dump[pe][k] = w_row[pe];
+                }
+            }
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let clean = tb_clean_count(code, &config, "test_sample").expect("analyzes");
+        assert_eq!(
+            clean, 3,
+            "the copy into the testbench array must be proved private (jit={}, 4state={})",
+            config.use_jit, config.use_4state,
+        );
+    }
+}
+
+/// How many testbench statements the tb settle filter proves private, or `None`
 /// when the design does not analyze under `config`.
 #[track_caller]
 fn tb_clean_count(code: &str, config: &Config, top: &str) -> Option<usize> {
-    let ir = analyze_top(code, config, top).ok()?;
+    let ir = analyze_top(code, config, top).expect("analyze");
     let sim = Simulator::new(ir, None);
-    let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+    let event_map = build_event_map(&sim.ir);
     let clock_periods = build_clock_periods(&sim.ir.event_statements);
     let initial_stmts = sim
         .ir
@@ -3253,7 +3852,7 @@ fn tb_chunk_does_not_outrun_the_settle() {
             Err(_) => continue,
         };
         let mut sim = Simulator::new(ir, None);
-        let event_map = build_event_map(&sim.ir.event_statements, &sim.ir.module_variables);
+        let event_map = build_event_map(&sim.ir);
         let clock_periods = build_clock_periods(&sim.ir.event_statements);
         let stmts = sim
             .ir
@@ -3544,6 +4143,855 @@ fn slow_clock_process_resumes_after_the_fast_clock_edges() {
     "#;
     for config in Config::all() {
         let ir = match analyze_top(code, &config, "test_slow_fast") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_test_module_drives_its_own_clock_and_reset() {
+    // Each instance runs its own `$tb` clock and reset under the same
+    // instance names, and counts only its own edges.
+    let code = r#"
+    #[test(harness)]
+    module harness #(
+        param N: u32 = 3,
+    ) {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var cnt: logic<32>;
+
+        always_ff (clk, rst) {
+            if_reset { cnt = 0; }
+            else { cnt += 1; }
+        }
+
+        initial {
+            rst.assert();
+            clk.next(N);
+            $assert(cnt == N, "nested clock");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u1: harness #(N: 5);
+        inst u2: harness #(N: 7);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_top(code, &config, "top").unwrap();
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn twice_nested_test_modules_drive_their_own_clocks() {
+    // Handle names accumulate the instance path at each boundary.
+    let code = r#"
+    #[test(harness)]
+    module harness #(
+        param N: u32 = 3,
+    ) {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var cnt: logic<32>;
+
+        always_ff (clk, rst) {
+            if_reset { cnt = 0; }
+            else { cnt += 1; }
+        }
+
+        initial {
+            rst.assert();
+            clk.next(N);
+            $assert(cnt == N, "innermost clock");
+        }
+    }
+
+    #[test(mid)]
+    module mid {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var cnt: logic<32>;
+
+        always_ff (clk, rst) {
+            if_reset { cnt = 0; }
+            else { cnt += 1; }
+        }
+
+        inst h: harness #(N: 5);
+
+        initial {
+            rst.assert();
+            clk.next(4);
+            $assert(cnt == 4, "middle clock");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u1: mid;
+        inst u2: mid;
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_top(code, &config, "top").unwrap();
+        let module_name = ir.name.to_string();
+        let result = run_native_testbench(ir, None, module_name);
+        assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn reset_assert_takes_edges_of_a_clock_never_advanced() {
+    // The reset window clocks `clk` although no `clk.next()` names it.
+    let code = r#"
+    #[test(harness)]
+    module harness {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var d: logic<8>;
+        var q: logic<8>;
+
+        always_ff (clk) {
+            q = d;
+        }
+
+        initial {
+            d = 8'h5a;
+            rst.assert(clk, 1);
+            $assert(q == 8'h5a, "edge in reset");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u: harness;
+    }
+    "#;
+
+    for config in Config::all() {
+        for top in ["harness", "top"] {
+            let ir = analyze_top(code, &config, top).unwrap();
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name);
+            assert_eq!(
+                result.unwrap(),
+                TestResult::Pass,
+                "{top}, config: {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_test_module_reset_starts_deasserted() {
+    // Before its first assert, a nested testbench reset reads deasserted,
+    // as the same module's reset does when it runs as the top.
+    let code = r#"
+    #[test(harness)]
+    module harness {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen(clk);
+
+        var state: logic<8>;
+
+        always_ff (clk, rst) {
+            if_reset { state = 1; }
+            else { state = 2; }
+        }
+
+        initial {
+            clk.next();
+            $assert(state == 2, "not in reset");
+        }
+    }
+
+    #[test(top)]
+    module top {
+        inst u: harness;
+    }
+    "#;
+
+    for mut config in Config::all() {
+        config.abstract_reset_active_high = false;
+        for top in ["harness", "top"] {
+            let ir = analyze_top(code, &config, top).unwrap();
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name);
+            assert_eq!(
+                result.unwrap(),
+                TestResult::Pass,
+                "{top}, config: {config:?}"
+            );
+        }
+    }
+}
+
+const START_COUNTER: &str = r#"
+    module Counter (
+        i_clk: input clock,
+        i_rst: input reset,
+        o_cnt: output logic<8>,
+    ) {
+        always_ff {
+            if_reset {
+                o_cnt = 0;
+            } else {
+                o_cnt = o_cnt + 1;
+            }
+        }
+    }
+"#;
+
+#[track_caller]
+fn run_start_tb(code: &str, top: &str, config: &Config) -> TestResult {
+    let code = format!("{START_COUNTER}{code}");
+    let ir = analyze_top(&code, config, top)
+        .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+    let module_name = ir.name.to_string();
+    run_native_testbench(ir, None, module_name).unwrap()
+}
+
+/// `clk.start()` returns at once and the clock runs free: a later
+/// `clk.next(N)` waits for N of its edges, whether the process waiting is
+/// the one that started it or another one, and the edges are not doubled.
+/// Up to the limit given to `start`, the run passes.
+#[test]
+fn started_clock_is_waited_on_by_next() {
+    let single = r#"
+    #[test(test_start)]
+    module test_start {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            clk.start(8);
+            rst.assert();
+            clk.next(5);
+            $assert(o_cnt == 8'd5, "eight edges, three of them in reset: %d", o_cnt);
+            $finish();
+        }
+    }
+    "#;
+    let shared = r#"
+    #[test(test_start)]
+    module test_start {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            rst.assert();
+            clk.start();
+        }
+
+        initial {
+            clk.next(8);
+            $assert(o_cnt == 8'd5, "eight shared edges, three of them in reset: %d", o_cnt);
+            clk.next(4);
+            $assert(o_cnt == 8'd9, "the clock kept running after its process ended: %d", o_cnt);
+            $finish();
+        }
+    }
+    "#;
+    for code in [single, shared] {
+        for config in Config::all() {
+            assert_eq!(
+                run_start_tb(code, "test_start", &config),
+                TestResult::Pass,
+                "config: {config:?}\n{code}"
+            );
+        }
+    }
+}
+
+/// A started clock taking more edges than the limit given to `start` fails
+/// the test, whether a process waits on it, it runs free after every process
+/// has ended, or another process started it.
+#[test]
+fn started_clock_exceeding_its_limit_fails() {
+    let waiting = r#"
+    #[test(test_start)]
+    module test_start {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            clk.start(8);
+            rst.assert();
+            clk.next(6);
+            $finish();
+        }
+    }
+    "#;
+    let free = r#"
+    #[test(test_start)]
+    module test_start {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            rst.assert();
+            clk.start(8);
+        }
+    }
+    "#;
+    let other = r#"
+    #[test(test_start)]
+    module test_start {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var o_cnt: logic<8>;
+        inst dut: Counter (i_clk: clk, i_rst: rst, o_cnt);
+
+        initial {
+            clk.start(8);
+        }
+
+        initial {
+            rst.assert();
+            clk.next(6);
+            $finish();
+        }
+    }
+    "#;
+    for code in [waiting, free, other] {
+        for config in Config::all() {
+            let result = run_start_tb(code, "test_start", &config);
+            let TestResult::Fail(msg) = &result else {
+                panic!("expected failure for {config:?}, got {result:?}\n{code}");
+            };
+            assert!(
+                msg.contains("clock `clk` exceeded the cycle limit of 8 set by `start`"),
+                "unexpected message for {config:?}: {msg}\n{code}"
+            );
+        }
+    }
+}
+
+/// A process that started one clock and then waits on another hands the
+/// started clock over to the scheduler, which keeps it running alongside.
+#[test]
+fn started_clock_runs_beside_a_clock_waited_on() {
+    let code = r#"
+    module DualCounter (
+        clk_a: input  'a clock    ,
+        rst_a: input  'a reset    ,
+        clk_b: input  'b clock    ,
+        rst_b: input  'b reset    ,
+        cnt_a: output 'a logic<8> ,
+        cnt_b: output 'b logic<8> ,
+    ) {
+        always_ff (clk_a, rst_a) {
+            if_reset { cnt_a = 0; }
+            else     { cnt_a += 1; }
+        }
+        always_ff (clk_b, rst_b) {
+            if_reset { cnt_b = 0; }
+            else     { cnt_b += 1; }
+        }
+    }
+
+    #[test(test_start)]
+    module test_start {
+        inst ga: $tb::clock_gen #(period: 10);
+        inst gb: $tb::clock_gen #(period: 2);
+        inst ra: $tb::reset_gen (clk: ga);
+        inst rb: $tb::reset_gen (clk: gb);
+        var cnt_a: logic<8>;
+        var cnt_b: logic<8>;
+        inst dut: DualCounter (
+            clk_a: ga, rst_a: ra, clk_b: gb, rst_b: rb, cnt_a, cnt_b,
+        );
+
+        initial {
+            ra.assert(1);
+            rb.assert(1);
+            // ga runs free from t=12: edges at 12 and 22 while gb takes its
+            // ten edges from 12 to 30.
+            ga.start();
+            gb.next(10);
+            $assert(cnt_a == 8'd2, "cnt_a: %d", cnt_a);
+            $assert(cnt_b == 8'd10, "cnt_b: %d", cnt_b);
+            $finish();
+        }
+    }
+    "#;
+    for config in Config::all() {
+        assert_eq!(
+            run_start_tb(code, "test_start", &config),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+// `&&`, `||` and `?:` must not run the function calls of the operand they skip.
+#[test]
+fn tb_short_circuit_skips_calls() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var cnt : u32  ;
+        var flag: bbool;
+        var x   : u32  ;
+
+        function f() -> bbool {
+            cnt += 1;
+            return true;
+        }
+
+        initial {
+            flag = false;
+
+            cnt = 0;
+            if flag && f() { x = 1; }
+            $assert(cnt == 0, "&& ran its rhs: %d", cnt);
+
+            cnt = 0;
+            if !flag || f() { x = 2; }
+            $assert(cnt == 0, "|| ran its rhs: %d", cnt);
+
+            cnt = 0;
+            x   = if flag ? f() : 0;
+            $assert(cnt == 0, "?: ran the untaken true arm: %d", cnt);
+
+            cnt = 0;
+            x   = if !flag ? 0 : f();
+            $assert(cnt == 0, "?: ran the untaken false arm: %d", cnt);
+
+            // nested: the outer lhs is false, so the whole rhs is skipped
+            cnt = 0;
+            if flag && (!flag || f()) { x = 3; }
+            $assert(cnt == 0, "nested ran: %d", cnt);
+
+            // ternary inside &&
+            cnt = 0;
+            if flag && (if flag ? f() : f()) { x = 4; }
+            $assert(cnt == 0, "ternary in && ran: %d", cnt);
+
+            // the taken side still runs, exactly once
+            cnt = 0;
+            if !flag && f() { x = 5; }
+            $assert(cnt == 1 && x == 5, "&& taken: cnt=%d x=%d", cnt, x);
+
+            cnt = 0;
+            if flag || f() { x = 6; }
+            $assert(cnt == 1 && x == 6, "|| taken: cnt=%d x=%d", cnt, x);
+
+            cnt = 0;
+            x   = if flag ? 0 : f() as u32 + 7;
+            $assert(cnt == 1 && x == 8, "?: taken: cnt=%d x=%d", cnt, x);
+
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+// A call on the taken side that writes the guard must not change which side
+// was taken, nor the result.
+#[test]
+fn tb_short_circuit_guard_is_read_once() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var n_yes: u32  ;
+        var n_no : u32  ;
+        var x    : u32  ;
+        var b    : bbool;
+
+        function yes() -> u32 {
+            flag  =  false;
+            n_yes += 1;
+            return 1;
+        }
+
+        function no() -> u32 {
+            n_no += 1;
+            return 2;
+        }
+
+        function clear() -> bbool {
+            flag = false;
+            return true;
+        }
+
+        initial {
+            flag  = true;
+            n_yes = 0;
+            n_no  = 0;
+            x     = if flag ? yes() : no();
+            $assert(x == 1 && n_yes == 1 && n_no == 0, "?: x=%d yes=%d no=%d", x, n_yes, n_no);
+
+            flag = true;
+            b    = flag && clear();
+            $assert(b, "&& saw the guard its rhs cleared");
+
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+// An X left operand decides neither `&&` nor `||`, so both run their right
+// operand.
+#[test]
+fn tb_short_circuit_unknown_lhs_runs_rhs() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var c  : logic;
+        var cnt: u32  ;
+        var x  : logic;
+
+        function f() -> logic {
+            cnt += 1;
+            return 0;
+        }
+
+        initial {
+            c   = 'x;
+            cnt = 0;
+            x   = c && f();
+            $assert(cnt == 1 && x == 0, "&& cnt=%d x=%b", cnt, x);
+
+            cnt = 0;
+            x   = c || f();
+            $assert(cnt == 1, "|| cnt=%d", cnt);
+
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+// Calls guarded by a short-circuit in a combinational assignment follow
+// their guard as it changes.
+#[test]
+fn tb_short_circuit_in_comb() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        inst clk: $tb::clock_gen;
+        var c: logic   ;
+        var a: logic<8>;
+        var b: logic<8>;
+        var o: logic<8>;
+
+        function inc(v: input logic<8>) -> logic<8> {
+            return v + 1;
+        }
+
+        function dec(v: input logic<8>) -> logic<8> {
+            return v - 1;
+        }
+
+        assign o = if c ? inc(a) : dec(b);
+
+        initial {
+            a = 10;
+            b = 20;
+            c = 1;
+            clk.next(1);
+            $assert(o == 11, "o=%d", o);
+            c = 0;
+            clk.next(1);
+            $assert(o == 19, "o=%d", o);
+            a = 30;
+            b = 40;
+            clk.next(1);
+            $assert(o == 39, "o=%d", o);
+            c = 1;
+            clk.next(1);
+            $assert(o == 31, "o=%d", o);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skipped_local_does_not_accumulate() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var y   : u32  ;
+
+        function f(x: input u32) -> u32 {
+            var acc: u32;
+            acc = acc + x;
+            return acc;
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                y    = if flag ? f(1) : 0;
+            }
+            $assert(y == 1, "skipped calls left acc behind: y=%d", y);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skipped_partial_and_branch_locals_do_not_accumulate() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var y   : u8   ;
+        var z   : u32  ;
+        var w   : u32  ;
+        var v   : u32  ;
+
+        function part(x: input u8) -> u8 {
+            var acc: u8;
+            acc[3:0] = x[3:0];
+            acc[7:4] = acc[7:4] + 1;
+            return acc;
+        }
+
+        function one_arm(x: input u32, c: input bbool) -> u32 {
+            var acc: u32;
+            if c {
+                acc = 0;
+            }
+            acc = acc + x;
+            return acc;
+        }
+
+        function no_default(x: input u32, s: input logic<2>) -> u32 {
+            var acc: u32;
+            case s {
+                2'd0: acc = 0;
+                2'd1: acc = 1;
+            }
+            acc = acc + x;
+            return acc;
+        }
+
+        function covered(x: input u8, s: input logic<2>) -> u8 {
+            var t: u8;
+            var r: u8;
+            t[7:4] = x[3:0];
+            t[3:0] = x[7:4];
+            if x[0] {
+                r = t;
+            } else {
+                r = ~t;
+            }
+            case s {
+                2'd0   : r = r + 1;
+                default: r = r - 1;
+            }
+            return r;
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                y    = if flag ? part(8'h01) : 0;
+                z    = if flag ? one_arm(1, 0) : 0;
+                w    = if flag ? no_default(1, 2'd3) : 0;
+            }
+            $assert(y == 8'h11, "partial write: y=%h", y);
+            $assert(z == 1, "one-armed if: z=%d", z);
+            $assert(w == 1, "case without default: w=%d", w);
+            flag = 1;
+            v    = if flag ? covered(8'h12, 2'd0) + covered(8'h35, 2'd1) : 0;
+            $assert(v == 32'h131, "covered locals: v=%h", v);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skipped_call_leaves_no_return_value() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var flag: bbool;
+        var k   : bbool;
+        var y   : u32  ;
+        var z   : bbool;
+
+        function f(c: input bbool) -> u32 {
+            if c {
+                return 7;
+            }
+        }
+
+        function g(c: input bbool) -> bbool {
+            if c {
+                return 1;
+            }
+        }
+
+        initial {
+            for i in 0..6 {
+                flag = i == 5;
+                k    = i != 5;
+                y    = if flag ? f(k) : 0;
+                z    = flag && g(k);
+            }
+            $assert(y == 0, "ternary: y=%d", y);
+            $assert(z == 0, "logical and: z=%d", z);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
+            Ok(ir) => ir,
+            Err(x) => panic!("build failed for {config:?}: {x:?}"),
+        };
+        let module_name = ir.name.to_string();
+        assert_eq!(
+            run_native_testbench(ir, None, module_name).unwrap(),
+            TestResult::Pass,
+            "config: {config:?}"
+        );
+    }
+}
+
+#[test]
+fn tb_short_circuit_skips_dynamic_loop() {
+    let code = r#"
+    #[test(test_short_circuit)]
+    module test_short_circuit {
+        var n: u32;
+        var y: u32;
+
+        function g(m: input u32) -> u32 {
+            var s: u32;
+            s = 0;
+            for i in 0..m {
+                s = i + 1;
+            }
+            return s;
+        }
+
+        // An unguarded call would run 2^32 - 1 iterations.
+        initial {
+            n = 32'hFFFF_FFFF;
+            y = if n <: 4 ? g(n) : 0;
+            $assert(y == 0, "y=%d", y);
+            $finish();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "test_short_circuit") {
             Ok(ir) => ir,
             Err(x) => panic!("build failed for {config:?}: {x:?}"),
         };

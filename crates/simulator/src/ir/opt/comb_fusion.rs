@@ -74,13 +74,14 @@ pub fn sel_enabled() -> bool {
 }
 
 /// Least share of the comb statements the field-def inliner must retire for
-/// its list to be adopted: below it the cone plan is perturbed with too little
-/// volume to repay it.
+/// its list to be adopted: below it, a list that reorders differently from
+/// the baseline's retires too little to justify the change.
 const SEL_MIN_RETIRED: f64 = 0.20;
 
 /// Whether the field-def inliner's list is adopted over the baseline's, from
-/// the segment count each one's cone plan gates (`None`: no plan).  Gating more
-/// segments costs more dispatches than the retired statements save.
+/// the segment count of each one's cone reorder (`None`: not reordered).  More
+/// segments is taken as a more fragmented schedule, a static proxy for a
+/// costlier one.
 pub(crate) fn adopt_field_defs(
     n_sel: Option<usize>,
     n_base: Option<usize>,
@@ -133,6 +134,19 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
         ProtoExpression::Value { .. } => {}
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             collect_reads_expr(x, out)
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            collect_reads_expr(x, out);
+            if let Some(d) = dynamic_select {
+                collect_reads_expr(&d.index_expr, out);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                collect_reads_expr(x, out);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             collect_reads_expr(x, out);
@@ -275,6 +289,19 @@ fn replace_sel_read(
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             replace_sel_read(x, off, sel, repl);
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            replace_sel_read(x, off, sel, repl);
+            if let Some(d) = dynamic_select {
+                replace_sel_read(&mut d.index_expr, off, sel, repl);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                replace_sel_read(x, off, sel, repl);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             replace_sel_read(x, off, sel, repl);
@@ -456,6 +483,19 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             count_reads(x, off, full, other)
         }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            count_reads(x, off, full, other);
+            if let Some(d) = dynamic_select {
+                count_reads(&d.index_expr, off, full, other);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                count_reads(x, off, full, other);
+            }
+        }
         ProtoExpression::Binary { x, y, .. } => {
             count_reads(x, off, full, other);
             count_reads(y, off, full, other);
@@ -559,6 +599,19 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             replace_read(x, off, repl);
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            replace_read(x, off, repl);
+            if let Some(d) = dynamic_select {
+                replace_read(&mut d.index_expr, off, repl);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                replace_read(x, off, repl);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             replace_read(x, off, repl);
@@ -755,6 +808,19 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             nrep += replace_all_reads(x, off, template)
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            nrep += replace_all_reads(x, off, template);
+            if let Some(d) = dynamic_select {
+                nrep += replace_all_reads(&mut d.index_expr, off, template);
+            }
+        }
+        ProtoExpression::StringConcat { elements, .. } => {
+            for (x, _) in elements {
+                nrep += replace_all_reads(x, off, template);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             nrep += replace_all_reads(x, off, template);
@@ -2246,8 +2312,8 @@ mod tests {
                 var_signed: false,
                 token: veryl_parser::token_range::TokenRange::default(),
                 range: ProtoForRange::Forward {
-                    start: ProtoForBound::Const(0),
-                    end: ProtoForBound::Const(4),
+                    start: ProtoForBound::Const(0, true),
+                    end: ProtoForBound::Const(4, true),
                     inclusive: false,
                     step: 1,
                 },
@@ -3086,6 +3152,8 @@ mod tests {
         let mut arr = dyn_read(0x110, 3);
         if let ProtoExpression::DynamicVariable { dynamic_select, .. } = &mut arr {
             *dynamic_select = Some(crate::ir::expression::ProtoDynamicBitSelect {
+                low_adjust: 0,
+                row_elements: None,
                 index_expr: Box::new(var_sel(0x0, 3, 0, 4, false)),
                 elem_width: 1,
                 window: 1,

@@ -11,7 +11,6 @@ use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
 use veryl_parser::veryl_token::Token;
-use veryl_parser::veryl_walker::VerylWalker;
 
 impl Conv<&Identifier> for VarPath {
     fn conv(_context: &mut Context, value: &Identifier) -> IrResult<Self> {
@@ -64,6 +63,29 @@ fn check_select_type(context: &mut Context, expr: &mut ir::Expression, value: &E
     }
 }
 
+// Check before selections on different path components are flattened into one
+// VarSelect. Only interface instances (including modport/interface ports) need
+// constant indices; their data members may still be selected dynamically.
+fn check_interface_instance_select(
+    context: &mut Context,
+    expr: &ir::Expression,
+    source: &Expression,
+) {
+    let Some((path, _)) = context.select_paths.last() else {
+        return;
+    };
+    if context
+        .var_paths
+        .get(path)
+        .is_some_and(|(_, x)| x.r#type.is_interface())
+        && !expr.comptime().is_elaboration_const()
+    {
+        context.insert_error(AnalyzerError::non_constant_interface_instance_select(
+            &source.into(),
+        ));
+    }
+}
+
 // SystemVerilog requires constant bounds for part-selects: the width for
 // indexed part-selects (`+:`/`-:`/`step`), and BOTH bounds for a `[msb:lsb]`
 // range (`Colon`). A runtime bound is unsynthesizable, so reject it.
@@ -71,18 +93,10 @@ fn check_select_type(context: &mut Context, expr: &mut ir::Expression, value: &E
 fn check_part_select_width(
     context: &mut Context,
     op: &VarSelectOp,
-    base: (&ir::Expression, &Expression),
-    bound: (&ir::Expression, &Expression),
+    base: &ir::Expression,
+    bound: &ir::Expression,
 ) {
-    let (base, base_ast) = base;
-    let (bound, bound_ast) = bound;
-    // `references_loop_var` only when the IR is const, so a runtime-for
-    // body (loop var non-const) reports once, not twice.
-    let bound_const = if bound.comptime().is_const {
-        !references_loop_var(bound_ast)
-    } else {
-        false
-    };
+    let bound_const = bound.comptime().is_elaboration_const();
     if !bound_const
         && matches!(
             op,
@@ -97,43 +111,12 @@ fn check_part_select_width(
         ));
     }
     // A `[msb:lsb]` range also needs a constant base index (the msb).
-    let base_const = if base.comptime().is_const {
-        !references_loop_var(base_ast)
-    } else {
-        false
-    };
+    let base_const = base.comptime().is_elaboration_const();
     if matches!(op, VarSelectOp::Colon) && !base_const {
         context.insert_error(AnalyzerError::non_constant_select_width(
             &base.token_range(),
         ));
     }
-}
-
-/// Detects a reference to a statement-level for-loop induction variable:
-/// const while the IR unrolls but runtime in the emitted SV `for`, so it
-/// can't size a part-select or bound a `[msb:lsb]`. Genvars stay allowed
-/// (elaboration constants); scans the source AST, before the IR is folded.
-#[derive(Default)]
-struct LoopVarFinder {
-    found: bool,
-}
-
-impl VerylWalker for LoopVarFinder {
-    fn scoped_identifier(&mut self, arg: &ScopedIdentifier) {
-        if !self.found
-            && let Ok(symbol) = crate::symbol_table::resolve(arg)
-            && let crate::symbol::SymbolKind::Variable(x) = &symbol.found.kind
-            && x.loop_variable
-        {
-            self.found = true;
-        }
-    }
-}
-
-fn references_loop_var(expr: &Expression) -> bool {
-    let mut finder = LoopVarFinder::default();
-    finder.expression(expr);
-    finder.found
 }
 
 impl Conv<&ScopedIdentifier> for VarPathSelect {
@@ -190,6 +173,15 @@ fn fold_generate_block_index(
     if !matches!(block.kind, SymbolKind::Block) {
         return None;
     }
+    const_generate_block_label(context, base_token, selects)
+}
+
+/// `label[index]` for a hop whose subscript is a constant.
+fn const_generate_block_label(
+    context: &mut Context,
+    base_token: &Token,
+    selects: &[ExpressionIdentifierList0List],
+) -> Option<StrId> {
     // A generate block has one index dimension and no range.
     let [select] = selects else {
         return None;
@@ -206,6 +198,41 @@ fn fold_generate_block_index(
     }
     let index = comptime.get_value().ok()?.to_usize()?;
     Some(generate_block_label(base_token.text, index))
+}
+
+/// Whether the instance reached by `prefix` (from a testbench instance) holds
+/// a generate block `label` right below it, or `None` while the testbench
+/// instance is not converted yet.
+fn elaborated_generate_block(context: &Context, prefix: &[StrId], label: StrId) -> Option<bool> {
+    let (&head, mut rest) = prefix.split_first()?;
+    let component = context.inst_components.get(&head)?;
+    let mut component = component.as_ref();
+    loop {
+        let ir::Component::Module(module) = component else {
+            return Some(false);
+        };
+        let opens_block = |path: &[StrId]| {
+            path.len() > rest.len() && path[..rest.len()] == *rest && path[rest.len()] == label
+        };
+        if module.variables.values().any(|x| opens_block(&x.path.0))
+            || module.declarations.iter().any(|x| match x {
+                ir::Declaration::Inst(x) => opens_block(&x.hierarchy),
+                _ => false,
+            })
+        {
+            return Some(true);
+        }
+        let child = module.declarations.iter().find_map(|x| match x {
+            ir::Declaration::Inst(x) => ir::qualified_prefix_len(&x.hierarchy, x.name, rest)
+                .map(|consumed| (&x.component, consumed)),
+            _ => None,
+        });
+        let Some((child, consumed)) = child else {
+            return Some(false);
+        };
+        component = child.as_ref();
+        rest = &rest[consumed..];
+    }
 }
 
 impl Conv<&ExpressionIdentifier> for VarPathSelect {
@@ -276,11 +303,12 @@ fn conv_expression_identifier(
         let base_value = x.select.expression.as_ref();
         let mut base = Conv::conv(context, base_value)?;
         check_select_type(context, &mut base, base_value);
+        check_interface_instance_select(context, &base, base_value);
         if let Some(x) = &x.select.select_opt {
             let op = Conv::conv(context, x.select_operator.as_ref())?;
             let mut bound = Conv::conv(context, x.expression.as_ref())?;
             check_select_type(context, &mut bound, &x.expression);
-            check_part_select_width(context, &op, (&base, base_value), (&bound, &x.expression));
+            check_part_select_width(context, &op, &base, &bound);
             end = Some((op, bound));
         }
         select.push(base);
@@ -289,6 +317,10 @@ fn conv_expression_identifier(
     }
 
     let mut current_scope: Option<Namespace> = None;
+    // The symbol table names only the first branch of an `if` generate after
+    // its label, so below one the symbols may describe a branch that is not
+    // live; the elaborated DUT decides there instead.
+    let mut below_if_generate = false;
     for x in &value.expression_identifier_list0 {
         let base_token = x.identifier.identifier_token.token;
         path.push(base_token.text);
@@ -305,10 +337,27 @@ fn conv_expression_identifier(
             None
         };
 
+        let indexed = !x.expression_identifier_list0_list.is_empty();
+        let elaborated = if below_if_generate && indexed {
+            const_generate_block_label(context, &base_token, &x.expression_identifier_list0_list)
+                .and_then(|folded| {
+                    let prefix = &path.0[..path.0.len() - 1];
+                    elaborated_generate_block(context, prefix, folded).map(|x| (folded, x))
+                })
+        } else {
+            None
+        };
+        if let Some((folded, true)) = elaborated {
+            *path.0.last_mut().unwrap() = folded;
+            current_scope = None;
+            continue;
+        }
+
         // Generate-block hop: absorb `[0]` into the segment, then descend so a
         // nested generate hop resolves in the block's scope.
-        if let Some(symbol) = &hop
-            && !x.expression_identifier_list0_list.is_empty()
+        if elaborated.is_none()
+            && let Some(symbol) = &hop
+            && indexed
             && let Some(folded) = fold_generate_block_index(
                 context,
                 symbol,
@@ -321,12 +370,21 @@ fn conv_expression_identifier(
             continue;
         }
 
-        // Plain-instance hop: descend into the instantiated module so a
-        // following generate hop resolves there; any other node ends the chain.
-        current_scope = hop.as_ref().and_then(instance_module_scope);
+        // An unindexed generate-block hop (`if` generate) descends into the
+        // block; a plain-instance hop into the instantiated module, so a
+        // following generate hop resolves there. Any other node ends the chain.
+        current_scope = hop.as_ref().and_then(|symbol| {
+            if matches!(symbol.kind, SymbolKind::Block) && !indexed {
+                below_if_generate = true;
+                Some(symbol.inner_namespace())
+            } else {
+                instance_module_scope(symbol)
+            }
+        });
 
         // Same scalar rule for a selected member (`s.x[0]` on a scalar `x`).
-        if !x.expression_identifier_list0_list.is_empty()
+        if indexed
+            && !below_if_generate
             && let Ok(symbol) = symbol_table::resolve_base_path(
                 &generic_path,
                 generic_path.paths.len() - 1,
@@ -358,11 +416,12 @@ fn conv_expression_identifier(
             let base_value = x.select.expression.as_ref();
             let mut base = Conv::conv(context, base_value)?;
             check_select_type(context, &mut base, base_value);
+            check_interface_instance_select(context, &base, base_value);
             if let Some(x) = &x.select.select_opt {
                 let op = Conv::conv(context, x.select_operator.as_ref())?;
                 let mut bound = Conv::conv(context, x.expression.as_ref())?;
                 check_select_type(context, &mut bound, &x.expression);
-                check_part_select_width(context, &op, (&base, base_value), (&bound, &x.expression));
+                check_part_select_width(context, &op, &base, &bound);
                 end = Some((op, bound));
             }
             select.push(base);
@@ -431,11 +490,12 @@ fn conv_hierarchical_identifier(
         let base_value = x.select.expression.as_ref();
         let mut base = Conv::conv(context, base_value)?;
         check_select_type(context, &mut base, base_value);
+        check_interface_instance_select(context, &base, base_value);
         if let Some(x) = &x.select.select_opt {
             let op = Conv::conv(context, x.select_operator.as_ref())?;
             let mut bound = Conv::conv(context, x.expression.as_ref())?;
             check_select_type(context, &mut bound, &x.expression);
-            check_part_select_width(context, &op, (&base, base_value), (&bound, &x.expression));
+            check_part_select_width(context, &op, &base, &bound);
             end = Some((op, bound));
         }
         select.push(base);
@@ -484,11 +544,12 @@ fn conv_hierarchical_identifier(
             let base_value = x.select.expression.as_ref();
             let mut base = Conv::conv(context, base_value)?;
             check_select_type(context, &mut base, base_value);
+            check_interface_instance_select(context, &base, base_value);
             if let Some(x) = &x.select.select_opt {
                 let op = Conv::conv(context, x.select_operator.as_ref())?;
                 let mut bound = Conv::conv(context, x.expression.as_ref())?;
                 check_select_type(context, &mut bound, &x.expression);
-                check_part_select_width(context, &op, (&base, base_value), (&bound, &x.expression));
+                check_part_select_width(context, &op, &base, &bound);
                 end = Some((op, bound));
             }
             select.push(base);
@@ -507,6 +568,11 @@ fn conv_hierarchical_identifier(
 impl Conv<&Expression> for Vec<VarPathSelect> {
     fn conv(context: &mut Context, value: &Expression) -> IrResult<Self> {
         let mut ret = vec![];
+
+        // An anonymous loop variable is also registered as `_`.
+        if value.is_anonymous_expression() {
+            return Ok(ret);
+        }
 
         if let Some(x) = value.unwrap_factor() {
             match x {
