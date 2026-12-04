@@ -40167,3 +40167,50 @@ fn a_block_on_a_false_cycle_keeps_other_blocks_atomic() {
         }
     }
 }
+
+#[test]
+fn testbench_attribute_child_owns_tb_clock() {
+    let code = r#"
+    #[testbench]
+    module m1 (
+        o_cnt: output logic<8>,
+    ) {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var cnt: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                cnt = 0;
+            } else {
+                cnt += 1;
+            }
+        }
+        assign o_cnt = cnt;
+        initial {
+            rst.assert(clk);
+            clk.next(5);
+            $assert(cnt == EXPECT);
+            $finish();
+        }
+    }
+    #[test(t)]
+    module t {
+        var c: logic<8>;
+        inst dut: m1 (o_cnt: c);
+    }
+    "#;
+    for (expect, pass) in [("5", true), ("6", false)] {
+        let code = code.replace("EXPECT", expect);
+        for config in Config::all() {
+            let ir = analyze_top(&code, &config, "t")
+                .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name).unwrap();
+            assert_eq!(
+                result == TestResult::Pass,
+                pass,
+                "config: {config:?}: {result:?}"
+            );
+        }
+    }
+}

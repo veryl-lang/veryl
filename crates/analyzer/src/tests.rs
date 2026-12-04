@@ -29271,3 +29271,147 @@ fn op_assign_on_multidimensional_struct_array_element() {
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn testbench_attribute() {
+    let code = r#"
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_features_need_the_attribute() {
+    let code = r#"
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvisibleIndentifier { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_outside_test_is_rejected() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTestbenchModuleUsage { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_from_test_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[test(t)]
+    module ModuleB {
+        inst dut: ModuleA;
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_module_instantiated_from_testbench_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_attribute_takes_no_argument() {
+    let code = r#"
+    #[testbench(foo)]
+    module ModuleA {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn testbench_attribute_with_test_attribute() {
+    let code = r#"
+    #[test(t)]
+    #[testbench]
+    module ModuleA {
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTest {
+            cause: crate::analyzer_error::InvalidTestKind::TestWithTestbench,
+            ..
+        }
+    ));
+}
