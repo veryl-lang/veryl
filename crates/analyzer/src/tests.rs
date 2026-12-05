@@ -11490,15 +11490,6 @@ fn invalid_export() {
 
     let code = r#"
     #[export]
-    package PackageA {
-        const A: logic<200> = 1;
-    }
-    "#;
-    let (errors, _) = analyze_export(code);
-    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
-
-    let code = r#"
-    #[export]
     interface InterfaceA #(
         param W: u32 = 8,
     ) {
@@ -11553,6 +11544,8 @@ fn export_description() {
     package PackageA {
         const REGS: u32 = 8;
         const NEG: i8 = -2;
+        const WIDE: logic<200> = 200'h123456789abcdef0123456789abcdef0123456789abcdef0;
+        const WIDE_NEG: signed logic<130> = -3;
         const WIDTH: u32 = REGS * 2;
         type Word = logic<WIDTH>;
         enum Mode: logic<2> {
@@ -11632,6 +11625,21 @@ fn export_description() {
                 name: "NEG".to_string(),
                 r#type: bits(8, true),
                 value: value(8, true, "-2"),
+            },
+            // Wider than 128 bits.
+            ExportConst {
+                name: "WIDE".to_string(),
+                r#type: bits(200, false),
+                value: value(
+                    200,
+                    false,
+                    "446371678960830626287503741310750946166416432579510853360"
+                ),
+            },
+            ExportConst {
+                name: "WIDE_NEG".to_string(),
+                r#type: bits(130, true),
+                value: value(130, true, "-3"),
             },
             ExportConst {
                 name: "WIDTH".to_string(),
