@@ -6421,6 +6421,9 @@ fn gc_unused_artifacts(dir: &Path) {
     });
 }
 
+/// How every event source starts, a shared template body included.
+const EVENT_SOURCE_PREFIX: &str = "// AOT-C event";
+
 /// The head of every emitted chunk function.  The emitters and the split
 /// below share it, so the split cannot drift from what they write.
 const CHUNK_FN_MARKER: &str = "static __attribute__((noinline)) void veryl_aot_chunk_";
@@ -6433,8 +6436,13 @@ const CELL_FN_MARKER: &str = "static __attribute__((noinline)) uint64_t veryl_ao
 /// simulation runs on Cranelift until the `.so` lands, and Cranelift is
 /// several times slower than the compiled code.  Splitting shortens that
 /// window without changing how many compiles run at once (the pool decides
-/// that).  The size is what the ceiling is for — parts much smaller than this
-/// spend their time on the header every unit repeats.
+/// that).  A unit stays this large so the header every unit repeats remains a
+/// small share of it.
+///
+/// An event source is cut into part functions of [`ENTRY_PART_BYTES`] already,
+/// so it splits a unit per part instead; at or below
+/// [`ENTRY_SPLIT_MIN_BYTES`] its entry function stays whole and a split would
+/// move only the small outlined blocks.
 const TU_SPLIT_BYTES: usize = 1536 * 1024;
 const TU_SPLIT_MAX: usize = 8;
 
@@ -6457,8 +6465,11 @@ fn planned_units(src: &str) -> usize {
 /// Units for a split asked for `n` of a source with `chunks` movable
 /// functions; below 2 the split declines.
 fn split_unit_count(n: usize, chunks: usize) -> usize {
-    // Fewer chunks than units would leave empty ones.
-    if chunks < n * 2 { 1 } else { n }
+    // No more units than movable functions, so none is left without one.
+    match n.min(chunks) {
+        0 | 1 => 1,
+        units => units,
+    }
 }
 
 /// How many translation units to compile `src` as.
@@ -6475,7 +6486,15 @@ fn tu_split_count(src: &str) -> usize {
     if let Ok(v) = std::env::var("VERYL_AOT_C_TU_SPLIT") {
         return v.parse::<usize>().unwrap_or(1).max(1);
     }
-    (src.len() / TU_SPLIT_BYTES).clamp(1, TU_SPLIT_MAX)
+    let bytes = if src.starts_with(EVENT_SOURCE_PREFIX) {
+        if src.len() <= ENTRY_SPLIT_MIN_BYTES {
+            return 1;
+        }
+        ENTRY_PART_BYTES
+    } else {
+        TU_SPLIT_BYTES
+    };
+    (src.len() / bytes).clamp(1, TU_SPLIT_MAX)
 }
 
 // Thread-local so a test that pins the split cannot perturb the tests running
@@ -6485,7 +6504,8 @@ thread_local! {
     static TEST_TU_SPLIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Split one emitted comb source into `n` compilable units.
+/// Split one emitted source into at most `n` compilable units, fewer when it
+/// has fewer movable functions than that.
 ///
 /// The chunk functions are already separate and `noinline`, so nothing that
 /// was inlined stops being inlined; what each unit repeats is the header of
@@ -6503,7 +6523,8 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
         .filter(|(_, l)| split_fn_signature(l).is_some())
         .map(|(i, _)| i)
         .collect();
-    if split_unit_count(n, chunk_starts.len()) < 2 {
+    let n = split_unit_count(n, chunk_starts.len());
+    if n < 2 {
         return None;
     }
     // The entry functions must follow the last chunk for the tail split below
@@ -6776,7 +6797,7 @@ fn compile_key(src: &str) -> (String, Vec<String>, String) {
     let (cc_name, base_flags, event_noslp) = compile_toolchain();
     let cc_name = cc_name.clone();
     let mut flags = base_flags.clone();
-    if *event_noslp && src.starts_with("// AOT-C event") {
+    if *event_noslp && src.starts_with(EVENT_SOURCE_PREFIX) {
         flags.push("-fno-tree-slp-vectorize".to_string());
     }
     // Comb sources carry the (noslp) header marker when their wide-op
@@ -18452,22 +18473,34 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn split_units_of_an_event_compile_to_the_same_behaviour() {
+        split_event_runs_every_part(6, 3, "split_units_of_an_event");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_into_fewer_units_than_asked_compiles_to_the_same_behaviour() {
+        split_event_runs_every_part(2, TU_SPLIT_MAX, "split_into_fewer_units");
+    }
+
+    /// Compiles the event stub split `n` ways and checks every part and
+    /// outlined block still runs.
+    #[cfg(unix)]
+    fn split_event_runs_every_part(parts: usize, n: usize, tag: &str) {
         if !crate::backend::aot_c::cc_available() {
             return;
         }
-        const PARTS: usize = 6;
-        let src = event_stub_source(PARTS);
+        let src = event_stub_source(parts);
         assert!(
-            split_translation_units(&src, 3).is_some(),
+            split_translation_units(&src, n).is_some(),
             "the event stub must have the shape the split recognises"
         );
-        let tmp = std::env::temp_dir().join(format!("veryl_aot_split_ev_{}", std::process::id()));
-        TEST_TU_SPLIT.with(|c| c.set(Some(3)));
-        let module = compile_for_test(&tmp, &src, "split_units_of_an_event");
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_{tag}_{}", std::process::id()));
+        TEST_TU_SPLIT.with(|c| c.set(Some(n)));
+        let module = compile_for_test(&tmp, &src, tag);
         TEST_TU_SPLIT.with(|c| c.set(None));
         let Some(module) = module else { return };
         let mut ff = vec![0u8; 16];
-        let mut comb = vec![0u8; PARTS * 8];
+        let mut comb = vec![0u8; parts * 8];
         let mut log = vec![0u64; 16];
         unsafe {
             (module.func)(
@@ -18477,10 +18510,10 @@ mod tests {
                 0,
             );
         }
-        for i in 0..PARTS {
+        for i in 0..parts {
             let word = |k: usize| u32::from_le_bytes(comb[k * 4..k * 4 + 4].try_into().unwrap());
             assert_eq!(word(i), i as u32 + 1, "outlined block {i} did not run");
-            assert_eq!(word(PARTS + i), 1, "part {i} did not reach the helper");
+            assert_eq!(word(parts + i), 1, "part {i} did not reach the helper");
         }
     }
 
@@ -18645,12 +18678,12 @@ mod tests {
         // Anything without the chunked shape must compile whole rather than
         // be cut at a guess.
         assert!(split_translation_units("int main(void) { return 0; }", 4).is_none());
-        // Too few chunks to fill the units.
+        // A single chunk leaves nothing to split.
         assert!(
             split_translation_units(
                 &{
                     let mut s = String::new();
-                    for i in 0..3 {
+                    for i in 0..1 {
                         s.push_str(&format!("{CHUNK_FN_MARKER}{i}(void) {{}}\n"));
                     }
                     s
@@ -18681,6 +18714,36 @@ mod tests {
             tu_split_count(&"x".repeat(TU_SPLIT_BYTES * (TU_SPLIT_MAX + 4))),
             TU_SPLIT_MAX
         );
+        // An event source splits a unit per part function, once its entry
+        // function is large enough to be cut into parts.
+        let event = |parts: usize| {
+            format!(
+                "{EVENT_SOURCE_PREFIX}{}",
+                "x".repeat(ENTRY_PART_BYTES * parts)
+            )
+        };
+        assert!(event(3).len() < TU_SPLIT_BYTES);
+        assert_eq!(tu_split_count(&event(3)), 3);
+        assert!(event(2).len() <= ENTRY_SPLIT_MIN_BYTES);
+        assert_eq!(tu_split_count(&event(2)), 1);
+    }
+
+    #[test]
+    fn split_takes_fewer_units_than_asked_when_functions_are_few() {
+        // An event has a handful of large parts, fewer than the units asked
+        // for; each still gets a unit of its own.
+        let src = event_stub_source(2);
+        let movable: Vec<&str> = src.lines().filter_map(|l| split_fn_signature(l)).collect();
+        assert!(movable.len() < TU_SPLIT_MAX);
+        let units = split_translation_units(&src, TU_SPLIT_MAX).unwrap();
+        assert_eq!(units.len(), movable.len());
+        for sig in &movable {
+            let defined = units
+                .iter()
+                .filter(|u| u.contains(&format!("{sig} {{")))
+                .count();
+            assert_eq!(defined, 1, "{sig}");
+        }
     }
 
     // --- Chunk-local localization (local_sets_of) ---
