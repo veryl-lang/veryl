@@ -535,6 +535,7 @@ impl CmdTest {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(pending_native.len());
+            veryl_simulator::backend::aot_c::set_sim_threads(num_threads);
             // Buffer `$display` output to keep concurrent tests from interleaving.
             // A single worker can't interleave, so stream live; `--no-capture`
             // forces streaming even in parallel.

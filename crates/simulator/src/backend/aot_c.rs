@@ -29,6 +29,12 @@ pub fn force_disable_localize() {
     emit::force_disable_localize();
 }
 
+/// How many simulation threads run at once, which sizes the background
+/// compile pool; call before the first simulation is built.
+pub fn set_sim_threads(n: usize) {
+    emit::set_sim_threads(n);
+}
+
 /// Hands the AOT-C compiles still queued to a detached runner; call at exit.
 pub fn detach_pending_compiles() {
     emit::detach_pending_compiles();
