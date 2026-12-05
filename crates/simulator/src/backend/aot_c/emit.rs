@@ -9,6 +9,8 @@
 
 #[path = "bit_readers.rs"]
 mod bit_readers;
+#[path = "masked_decode.rs"]
+mod masked_decode;
 #[path = "selection.rs"]
 mod selection;
 
@@ -10507,6 +10509,12 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             {
                 return Some(s);
             }
+            if *op == Op::LogicOr
+                && masked_decode::enabled()
+                && let Some(s) = masked_decode::emit(expr)
+            {
+                return Some(s);
+            }
             // Bit-test merging: see emit_bit_test_merge.
             if matches!(op, Op::BitAnd | Op::BitOr | Op::BitXor)
                 && expr_context.width == 1
@@ -18922,6 +18930,54 @@ mod tests {
                 .collect(),
             default,
         })
+    }
+
+    #[test]
+    fn masked_decoder_matches_overlapping_patterns_across_words() {
+        let binary = |x, op, y, width| ProtoExpression::Binary {
+            x: Box::new(x),
+            op,
+            y: Box::new(y),
+            width,
+            expr_context: ctx(width, false),
+        };
+        let input = var_expr(VarOffset::Comb(0), 10);
+        let masked = |input, mask, value| {
+            let and = binary(input, Op::BitAnd, const_expr(mask, 10), 10);
+            binary(and, Op::Eq, const_expr(value, 10), 1)
+        };
+        let mut expr = const_expr(0, 1);
+        let mut patterns = Vec::new();
+        for i in 0..80u64 {
+            let mask = if i % 2 == 0 { 0x17f } else { 0x2ff };
+            let value = (i * 13) & mask;
+            patterns.push((mask, value));
+            expr = binary(expr, Op::LogicOr, masked(input.clone(), mask, value), 1);
+        }
+        let other = masked(var_expr(VarOffset::Comb(4), 10), 0x3ff, 0);
+        assert!(masked_decode::emit(&binary(expr.clone(), Op::LogicOr, other, 1)).is_none());
+        let src = emit_test_function(&[cassign(2, 1, expr)]).unwrap();
+        assert_eq!(
+            src.contains("static const uint64_t _md0_"),
+            masked_decode::enabled()
+        );
+        assert_eq!(src.contains("_md1_"), masked_decode::enabled());
+        if !cc_available() {
+            return;
+        }
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "masked_decoder")
+        else {
+            return;
+        };
+        let mut comb = [0u8; 3];
+        for word in 0..1024u16 {
+            comb[..2].copy_from_slice(&word.to_ne_bytes());
+            unsafe { (module.func)(std::ptr::null(), comb.as_mut_ptr(), std::ptr::null_mut(), 0) };
+            let hit = patterns
+                .iter()
+                .any(|&(mask, value)| u64::from(word) & mask == value);
+            assert_eq!(comb[2], u8::from(hit), "word {word}");
+        }
     }
 
     // A `case` that only ever stores constants to one signal becomes a table
