@@ -15,6 +15,8 @@ mod masked_decode;
 pub(crate) mod packed_array;
 #[path = "selection.rs"]
 mod selection;
+#[path = "tag_scatter.rs"]
+mod tag_scatter;
 
 use crate::FuncPtr;
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain, same_var_read};
@@ -695,6 +697,24 @@ impl LocalAnalysis {
                 }
             }
             ProtoStatement::If(x) => {
+                // A folded condition preserves the enclosing block's write guarantee.
+                let taken = match &x.cond {
+                    None => Some(false),
+                    Some(ProtoExpression::Value {
+                        value: Value::U64(v),
+                        width,
+                        ..
+                    }) if v.width > 0 && v.mask_xz == 0 && (1..=64).contains(width) => {
+                        Some(v.payload & width_mask(*width) != 0)
+                    }
+                    _ => None,
+                };
+                if let Some(taken) = taken {
+                    for stmt in if taken { &x.true_side } else { &x.false_side } {
+                        self.walk_stmt(stmt, i, top);
+                    }
+                    return;
+                }
                 if let Some(c) = &x.cond {
                     self.walk_reads(c, i);
                 }
@@ -12524,10 +12544,22 @@ fn emit_dataflow_cells(
         for off in offs {
             c.push_str(&format!("    uint64_t {} = 0;\n", local_name(off)));
         }
-        for st in stmts {
-            c.push_str("    ");
-            c.push_str(&emit_stmt(st)?);
-            c.push('\n');
+        let mut rest = stmts;
+        while !rest.is_empty() {
+            let (count, code) = tag_scatter::group(rest);
+            let (group, tail) = rest.split_at(count);
+            if let Some(code) = code {
+                c.push_str("    ");
+                c.push_str(&code);
+                c.push('\n');
+            } else {
+                for stmt in group {
+                    c.push_str("    ");
+                    c.push_str(&emit_stmt(stmt)?);
+                    c.push('\n');
+                }
+            }
+            rest = tail;
         }
         clear_current_local();
         Some(c)
@@ -19044,7 +19076,7 @@ mod tests {
         // carries the latch/hold value when the branch is not taken, so it must
         // never become a chunk-local.
         let c0 = vec![ProtoStatement::If(ProtoIfStatement {
-            cond: Some(const_expr(1, 1)),
+            cond: Some(var_expr(VarOffset::Comb(0x40), 1)),
             true_side: vec![comb_assign(0x10, 32, None, const_expr(0, 32))],
             false_side: vec![],
         })];
@@ -19053,6 +19085,32 @@ mod tests {
             !sets[0].contains(&0x10),
             "conditional write must not localize"
         );
+    }
+
+    #[test]
+    fn localize_only_the_taken_constant_branch() {
+        for (cond, selected) in [
+            (None, 0x20),
+            (Some(const_expr(0, 8)), 0x20),
+            (Some(const_expr(2, 8)), 0x10),
+        ] {
+            let stmt = ProtoStatement::If(ProtoIfStatement {
+                cond,
+                true_side: vec![comb_assign(0x10, 8, None, const_expr(7, 8))],
+                false_side: vec![comb_assign(0x20, 8, None, const_expr(3, 8))],
+            });
+            let unit = vec![stmt.clone()];
+            assert_eq!(
+                localize_sets(&[&unit], &[], &[])[0],
+                [selected].into_iter().collect()
+            );
+            let nested = vec![ProtoStatement::If(ProtoIfStatement {
+                cond: Some(var_expr(VarOffset::Comb(0x40), 1)),
+                true_side: vec![stmt],
+                false_side: vec![],
+            })];
+            assert!(localize_sets(&[&nested], &[], &[])[0].is_empty());
+        }
     }
 
     #[test]
@@ -19452,6 +19510,106 @@ mod tests {
                 .collect(),
             default,
         })
+    }
+
+    #[test]
+    fn scatter_tag_rows_preserve_other_bits_and_follow_earlier_lanes() {
+        let eq = |off, tag| ProtoExpression::Binary {
+            x: Box::new(var_expr(VarOffset::Comb(off), 8)),
+            op: Op::Eq,
+            y: Box::new(const_expr(tag, 8)),
+            width: 1,
+            expr_context: ctx(1, false),
+        };
+        let rows = |tag0, count| {
+            (0..count)
+                .map(|i| {
+                    let dst = 8 + 2 * i;
+                    let tag = 4 + i as u64;
+                    ProtoStatement::SequentialBlock(vec![
+                        comb_assign(dst, 5, Some((1, 1)), eq(tag0, tag)),
+                        comb_assign(dst, 5, Some((3, 3)), eq(1, tag)),
+                        cassign(
+                            dst + 1,
+                            1,
+                            bjoin(Op::LogicAnd, vec![bit(dst, 1, 5), bit(2, 0, 8)]),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>()
+        };
+        let stmts = rows(0, 8);
+        // The last row writes this selector, so clearing the rows up front
+        // would change the tag seen by the preceding rows.
+        assert_eq!(
+            tag_scatter::group(&rows(22, 8).iter().collect::<Vec<_>>()),
+            (8, None)
+        );
+        // A selector in the middle leaves the following eight rows eligible.
+        let overlap = rows(23, 16);
+        let refs: Vec<_> = overlap.iter().collect();
+        let (skip, code) = tag_scatter::group(&refs);
+        assert_eq!((skip, code), (8, None));
+        assert!(matches!(tag_scatter::group(&refs[skip..]), (8, Some(_))));
+        // Both operands of a concatenation read the old byte, even when
+        // the low bit of the new byte is itself a tag decode.
+        let self_reads = (0..8)
+            .map(|i| {
+                let off = 8 + i;
+                cassign(
+                    off,
+                    2,
+                    ProtoExpression::Concatenation {
+                        elements: vec![
+                            (Box::new(bit(off, 0, 2)), 1, 1),
+                            (Box::new(eq(0, i as u64)), 1, 1),
+                        ],
+                        width: 2,
+                        expr_context: ctx(2, false),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tag_scatter::group(&self_reads.iter().collect::<Vec<_>>()),
+            (1, None)
+        );
+        let plan = crate::ir::opt::dataflow::DataflowPlan {
+            cells: vec![(0..8).collect()],
+            boundary: vec![vec![]],
+            mark_always: vec![false],
+            cell_weight: vec![8],
+            ..Default::default()
+        };
+        let src = emit_dataflow_function(&stmts, &plan).unwrap();
+        assert!(src.contains("_rows = comb_values"));
+        if !crate::tests::aot_c_loads() {
+            return;
+        }
+        let module = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "tag_rows").unwrap();
+        for tag0 in 2..14 {
+            for tag1 in 2..14 {
+                for enable in [0, 1] {
+                    let mut bytes = [0xff; 24];
+                    bytes[..3].copy_from_slice(&[tag0, tag1, enable]);
+                    let mut dirty = 1u64;
+                    unsafe {
+                        (module.func)(
+                            std::ptr::null(),
+                            bytes.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            (&mut dirty as *mut u64) as isize,
+                        )
+                    };
+                    for i in 0..8 {
+                        let first = u8::from(tag0 == 4 + i as u8);
+                        let second = u8::from(tag1 == 4 + i as u8);
+                        assert_eq!(bytes[8 + i * 2], 0xf5 | first << 1 | second << 3);
+                        assert_eq!(bytes[9 + i * 2], first & enable);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
