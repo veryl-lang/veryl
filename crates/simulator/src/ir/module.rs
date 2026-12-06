@@ -6142,6 +6142,7 @@ impl Conv<&air::Module> for ProtoModule {
             ff_table: ff_table.clone(),
             inst_reset_kind: collect_inst_reset_kinds(declarations),
             func_offset_index: None,
+            ff_shadow_offsets: None,
         };
         context.scope_contexts.push(scope);
 
@@ -7577,6 +7578,12 @@ impl Conv<&air::Module> for ProtoModule {
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            crate::backend::aot_c::emit::packed_array::set_banks(
+                (context.config.aot_c
+                    && !context.config.use_4state
+                    && super::variable::packed_arrays_enabled())
+                .then_some(&module_variable_meta),
+            );
             crate::backend::aot_c::emit::set_dataflow_event_marks(
                 dataflow_layout.as_ref().map(|l| Arc::new(l.store_marks())),
             );
@@ -7651,6 +7658,7 @@ impl Conv<&air::Module> for ProtoModule {
         };
         #[cfg(not(target_family = "wasm"))]
         {
+            crate::backend::aot_c::emit::packed_array::set_banks(None);
             crate::backend::aot_c::emit::set_dataflow_event_marks(None);
             crate::backend::aot_c::emit::set_dataflow_ff_marks(None);
         }

@@ -11,6 +11,8 @@
 mod bit_readers;
 #[path = "masked_decode.rs"]
 mod masked_decode;
+#[path = "packed_array.rs"]
+pub(crate) mod packed_array;
 #[path = "selection.rs"]
 mod selection;
 
@@ -4844,6 +4846,7 @@ fn event_input_key(
     use std::hash::{Hash, Hasher};
     let mut h = crate::backend::registry::Fp128::new();
     h.write(b"veryl_aot_event");
+    packed_array::fingerprint().hash(&mut h);
     hash_emitter_state(&mut h, stmts, false)?;
     stmts.hash(&mut h);
     skip_unchanged.hash(&mut h);
@@ -5869,7 +5872,29 @@ fn emit_event_function(
         // One unit per top-level statement, so `split_entry_function` can lay
         // them over several part functions instead of one enormous body.
         let mut units: Vec<String> = Vec::with_capacity(stmts.len());
+        let pack = packed_array::active();
+        let mut boundaries: Vec<_> = gates
+            .iter()
+            .flat_map(|g| [g.lo, g.hi])
+            .filter(|&b| b < stmts.len())
+            .collect();
+        boundaries.sort_unstable();
         for (i, stmt) in stmts.iter().enumerate() {
+            if i < units.len() {
+                continue;
+            }
+            if pack {
+                let end = boundaries
+                    .get(boundaries.partition_point(|&b| b <= i))
+                    .copied()
+                    .unwrap_or(stmts.len());
+                if let Some((len, group)) = packed_array::group(&stmts[i..end]) {
+                    units.push(group);
+                    // Event gates address units by their original statement indices.
+                    units.resize(i + len, String::new());
+                    continue;
+                }
+            }
             if let ProtoStatement::HierEvents(h) = stmt {
                 units.push(format!("    {}\n", emit_hier_events(h)?));
                 continue;
@@ -9661,6 +9686,33 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
 /// Flat statement sequence → one C-source body.  A single failure
 /// propagates `None`.
 fn emit_block(stmts: &[ProtoStatement]) -> Option<String> {
+    if packed_array::active() {
+        let mut start = 0;
+        let mut i = 0;
+        let mut parts = Vec::new();
+        while i < stmts.len() {
+            if let Some((len, group)) = packed_array::group(&stmts[i..]) {
+                if start < i {
+                    parts.push((emit_plain_block(&stmts[start..i])?, true));
+                }
+                parts.push((group, true));
+                i += len;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if !parts.is_empty() {
+            if start < i {
+                parts.push((emit_plain_block(&stmts[start..i])?, true));
+            }
+            return Some(outline_block(parts));
+        }
+    }
+    emit_plain_block(stmts)
+}
+
+fn emit_plain_block(stmts: &[ProtoStatement]) -> Option<String> {
     if let Some(marks) = df_marks() {
         return emit_block_watched(stmts, &marks);
     }
@@ -12999,7 +13051,7 @@ mod tests {
         }
     }
 
-    fn dummy_token() -> TokenRange {
+    pub(super) fn dummy_token() -> TokenRange {
         TokenRange::default()
     }
 
@@ -13507,7 +13559,7 @@ mod tests {
         })
     }
 
-    fn const_expr(payload: u64, width: usize) -> ProtoExpression {
+    pub(super) fn const_expr(payload: u64, width: usize) -> ProtoExpression {
         ProtoExpression::Value {
             value: val_u64(payload, width),
             width,
@@ -14162,7 +14214,11 @@ mod tests {
     /// Run an emitted event function over a hand-built `WriteLogBuffer` and
     /// return the entries it pushed, wide then narrow, as
     /// `(offset, payload_bytes)`.
-    fn run_wide_ff_event(src: &str, what: &str, ff: &mut [u8]) -> Option<Vec<(u32, Vec<u8>)>> {
+    pub(super) fn run_wide_ff_event(
+        src: &str,
+        what: &str,
+        ff: &mut [u8],
+    ) -> Option<Vec<(u32, Vec<u8>)>> {
         let mut comb = vec![0u8; 256];
         run_wide_ff_event_in(src, what, ff, &mut comb)
     }
@@ -14577,7 +14633,7 @@ mod tests {
             .collect()
     }
 
-    fn if_on(cond_off: isize, body: Vec<ProtoStatement>) -> ProtoStatement {
+    pub(super) fn if_on(cond_off: isize, body: Vec<ProtoStatement>) -> ProtoStatement {
         ProtoStatement::If(ProtoIfStatement {
             cond: Some(var_expr(VarOffset::Comb(cond_off), 1)),
             true_side: body,
