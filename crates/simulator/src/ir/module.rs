@@ -1,4 +1,7 @@
-use crate::backend::{ChunkOutput, ChunkPlan, CompileCtx, CompiledWhole, compile_plans_parallel};
+use crate::backend::{
+    ChunkOutput, ChunkPlan, CompileCtx, CompiledWhole, compile_plans_budgeted,
+    compile_plans_parallel,
+};
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::comb_layout;
 use crate::ir::comb_pipeline_cache;
@@ -654,7 +657,8 @@ fn try_jit(context: &mut Context, proto: Vec<ProtoStatement>) -> ProtoStatements
         }
         return ProtoStatements(blocks);
     }
-    build_chunked_via_registry(context, proto, /* contains_compiled_block= */ false)
+    let mut pieces = jit_pieces(context, vec![proto], false, false);
+    ProtoStatements(pieces.pop().unwrap_or_default())
 }
 
 /// Chunking cut at every gate boundary, so each gate's statements are whole
@@ -936,11 +940,32 @@ fn try_jit_no_cache(
     ProtoStatements(pieces.pop().unwrap_or_default())
 }
 
+/// An async reset event fires on assertion only, while its body is every
+/// block the net resets, laid out per instance: past this mass, compiling it
+/// costs far more than interpreting its few fires.
+const RESET_EVENT_INTERPRET_MASS: usize = 1 << 12;
+
+fn interprets_reset_event(event: &Event, stmts: &[ProtoStatement]) -> bool {
+    event.is_reset()
+        && stmts
+            .iter()
+            .map(ProtoStatement::statement_mass)
+            .sum::<usize>()
+            >= RESET_EVENT_INTERPRET_MASS
+}
+
+/// Statement mass past which helper threads pay off even without a
+/// comb-pipeline claim: their spawn and `mmap_lock` cost is fixed, the
+/// compile grows with the mass.  They come from a process-wide budget, so
+/// workers compiling at once share the cores rather than each taking them all.
+const PARALLEL_JIT_MIN_MASS: usize = 1 << 15;
+
 /// Chunks every piece and compiles the lot.  Planning is per piece, so a
 /// piece maps to whole blocks; the compiles pool across pieces.
 /// `contains_compiled_block` as in `CompileCtx`.  `helpers` asks for
 /// `compile_plans_parallel`, which only a caller holding a comb-pipeline
-/// claim may do; see it for why.
+/// claim may do (see it for why), unless the plans are big enough to repay
+/// the helpers anyway.
 fn jit_pieces(
     context: &mut Context,
     pieces: Vec<Vec<ProtoStatement>>,
@@ -975,8 +1000,21 @@ fn jit_pieces(
             contains_compiled_block,
             df_marks: context.df_event_marks.as_ref(),
         };
+        let compile_mass = || {
+            plans
+                .iter()
+                .filter_map(|p| match p {
+                    ChunkPlan::Compile(stmts) => Some(stmts),
+                    ChunkPlan::Interpreted(_) => None,
+                })
+                .flatten()
+                .map(ProtoStatement::statement_mass)
+                .sum::<usize>()
+        };
         if helpers {
             compile_plans_parallel(&mut context.backends, &ctx, plans)
+        } else if compile_mass() >= PARALLEL_JIT_MIN_MASS {
+            compile_plans_budgeted(&mut context.backends, &ctx, plans)
         } else {
             context.backends.compile_plans(&ctx, plans)
         }
@@ -5978,18 +6016,19 @@ fn batch_compiled_statements(stmts: Vec<Statement>) -> Vec<Statement> {
 }
 
 /// A call expands its function's body inline, so a loop kept in a function
-/// is kept in every caller.
+/// is kept in every caller.  Returns whether any body changed.
 pub(crate) fn lower_function_loops(
     src: &air::Module,
     analyzer_context: &mut veryl_analyzer::conv::Context,
-) {
+) -> bool {
     if veryl_analyzer::ir::peel::is_test_module(src) {
-        return;
+        return false;
     }
     let mut functions = analyzer_context.functions.clone();
+    let mut changed = false;
     for function in functions.values_mut() {
         for body in &mut function.functions {
-            veryl_analyzer::ir::peel::lower_constant_loop_body(
+            changed |= veryl_analyzer::ir::peel::lower_constant_loop_body(
                 analyzer_context,
                 &mut body.statements,
                 usize::MAX,
@@ -5999,6 +6038,7 @@ pub(crate) fn lower_function_loops(
         }
     }
     analyzer_context.functions = functions;
+    changed
 }
 
 /// A private native-simulator copy with bounded constant loops lowered and
@@ -6304,6 +6344,9 @@ impl Conv<&air::Module> for ProtoModule {
             HashSet::default()
         };
 
+        // Laying every template instance out copies the whole design's event
+        // statements, so the readers below share one copy.
+        let flat_event_view = crate::ir::statement::flat_events(&all_event_statements);
         // Pins the pass by its inputs; the statements go in through `unified_fp`.
         let unfuse_inputs_digest: u128 = if field_unfuse::enabled(context.config.use_4state) {
             use std::collections::hash_map::DefaultHasher;
@@ -6313,10 +6356,7 @@ impl Conv<&air::Module> for ProtoModule {
             let mut h = DefaultHasher::new();
             offs.hash(&mut h);
             context.comb_total_bytes.hash(&mut h);
-            field_unfuse::event_census_digest(&crate::ir::statement::flat_events(
-                &all_event_statements,
-            ))
-            .hash(&mut h);
+            field_unfuse::event_census_digest(&flat_event_view).hash(&mut h);
             // The high bit keeps an enabled pass apart from the 0 of a disabled one.
             u128::from(h.finish()) | (1u128 << 64)
         } else {
@@ -6419,34 +6459,33 @@ impl Conv<&air::Module> for ProtoModule {
         // gates.  `None` when the event writes cannot be bounded declines
         // all three.
         let cone_event_written: Option<HashSet<isize>> =
-            collect_event_written_comb(&crate::ir::statement::flat_events(&all_event_statements))
-                .map(|mut evt| {
-                    // External components write their output connects into comb
-                    // storage between settles, outside both the comb list and the
-                    // event statements.  Add every connect's variable offsets
-                    // (conservatively: inputs too) so a component write counts
-                    // as an event write.
-                    let mut ins: Vec<VarOffset> = Vec::new();
-                    // The owner tables are keyed on unfolded offsets.
-                    let unfolded = BigArrayFold::default();
-                    for ext in &all_external_components {
-                        for c in &ext.connects {
-                            ins.clear();
-                            c.expr.gather_variable_offsets_expanded(&unfolded, &mut ins);
-                            for o in &ins {
-                                if let VarOffset::Comb(x) = o {
-                                    evt.insert(*x);
-                                }
+            collect_event_written_comb(&flat_event_view).map(|mut evt| {
+                // External components write their output connects into comb
+                // storage between settles, outside both the comb list and the
+                // event statements.  Add every connect's variable offsets
+                // (conservatively: inputs too) so a component write counts
+                // as an event write.
+                let mut ins: Vec<VarOffset> = Vec::new();
+                // The owner tables are keyed on unfolded offsets.
+                let unfolded = BigArrayFold::default();
+                for ext in &all_external_components {
+                    for c in &ext.connects {
+                        ins.clear();
+                        c.expr.gather_variable_offsets_expanded(&unfolded, &mut ins);
+                        for o in &ins {
+                            if let VarOffset::Comb(x) = o {
+                                evt.insert(*x);
                             }
                         }
                     }
-                    evt
-                });
+                }
+                evt
+            });
         let key = {
             let base = comb_pipeline_key(
                 unified_fp,
                 unfuse_inputs_digest,
-                &crate::ir::statement::flat_events(&all_event_statements),
+                &flat_event_view,
                 &dce_protect,
             );
             if layout_meta_units.is_some()
@@ -6470,6 +6509,7 @@ impl Conv<&air::Module> for ProtoModule {
                 base
             }
         };
+        drop(flat_event_view);
         let claimed = context
             .comb_cache
             .try_get_or_claim(key, context.config.dut_reuse);
@@ -6594,6 +6634,7 @@ impl Conv<&air::Module> for ProtoModule {
             }
         };
 
+        let mut stage = StageTimer::new(src.name);
         // Comb relayout replay: the pipeline rewrote (or the cache carries)
         // the memoised comb statements through the schedule; every
         // offset-bearing structure the pipeline does not own must follow —
@@ -6824,9 +6865,12 @@ impl Conv<&air::Module> for ProtoModule {
         // Build FF write site_table from pre-JIT event ProtoStatements.
         // Walks all events before try_jit consumes them; FF writes only
         // appear inside event scopes (always_ff blocks).
+        // The event readers up to the reset-dispatch fusion share one layout of
+        // the template instances.
+        let flat_event_view = crate::ir::statement::flat_events(&all_event_statements);
         let mut site_table = SiteTable::new();
-        for stmts in all_event_statements.values() {
-            site_table.extend_from_protos(&crate::ir::statement::flat_stmts(stmts));
+        for stmts in flat_event_view.values() {
+            site_table.extend_from_protos(stmts);
         }
 
         if std::env::var("VERYL_SITE_TABLE_DIAG").ok().as_deref() == Some("1") {
@@ -6851,11 +6895,8 @@ impl Conv<&air::Module> for ProtoModule {
         #[cfg(not(target_family = "wasm"))]
         let localize_info: Option<LocalizeInfo> = if crate::backend::aot_c::emit::localize_enabled()
         {
-            let flat: Vec<std::borrow::Cow<'_, [ProtoStatement]>> = all_event_statements
-                .values()
-                .map(|v| crate::ir::statement::flat_stmts(v))
-                .collect();
-            let event_slices: Vec<&[ProtoStatement]> = flat.iter().map(|v| v.as_ref()).collect();
+            let event_slices: Vec<&[ProtoStatement]> =
+                flat_event_view.values().map(|v| v.as_slice()).collect();
             let (mut block_vo, mut ranges) =
                 crate::ir::opt::dead_var_dce::collect_localize_info(&event_slices);
             ranges.extend(cached.localize_comb_ranges.iter().copied());
@@ -6974,6 +7015,7 @@ impl Conv<&air::Module> for ProtoModule {
             }
         }
 
+        drop(flat_event_view);
         // Fuse the per-block `if_reset` dispatches of one reset net, so a
         // module's clock event pays one test instead of one per `always_ff`.
         {
@@ -7094,7 +7136,11 @@ impl Conv<&air::Module> for ProtoModule {
             let n = pre_jit_stmts.len()
                 + all_event_statements
                     .values()
-                    .map(|v| crate::ir::statement::flat_stmts(v).len())
+                    .flatten()
+                    .map(|s| match s {
+                        ProtoStatement::HierEvents(h) => h.stmts.len(),
+                        _ => 1,
+                    })
                     .sum::<usize>();
             n >= context.config.aot_c_min_stmts
         };
@@ -7391,6 +7437,7 @@ impl Conv<&air::Module> for ProtoModule {
             }
         }
 
+        stage.mark("pre-event");
         // Idle-subtree gates over the clock events; see `event_gate`.
         let mut event_gates: HashMap<Event, Vec<crate::ir::opt::event_gate::EventGate>> =
             HashMap::default();
@@ -7439,6 +7486,7 @@ impl Conv<&air::Module> for ProtoModule {
                 }
             }
         }
+        stage.mark("event_gate");
         // AOT-C emits a template's events once and calls them per instance;
         // everything else runs them laid out.
         let mut aot_nodes: HashMap<
@@ -7636,6 +7684,9 @@ impl Conv<&air::Module> for ProtoModule {
                     .collect(),
             ));
             for (event, stmts) in all_event_statements.iter() {
+                if interprets_reset_event(event, stmts) {
+                    continue;
+                }
                 let (stmts, gates) = match aot_nodes.get(event) {
                     Some((nodes, gates)) => (nodes.as_slice(), gates.as_slice()),
                     None => (
@@ -7729,6 +7780,7 @@ impl Conv<&air::Module> for ProtoModule {
                 (Arc::new(marks), h.finish_128())
             });
         }
+        stage.mark("event aot_c");
         let mut event_jit_marked: HashSet<Event> = HashSet::default();
         let mut event_jit_ff_marked: HashSet<Event> = HashSet::default();
         let event_statements: HashMap<Event, ProtoStatements> = all_event_statements
@@ -7752,7 +7804,7 @@ impl Conv<&air::Module> for ProtoModule {
                 // it preserves a settle boundary after a DUT-visible write.
                 // The general event chunker below can recombine that write
                 // with a following guard, which then polls stale comb state.
-                if event.is_initial() || tb_ff_store {
+                if event.is_initial() || tb_ff_store || interprets_reset_event(&event, &stmts) {
                     let stmts = ProtoStatements(vec![ProtoStatementBlock::Interpreted(stmts)]);
                     return (event, stmts);
                 }
@@ -7806,6 +7858,7 @@ impl Conv<&air::Module> for ProtoModule {
                 (event, stmts)
             })
             .collect();
+        stage.mark("event jit");
         if context.df_event_marks.is_some() && crate::ir::opt::dataflow::diag() {
             eprintln!(
                 "[dataflow] cranelift events marked: {}/{} (ff {})",
@@ -7937,6 +7990,8 @@ impl Conv<&air::Module> for ProtoModule {
         }
         #[cfg(target_family = "wasm")]
         let dataflow: Option<Arc<crate::ir::opt::dataflow::CellSpace>> = None;
+
+        stage.mark("post-event");
 
         Ok(ProtoModule {
             name: src.name,

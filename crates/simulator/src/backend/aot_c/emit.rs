@@ -2384,6 +2384,9 @@ thread_local! {
     /// Bodies of the event functions `outline_block` split off, in emit
     /// order, so a callee always precedes its callers.
     static OUTLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The arguments an outlined part of a shared template body passes on:
+    /// the body's own, as the part reads the instance's base and inputs.
+    static OUTLINE_ARGS: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Emitted `for` bodies enclosing the current statement: a block there may
     /// `break` or read the loop's C index, so it must stay inline.
     static FOR_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -2425,7 +2428,10 @@ fn outline_block(pieces: Vec<(String, bool)>) -> String {
             o.push(std::mem::take(cur));
             o.len() - 1
         });
-        out.push_str(&format!("veryl_aot_ol{k}{ENTRY_ARGS}; "));
+        match OUTLINE_ARGS.with(|a| a.borrow().clone()) {
+            Some(args) => out.push_str(&format!("veryl_aot_ol{k}({args}); ")),
+            None => out.push_str(&format!("veryl_aot_ol{k}{ENTRY_ARGS}; ")),
+        }
     };
     for (p, may_end) in pieces {
         cur.push_str(&p);
@@ -4624,6 +4630,10 @@ pub fn prepare_event(
         index_declined("event", input);
         return None;
     };
+    if max_event_source_bytes() != 0 && src.len() > max_event_source_bytes() {
+        index_declined("event", input);
+        return None;
+    }
     #[cfg(test)]
     EVENT_SOURCES.with(|v| v.borrow_mut().push(src.clone()));
     let marks = DF_EVENT_MARKS.with(|m| m.borrow().clone());
@@ -4850,6 +4860,8 @@ fn event_input_key(
     hash_emitter_state(&mut h, stmts, false)?;
     stmts.hash(&mut h);
     skip_unchanged.hash(&mut h);
+    // A decline over the cap is indexed, so raising the cap must miss it.
+    max_event_source_bytes().hash(&mut h);
     for gate in gates {
         (
             gate.lo,
@@ -5198,11 +5210,19 @@ fn dataflow_event_covered(stmts: &[ProtoStatement], marks: &DataflowMarks) -> bo
 
 const EVENT_GATE_UNCHANGED: &str = "veryl_evg_unchanged(";
 
+/// Past this many spans a gate compares through a span table and a shared
+/// loop instead of one unrolled test per span.  The loop costs every fire a
+/// load and a branch per span that the unrolled tests fold away, so only a
+/// gate whose unrolled compare would outgrow what the host compiler can
+/// hold takes it.
+const GATE_TABLE_MIN_SPANS: usize = 4096;
+
 /// The idle-subtree gates of `emit_event_function`, applied innermost first:
 /// each replaces its statement range with one unit that checks the gate and
 /// calls part functions holding the range, so an enclosing gate then sees it
-/// as one small unit of its own range.  Returns the part functions' C.
-fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
+/// as one small unit of its own range.  Returns the declarations every
+/// translation unit needs, then the part functions' C.
+fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> (String, String) {
     use crate::ir::opt::event_gate::GATE_STATE_HEADER_BYTES;
     use crate::ir::write_log::{
         WRITE_LOG_ENTRY_OFFSET_OFFSET, WRITE_LOG_ENTRY_OFFSET_PAYLOAD,
@@ -5215,7 +5235,40 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
     let mut order: Vec<usize> = (0..gates.len()).collect();
     order.sort_by_key(|&k| gates[k].hi - gates[k].lo);
     let mut fns = String::new();
+    let mut decls = String::new();
     if !gates.is_empty() {
+        // Span-table loops for the gates with many spans, whose unrolled
+        // compares would grow the source with every span.  Declarations,
+        // not movable functions: every translation unit gets its own copy.
+        decls.push_str(
+            "typedef struct { unsigned a, sh, l; unsigned char ff; } veryl_gt_span_t;
+static inline int veryl_gt_differ(const uint8_t *a, const uint8_t *b, unsigned l) {
+  switch (l) {
+    case 1: return *a != *b;
+    case 2: return *(const veryl_u16_ua *)a != *(const veryl_u16_ua *)b;
+    case 4: return *(const veryl_u32_ua *)a != *(const veryl_u32_ua *)b;
+    case 8: return *(const veryl_u64_ua *)a != *(const veryl_u64_ua *)b;
+    default: return __builtin_memcmp(a, b, l) != 0;
+  }
+}
+static __attribute__((noinline, unused)) int veryl_gt_refresh(const uint8_t *ff_values, uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  int run = 0;
+  for (unsigned i = 0; i < n; i++) {
+    const uint8_t *src = (t[i].ff ? ff_values : comb_values) + t[i].a;
+    if (veryl_gt_differ(comb_values + t[i].sh, src, t[i].l)) { __builtin_memcpy(comb_values + t[i].sh, src, t[i].l); run = 1; }
+  }
+  return run;
+}
+static __attribute__((noinline, unused)) void veryl_gt_snap(const uint8_t *ff_values, uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  for (unsigned i = 0; i < n; i++) __builtin_memcpy(comb_values + t[i].sh, (t[i].ff ? ff_values : comb_values) + t[i].a, t[i].l);
+}
+static __attribute__((noinline, unused)) int veryl_gt_held(const uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  for (unsigned i = 0; i < n; i++) if (veryl_gt_differ(comb_values + t[i].sh, comb_values + t[i].a, t[i].l)) return 0;
+  return 1;
+}
+
+",
+        );
         // Did every entry pushed since counts `n0` / `w0` repeat the value
         // it would commit?  Narrow entries carry the whole slot, wide ones
         // their chunk of it.
@@ -5294,7 +5347,33 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         }
         let shadow = g.state_off as usize + GATE_STATE_HEADER_BYTES;
         let (mut cmp, mut snap, mut acc) = (String::new(), String::new(), 0usize);
-        for &(is_ff, a, b) in &spans {
+        let tabled = |n: usize| n > GATE_TABLE_MIN_SPANS;
+        let table = |name: &str, rows: &[(bool, usize, usize, usize)], out: &mut String| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|&(ff, a, sh, l)| format!("{{{a:#x}u, {sh:#x}u, {l}u, {}}}", u8::from(ff)))
+                .collect();
+            out.push_str(&format!(
+                "static const veryl_gt_span_t {name}[] = {{{}}};\n",
+                rows.join(", ")
+            ));
+        };
+        if tabled(spans.len()) {
+            let mut rows = Vec::with_capacity(spans.len());
+            for &(is_ff, a, b) in &spans {
+                let l = (b - a) as usize;
+                rows.push((is_ff, a as usize, shadow + acc, l));
+                acc += l;
+            }
+            let name = format!("veryl_gt_{k}_c");
+            table(&name, &rows, &mut decls);
+            let n = rows.len();
+            cmp = format!(
+                "        if (veryl_gt_refresh(ff_values, comb_values, {name}, {n}u)) eg_run = 1;\n"
+            );
+            snap = format!("        veryl_gt_snap(ff_values, comb_values, {name}, {n}u);\n");
+        }
+        for &(is_ff, a, b) in spans.iter().filter(|_| !tabled(spans.len())) {
             let l = (b - a) as usize;
             let buf = if is_ff { "ff_values" } else { "comb_values" };
             let sh = shadow + acc;
@@ -5323,7 +5402,20 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         // Direct comb writes: shadowed before the run, compared after, so a
         // run that changed none of them counts as having written nothing.
         let (mut osnap, mut ocmp) = (String::new(), String::new());
-        for &(a, b) in &g.out_comb {
+        if tabled(g.out_comb.len()) {
+            let mut rows = Vec::with_capacity(g.out_comb.len());
+            for &(a, b) in &g.out_comb {
+                let l = (b - a) as usize;
+                rows.push((false, a as usize, shadow + acc, l));
+                acc += l;
+            }
+            let name = format!("veryl_gt_{k}_o");
+            table(&name, &rows, &mut decls);
+            let n = rows.len();
+            osnap = format!("        veryl_gt_snap(ff_values, comb_values, {name}, {n}u);\n");
+            ocmp = format!(" && veryl_gt_held(comb_values, {name}, {n}u)");
+        }
+        for &(a, b) in g.out_comb.iter().filter(|_| !tabled(g.out_comb.len())) {
             let l = (b - a) as usize;
             osnap.push_str(&format!(
                 "        __builtin_memcpy(comb_values + {:#x}, comb_values + {a:#x}, {l});\n",
@@ -5388,10 +5480,14 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
             u.clear();
         }
     }
-    fns
+    (decls, fns)
 }
 
 thread_local! {
+    /// Template bodies that could not be shared in the event being emitted,
+    /// by the key of `TEV_BODIES`: every instance lays them out, without
+    /// emitting the body again first.
+    static TEV_UNSHARED: RefCell<Vec<(usize, Vec<VarOffset>)>> = const { RefCell::new(Vec::new()) };
     /// The shared template bodies the event being emitted defines: the body's
     /// address and input ports, then its definition and per-call pushes.
     static TEV_BODIES: RefCell<Vec<TevBody>> = const { RefCell::new(Vec::new()) };
@@ -5439,15 +5535,9 @@ fn site_words(
             let first = marks.partition_point(|t| t.1 <= lo);
             let hit: Vec<&crate::ir::opt::dataflow::MarkSpan> =
                 marks[first..].iter().take_while(|t| t.0 < hi).collect();
-            let mut words: Vec<(u32, u64)> = Vec::new();
-            for (_, _, c) in &hit {
-                for &(w, m) in c {
-                    match words.iter_mut().find(|x| x.0 == w) {
-                        Some(x) => x.1 |= m,
-                        None => words.push((w, m)),
-                    }
-                }
-            }
+            let words = crate::ir::opt::dataflow::merge_word_masks(
+                hit.iter().flat_map(|(_, _, c)| c.iter().copied()),
+            );
             Some((words, hit.iter().map(|t| (t.0, t.1)).collect()))
         }
     }
@@ -5529,6 +5619,9 @@ fn emit_hier_events(h: &crate::ir::ProtoHierEvents) -> Option<String> {
         Arc::as_ptr(&h.stmts) as usize,
         inputs.iter().map(|x| x.0).collect::<Vec<_>>(),
     );
+    if TEV_UNSHARED.with(|u| u.borrow().contains(&key)) {
+        return emit_laid_out(h);
+    }
     let found = TEV_BODIES.with(|b| b.borrow().iter().position(|t| t.key == key));
     let k = match found {
         Some(k) => k,
@@ -5539,6 +5632,7 @@ fn emit_hier_events(h: &crate::ir::ProtoHierEvents) -> Option<String> {
                 .unwrap_or_else(|| Arc::new(vec![(h.ff_delta, h.comb_delta)]));
             SHARED_PEERS.with(|p| *p.borrow_mut() = peers);
             let Some(body) = emit_tev_body(k, &h.stmts, &key.1) else {
+                TEV_UNSHARED.with(|u| u.borrow_mut().push(key.clone()));
                 if crate::ir::hier::diag() {
                     eprintln!("[hier] event body of {} statements laid out", h.stmts.len());
                 }
@@ -5641,6 +5735,19 @@ fn emit_tev_body(
     let narrow0 = EVENT_NARROW_PUSHES.with(|c| c.get());
     let wide0 = EVENT_WIDE_PUSHES.with(|c| c.get());
     let outlined0 = OUTLINED.with(|o| o.borrow().len());
+    let mut params = String::from(
+        "uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta, intptr_t _ffr, const veryl_mk_t *_mt, const unsigned *_md",
+    );
+    let mut args = String::from("ff_values, comb_values, write_log, ff_delta, _ffr, _mt, _md");
+    let mut types = String::from(
+        "uint8_t *, uint8_t *, uint64_t *, intptr_t, intptr_t, const veryl_mk_t *, const unsigned *",
+    );
+    for i in 0..inputs.len() {
+        params.push_str(&format!(", const uint8_t *_in{i}"));
+        args.push_str(&format!(", _in{i}"));
+        types.push_str(", const uint8_t *");
+    }
+    OUTLINE_ARGS.with(|a| *a.borrow_mut() = Some(args.clone()));
     SHARED_EVENT.with(|c| c.set(true));
     SHARED_MARKS.with(|s| s.borrow_mut().clear());
     SHARED_INPUTS.with(|v| {
@@ -5658,27 +5765,35 @@ fn emit_tev_body(
         Some(units)
     })();
     SHARED_EVENT.with(|c| c.set(false));
+    OUTLINE_ARGS.with(|a| *a.borrow_mut() = None);
     SHARED_INPUTS.with(|v| v.borrow_mut().clear());
     let sites = SHARED_MARKS.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let narrow = EVENT_NARROW_PUSHES.with(|c| c.replace(narrow0)) - narrow0;
     let wide = EVENT_WIDE_PUSHES.with(|c| c.replace(wide0)) - wide0;
-    // An outlined block takes no `_ffr` or input pointer.
-    let outlined = OUTLINED.with(|o| {
-        let mut o = o.borrow_mut();
-        let grew = o.len() > outlined0;
-        o.truncate(outlined0);
-        grew
+    // The parts split off this body belong to its source, not the event's.
+    // Numbered from the body's own first part, so the body's source, hence
+    // its compile, does not depend on what the calling event outlined first.
+    let outlined: Vec<String> = OUTLINED.with(|o| {
+        o.borrow_mut()
+            .split_off(outlined0)
+            .iter()
+            .map(|body| renumber_outlined(body, outlined0))
+            .collect()
+    });
+    let units = units.map(|units| {
+        units
+            .iter()
+            .map(|u| renumber_outlined(u, outlined0))
+            .collect::<Vec<_>>()
     });
     if crate::ir::hier::diag() {
         eprintln!(
-            "[hier] event body: emitted={} outlined={outlined}",
-            units.is_some()
+            "[hier] event body: emitted={} outlined={}",
+            units.is_some(),
+            outlined.len()
         );
     }
     let units = units?;
-    if outlined {
-        return None;
-    }
     // A read the input hook did not reach would take the port copy, which
     // settles after the event fires.
     for o in inputs {
@@ -5696,26 +5811,14 @@ fn emit_tev_body(
                     .is_some_and(|c| c.is_ascii_hexdigit())
             })
         };
-        if units.iter().any(|u| names(u)) {
+        if units.iter().chain(outlined.iter()).any(|u| names(u)) {
             if crate::ir::hier::diag() {
                 eprintln!("[hier] event body reads input {unreached} directly");
             }
             return None;
         }
     }
-    let mut params = String::from(
-        "uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta, intptr_t _ffr, const veryl_mk_t *_mt, const unsigned *_md",
-    );
-    let mut args = String::from("ff_values, comb_values, write_log, ff_delta, _ffr, _mt, _md");
-    let mut types = String::from(
-        "uint8_t *, uint8_t *, uint64_t *, intptr_t, intptr_t, const veryl_mk_t *, const unsigned *",
-    );
-    for i in 0..inputs.len() {
-        params.push_str(&format!(", const uint8_t *_in{i}"));
-        args.push_str(&format!(", _in{i}"));
-        types.push_str(", const uint8_t *");
-    }
-    let src = tev_body_source(&params, &args, &units);
+    let src = tev_body_source(&params, &args, &units, &outlined);
     let (_, _, hash) = compile_key(&src);
     let hash = u64::from_str_radix(&hash, 16).ok()?;
     // Compiled from the first event that needs it, alongside the events.
@@ -5730,11 +5833,46 @@ fn emit_tev_body(
     Some((hash, format!("void (*)({types})"), narrow, wide, sites))
 }
 
+/// The name prefix of the parts a shared template body outlines.
+const TEV_OUTLINED: &str = "veryl_aot_tevol";
+
+/// `text` with every call to an outlined part `base` or later renamed to
+/// the body-local [`TEV_OUTLINED`] numbering.
+fn renumber_outlined(text: &str, base: usize) -> String {
+    const FROM: &str = "veryl_aot_ol";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(FROM) {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let digits = &tail[FROM.len()..];
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        match digits[..end].parse::<usize>() {
+            Ok(k) if k >= base => {
+                out.push_str(TEV_OUTLINED);
+                out.push_str(&(k - base).to_string());
+            }
+            _ => out.push_str(&tail[..FROM.len() + end]),
+        }
+        rest = &digits[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A shared template body as a source of its own, compiled once whatever
 /// events call it: part functions over `units` behind one exported entry.
-fn tev_body_source(params: &str, args: &str, units: &[String]) -> String {
+fn tev_body_source(params: &str, args: &str, units: &[String], outlined: &[String]) -> String {
     let mut src = event_header("// AOT-C event template body; do not edit.\n");
     src.push_str("typedef struct { unsigned w; unsigned long long m; } veryl_mk_t;\n");
+    for (k, body) in outlined.iter().enumerate() {
+        src.push_str(&format!(
+            "static __attribute__((noinline)) void {TEV_OUTLINED}{k}({params}) {{\n{}}}\n\n",
+            df_local_marks(body)
+        ));
+    }
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     for u in units {
@@ -5857,6 +5995,7 @@ fn emit_event_function(
 ) -> Option<String> {
     reset_wide_tmp();
     TEV_BODIES.with(|b| b.borrow_mut().clear());
+    TEV_UNSHARED.with(|u| u.borrow_mut().clear());
     TEV_TABLES.with(|t| t.borrow_mut().clear());
     DF_WRAP_SEQ.with(|c| c.set(0));
     // Localization never applies to the event path; clear any residue a failed
@@ -6007,7 +6146,7 @@ fn emit_event_function(
         return None;
     };
     let outlined = take_outlined();
-    let gate_fns = apply_event_gates(&mut units, gates);
+    let (gate_decls, gate_fns) = apply_event_gates(&mut units, gates);
     // > u32::MAX pushes per eval can't be reserved in one call; bail to
     // Cranelift (which checks per push) rather than under-reserving.
     let narrow_pushes = u32::try_from(EVENT_NARROW_PUSHES.with(|c| c.get())).ok()?;
@@ -6023,6 +6162,8 @@ fn emit_event_function(
         });
     }
     TEV_BODIES.with(|b| b.borrow_mut().clear());
+    TEV_UNSHARED.with(|u| u.borrow_mut().clear());
+    src.push_str(&gate_decls);
     src.push_str(&outlined);
     src.push_str(&gate_fns);
     // The bulk reserve is the ENTRY PREAMBLE, not body text: split or not it
@@ -7588,6 +7729,24 @@ fn fnv1a_64_hex_parts(parts: &[&str]) -> String {
     format!("{h:016x}")
 }
 
+/// Ceiling on a whole event's emitted C (`VERYL_AOT_C_MAX_EVENT_MB`, 0
+/// disables); over it the event stays on Cranelift.
+///
+/// Splitting into translation units bounds the compiler's memory, not its
+/// time: past this size the `.so` lands long after the run that wanted it,
+/// while every run until then emits the source again and queues another
+/// compile.
+fn max_event_source_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VERYL_AOT_C_MAX_EVENT_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024)
+    })
+}
+
 /// Ceiling on one statement's emitted C (`VERYL_AOT_C_MAX_STMT_MB`, 0
 /// disables); over it the statement counts as uncovered.
 ///
@@ -8189,16 +8348,12 @@ fn df_ff_push_target(
 /// The readers' `(word, mask)` of FF bytes `[off, end)`.
 fn ff_mark_words(marks: &DataflowMarks, off: u32, end: u32) -> Vec<(u32, u64)> {
     let first = marks.partition_point(|t| t.1 <= off);
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in marks[first..].iter().take_while(|t| t.0 < end) {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
-    words
+    crate::ir::opt::dataflow::merge_word_masks(
+        marks[first..]
+            .iter()
+            .take_while(|t| t.0 < end)
+            .flat_map(|(_, _, c)| c.iter().copied()),
+    )
 }
 
 /// The `(word, mask)` pairs a write sets in the dirty buffer.
@@ -8369,15 +8524,9 @@ fn df_watch(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<DfWatch> {
     if !shared_event() {
         DF_COVERED.with(|c| c.borrow_mut().extend(hit.iter().map(|t| (t.0, t.1))));
     }
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in &hit {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
+    let words = crate::ir::opt::dataflow::merge_word_masks(
+        hit.iter().flat_map(|(_, _, c)| c.iter().copied()),
+    );
     let (a, b) = if shared_event() {
         peers_comb_span(lo, hi)?
     } else {
@@ -9424,8 +9573,9 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
         ProtoStatement::SystemFunctionCall(call) => {
             // $display/$write call into the Rust formatter.  A comb print
             // runs at every settle: the dataflow plan keeps a side-effecting
-            // cell always dirty (`has_side_effects`).  $finish, $assert and
-            // $readmemh are declined: an event containing one stays on
+            // cell always dirty (`has_side_effects`).  An event's $finish goes
+            // through the same callback for the simulator to record.  $assert
+            // and $readmemh are declined: an event containing one stays on
             // Cranelift, a comb containing one gets no dataflow settle.
             match call {
                 ProtoSystemFunctionCall::Display { format_str, args } => {
@@ -9434,6 +9584,10 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 ProtoSystemFunctionCall::Write { format_str, args } => {
                     emit_event_print(format_str, args, false)
                 }
+                ProtoSystemFunctionCall::Finish if event_mode() => Some(format!(
+                    "if (veryl_sysfn_cb) veryl_sysfn_cb(0, 0, 0, 0, (uintptr_t)0, {}u);",
+                    crate::ir::AOT_SYSFN_FINISH
+                )),
                 _ => None,
             }
         }
@@ -11797,14 +11951,13 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             //   idx = clamp(index_expr.to_usize(), 0..num_elements-1)
             //   ptr = base + stride * idx
             //   value = *((Tn*)ptr); if select: extract bits
-            // Falls back to Cranelift for width > 64.
             if let Some(dyn_sel) = dynamic_select {
                 // Dynamic bit-select off a dynamically indexed element
                 // (`arr[i][j]`): read the FULL element, then extract `window`
                 // bits at bit offset clamp(sel_idx)*elem_width.  eval ignores a
                 // static `select` when dynamic_select is present — mirror that.
-                // Wide (>8-byte) elements stay on Cranelift.
-                if *element_native_bytes > 8 || *num_elements == 0 {
+                // Elements past 16 bytes stay on Cranelift.
+                if *element_native_bytes > 16 || *num_elements == 0 {
                     return None;
                 }
                 if dyn_sel.elem_width == 0 || dyn_sel.elem_width >= 64 {
@@ -11816,7 +11969,17 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 if dyn_sel.num_elements == 0 {
                     return None;
                 }
-                let cty = native_c_type(*element_native_bytes)?;
+                // A 9..16-byte element is read whole as `__uint128_t`; every
+                // clamped window must then lie inside it.
+                let wide = *element_native_bytes > 8;
+                if wide && (dyn_sel.num_elements - 1) * dyn_sel.elem_width + dyn_sel.window > 128 {
+                    return None;
+                }
+                let (cty, el_ty) = if wide {
+                    ("veryl_u128_ua", "__uint128_t")
+                } else {
+                    (native_c_type(*element_native_bytes)?, "uint64_t")
+                };
                 let (buf, base_off) = match base_offset {
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
@@ -11828,7 +11991,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 let mask = (1u64 << dyn_sel.window) - 1;
                 let value = oob_read(
                     format!(
-                        "(_el >> (_bsel * {ew})) & 0x{mask:x}ULL",
+                        "(uint64_t)(_el >> (_bsel * {ew})) & 0x{mask:x}ULL",
                         ew = dyn_sel.elem_width
                     ),
                     &[
@@ -11843,12 +12006,13 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 return Some(format!(
                     "({{ uint64_t _idx_raw = (uint64_t)({idx}); \
                         uint64_t _idx = _idx_raw < {maxi} ? _idx_raw : {maxi}; \
-                        uint64_t _el = (uint64_t)*((const {ct}*)({b} + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)); \
+                        {et} _el = ({et})*((const {ct}*)({b} + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)); \
                         uint64_t _bsel_raw = (uint64_t)({bsel}); \
                         uint64_t _bsel = _bsel_raw < {maxs} ? _bsel_raw : {maxs}; \
                         ({value}); }})",
                     idx = idx_str,
                     maxi = max_idx,
+                    et = el_ty,
                     ct = cty,
                     b = buf,
                     off = base_off,
@@ -16807,12 +16971,19 @@ mod tests {
     }
 
     #[test]
-    fn emit_expr_dynamic_variable_with_dynamic_select_wide_elem_rejects() {
-        // >8-byte elements stay on Cranelift.
-        let e = ProtoExpression::DynamicVariable {
+    fn a_shared_body_numbers_its_outlined_parts_from_its_own_first() {
+        let text = "veryl_aot_ol3(a); veryl_aot_ol5(b); veryl_aot_ol12(c); veryl_aot_old;";
+        assert_eq!(
+            renumber_outlined(text, 5),
+            "veryl_aot_ol3(a); veryl_aot_tevol0(b); veryl_aot_tevol7(c); veryl_aot_old;"
+        );
+    }
+
+    fn dynamic_select_of_elements(bytes: usize, bits: usize) -> ProtoExpression {
+        ProtoExpression::DynamicVariable {
             base_offset: VarOffset::Comb(0x200),
-            stride: 16,
-            element_native_bytes: 16,
+            stride: bytes as isize,
+            element_native_bytes: bytes,
             index_expr: Box::new(const_expr(0, 4)),
             num_elements: 4,
             select: None,
@@ -16822,12 +16993,23 @@ mod tests {
                 index_expr: Box::new(const_expr(0, 8)),
                 elem_width: 1,
                 window: 1,
-                num_elements: 128,
+                num_elements: bits,
             }),
             width: 1,
             expr_context: ctx(1, false),
-        };
-        assert!(emit_expr(&e).is_none());
+        }
+    }
+
+    #[test]
+    fn emit_expr_dynamic_variable_with_dynamic_select_reads_a_16_byte_elem_whole() {
+        let s = emit_expr(&dynamic_select_of_elements(16, 128)).unwrap();
+        assert!(s.contains("__uint128_t _el"));
+    }
+
+    #[test]
+    fn emit_expr_dynamic_variable_with_dynamic_select_wider_elem_rejects() {
+        // Past 16 bytes no C integer holds the element: Cranelift keeps it.
+        assert!(emit_expr(&dynamic_select_of_elements(32, 256)).is_none());
     }
 
     #[test]

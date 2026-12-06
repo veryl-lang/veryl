@@ -2615,8 +2615,22 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         let mut child_analyzer_context = veryl_analyzer::conv::Context::default();
         child_analyzer_context.variables = child_module.variables.clone();
-        child_analyzer_context.functions = child_module.functions.clone();
-        crate::ir::module::lower_function_loops(child_module, &mut child_analyzer_context);
+        let component = Arc::as_ptr(&src.component);
+        match context.lowered_functions.get(&component) {
+            Some(Some(functions)) => child_analyzer_context.functions = functions.clone(),
+            Some(None) => child_analyzer_context.functions = child_module.functions.clone(),
+            None => {
+                child_analyzer_context.functions = child_module.functions.clone();
+                let changed = crate::ir::module::lower_function_loops(
+                    child_module,
+                    &mut child_analyzer_context,
+                );
+                context.lowered_functions.insert(
+                    component,
+                    changed.then(|| child_analyzer_context.functions.clone()),
+                );
+            }
+        }
         let peeled = context
             .peel_cache
             .entry(Arc::as_ptr(&src.component))

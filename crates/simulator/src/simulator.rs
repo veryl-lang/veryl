@@ -163,13 +163,12 @@ fn comb_element_cover(ir: &Ir) -> Vec<(usize, usize, usize)> {
     let comb_base = ir.comb_values.as_ptr() as usize;
     let comb_end = comb_base + ir.comb_values.len();
     let mut v: Vec<(usize, usize, usize)> = Vec::new();
-    let mut stack = vec![ir.module_variables.clone()];
-    while let Some(vars) = stack.pop() {
-        for var in vars.variables.values() {
+    ir.module_variables
+        .for_each_storage(|_, native_bytes, ptrs| {
             // A 4-state element stores its mask bytes after the payload.
-            let len = crate::ir::value_size(var.native_bytes, ir.use_4state);
+            let len = crate::ir::value_size(native_bytes, ir.use_4state);
             let from = v.len();
-            for &ptr in var.current_values.iter().chain(var.next_values.iter()) {
+            for &ptr in ptrs {
                 let p = ptr as usize;
                 if !(comb_base..comb_end).contains(&p) {
                     continue;
@@ -181,9 +180,7 @@ fn comb_element_cover(ir: &Ir) -> Vec<(usize, usize, usize)> {
                     _ => v.push((s, e, len)),
                 }
             }
-        }
-        stack.extend(vars.children());
-    }
+        });
     v.sort_unstable();
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(v.len());
     for (s, e, l) in v {
@@ -565,7 +562,6 @@ impl Simulator {
             ret.watch_pool = info.watch_pool.clone();
             ret.comb_watch_scratch = vec![0u8; info.max_watch];
             if let Some(df) = ret.ir.dataflow.clone() {
-                let words = df.layout.words;
                 for (event, writes) in &ret.ir.event_comb_writes {
                     let Some(offs) = writes else { continue };
                     if ret.event_comb_watch.contains_key(event) || !ret.dirty_events.contains(event)
@@ -575,21 +571,25 @@ impl Simulator {
                     if offs.iter().any(|&(lo, hi)| lo < 0 || hi < lo) {
                         continue;
                     }
-                    let mut bits = vec![0u64; words];
+                    // Thousands of events each touch a few words of a bitmap
+                    // sized by the whole design, so build the words directly.
+                    let mut list: Vec<(u32, u64)> = Vec::new();
                     for &(lo, hi) in offs {
-                        crate::ir::mark_readers(
+                        crate::ir::for_each_reader(
                             &df.layout.comb_marked,
-                            &mut bits,
                             lo as usize,
                             hi as usize + 1,
+                            |c| list.push((c / 64, 1 << (c % 64))),
                         );
                     }
-                    let list: Vec<(u32, u64)> = bits
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, w)| **w != 0)
-                        .map(|(i, w)| (i as u32, *w))
-                        .collect();
+                    list.sort_unstable_by_key(|w| w.0);
+                    list.dedup_by(|next, kept| {
+                        let same = next.0 == kept.0;
+                        if same {
+                            kept.1 |= next.1;
+                        }
+                        same
+                    });
                     ret.dataflow_blind
                         .insert(event.clone(), std::sync::Arc::new(list));
                 }
@@ -1642,6 +1642,9 @@ impl Simulator {
                 match whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, delta) {
                     DispatchOutcome::Done => {
                         self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
+                        if crate::ir::take_aot_finish() {
+                            self.status.record_finish();
+                        }
                         true
                     }
                     DispatchOutcome::NotReady => {
