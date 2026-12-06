@@ -341,6 +341,11 @@ impl VariableMeta {
     }
 }
 
+pub(crate) fn packed_arrays_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VERYL_AOT_C_PACKED_ARRAYS").as_deref() != Ok("0"))
+}
+
 /// Compute offset-based VariableMeta for each variable using native-width byte storage.
 ///
 /// Returns `(variable_meta, ff_bytes, comb_bytes)`.
@@ -630,8 +635,6 @@ pub fn create_variable_meta(
         // in O(1).
         let uniform_buffer = force_ff || all_ff || !any_ff;
 
-        // Only a uniformly-FF array joins the packed layout; a mixed array's FF
-        // elements stay unpacked (correct, just not packed).
         let is_ff_var = if total_array > 1 {
             force_ff || all_ff
         } else {
@@ -640,15 +643,12 @@ pub fn create_variable_meta(
         let nb = native_bytes(width);
         let vs = value_size(nb, use_4state);
 
-        // Packed FF allocation.  All-or-nothing per-array — if any
-        // element receives ≥2 writes in any cycle event, the array
-        // stays unpacked (dual-slot, next_offset = current + vs) so
-        // multi-RMW chain forwarding works.  Otherwise the array is
-        // packed (single slot per element, next_offset = current
-        // sentinel, the dead next bytes are eliminated from ff_values).
-        let any_multi_rmw =
-            is_ff_var && (0..total_array).any(|i| multi_rmw_set.contains(&(v.id, i)));
-        let packed_ff = is_ff_var && !any_multi_rmw;
+        // A mixed array already has no dynamic stride. Its statically addressed
+        // FFs can also drop their next slots when no element needs forwarding.
+        let pack_mixed =
+            !use_4state && !uniform_buffer && matches!(nb, 1 | 2 | 4) && packed_arrays_enabled();
+        let packed_ff = (is_ff_var || pack_mixed)
+            && !(0..total_array).any(|i| multi_rmw_set.contains(&(v.id, i)));
 
         // `v.value.len() < total_array` means the analyzer supplied only
         // the template entry — replicate it across all elements.

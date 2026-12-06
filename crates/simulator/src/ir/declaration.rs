@@ -2924,6 +2924,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     &child_module.declarations,
                 ),
                 func_offset_index: None,
+                ff_shadow_offsets: None,
             };
             context.scope_contexts.push(child_scope);
 

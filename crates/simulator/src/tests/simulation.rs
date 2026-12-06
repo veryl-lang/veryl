@@ -27526,6 +27526,43 @@ fn bug8_mixed_comb_ff_array_shift() {
     }
 }
 
+#[test]
+fn mixed_array_initial_write_preserves_its_neighbor() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var lanes: logic<8> [3];
+        assign lanes[0] = data;
+        always_ff (clk) {
+            lanes[1] = lanes[0];
+            lanes[2] = lanes[1];
+        }
+        initial {
+            lanes[2] = 8'h51;
+            lanes[1] = 8'ha7;
+        }
+        assign value = {lanes[2], lanes[1]};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'h51"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'ha7"), "{config:?} {dump}");
+        sim.step(&clk);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'ha7"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'h23"), "{config:?} {dump}");
+    }
+}
+
 // A mixed comb/FF array reached through a RUNTIME index has no single stride;
 // the simulator must report a clean `unsupported_description` diagnostic rather
 // than panic or compute a garbage stride.

@@ -27,9 +27,26 @@ pub struct ScopeContext {
     /// inlined-function storage per call-site (see the `FunctionCall`
     /// factor in `expression.rs`).  `None` until first queried.
     pub func_offset_index: Option<HashMap<isize, VarId>>,
+    pub ff_shadow_offsets: Option<HashMap<isize, isize>>,
 }
 
 impl ScopeContext {
+    /// An initial block writes both slots of a dual-slot FF. Cache their
+    /// locations once so initializing an array element costs one lookup.
+    pub fn ff_shadow_offset(&mut self, off: isize) -> Option<isize> {
+        self.ff_shadow_offsets
+            .get_or_insert_with(|| {
+                self.variable_meta
+                    .values()
+                    .flat_map(|meta| &meta.elements)
+                    .filter(|e| e.is_ff() && e.current_offset() != e.next_offset)
+                    .map(|e| (e.current_offset(), e.next_offset))
+                    .collect()
+            })
+            .get(&off)
+            .copied()
+    }
+
     /// Map a comb byte offset to the function-affiliated variable that owns
     /// it, or `None` if the offset belongs to a non-function (module /
     /// always-block) variable.  Builds the index on first call.
