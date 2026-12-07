@@ -79,68 +79,74 @@ __attribute__((visibility(\"default\"))) void veryl_set_wideops(const void* t) {
 /// helpers, so
 /// `--backend-validate` differential-tests this C against them).  Unused
 /// `static inline` defs are dropped silently (no -Wunused for `static inline`).
+/// `VERYL_VW_OUTLINE` turns them into out-of-line functions instead.
 const WIDEOPS_C_INLINE: &str = r##"
+#ifdef VERYL_VW_OUTLINE
+#define VW_FN static __attribute__((noinline, unused))
+#else
+#define VW_FN static inline
+#endif
 #define VW_RD(p,i) (((const veryl_u64_ua*)(p))[(i)])
 #define VW_WR(p,i,v) (((veryl_u64_ua*)(p))[(i)] = (v))
 /* `native_bytes` is below 8 for widths <= 32, so a truncating `/ 8` would
    make every helper below a silent no-op.  Mirrors Rust-side `wide_words`. */
 #define VW_NW(nb) (((nb) + 7) / 8)
-static inline void vw_band(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_band(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) & VW_RD(b,i)); }
-static inline void vw_bor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) | VW_RD(b,i)); }
-static inline void vw_bxor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bxor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) ^ VW_RD(b,i)); }
-static inline void vw_bxor_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bxor_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, ~(VW_RD(a,i) ^ VW_RD(b,i))); }
-static inline void vw_band_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_band_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) & ~VW_RD(b,i)); }
-static inline void vw_bnot(uint8_t* d,const uint8_t* a,uint32_t nb){
+VW_FN void vw_bnot(uint8_t* d,const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, ~VW_RD(a,i)); }
-static inline void vw_add(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_add(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t carry=0;
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     uint64_t s1=ai+bi; uint64_t c1=(s1<ai); uint64_t s2=s1+carry; uint64_t c2=(s2<s1);
     VW_WR(d,i,s2); carry=c1+c2; } }
-static inline void vw_sub(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_sub(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t borrow=0;
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     uint64_t d1=ai-bi; uint64_t b1=(ai<bi); uint64_t d2=d1-borrow; uint64_t b2=(d1<borrow);
     VW_WR(d,i,d2); borrow=b1+b2; } }
-static inline void vw_mul(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_mul(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i,0);
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i); if(ai==0) continue; __uint128_t carry=0;
     for(unsigned j=0;j<n;j++){ if(i+j>=n) break;
       __uint128_t prod=(__uint128_t)ai*(__uint128_t)VW_RD(b,j)+(__uint128_t)VW_RD(d,i+j)+carry;
       VW_WR(d,i+j,(uint64_t)prod); carry=prod>>64; } } }
-static inline void vw_negate(uint8_t* d,const uint8_t* a,uint32_t nb){
+VW_FN void vw_negate(uint8_t* d,const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t carry=1;
   for(unsigned i=0;i<n;i++){ uint64_t t=~VW_RD(a,i); uint64_t s=t+carry; uint64_t c=(s<t);
     VW_WR(d,i,s); carry=c; } }
-static inline void vw_copy(uint8_t* d,const uint8_t* s,uint32_t nb){
+VW_FN void vw_copy(uint8_t* d,const uint8_t* s,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(s,i)); }
-static inline uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign);
-static inline void vw_sext_copy(uint8_t* d,const uint8_t* s,uint32_t sw,uint32_t dnb){
+VW_FN uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign);
+VW_FN void vw_sext_copy(uint8_t* d,const uint8_t* s,uint32_t sw,uint32_t dnb){
   unsigned n=VW_NW(dnb); if(sw==0){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   int sign=(int)((VW_RD(s,(sw-1)/64)>>((sw-1)%64))&1);
   for(unsigned i=0;i<n;i++) VW_WR(d,i, vw_sext_word(s,i,sw,sign)); }
-static inline int64_t vw_eq(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_eq(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=VW_RD(b,i)) return 0; } return 1; }
-static inline int64_t vw_ne(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_ne(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=VW_RD(b,i)) return 1; } return 0; }
-static inline int64_t vw_ucmp(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_ucmp(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=n;i-->0;){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     if(ai<bi) return -1; if(ai>bi) return 1; } return 0; }
-static inline int64_t vw_scmp(const uint8_t* a,const uint8_t* b,uint32_t packed){
+VW_FN int64_t vw_scmp(const uint8_t* a,const uint8_t* b,uint32_t packed){
   uint32_t nb=packed&0xFFFF, width=packed>>16; if(width==0||nb==0) return 0;
   unsigned sw=(width-1)/64, sb=(width-1)%64;
   uint64_t as=(VW_RD(a,sw)>>sb)&1, bs=(VW_RD(b,sw)>>sb)&1;
   if(as!=bs){ return as==1? -1 : 1; } return vw_ucmp(a,b,nb); }
-static inline uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign){
+VW_FN uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign){
   unsigned bits_below=i*64; if(bits_below>=w) return sign? ~(uint64_t)0 : (uint64_t)0;
   uint64_t raw=VW_RD(p,i); unsigned top=w-bits_below; if(top>=64) return raw;
   uint64_t mask=((uint64_t)1<<top)-1; return (raw & mask) | (sign? ~mask : (uint64_t)0); }
-static inline int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_t bp){
+VW_FN int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_t bp){
   uint32_t anb=ap&0xFFFF, aw=ap>>16, bnb=bp&0xFFFF, bw=bp>>16;
   if(aw==0||bw==0||anb==0||bnb==0) return 0;
   int as=(int)((VW_RD(a,(aw-1)/64)>>((aw-1)%64))&1);
@@ -149,14 +155,14 @@ static inline int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap
   unsigned anw=VW_NW(anb), bnw=VW_NW(bnb), words=anw>bnw?anw:bnw;
   for(unsigned i=words;i-->0;){ uint64_t av=vw_sext_word(a,i,aw,as), bv=vw_sext_word(b,i,bw,bs);
     if(av<bv) return -1; if(av>bv) return 1; } return 0; }
-static inline void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
+VW_FN void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
   unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=n;i-->0;){ int64_t si=(int64_t)i-(int64_t)ws;
     uint64_t lo = si>=0 ? VW_RD(a,(unsigned)si) : 0;
     uint64_t hi = si>0 ? VW_RD(a,(unsigned)si-1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo<<bs)|(hi>>(64-bs))); } }
-static inline void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
+VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
   unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=0;i<n;i++){ unsigned si=i+ws;
@@ -166,13 +172,13 @@ static inline void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t 
 /* The low dnb bytes of (a >> amount), where a holds anb bytes: a wide
    bit-select needs only its own result window, not the whole shifted
    source. */
-static inline void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
+VW_FN void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
   unsigned dn=VW_NW(dnb), an=VW_NW(anb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   for(unsigned i=0;i<dn;i++){ unsigned si=i+ws;
     uint64_t lo = si<an ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<an ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
-static inline void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t packed){
+VW_FN void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t packed){
   uint32_t nb=packed&0xFFFF, width=packed>>16; if(nb==0||width==0) return;
   unsigned n=VW_NW(nb); unsigned sw=(width-1)/64, sb=(width-1)%64;
   uint64_t sign=(VW_RD(a,sw)>>sb)&1;
@@ -181,24 +187,24 @@ static inline void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t 
     unsigned fill_start = amount>=(uint64_t)width ? 0u : (unsigned)((uint64_t)width-amount);
     for(unsigned bp=fill_start; bp<width; bp++){ unsigned w=bp/64, b=bp%64;
       if(w<n) VW_WR(d,w, VW_RD(d,w) | ((uint64_t)1<<b)); } } }
-static inline int64_t vw_is_nonzero(const uint8_t* a,uint32_t nb){
+VW_FN int64_t vw_is_nonzero(const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=0) return 1; } return 0; }
-static inline int64_t vw_is_all_ones(const uint8_t* a,uint32_t packed){
+VW_FN int64_t vw_is_all_ones(const uint8_t* a,uint32_t packed){
   uint32_t width=packed>>16; if(width==0) return 1;
   unsigned fw=width/64; uint32_t rem=width%64;
   for(unsigned i=0;i<fw;i++){ if(VW_RD(a,i)!=~(uint64_t)0) return 0; }
   if(rem>0){ uint64_t m=((uint64_t)1<<rem)-1; if((VW_RD(a,fw)&m)!=m) return 0; }
   return 1; }
-static inline int64_t vw_popcnt_parity(const uint8_t* a,uint32_t nb){
+VW_FN int64_t vw_popcnt_parity(const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); uint32_t total=0;
   for(unsigned i=0;i<n;i++) total^=(uint32_t)__builtin_popcountll(VW_RD(a,i));
   return total&1; }
-static inline void vw_apply_mask(uint8_t* d,const uint8_t* unused,uint32_t packed){
+VW_FN void vw_apply_mask(uint8_t* d,const uint8_t* unused,uint32_t packed){
   (void)unused; uint32_t nb=packed&0xFFFF, width=packed>>16; if(width==0||nb==0) return;
   unsigned n=VW_NW(nb); unsigned fw=width/64; uint32_t rem=width%64;
   if(rem>0 && fw<n){ uint64_t m=((uint64_t)1<<rem)-1; VW_WR(d,fw, VW_RD(d,fw)&m); }
   for(unsigned i=fw+(rem>0?1u:0u); i<n; i++) VW_WR(d,i,0); }
-static inline void vw_fill_ones(uint8_t* d,const uint8_t* unused,uint32_t packed){
+VW_FN void vw_fill_ones(uint8_t* d,const uint8_t* unused,uint32_t packed){
   (void)unused; uint32_t nb=packed&0xFFFF, width=packed>>16; if(nb==0) return;
   unsigned n=VW_NW(nb); unsigned fw=width/64; uint32_t rem=width%64;
   unsigned lim = fw<n?fw:n; for(unsigned i=0;i<lim;i++) VW_WR(d,i,~(uint64_t)0);
@@ -6978,6 +6984,10 @@ fn compile_toolchain() -> &'static (String, Vec<String>, bool) {
     })
 }
 
+/// Source size from which the wide-op helpers are compiled out of line; see
+/// `compile_key`.
+const VW_OUTLINE_MIN_BYTES: usize = 64 << 20;
+
 /// The compiler, its flags and the cache hash for `src`.
 fn compile_key(src: &str) -> (String, Vec<String>, String) {
     let (cc_name, base_flags, event_noslp) = compile_toolchain();
@@ -6991,6 +7001,11 @@ fn compile_key(src: &str) -> (String, Vec<String>, String) {
     // emit_dataflow_function).
     if src.starts_with("// AOT-C generated (noslp)") {
         flags.push("-fno-tree-slp-vectorize".to_string());
+    }
+    // A huge source keeps the wide-op helpers out of line: inlined, every
+    // call unrolls its word loop, which dominates the host compile.
+    if src.len() >= VW_OUTLINE_MIN_BYTES {
+        flags.push("-DVERYL_VW_OUTLINE".to_string());
     }
 
     // Cache key = version + compiler + flags + target arch/OS + source.
@@ -7084,7 +7099,11 @@ fn compile_source_in(cache_dir: &Path, src: &str, slots: usize) -> Result<Emitte
         #[cfg(unix)]
         let out = {
             let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg(staged.script).args(&staged.args);
+            cmd.arg("-c")
+                .arg(staged.script)
+                .args(&staged.args)
+                // The slot pipe on fd 9 exists only under `HANDOFF_SCRIPT`.
+                .env_remove("VERYL_AOT_TK");
             // Own process group: a group-delivered signal (Ctrl-C on the
             // run, a harness killing its group) must not take the publish
             // down with it.
@@ -7378,7 +7397,6 @@ pub fn detach_pending_compiles() {
     let Ok(cache_dir) = aot_c_cache_dir() else {
         return;
     };
-    let quote = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"));
     let mut list = String::new();
     let mut seen = HashSet::default();
     for job in &jobs {
@@ -7397,18 +7415,22 @@ pub fn detach_pending_compiles() {
             continue;
         };
         // `exec` keeps the pid written into the lock for the compile.
-        let temps: Vec<String> = staged.temps.iter().map(|t| quote(t.as_os_str())).collect();
+        let temps: Vec<String> = staged
+            .temps
+            .iter()
+            .map(|t| sh_quote(t.as_os_str()))
+            .collect();
         let mut body = format!(
             "rm -f \"$0\"\n[ -e {so} ] && {{ rm -f {t}; exit 0; }}\n( set -C; {rec} > {lk} ) 2>/dev/null || {{ rm -f {t}; exit 0; }}\nexec /bin/sh -c {}",
-            quote(staged.script.as_ref()),
-            so = quote(so_path.as_os_str()),
-            lk = quote(lock_path.as_os_str()),
+            sh_quote(staged.script.as_ref()),
+            so = sh_quote(so_path.as_os_str()),
+            lk = sh_quote(lock_path.as_os_str()),
             rec = LOCK_RECORD_SH,
             t = temps.join(" "),
         );
         for a in &staged.args {
             body.push(' ');
-            body.push_str(&quote(a));
+            body.push_str(&sh_quote(a));
         }
         body.push('\n');
         let job_path = cache_dir.join(format!("veryl_aot_{hash}.{}.job", temp_infix()));
@@ -7426,11 +7448,13 @@ pub fn detach_pending_compiles() {
     }
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
-        .arg(r#"nice -n "$1" xargs -0 -P "$2" -n 1 /bin/sh < "$3"; rm -f "$3""#)
+        .arg(HANDOFF_SCRIPT)
         .arg("sh")
         .arg(compile_nice().to_string())
         .arg(runners.to_string())
         .arg(&list_path)
+        .arg(pool.slots.to_string())
+        .arg(jobs.len().min(4 * pool.slots).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -7443,6 +7467,24 @@ pub fn detach_pending_compiles() {
 
 #[cfg(not(unix))]
 pub fn detach_pending_compiles() {}
+
+/// Runs the handed-off job files listed NUL-separated in `$3`, at nice `$1`.
+///
+/// The jobs share one pool of `$4` compiler slots: a pipe on fd 9 holding one
+/// byte per slot, which each compile takes and puts back (`$VERYL_AOT_TK` tells
+/// the compile scripts it is there).  A fixed share per job would leave a large
+/// job compiling its units one at a time while the slots of the small jobs that
+/// already finished sit idle.  `$5` jobs run at a time, more than the slots so
+/// that a job waiting on its link does not leave one idle, but bounded: each
+/// running job keeps a shell per unit waiting on the pipe.  Without a FIFO, `$2`
+/// jobs run at a time on their own shares.
+#[cfg(unix)]
+const HANDOFF_SCRIPT: &str = r#"p=$2; f="$3.tk"; if mkfifo "$f" 2>/dev/null; then exec 9<>"$f"; rm -f "$f"; i=0; while [ "$i" -lt "$4" ]; do echo >&9; i=$((i + 1)); done; VERYL_AOT_TK=1; export VERYL_AOT_TK; p=$5; fi; nice -n "$1" xargs -0 -P "$p" -n 1 /bin/sh < "$3"; rm -f "$3""#;
+
+#[cfg(unix)]
+fn sh_quote(s: &std::ffi::OsStr) -> String {
+    format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"))
+}
 
 /// Compile one source and publish it, releasing the compile lock (`$lk`) at
 /// the end — from the script, not just from `Drop`, because the shell outlives
@@ -7458,7 +7500,7 @@ pub fn detach_pending_compiles() {}
 /// that argument list must agree, or a compiler flag silently lands in the
 /// slot after it and never reaches the compile.
 #[cfg(unix)]
-const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; if "$cc" "$@" -o "$tso" "$tc"; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" "$@" -o "$tso" "$tc"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; if [ "$r" = 0 ]; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// [`COMPILE_SCRIPT`] for a source split into units: compile them at once,
 /// link, publish.  Same contract otherwise — one shell owns the publish and
@@ -7473,8 +7515,12 @@ const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; l
 /// most `$9` run at once, the slots the pool gave the job.  Without a portable
 /// wait for any child, the next unit waits for the oldest running one, so a
 /// slot may idle while that one finishes.
+///
+/// Under [`HANDOFF_SCRIPT`] the units and the link instead draw from its
+/// shared slot pipe, so every unit is started and the pipe bounds how many
+/// compilers run.
 #[cfg(unix)]
-const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; "$cc" $cf -c "$u" -o "$u.o" & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || j=$#; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; ( [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" $cf -c "$u" -o "$u.o"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; exit $r ) & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && { [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" -shared -fPIC -o "$tso" $os; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; [ "$r" = 0 ]; }; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// Whether a successful compile keeps its C source beside the `.so`
 /// (`VERYL_AOT_C_KEEP_SOURCE=1`).  Off by default: nothing reads it back, and
@@ -18151,6 +18197,84 @@ mod tests {
         assert_eq!(seen.len(), units.len() + 1);
         assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
         assert!(seen.contains(&2), "the slots must be used: {seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_jobs_share_their_slots() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_handoff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_cc = tmp.join("slow_cc.sh");
+        write_executable(
+            &fake_cc,
+            &format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 : > \"$out.run\"\nls {d}/*.run | wc -l >> {d}/seen\nsleep 0.2\n\
+                 rm -f \"$out.run\"\n: > \"$out\"\n",
+                d = tmp.display()
+            ),
+        );
+        let cc = fake_cc.to_string_lossy();
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+        let mut list = String::new();
+        let mut published = Vec::new();
+        for job in 0..2 {
+            let tmp_c = tmp.join(format!("j{job}.c"));
+            fs::write(&tmp_c, b"").unwrap();
+            let units: Vec<PathBuf> = (0..4).map(|i| tmp.join(format!("j{job}.u{i}.c"))).collect();
+            for u in &units {
+                fs::write(u, b"").unwrap();
+            }
+            let so_path = tmp.join(format!("p{job}.so"));
+            let paths = CompileScriptPaths {
+                cc: &cc,
+                tmp_so: &tmp.join(format!("j{job}.so")),
+                tmp_c: &tmp_c,
+                published_c: None,
+                published_so: &so_path,
+                lock: None,
+                log: &tmp.join(format!("j{job}.log")),
+            };
+            // A share of one slot each, which the shared pipe overrides.
+            let args = split_script_args(&paths, &flags, &units, 1);
+            let mut body = format!(
+                "exec /bin/sh -c {}",
+                sh_quote(SPLIT_COMPILE_SCRIPT.as_ref())
+            );
+            for a in &args {
+                body.push(' ');
+                body.push_str(&sh_quote(a));
+            }
+            let job_path = tmp.join(format!("j{job}.job"));
+            fs::write(&job_path, body).unwrap();
+            list.push_str(&job_path.to_string_lossy());
+            list.push('\0');
+            published.push(so_path);
+        }
+        let list_path = tmp.join("handoff.list");
+        fs::write(&list_path, list).unwrap();
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(HANDOFF_SCRIPT)
+            .args(["sh", "0", "1"])
+            .arg(&list_path)
+            .args(["3", "2"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            published.iter().all(|p| p.exists()),
+            "both jobs must publish"
+        );
+        let seen: Vec<usize> = fs::read_to_string(tmp.join("seen"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert!(seen.iter().all(|&n| n <= 3), "{seen:?}");
+        assert!(seen.contains(&3), "the shared slots must be used: {seen:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 
