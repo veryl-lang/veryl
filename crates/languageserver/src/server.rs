@@ -66,6 +66,7 @@ pub enum MsgToServer {
     Initialize {
         capability: Capability,
     },
+    PreloadWorkspace(Vec<Url>),
     DidOpen {
         url: Url,
         text: String,
@@ -302,6 +303,7 @@ impl Server {
                     self.work_done_progress = capability.work_done_progress;
                     self.semantic_tokens_refresh = capability.semantic_tokens_refresh;
                 }
+                MsgToServer::PreloadWorkspace(urls) => self.preload_workspace(urls),
                 MsgToServer::DidOpen { url, text, version } => self.did_open(&url, &text, version),
                 MsgToServer::DidChange { url, text, version } => {
                     self.on_change(&url, &text, version)
@@ -391,6 +393,35 @@ impl Server {
 }
 
 impl Server {
+    fn preload_workspace(&mut self, urls: Vec<Url>) {
+        for url in urls {
+            let Some(path) = url.to_file_path() else {
+                continue;
+            };
+            let candidate = if path.is_dir() {
+                path.join("Veryl.toml")
+            } else {
+                path.into_owned()
+            };
+            let Ok(metadata_path) = Metadata::search_from(&candidate) else {
+                continue;
+            };
+            if self.loaded_projects.contains_key(&metadata_path)
+                || self
+                    .background_tasks
+                    .iter()
+                    .any(|task| task.metadata.metadata_path == metadata_path)
+            {
+                continue;
+            }
+            if let Ok(metadata) = Metadata::load(&metadata_path)
+                && let Some(manifest_url) = Url::from_file_path(&metadata_path)
+            {
+                self.queue_background_analysis(metadata, &manifest_url);
+            }
+        }
+    }
+
     fn did_open(&mut self, url: &Url, text: &str, version: i32) {
         if let Ok(metadata) = self.get_metadata(url)
             && !self.loaded_projects.contains_key(&metadata.metadata_path)
