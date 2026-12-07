@@ -9,6 +9,7 @@ pub mod cmd_doc;
 pub mod cmd_dump;
 pub mod cmd_fmt;
 pub mod cmd_init;
+pub mod cmd_mcp;
 pub mod cmd_metadata;
 pub mod cmd_migrate;
 pub mod cmd_new;
@@ -96,9 +97,14 @@ pub enum Commands {
     Test(OptTest),
     Synth(OptSynth),
     Translate(OptTranslate),
+    Mcp(OptMcp),
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
+
+/// Run a Model Context Protocol (MCP) server over stdio
+#[derive(Args, Clone, Debug, Default)]
+pub struct OptMcp {}
 
 /// Translate SystemVerilog files into Veryl source
 #[derive(Args)]
