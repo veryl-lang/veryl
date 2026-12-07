@@ -96,3 +96,22 @@ jobs:
         r2-bucket: ${{ secrets.R2_BUCKET }}
         source-dir: upload
         destination-dir: ./toolchain/nightly/
+    # The benchmark measures the x86_64 Linux build it was told about, so it
+    # is told right after that build is uploaded.
+    - name: Benchmark token
+      id: benchmark-token
+      if: matrix.os == 'ubuntu-latest'
+      uses: actions/create-github-app-token@v3.4.0
+      with:
+        client-id: ${{ secrets.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_KEY }}
+        repositories: benchmark
+        permission-contents: write
+    - name: Benchmark dispatch
+      if: matrix.os == 'ubuntu-latest'
+      uses: peter-evans/repository-dispatch@v4.0.1
+      with:
+        token: ${{ steps.benchmark-token.outputs.token }}
+        repository: veryl-lang/benchmark
+        event-type: nightly
+        client-payload: '{"sha": "${{ github.sha }}"}'

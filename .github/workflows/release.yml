@@ -160,6 +160,28 @@ jobs:
         event-type: release
         client-payload: '{"ref": "${{ github.ref_name }}"}'
 
+  # The benchmark downloads the published archive, so this waits for
+  # `release`.
+  benchmark:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+    - name: Token
+      id: token
+      uses: actions/create-github-app-token@v3.4.0
+      with:
+        client-id: ${{ secrets.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_KEY }}
+        repositories: benchmark
+        permission-contents: write
+    - name: Repository Dispatch
+      uses: peter-evans/repository-dispatch@v4.0.1
+      with:
+        token: ${{ steps.token.outputs.token }}
+        repository: veryl-lang/benchmark
+        event-type: release
+        client-payload: '{"tag": "${{ github.ref_name }}"}'
+
   highlightjs:
     if: github.event_name == 'push' || inputs.target == 'highlightjs'
     permissions:
