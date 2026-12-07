@@ -21942,6 +21942,88 @@ fn instance_of_alias_interface_binds_target_args() {
 }
 
 #[test]
+fn instance_through_proto_package_alias_binds_package_argument() {
+    // `PKG::ADDER`, `PKG::BUS` and `PKG::INC` name the aliases of the proto
+    // package bounding `PKG`. The generic map must lead them to those of the
+    // package given as `PKG`; otherwise the body-less proto module was
+    // instantiated, and the interface and the function were rejected.
+    let code = r#"
+    proto module AdderProto (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+    );
+    proto interface BusProto {
+        var d: logic<8>;
+        modport mp {
+            d: input,
+        }
+    }
+    interface Bus for BusProto {
+        var d: logic<8>;
+        modport mp {
+            d: input,
+        }
+    }
+    proto package IncProtoPkg {
+        function inc (
+            a: input logic<8>,
+        ) -> logic<8> ;
+    }
+    package IncPkg for IncProtoPkg {
+        function inc (
+            a: input logic<8>,
+        ) -> logic<8> {
+            return a + 2;
+        }
+    }
+    proto package AdderProtoPkg {
+        alias module    ADDER: AdderProto;
+        alias interface BUS  : BusProto;
+        alias package   INC  : IncProtoPkg;
+    }
+    module Adder for AdderProto (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+    ) {
+        assign o_y = i_a + 1;
+    }
+    package AdderPkg::<M: AdderProto, I: BusProto> for AdderProtoPkg {
+        alias module    ADDER = M;
+        alias interface BUS   = I;
+        alias package   INC   = IncPkg;
+    }
+    module Sub::<PKG: AdderProtoPkg> (
+        i_a  : input  logic<8>,
+        o_pkg: output logic<8>,
+        o_fn : output logic<8>,
+    ) {
+        assign o_fn = PKG::INC::inc(i_a);
+        inst bus: PKG::BUS;
+        assign bus.d = i_a;
+        inst u: PKG::ADDER (
+            i_a: bus.d,
+            o_y: o_pkg,
+        );
+    }
+    module Top (
+        i_a  : input  logic<8>,
+        o_pkg: output logic<8>,
+        o_fn : output logic<8>,
+    ) {
+        inst u: Sub::<AdderPkg::<Adder, Bus>> (
+            i_a  ,
+            o_pkg,
+            o_fn ,
+        );
+    }
+    "#;
+    let top = generic_function_top_ir(code);
+    assert!(top.contains("module Adder {"), "{top}");
+    assert!(top.contains("var1 = (var0 + 32'sh00000001);"), "{top}");
+    assert!(top.contains("var4 = (var5 + 32'sh00000002);"), "{top}");
+}
+
+#[test]
 fn type_inference_not_supported() {
     // Binary arithmetic is not an inferable expression shape.
     let code = r#"
