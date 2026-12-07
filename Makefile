@@ -78,7 +78,7 @@ watch:
 
 install:
 	verylup install local
-	cargo install --profile release-verylup --path crates/mdbook
+	cargo install --locked --profile release-verylup --path crates/mdbook
 
 gen_sv:
 	cargo run --bin veryl -- build
