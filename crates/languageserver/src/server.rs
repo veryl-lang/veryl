@@ -126,11 +126,15 @@ pub enum MsgFromServer {
     Formatting(Option<Vec<TextEdit>>),
 }
 
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
+
 pub struct BackgroundTask {
     metadata: Metadata,
     paths: Vec<PathSet>,
     total: usize,
     progress: bool,
+    last_progress_at: Option<Instant>,
+    last_progress_pcnt: Option<u32>,
 }
 
 pub enum ServerConfigItem {
@@ -294,11 +298,19 @@ impl Server {
         }
         if let Some(path) = task.paths.pop() {
             self.background_analyze(&path, &task.metadata);
-            let pcnt = (task.total - task.paths.len()) * 100 / task.total;
-            self.progress_report(
-                &format!("{}", path.src.file_name().unwrap().to_string_lossy()),
-                pcnt as u32,
-            );
+            let pcnt = ((task.total - task.paths.len()) * 100 / task.total) as u32;
+            let should_report = task.last_progress_pcnt != Some(pcnt)
+                && task
+                    .last_progress_at
+                    .is_none_or(|t| t.elapsed() >= PROGRESS_REPORT_INTERVAL);
+            if should_report {
+                self.progress_report(
+                    &format!("{}", path.src.file_name().unwrap().to_string_lossy()),
+                    pcnt,
+                );
+                task.last_progress_at = Some(Instant::now());
+                task.last_progress_pcnt = Some(pcnt);
+            }
         }
         if !task.paths.is_empty() {
             self.background_tasks.push_front(task);
@@ -494,6 +506,8 @@ impl Server {
                 metadata,
                 paths,
                 progress: false,
+                last_progress_at: None,
+                last_progress_pcnt: None,
             });
         }
     }
@@ -888,11 +902,6 @@ impl Server {
             if let (Some(inc), Some(wm)) = (self.incremental.get(metadata), watermark.as_ref()) {
                 inc.capture(path, &text, wm, cacheable);
             }
-
-            block_on(self.client.log_message(
-                MessageType::INFO,
-                format!("background_analyze: {}", src.to_string_lossy()),
-            ));
         }
     }
 
