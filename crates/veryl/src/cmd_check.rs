@@ -68,7 +68,7 @@ struct Location {
     column: usize,
 }
 
-fn display_path(path: &Path, root: &Path) -> String {
+pub(crate) fn display_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
@@ -230,7 +230,7 @@ impl CmdCheck {
         }
     }
 
-    fn analyze(&self, metadata: &mut Metadata, fail_fast: bool) -> Result<CheckError> {
+    pub(crate) fn analyze(&self, metadata: &mut Metadata, fail_fast: bool) -> Result<CheckError> {
         let paths = metadata.paths(&self.opt.files, true, true)?;
 
         let options = AnalyzeOptions {
@@ -262,7 +262,7 @@ impl CmdCheck {
 /// Rewrites the sources with every suggested fix. Nothing is applied while an
 /// error without a fix remains: analysis past such an error can miss
 /// references, so a variable reported unused may in fact be used.
-fn apply_fixes(check_error: &CheckError, project_path: &Path) -> Result<()> {
+pub(crate) fn apply_fixes(check_error: &CheckError, project_path: &Path) -> Result<()> {
     if check_error.dropped_errors()
         || check_error
             .related
