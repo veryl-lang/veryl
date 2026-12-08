@@ -4628,8 +4628,8 @@ pub fn get_overridden_params(
     arg: &ComponentInstantiation,
 ) -> IrResult<HashMap<VarPath, (Comptime, ir::Expression)>> {
     let token: TokenRange = arg.scoped_identifier.as_ref().into();
-    let symbol =
-        symbol_table::resolve(arg.scoped_identifier.as_ref()).map_err(|_| ir_error!(token))?;
+    let path = context.resolve_path(arg.scoped_identifier.as_ref().into());
+    let symbol = symbol_table::resolve(&path).map_err(|_| ir_error!(token))?;
     // An `alias module` has its own namespace, and the parameters live in the
     // TARGET's. Resolving them in the alias's finds nothing, and the loop
     // below skips what it cannot resolve -- so every override through an

@@ -291,13 +291,15 @@ impl VariableElement {
     }
 }
 
+/// The part of a variable's metadata that does not depend on where it is
+/// stored.  Relocating a subtree or relaying out the comb buffer rewrites only
+/// `VariableMeta::elements`, so the copies share this.
 #[derive(Clone, Debug)]
-pub struct VariableMeta {
+pub struct VariableShape {
     pub path: VarPath,
     pub r#type: Type,
     pub width: usize,
     pub native_bytes: usize,
-    pub elements: Vec<VariableElement>,
     /// initial value for each element; used when instantiating
     pub initial_values: Vec<Value>,
     /// All elements share one buffer kind, giving the array a single stride for
@@ -308,6 +310,19 @@ pub struct VariableMeta {
     /// that an operation on its bits sees; `None` when the length of its text
     /// is not known before the simulation starts.
     pub string_width: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariableMeta {
+    pub shape: std::sync::Arc<VariableShape>,
+    pub elements: Vec<VariableElement>,
+}
+
+impl std::ops::Deref for VariableMeta {
+    type Target = VariableShape;
+    fn deref(&self) -> &VariableShape {
+        &self.shape
+    }
 }
 
 impl VariableMeta {
@@ -720,14 +735,16 @@ pub fn create_variable_meta(
         }
 
         let meta = VariableMeta {
-            path: v.path.clone(),
-            r#type: v.r#type.clone(),
-            width,
-            native_bytes: nb,
+            shape: std::sync::Arc::new(VariableShape {
+                path: v.path.clone(),
+                r#type: v.r#type.clone(),
+                width,
+                native_bytes: nb,
+                initial_values,
+                uniform_buffer,
+                string_width,
+            }),
             elements,
-            initial_values,
-            uniform_buffer,
-            string_width,
         };
         variables.insert(*k, meta);
     }
