@@ -262,6 +262,30 @@ impl Signature {
                         .append(&mut found.inner_namespace().paths.to_vec());
                 }
             }
+        } else {
+            // Known template arguments still size nested interfaces. Symbolic
+            // caller arguments cannot be substituted by name in the callee.
+            let path = context.resolve_path(path);
+            for map in path.to_generic_maps() {
+                for (name, arg) in map.map {
+                    let literal = if arg.to_literal().is_some() {
+                        Some(arg)
+                    } else if let Ok(symbol) = symbol_table::resolve(&arg)
+                        && let SymbolKind::GenericParameter(parameter) = &symbol.found.kind
+                    {
+                        parameter
+                            .default_value
+                            .as_ref()
+                            .filter(|value| value.to_literal().is_some())
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(literal) = literal {
+                        sig.add_generic_parameter(name, literal);
+                    }
+                }
+            }
         }
 
         Some(sig)
