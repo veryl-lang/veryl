@@ -39,7 +39,11 @@ pub mod value;
 pub mod wavedrom;
 pub use analyzer::Analyzer;
 pub use analyzer_error::{AnalyzerError, CachedDiagnostic, InstanceNote, SuggestedFix};
+pub mod diagnostic_docs {
+    include!(concat!(env!("OUT_DIR"), "/diagnostic_docs.rs"));
+}
 pub use conv::Context;
+pub use diagnostic_docs::{DIAGNOSTIC_DOCS, DiagnosticDoc};
 #[cfg(test)]
 mod tests;
 

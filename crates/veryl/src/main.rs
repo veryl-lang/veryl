@@ -103,6 +103,10 @@ fn main() -> Result<ExitCode> {
             // dummy metadata
             (Metadata::create_default("dummy").unwrap(), None)
         }
+        Commands::Check(ref x) if x.explain.is_some() => {
+            // `veryl check --explain` does not require a Veryl.toml project
+            (Metadata::create_default("dummy").unwrap(), None)
+        }
         Commands::External(_) => unreachable!(),
         _ => {
             let metadata_path = Metadata::search_from_current()?;
