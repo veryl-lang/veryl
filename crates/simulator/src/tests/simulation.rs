@@ -9511,6 +9511,56 @@ fn struct_constructor_unsized_member_in_array() {
 }
 
 #[test]
+fn struct_constructor_narrows_runtime_members() {
+    let code = r#"
+    module Top (
+        narrow: input logic, count: input logic<7>, address: input logic<64>,
+        selector: input logic<32>, packed_address: output logic<64>,
+        packed_selector: output logic<32>, packed_length: output logic<3>,
+    ) {
+        struct Request {
+            address: logic<64>, selector: logic<32>, size: logic<3>,
+            length: logic<3>, data: logic<512>,
+        }
+        var value: Request;
+        always_comb {
+            value = Request'{
+                address: address, selector: selector, size: if narrow ? 0 : 3,
+                length: if narrow ? 0 : (count - 1) as 3, data: 0,
+            };
+            if narrow { value.address = address; }
+        }
+        assign packed_address = value.address;
+        assign packed_selector = value.selector;
+        assign packed_length = value.length;
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("address", Value::new(0x1234_5678_9abc_def0, 64, false));
+        sim.set("selector", Value::new(0xdead_beef, 32, false));
+        for (narrow, count, length) in [(0, 8, 7), (0, 3, 2), (1, 3, 0)] {
+            sim.set("narrow", Value::new(narrow, 1, false));
+            sim.set("count", Value::new(count, 7, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("packed_address").unwrap(),
+                Value::new(0x1234_5678_9abc_def0, 64, false)
+            );
+            assert_eq!(
+                sim.get("packed_selector").unwrap(),
+                Value::new(0xdead_beef, 32, false)
+            );
+            assert_eq!(
+                sim.get("packed_length").unwrap(),
+                Value::new(length, 3, false)
+            );
+        }
+    }
+}
+
+#[test]
 fn struct_constructor_ff() {
     let code = r#"
     module Top (
