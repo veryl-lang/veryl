@@ -1,6 +1,6 @@
 [package]
 name                  = "veryl-component"
-version               = "0.1.2"
+version               = "0.2.0"
 authors.workspace     = true
 repository.workspace  = true
 keywords.workspace    = true
@@ -14,11 +14,12 @@ exclude               = ["veryl.types.json"]
 
 [package.metadata.release]
 # Block the release if the public API broke without a version bump.
-pre-release-hook = ["cargo", "semver-checks", "check-release", "--package", "veryl-component"]
+pre-release-hook = ["../../support/scripts/semver_check.sh", "veryl-component", "{{prev_version}}", "{{version}}"]
 
 [dependencies]
 anyhow                 = {workspace = true}
+bnum                   = {workspace = true}
 num-bigint             = {workspace = true}
 smallvec               = {workspace = true}
-veryl-component-macros = {version = "0.1.2", path = "macros"}
-veryl-component-sys    = {version = "0.1.2", path = "sys"}
+veryl-component-macros = {version = "0.2.0", path = "macros"}
+veryl-component-sys    = {version = "0.2.0", path = "sys"}

@@ -48,6 +48,10 @@ impl Event {
         self.initial_index().is_some()
     }
 
+    pub fn is_reset(&self) -> bool {
+        matches!(self, Event::Reset(..))
+    }
+
     pub fn next_initial(existing: u32) -> Event {
         if existing == 0 {
             Event::Initial

@@ -7,7 +7,7 @@
 use crate::case;
 use crate::modport::{self, Direction, FieldSpec};
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
-use quote::quote;
+use quote::{format_ident, quote};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use syn::ext::IdentExt;
@@ -240,6 +240,25 @@ fn default_expr(ty: &ExportType) -> TokenStream2 {
     }
 }
 
+/// The `bnum` integer of a width beyond 128 bits: the width rounded up to
+/// a power of two, as for the primitives, up to `U8192` / `I8192`, and
+/// beyond them to a multiple of 64.
+fn bnum_type(width: u32, signed: bool) -> TokenStream2 {
+    let krate = quote!(::veryl_component::bnum);
+    if width <= 8192 {
+        let bits = width.next_power_of_two();
+        let ty = format_ident!("{}{bits}", if signed { "I" } else { "U" });
+        quote!(#krate::types::#ty)
+    } else {
+        let bytes = Literal::u32_unsuffixed(width.div_ceil(64) * 8);
+        if signed {
+            quote!(#krate::Int<#bytes>)
+        } else {
+            quote!(#krate::Uint<#bytes>)
+        }
+    }
+}
+
 struct Ctx {
     /// The package being imported, whose types are named as they are.
     current: String,
@@ -281,13 +300,12 @@ impl Ctx {
                     (..=32, false) => quote!(u32),
                     (..=64, false) => quote!(u64),
                     (..=128, false) => quote!(u128),
-                    (_, false) => quote!(#krate::num_bigint::BigUint),
                     (..=8, true) => quote!(i8),
                     (..=16, true) => quote!(i16),
                     (..=32, true) => quote!(i32),
                     (..=64, true) => quote!(i64),
                     (..=128, true) => quote!(i128),
-                    (_, true) => quote!(#krate::num_bigint::BigInt),
+                    (_, signed) => bnum_type(*width, signed),
                 };
                 let width = Literal::u32_unsuffixed(*width);
                 (rust, quote!(#width))
@@ -377,11 +395,24 @@ impl Ctx {
                 signed,
                 value,
             } => {
+                let msg = format!("`{value}` is not a value of {width} bits");
+                let err = || self.err(&msg);
                 if *width > 128 {
-                    return Err(self.err("a constant wider than 128 bits has no Rust constant"));
-                }
-                let err = || self.err(format!("`{value}` is not a value of {width} bits"));
-                if *width == 1 && !*signed {
+                    // `bnum`'s integers have no literal: parse the decimal at
+                    // compile time.
+                    let digits = value.strip_prefix('-').filter(|_| *signed).unwrap_or(value);
+                    if digits.is_empty() || !digits.bytes().all(|x| x.is_ascii_digit()) {
+                        return Err(err());
+                    }
+                    let ty = bnum_type(*width, *signed);
+                    let lit = Literal::string(value);
+                    quote! {
+                        match <#ty>::from_str_radix(#lit, 10) {
+                            ::core::result::Result::Ok(x) => x,
+                            ::core::result::Result::Err(_) => ::core::panic!(#msg),
+                        }
+                    }
+                } else if *width == 1 && !*signed {
                     if value != "0" {
                         quote!(true)
                     } else {
@@ -488,6 +519,10 @@ impl Ctx {
                 const WIDTH: u32 = #width;
             }
 
+            impl #krate::Enum for #ident {
+                const VARIANTS: &'static [(Self, u128)] = &[#((Self::#variants, #values),)*];
+            }
+
             impl #krate::Packed for #ident {
                 #[inline]
                 fn fits(width: u32) -> bool {
@@ -557,7 +592,7 @@ impl Ctx {
         }
         let struct_name = ident.to_string();
         Ok(quote! {
-            #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
             pub struct #ident {
                 #(pub #fields: #types,)*
             }

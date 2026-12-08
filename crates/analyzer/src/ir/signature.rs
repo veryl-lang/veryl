@@ -3,7 +3,9 @@ use crate::generic_inference_table;
 use crate::ir::ValueVariant;
 use crate::namespace::Namespace;
 use crate::symbol::GenericMap;
-use crate::symbol::{GenericBoundKind, SymbolId, SymbolKind, TypeKind};
+use crate::symbol::{
+    AliasInterfaceProperty, AliasModuleProperty, GenericBoundKind, SymbolId, SymbolKind, TypeKind,
+};
 use crate::symbol_path::GenericSymbolPath;
 use crate::value::Value;
 use crate::{scope, symbol_table};
@@ -125,9 +127,12 @@ impl Signature {
         self.modport_signatures.sort();
     }
 
-    pub fn from_path(context: &mut Context, mut path: GenericSymbolPath) -> Option<Self> {
+    pub fn from_path(context: &mut Context, path: GenericSymbolPath) -> Option<Self> {
         let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
-        path.resolve_imported(scope, &define_context, None);
+        // Apply generic maps before unaliasing: an alias reached through a
+        // generic parameter bound by a proto package is the one of the package
+        // given as its argument, not the proto one.
+        let mut path = context.resolve_path(path);
         path.unalias(None);
 
         let symbol = symbol_table::resolve(&path).ok()?;
@@ -165,8 +170,15 @@ impl Signature {
                 }
                 Self::new(symbol.found.id)
             }
-            SymbolKind::AliasModule(x) if x.is_proto => {
-                let symbol = symbol_table::resolve(&x.target).ok()?;
+            SymbolKind::AliasModule(AliasModuleProperty {
+                target,
+                is_proto: true,
+            })
+            | SymbolKind::AliasInterface(AliasInterfaceProperty {
+                target,
+                is_proto: true,
+            }) => {
+                let symbol = symbol_table::resolve(target).ok()?;
                 return Some(Signature::new(symbol.found.id));
             }
             _ => return None,

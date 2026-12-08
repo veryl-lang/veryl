@@ -1,0 +1,70 @@
+module CaseWildcard (
+    i_a: input  logic<8>,
+    o_b: output logic<8>,
+    o_c: output logic<8>,
+) {
+    always_comb {
+        case i_a {
+            8'b0000_00xx   : o_b = 8'd1;
+            8'b0001_xxxx   : o_b = 8'd2;
+            8'd100..=8'd200: o_b = 8'd3;
+            default        : o_b = 8'd0;
+        }
+    }
+
+    assign o_c = case i_a {
+        8'b0000_00xx   : 8'd1,
+        8'b0001_xxxx   : 8'd2,
+        8'd100..=8'd200: 8'd3,
+        default        : 8'd0,
+    };
+}
+
+#[test(test_case_wildcard)]
+module test_case_wildcard {
+    inst clk: $tb::clock_gen;
+
+    var a: logic<8>;
+    var b: logic<8>;
+    var c: logic<8>;
+
+    inst dut: CaseWildcard (
+        i_a: a,
+        o_b: b,
+        o_c: c,
+    );
+
+    initial {
+        a = 8'b0000_0011;
+        clk.next();
+        $assert(b == 8'd1);
+        $assert(c == 8'd1);
+
+        a = 8'b0000_0100;
+        clk.next();
+        $assert(b == 8'd0);
+        $assert(c == 8'd0);
+
+        a = 8'b0001_1010;
+        clk.next();
+        $assert(b == 8'd2);
+        $assert(c == 8'd2);
+
+        a = 8'b0011_0000;
+        clk.next();
+        $assert(b == 8'd0);
+        $assert(c == 8'd0);
+
+        a = 8'd150;
+        clk.next();
+        $assert(b == 8'd3);
+        $assert(c == 8'd3);
+
+        a = 8'd201;
+        clk.next();
+        $assert(b == 8'd0);
+        $assert(c == 8'd0);
+
+        $finish();
+    }
+}

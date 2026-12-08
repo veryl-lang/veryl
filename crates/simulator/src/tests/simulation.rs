@@ -27526,6 +27526,43 @@ fn bug8_mixed_comb_ff_array_shift() {
     }
 }
 
+#[test]
+fn mixed_array_initial_write_preserves_its_neighbor() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var lanes: logic<8> [3];
+        assign lanes[0] = data;
+        always_ff (clk) {
+            lanes[1] = lanes[0];
+            lanes[2] = lanes[1];
+        }
+        initial {
+            lanes[2] = 8'h51;
+            lanes[1] = 8'ha7;
+        }
+        assign value = {lanes[2], lanes[1]};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'h51"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'ha7"), "{config:?} {dump}");
+        sim.step(&clk);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'ha7"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'h23"), "{config:?} {dump}");
+    }
+}
+
 // A mixed comb/FF array reached through a RUNTIME index has no single stride;
 // the simulator must report a clean `unsupported_description` diagnostic rather
 // than panic or compute a garbage stride.
@@ -37888,6 +37925,122 @@ fn aot_c_event_stores_at_a_runtime_bit_position() {
 }
 
 #[test]
+fn aot_c_event_finish_stops_on_the_interpreters_cycle() {
+    // An event's `$finish` keeps the event on AOT-C and requests the stop on
+    // the same cycle as the interpreter.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    let code = r#"
+    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
+        var r: logic<8>;
+        always_ff (clk, rst) {
+            if_reset { r = 0; } else {
+                r = r + 1;
+                if r == 5 { $finish(); }
+            }
+        }
+        assign o = r;
+    }
+    "#;
+    let aot = analyze(code, &dataflow_event_config());
+    assert!(
+        aot.event_statements
+            .keys()
+            .all(|e| aot.whole_events.contains_key(e)),
+        "every event must compile whole"
+    );
+    let mut sims = [
+        Simulator::new(analyze(code, &Config::default()), None),
+        Simulator::new(aot, None),
+    ];
+    for sim in &mut sims {
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+    }
+    for cycle in 0..8 {
+        let stops: Vec<bool> = sims
+            .iter_mut()
+            .map(|sim| {
+                let clk = sim.get_clock("clk").unwrap();
+                sim.step(&clk);
+                sim.status.stop_requested()
+            })
+            .collect();
+        assert_eq!(stops[0], stops[1], "cycle {cycle}");
+        assert_eq!(stops[0], cycle >= 5, "cycle {cycle}");
+    }
+}
+
+#[test]
+fn aot_c_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
+    // A 128-bit element picked by one runtime index and a byte of it by
+    // another, read and written, stays on AOT-C and agrees with the
+    // interpreter.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    let code = r#"
+    module Top (
+        clk: input clock, rst: input reset,
+        i: input logic<3>, j: input logic<4>, k: input logic<3>, l: input logic<4>, v: input logic<8>,
+        o: output logic<8>,
+    ) {
+        var m: logic<16, 8> [8];
+        var r: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                for n in 0..8 { m[n] = 0; }
+                r = 0;
+            } else {
+                m[i][j] = v ^ m[k][l];
+                r = m[k][l];
+            }
+        }
+        assign o = r;
+    }
+    "#;
+    let aot = analyze(code, &dataflow_event_config());
+    assert!(
+        aot.event_statements
+            .keys()
+            .filter(|e| matches!(e, crate::ir::Event::Clock(..)))
+            .all(|e| aot.whole_events.contains_key(e)),
+        "the clock event must compile whole"
+    );
+    let mut sims = [
+        Simulator::new(analyze(code, &Config::default()), None),
+        Simulator::new(aot, None),
+    ];
+    for sim in &mut sims {
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+    }
+    let mut rng = crate::tests::Rng(11);
+    for cycle in 0..256 {
+        let inputs = [
+            ("i", rng.next() & 7, 3),
+            ("j", rng.next() & 15, 4),
+            ("k", rng.next() & 7, 3),
+            ("l", rng.next() & 15, 4),
+            ("v", rng.next() & 255, 8),
+        ];
+        let mut outs = Vec::new();
+        for sim in &mut sims {
+            for &(name, x, width) in &inputs {
+                sim.set(name, Value::new(x, width, false));
+            }
+            let clk = sim.get_clock("clk").unwrap();
+            sim.step(&clk);
+            outs.push(sim.get("o"));
+        }
+        assert_eq!(outs[0], outs[1], "cycle {cycle} inputs {inputs:?}");
+    }
+}
+
+#[test]
 fn aot_c_event_reuses_the_compile_of_equal_inputs() {
     // An event whose inputs a previous build compiled loads that `.so` without
     // emitting its source again, and simulates the same.
@@ -38117,7 +38270,9 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         return;
     }
     // A fresh constant keeps the `.so` out of the cache, so the compile is
-    // really asynchronous and the Cranelift cells really run first.
+    // really asynchronous; holding it until the first settle has run makes
+    // the Cranelift cells run first.
+    let hold = crate::backend::aot_c::emit::CompileBatch::begin();
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -38163,7 +38318,11 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
     }
     sim.set("a", v(0x35));
     assert_eq!(sim.get("o").unwrap(), v(0x05));
-    let on_jit = !sim.ir.dataflow_on_aot.get();
+    assert!(
+        !sim.ir.dataflow_on_aot.get(),
+        "the first settle ran on the .so"
+    );
+    drop(hold);
 
     let t = std::time::Instant::now();
     while df.root_set().unwrap().cell.get().is_none() {
@@ -38177,10 +38336,6 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         "o kept x's value from the JIT cells"
     );
     assert!(sim.ir.dataflow_on_aot.get());
-    assert!(
-        on_jit,
-        "the .so landed before the first settle; nothing was handed over"
-    );
 }
 
 #[test]
@@ -40163,6 +40318,53 @@ fn a_block_on_a_false_cycle_keeps_other_blocks_atomic() {
                 sim.get(name).unwrap(),
                 Value::new(value, 8, false),
                 "{name} config={config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn testbench_attribute_child_owns_tb_clock() {
+    let code = r#"
+    #[testbench]
+    module m1 (
+        o_cnt: output logic<8>,
+    ) {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var cnt: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                cnt = 0;
+            } else {
+                cnt += 1;
+            }
+        }
+        assign o_cnt = cnt;
+        initial {
+            rst.assert(clk);
+            clk.next(5);
+            $assert(cnt == EXPECT);
+            $finish();
+        }
+    }
+    #[test(t)]
+    module t {
+        var c: logic<8>;
+        inst dut: m1 (o_cnt: c);
+    }
+    "#;
+    for (expect, pass) in [("5", true), ("6", false)] {
+        let code = code.replace("EXPECT", expect);
+        for config in Config::all() {
+            let ir = analyze_top(&code, &config, "t")
+                .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name).unwrap();
+            assert_eq!(
+                result == TestResult::Pass,
+                pass,
+                "config: {config:?}: {result:?}"
             );
         }
     }

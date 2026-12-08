@@ -83,6 +83,10 @@ pub(crate) fn decline_reason(
 /// Statements a cell may hold before it stops absorbing co-active nodes.
 const CELL_CAP_STMTS: u32 = 64;
 
+/// What a cell call costs beyond its statements, in statements: the dirty-bit
+/// scan, the call and the boundary compare.
+pub(crate) const CELL_CALL_COST: u32 = 24;
+
 /// A byte range and the cells that read it.
 pub type Readers = Vec<(u32, u32, Vec<u32>)>;
 
@@ -94,6 +98,10 @@ pub struct DataflowPlan {
     /// Statement indices per cell, in execution order.  Cells are numbered
     /// in a topological order: a cell only marks cells after it.
     pub cells: Vec<Vec<u32>>,
+    /// Statements a run of each cell executes at most (see `stmt_weight`),
+    /// the unit the settle-entry choice weighs work in: an unrolled loop is
+    /// one top-level statement.
+    pub cell_weight: Vec<u32>,
     /// Comb ranges each cell writes that a later cell reads.
     pub boundary: Vec<Vec<(u32, u32)>>,
     /// `(word, mask)` of the cells reading each cell's boundary outputs.
@@ -328,6 +336,30 @@ pub fn mark_instance_readers(plan: &mut DataflowPlan, layout: &CellLayout) {
     }
 }
 
+/// `(word, mask)` pairs ORed per word, in first-seen order.  The lists can
+/// reach thousands of words (a store into a big array a whole subtree
+/// reads), so past a few words the lookup goes through an index.
+pub(crate) fn merge_word_masks(pairs: impl IntoIterator<Item = (u32, u64)>) -> Vec<(u32, u64)> {
+    const LINEAR_WORDS: usize = 16;
+    let mut words: Vec<(u32, u64)> = Vec::new();
+    let mut at: Option<HashMap<u32, usize>> = None;
+    for (w, m) in pairs {
+        let i = match &mut at {
+            Some(at) => *at.entry(w).or_insert(words.len()),
+            None => words.iter().position(|x| x.0 == w).unwrap_or(words.len()),
+        };
+        if i == words.len() {
+            words.push((w, m));
+        } else {
+            words[i].1 |= m;
+        }
+        if at.is_none() && words.len() > LINEAR_WORDS {
+            at = Some(words.iter().enumerate().map(|(i, x)| (x.0, i)).collect());
+        }
+    }
+    words
+}
+
 fn add_word_mask(list: &mut Vec<(u32, u64)>, w: u32, m: u64) {
     match list.iter_mut().find(|x| x.0 == w) {
         Some(x) => x.1 |= m,
@@ -390,14 +422,7 @@ fn fold_marks(table: &Readers) -> MarkTable {
     table
         .iter()
         .map(|(a, b, readers)| {
-            let mut words: Vec<(u32, u64)> = Vec::new();
-            for &c in readers {
-                let (w, m) = (c / 64, 1u64 << (c % 64));
-                match words.iter_mut().find(|x| x.0 == w) {
-                    Some(x) => x.1 |= m,
-                    None => words.push((w, m)),
-                }
-            }
+            let words = merge_word_masks(readers.iter().map(|&c| (c / 64, 1u64 << (c % 64))));
             (*a, *b, words)
         })
         .collect()
@@ -1176,6 +1201,28 @@ fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Statements one run of `s` executes at most: a branch counts its longest
+/// arm, an unrolled loop every statement in it.  A template call counts as
+/// one, which undercounts it under the whole-settle entry, where it runs every
+/// cell of the template.
+fn stmt_weight(s: &ProtoStatement) -> u32 {
+    let sum = |b: &[ProtoStatement]| b.iter().map(stmt_weight).sum::<u32>();
+    match s {
+        ProtoStatement::For(x) => 1 + sum(&x.body),
+        ProtoStatement::If(x) => 1 + sum(&x.true_side).max(sum(&x.false_side)),
+        ProtoStatement::Case(x) => {
+            1 + x
+                .arms
+                .iter()
+                .map(|a| sum(&a.body))
+                .fold(sum(&x.default), u32::max)
+        }
+        ProtoStatement::SequentialBlock(b) => sum(b),
+        ProtoStatement::CompiledBlock(cb) if cb.hier.is_none() => sum(&cb.original_stmts).max(1),
+        _ => 1,
+    }
+}
+
 /// Groups `stmts` into cells, or `None` when the comb falls outside what the
 /// plan can track.
 ///
@@ -1294,10 +1341,13 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         .max()
         .unwrap_or(0);
     let comp: Vec<u32> = node.iter().map(|&v| comp_of_node[v as usize]).collect();
+    let weight: Vec<u32> = stmts.iter().map(stmt_weight).collect();
     let mut csize = vec![0u32; nc];
+    let mut cweight = vec![0u32; nc];
     let mut cfirst = vec![u32::MAX; nc];
     for (i, &c) in comp.iter().enumerate() {
         csize[c as usize] += 1;
+        cweight[c as usize] += weight[i];
         cfirst[c as usize] = cfirst[c as usize].min(i as u32);
     }
 
@@ -1418,6 +1468,11 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
     let mut cell_of = vec![u32::MAX; nc];
     let mut cell_size: Vec<u32> = Vec::new();
     let mut open: HashMap<u64, u32> = HashMap::default();
+    // A shared signature makes components likely, not certain, to run
+    // together.  One whose work outweighs a call costs less alone than run
+    // idle with its cell, so it joins only components reading exactly its
+    // inputs: no input change then runs it for a co-member.
+    let mut open_heavy: HashMap<&[u64], u32> = HashMap::default();
     // A component with an effect runs every settle, so it gets a cell of its
     // own rather than dragging co-active statements along.
     let mut c_effect = vec![false; nc];
@@ -1436,7 +1491,13 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             .filter_map(|x| span_writer.get(x))
             .map(|&w| cell_of[w as usize])
             .max();
-        let k = match open.get(&sig[cu]) {
+        let heavy = cweight[cu] >= CELL_CALL_COST;
+        let slot = if heavy {
+            open_heavy.get(c_in[cu].as_slice())
+        } else {
+            open.get(&sig[cu])
+        };
+        let k = match slot {
             Some(&k)
                 if floor.is_none_or(|f| f <= k)
                     && cell_size[k as usize] + csize[cu] <= CELL_CAP_STMTS =>
@@ -1446,7 +1507,11 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             _ => {
                 let k = cell_size.len() as u32;
                 cell_size.push(0);
-                open.insert(sig[cu], k);
+                if heavy {
+                    open_heavy.insert(&c_in[cu], k);
+                } else {
+                    open.insert(sig[cu], k);
+                }
                 k
             }
         };
@@ -1592,8 +1657,13 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         c.sort_unstable();
         c.dedup();
     }
+    let cell_weight = cells
+        .iter()
+        .map(|c| c.iter().map(|&i| weight[i as usize]).sum())
+        .collect();
     Some(DataflowPlan {
         cells,
+        cell_weight,
         boundary,
         consumers,
         range_consumers,
@@ -1869,15 +1939,7 @@ fn table_hits(table: &MarkTable, lo: u32, hi: u32) -> Option<MarkSpan> {
     let first = table.partition_point(|t| t.1 <= lo);
     let hit: Vec<&MarkSpan> = table[first..].iter().take_while(|t| t.0 < hi).collect();
     let (a, b) = (hit.first()?.0, hit.last()?.1);
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in &hit {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
+    let words = merge_word_masks(hit.iter().flat_map(|(_, _, c)| c.iter().copied()));
     Some((a, b, words))
 }
 
@@ -1987,6 +2049,21 @@ mod tests {
     use crate::ir::{ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement};
     use veryl_analyzer::value::{Value, ValueU64};
     use veryl_parser::token_range::TokenRange;
+
+    #[test]
+    fn merged_word_masks_match_a_scan_past_the_index_threshold() {
+        let pairs: Vec<(u32, u64)> = (0..200u32)
+            .map(|i| ((i * 7) % 40, 1u64 << (i % 64)))
+            .collect();
+        let mut scanned: Vec<(u32, u64)> = Vec::new();
+        for &(w, m) in &pairs {
+            match scanned.iter_mut().find(|x| x.0 == w) {
+                Some(x) => x.1 |= m,
+                None => scanned.push((w, m)),
+            }
+        }
+        assert_eq!(merge_word_masks(pairs), scanned);
+    }
 
     fn dynamic_store(base: isize, stride: isize, n: usize, width: usize) -> ProtoStatement {
         let index = ProtoExpression::Value {
@@ -2177,6 +2254,50 @@ mod tests {
         let p = plan(&stmts, &inputs(12)).expect("plannable");
         let k = cell_of(&p, 0);
         assert_eq!(p.cells[k], vec![0, 1, 2], "{:?}", p.cells);
+    }
+
+    #[test]
+    fn a_cell_weighs_the_statements_nested_in_it() {
+        // A block of three writes is one top-level statement but three
+        // statements of work, as an unrolled loop is.
+        let v = |i: isize| i * 8;
+        let stmts = vec![
+            ProtoStatement::SequentialBlock(vec![
+                assign(v(3), v(0)),
+                assign(v(4), v(1)),
+                assign(v(5), v(2)),
+            ]),
+            assign(v(6), v(3)),
+        ];
+        let p = plan(&stmts, &inputs(7)).expect("plannable");
+        let total: u32 = p.cell_weight.iter().sum();
+        assert_eq!(p.cell_weight.len(), p.cells.len());
+        assert_eq!(total, 4, "{:?} {:?}", p.cells, p.cell_weight);
+        assert!(p.cell_weight[cell_of(&p, 0)] >= 3);
+    }
+
+    #[test]
+    fn a_heavy_node_shares_a_cell_only_with_its_exact_inputs() {
+        let v = |i: isize| i * 8;
+        let block = |base: isize, rhs: &dyn Fn() -> ProtoExpression| {
+            let n = CELL_CALL_COST as isize;
+            ProtoStatement::SequentialBlock(
+                (0..n).map(|j| assign_expr(v(base + j), rhs())).collect(),
+            )
+        };
+        let n = CELL_CALL_COST as isize;
+        let stmts = vec![
+            block(2, &|| cvar(v(0))),
+            block(2 + n, &|| add(v(0), v(1))),
+            block(2 + 2 * n, &|| cvar(v(0))),
+            block(2 + 3 * n, &|| cvar(v(1))),
+        ];
+        let p = plan(&stmts, &inputs(2 + 4 * n as usize)).expect("plannable");
+        // The middle block shares its signature with one of the single-input
+        // blocks, whichever input hashes lower.
+        assert_eq!(cell_of(&p, 0), cell_of(&p, 2), "{:?}", p.cells);
+        assert_ne!(cell_of(&p, 1), cell_of(&p, 0), "{:?}", p.cells);
+        assert_ne!(cell_of(&p, 1), cell_of(&p, 3), "{:?}", p.cells);
     }
 
     #[test]

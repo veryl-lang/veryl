@@ -1,10 +1,11 @@
 //! `import!` and `#[modport]`, over the description in `veryl.types.json`
 //! next to this crate's `Cargo.toml`.
 
+use veryl_component::bnum::types::{I256, U256};
 use veryl_component::testing::{MockSim, RefDir};
 use veryl_component::{
-    FixedWidth, InputOnly, InputPort, InputVariable, Modport, ModportRef, OutputPort,
-    OutputVariable, Packed, Result, SimCtx, Value, component_impl, import, modport,
+    Enum, FixedWidth, InputOnly, InputPort, InputVariable, Modport, ModportRef, OutputPort,
+    OutputVariable, Packed, Result, SimCtx, Value, bnum, component_impl, import, modport,
 };
 
 import!(test_pkg);
@@ -26,6 +27,9 @@ fn config() -> BusConfig {
 fn constants_and_aliases() {
     assert_eq!(test_pkg::REGS, 8u32);
     assert_eq!(test_pkg::NEG_VALUE, -2i8);
+    // Wider than 128 bits, `bnum`'s constants.
+    assert_eq!(test_pkg::WIDE_VALUE, bnum_value());
+    assert_eq!(test_pkg::WIDE_NEG, I256::try_from(-3i64).unwrap());
     let enable: bool = test_pkg::ENABLE;
     assert!(enable);
     assert_eq!(test_pkg::BUS_NAME, "bus \"vip\"");
@@ -42,6 +46,11 @@ fn constants_and_aliases() {
     );
     let word: test_pkg::Word = 0xffff;
     assert_eq!(word, u16::MAX);
+    // An integer wider than 128 bits is `bnum`'s, its width rounded up to a
+    // power of two, and beyond `U8192` to a multiple of 64.
+    let _: test_pkg::WideWord = U256::MAX;
+    let _: test_pkg::WideDelta = I256::MIN;
+    let _: test_pkg::HugeWord = bnum::Uint::<1032>::MAX;
 }
 
 #[test]
@@ -59,6 +68,12 @@ fn enum_conversion() {
     let err = Mode::from_value(&Value::from_u64(3, 2)).unwrap_err();
     assert!(err.to_string().contains("3 is no value of enum `Mode`"));
     assert_eq!(Value::from(Mode::Idle), Value::from_u64(1, 2));
+    // The variants are listed with their values, in declaration order.
+    assert_eq!(Mode::VARIANTS, &[(Mode::Idle, 1), (Mode::Busy, 2)]);
+    fn values<T: Enum>() -> Vec<u128> {
+        T::VARIANTS.iter().map(|(_, v)| *v).collect()
+    }
+    assert_eq!(values::<Mode>(), [1, 2]);
 }
 
 #[test]
@@ -90,6 +105,8 @@ fn default_struct() {
     let x = BusConfig::default();
     assert_eq!(x.mode, Mode::Idle);
     assert_eq!(x.nibbles, [0; 3]);
+    fn copy<T: Copy>() {}
+    copy::<BusConfig>();
 }
 
 /// A hand-written modport, binding a member under another name.
@@ -132,7 +149,7 @@ impl Driver {
         self.seen
             .push((bus.ready, bus.data_out, watch.accepted, watch.data));
         bus.valid = true;
-        bus.cfg = self.config.clone().unwrap_or_default();
+        bus.cfg = self.config.unwrap_or_default();
         bus.store(ctx);
         Ok(())
     }
@@ -209,6 +226,10 @@ fn modport_rejects_a_member_too_wide() {
 
 const WIDE: u128 = (1 << 99) | 0x1234_5678_9abc_def0_1122;
 
+fn bnum_value() -> U256 {
+    U256::from_str_radix("123456789abcdef0112233445566778899aabbccddeeff00", 16).unwrap()
+}
+
 /// Reads and drives variables of primitive types and an enum directly.
 #[derive(veryl_component::Component, Default)]
 struct Typed {}
@@ -226,6 +247,20 @@ impl Typed {
     fn drive_wide(&mut self, ctx: &mut SimCtx, port: OutputPort) -> Result<()> {
         OutputVariable::<u128>::bind(port, "w")?.store(ctx, &WIDE);
         Ok(())
+    }
+
+    fn check_bnum(&mut self, ctx: &mut SimCtx, port: InputPort) -> Result<bool> {
+        Ok(InputVariable::<U256>::bind(port, "b")?.read(ctx)? == bnum_value())
+    }
+
+    fn drive_bnum(&mut self, ctx: &mut SimCtx, port: OutputPort) -> Result<()> {
+        OutputVariable::<U256>::bind(port, "b")?.store(ctx, &bnum_value());
+        Ok(())
+    }
+
+    fn read_bnum_signed(&mut self, ctx: &mut SimCtx, port: InputPort) -> Result<i64> {
+        let value = InputVariable::<I256>::bind(port, "s")?.read(ctx)?;
+        Ok(i64::try_from(value)?)
     }
 
     fn read_mode(&mut self, ctx: &mut SimCtx, port: InputPort) -> Result<u8> {
@@ -257,6 +292,21 @@ fn variables_of_primitives_and_enums() {
     sim.call_with_refs(&mut typed, "drive_wide", &[w]).unwrap();
     assert_eq!(u128::from_value(&sim.get("w_out")).unwrap(), WIDE);
 
+    // `bnum`'s integers straight through the port's words, both ways.
+    let b = sim.signal_ref("b_in", false, &[200]);
+    sim.set("b_in", bnum_value().to_value(200));
+    let ret = sim.call_with_refs(&mut typed, "check_bnum", &[b]).unwrap();
+    assert!(ret.as_bool());
+    let b = sim.signal_ref("b_out", true, &[200]);
+    sim.call_with_refs(&mut typed, "drive_bnum", &[b]).unwrap();
+    assert_eq!(U256::from_value(&sim.get("b_out")).unwrap(), bnum_value());
+    let s = sim.signal_ref("bs", false, &[130]);
+    sim.set("bs", I256::try_from(-3i64).unwrap().to_value(130));
+    let ret = sim
+        .call_with_refs(&mut typed, "read_bnum_signed", &[s])
+        .unwrap();
+    assert_eq!(ret.as_i64().unwrap(), -3);
+
     // An enum reads through its repr; a value of no variant fails.
     let m = sim.signal_ref("m", false, &[2]);
     sim.set("m", Value::from_u64(2, 2));
@@ -286,5 +336,20 @@ fn four_state_variables_read_xz_as_zero() {
         ),
     );
     let ret = sim.call_with_refs(&mut typed, "read_signed", &[s]).unwrap();
+    assert_eq!(ret.as_i64().unwrap(), -6);
+
+    // So do they of `bnum`'s integers, read through a copy.
+    let s = sim.signal_ref("bs", false, &[130]);
+    sim.set(
+        "bs",
+        Value::from_bits(
+            smallvec::SmallVec::from_slice(&[u64::MAX, u64::MAX, 0b11]),
+            smallvec::SmallVec::from_slice(&[0b0101, 0, 0]),
+            130,
+        ),
+    );
+    let ret = sim
+        .call_with_refs(&mut typed, "read_bnum_signed", &[s])
+        .unwrap();
     assert_eq!(ret.as_i64().unwrap(), -6);
 }

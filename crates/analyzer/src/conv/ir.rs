@@ -238,7 +238,7 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             && !x.is_proto
         {
             context.push_namespace(symbol.found.inner_namespace());
-            context.in_test_module = x.test.is_some();
+            context.in_test_module = x.test.is_some() || x.testbench;
             if context.in_test_module {
                 context.body_names = Some(std::sync::Arc::new(identifiers_in(module_declaration)));
             }

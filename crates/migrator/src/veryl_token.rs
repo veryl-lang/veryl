@@ -304,12 +304,10 @@ fn split_comment_token(token: Token) -> Vec<Token> {
 
         let id = resource_table::new_token_id();
         let text = &text[pos..pos + length as usize];
-        let is_doc_comment = text.starts_with("///");
-        let text = resource_table::insert_str(text);
-
-        if is_doc_comment && let TokenSource::File { path, .. } = token.source {
-            doc_comment_table::insert(path, line, text);
+        if let TokenSource::File { path, .. } = token.source {
+            doc_comment_table::insert_comment(path, line, text);
         }
+        let text = resource_table::insert_str(text);
 
         let token = Token {
             id,

@@ -1,0 +1,32 @@
+name: Master Cache Refresh
+
+# Dependabot PRs are auto-merged with GITHUB_TOKEN, and pushes made with
+# GITHUB_TOKEN start no workflows. Regression then never runs on such a master
+# commit, so the caches PRs restore stay keyed to the previous Cargo.lock and
+# every PR rebuilds all dependencies until someone else merges. Dispatched runs
+# are exempt from that rule, so start Regression for an unbuilt master HEAD.
+on:
+  schedule:
+    - cron: 30 * * * *
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch Regression if master HEAD has no run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(gh api "repos/$REPO/commits/master" --jq .sha)
+          runs=$(gh api "repos/$REPO/actions/workflows/regression.yml/runs?branch=master&head_sha=$sha&per_page=1" --jq .total_count)
+          if [ "$runs" -eq 0 ]; then
+            echo "dispatch Regression for $sha"
+            gh workflow run regression.yml --repo "$REPO" --ref master
+          else
+            echo "$sha already has $runs Regression run(s)"
+          fi

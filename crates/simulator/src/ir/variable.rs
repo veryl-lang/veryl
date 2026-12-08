@@ -291,13 +291,15 @@ impl VariableElement {
     }
 }
 
+/// The part of a variable's metadata that does not depend on where it is
+/// stored.  Relocating a subtree or relaying out the comb buffer rewrites only
+/// `VariableMeta::elements`, so the copies share this.
 #[derive(Clone, Debug)]
-pub struct VariableMeta {
+pub struct VariableShape {
     pub path: VarPath,
     pub r#type: Type,
     pub width: usize,
     pub native_bytes: usize,
-    pub elements: Vec<VariableElement>,
     /// initial value for each element; used when instantiating
     pub initial_values: Vec<Value>,
     /// All elements share one buffer kind, giving the array a single stride for
@@ -308,6 +310,19 @@ pub struct VariableMeta {
     /// that an operation on its bits sees; `None` when the length of its text
     /// is not known before the simulation starts.
     pub string_width: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariableMeta {
+    pub shape: std::sync::Arc<VariableShape>,
+    pub elements: Vec<VariableElement>,
+}
+
+impl std::ops::Deref for VariableMeta {
+    type Target = VariableShape;
+    fn deref(&self) -> &VariableShape {
+        &self.shape
+    }
 }
 
 impl VariableMeta {
@@ -339,6 +354,11 @@ impl VariableMeta {
         };
         Some((first.current_offset(), first.next_offset, stride, is_ff))
     }
+}
+
+pub(crate) fn packed_arrays_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VERYL_AOT_C_PACKED_ARRAYS").as_deref() != Ok("0"))
 }
 
 /// Compute offset-based VariableMeta for each variable using native-width byte storage.
@@ -630,8 +650,6 @@ pub fn create_variable_meta(
         // in O(1).
         let uniform_buffer = force_ff || all_ff || !any_ff;
 
-        // Only a uniformly-FF array joins the packed layout; a mixed array's FF
-        // elements stay unpacked (correct, just not packed).
         let is_ff_var = if total_array > 1 {
             force_ff || all_ff
         } else {
@@ -640,15 +658,12 @@ pub fn create_variable_meta(
         let nb = native_bytes(width);
         let vs = value_size(nb, use_4state);
 
-        // Packed FF allocation.  All-or-nothing per-array — if any
-        // element receives ≥2 writes in any cycle event, the array
-        // stays unpacked (dual-slot, next_offset = current + vs) so
-        // multi-RMW chain forwarding works.  Otherwise the array is
-        // packed (single slot per element, next_offset = current
-        // sentinel, the dead next bytes are eliminated from ff_values).
-        let any_multi_rmw =
-            is_ff_var && (0..total_array).any(|i| multi_rmw_set.contains(&(v.id, i)));
-        let packed_ff = is_ff_var && !any_multi_rmw;
+        // A mixed array already has no dynamic stride. Its statically addressed
+        // FFs can also drop their next slots when no element needs forwarding.
+        let pack_mixed =
+            !use_4state && !uniform_buffer && matches!(nb, 1 | 2 | 4) && packed_arrays_enabled();
+        let packed_ff = (is_ff_var || pack_mixed)
+            && !(0..total_array).any(|i| multi_rmw_set.contains(&(v.id, i)));
 
         // `v.value.len() < total_array` means the analyzer supplied only
         // the template entry — replicate it across all elements.
@@ -720,14 +735,16 @@ pub fn create_variable_meta(
         }
 
         let meta = VariableMeta {
-            path: v.path.clone(),
-            r#type: v.r#type.clone(),
-            width,
-            native_bytes: nb,
+            shape: std::sync::Arc::new(VariableShape {
+                path: v.path.clone(),
+                r#type: v.r#type.clone(),
+                width,
+                native_bytes: nb,
+                initial_values,
+                uniform_buffer,
+                string_width,
+            }),
             elements,
-            initial_values,
-            uniform_buffer,
-            string_width,
         };
         variables.insert(*k, meta);
     }

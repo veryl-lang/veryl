@@ -442,8 +442,9 @@ pub fn peel_decided_loops(
 }
 
 pub fn is_test_module(module: &Module) -> bool {
-    symbol_table::get(module.signature.symbol)
-        .is_some_and(|x| matches!(&x.kind, SymbolKind::Module(x) if x.test.is_some()))
+    symbol_table::get(module.signature.symbol).is_some_and(
+        |x| matches!(&x.kind, SymbolKind::Module(x) if x.test.is_some() || x.testbench),
+    )
 }
 
 /// `stmts`, the body of an `always_comb`, with each top-level loop whose

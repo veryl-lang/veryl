@@ -7,8 +7,16 @@
 //! Uncovered constructs return `None` from the emitters and fall back
 //! to Cranelift (per-module for comb, per-event for events).
 
+#[path = "bit_readers.rs"]
+mod bit_readers;
+#[path = "masked_decode.rs"]
+mod masked_decode;
+#[path = "packed_array.rs"]
+pub(crate) mod packed_array;
 #[path = "selection.rs"]
 mod selection;
+#[path = "tag_scatter.rs"]
+mod tag_scatter;
 
 use crate::FuncPtr;
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain, same_var_read};
@@ -71,68 +79,74 @@ __attribute__((visibility(\"default\"))) void veryl_set_wideops(const void* t) {
 /// helpers, so
 /// `--backend-validate` differential-tests this C against them).  Unused
 /// `static inline` defs are dropped silently (no -Wunused for `static inline`).
+/// `VERYL_VW_OUTLINE` turns them into out-of-line functions instead.
 const WIDEOPS_C_INLINE: &str = r##"
+#ifdef VERYL_VW_OUTLINE
+#define VW_FN static __attribute__((noinline, unused))
+#else
+#define VW_FN static inline
+#endif
 #define VW_RD(p,i) (((const veryl_u64_ua*)(p))[(i)])
 #define VW_WR(p,i,v) (((veryl_u64_ua*)(p))[(i)] = (v))
 /* `native_bytes` is below 8 for widths <= 32, so a truncating `/ 8` would
    make every helper below a silent no-op.  Mirrors Rust-side `wide_words`. */
 #define VW_NW(nb) (((nb) + 7) / 8)
-static inline void vw_band(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_band(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) & VW_RD(b,i)); }
-static inline void vw_bor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) | VW_RD(b,i)); }
-static inline void vw_bxor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bxor(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) ^ VW_RD(b,i)); }
-static inline void vw_bxor_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_bxor_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, ~(VW_RD(a,i) ^ VW_RD(b,i))); }
-static inline void vw_band_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_band_not(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(a,i) & ~VW_RD(b,i)); }
-static inline void vw_bnot(uint8_t* d,const uint8_t* a,uint32_t nb){
+VW_FN void vw_bnot(uint8_t* d,const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, ~VW_RD(a,i)); }
-static inline void vw_add(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_add(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t carry=0;
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     uint64_t s1=ai+bi; uint64_t c1=(s1<ai); uint64_t s2=s1+carry; uint64_t c2=(s2<s1);
     VW_WR(d,i,s2); carry=c1+c2; } }
-static inline void vw_sub(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_sub(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t borrow=0;
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     uint64_t d1=ai-bi; uint64_t b1=(ai<bi); uint64_t d2=d1-borrow; uint64_t b2=(d1<borrow);
     VW_WR(d,i,d2); borrow=b1+b2; } }
-static inline void vw_mul(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN void vw_mul(uint8_t* d,const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i,0);
   for(unsigned i=0;i<n;i++){ uint64_t ai=VW_RD(a,i); if(ai==0) continue; __uint128_t carry=0;
     for(unsigned j=0;j<n;j++){ if(i+j>=n) break;
       __uint128_t prod=(__uint128_t)ai*(__uint128_t)VW_RD(b,j)+(__uint128_t)VW_RD(d,i+j)+carry;
       VW_WR(d,i+j,(uint64_t)prod); carry=prod>>64; } } }
-static inline void vw_negate(uint8_t* d,const uint8_t* a,uint32_t nb){
+VW_FN void vw_negate(uint8_t* d,const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); uint64_t carry=1;
   for(unsigned i=0;i<n;i++){ uint64_t t=~VW_RD(a,i); uint64_t s=t+carry; uint64_t c=(s<t);
     VW_WR(d,i,s); carry=c; } }
-static inline void vw_copy(uint8_t* d,const uint8_t* s,uint32_t nb){
+VW_FN void vw_copy(uint8_t* d,const uint8_t* s,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++) VW_WR(d,i, VW_RD(s,i)); }
-static inline uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign);
-static inline void vw_sext_copy(uint8_t* d,const uint8_t* s,uint32_t sw,uint32_t dnb){
+VW_FN uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign);
+VW_FN void vw_sext_copy(uint8_t* d,const uint8_t* s,uint32_t sw,uint32_t dnb){
   unsigned n=VW_NW(dnb); if(sw==0){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   int sign=(int)((VW_RD(s,(sw-1)/64)>>((sw-1)%64))&1);
   for(unsigned i=0;i<n;i++) VW_WR(d,i, vw_sext_word(s,i,sw,sign)); }
-static inline int64_t vw_eq(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_eq(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=VW_RD(b,i)) return 0; } return 1; }
-static inline int64_t vw_ne(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_ne(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=VW_RD(b,i)) return 1; } return 0; }
-static inline int64_t vw_ucmp(const uint8_t* a,const uint8_t* b,uint32_t nb){
+VW_FN int64_t vw_ucmp(const uint8_t* a,const uint8_t* b,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=n;i-->0;){ uint64_t ai=VW_RD(a,i),bi=VW_RD(b,i);
     if(ai<bi) return -1; if(ai>bi) return 1; } return 0; }
-static inline int64_t vw_scmp(const uint8_t* a,const uint8_t* b,uint32_t packed){
+VW_FN int64_t vw_scmp(const uint8_t* a,const uint8_t* b,uint32_t packed){
   uint32_t nb=packed&0xFFFF, width=packed>>16; if(width==0||nb==0) return 0;
   unsigned sw=(width-1)/64, sb=(width-1)%64;
   uint64_t as=(VW_RD(a,sw)>>sb)&1, bs=(VW_RD(b,sw)>>sb)&1;
   if(as!=bs){ return as==1? -1 : 1; } return vw_ucmp(a,b,nb); }
-static inline uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign){
+VW_FN uint64_t vw_sext_word(const uint8_t* p,unsigned i,uint32_t w,int sign){
   unsigned bits_below=i*64; if(bits_below>=w) return sign? ~(uint64_t)0 : (uint64_t)0;
   uint64_t raw=VW_RD(p,i); unsigned top=w-bits_below; if(top>=64) return raw;
   uint64_t mask=((uint64_t)1<<top)-1; return (raw & mask) | (sign? ~mask : (uint64_t)0); }
-static inline int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_t bp){
+VW_FN int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_t bp){
   uint32_t anb=ap&0xFFFF, aw=ap>>16, bnb=bp&0xFFFF, bw=bp>>16;
   if(aw==0||bw==0||anb==0||bnb==0) return 0;
   int as=(int)((VW_RD(a,(aw-1)/64)>>((aw-1)%64))&1);
@@ -141,14 +155,14 @@ static inline int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap
   unsigned anw=VW_NW(anb), bnw=VW_NW(bnb), words=anw>bnw?anw:bnw;
   for(unsigned i=words;i-->0;){ uint64_t av=vw_sext_word(a,i,aw,as), bv=vw_sext_word(b,i,bw,bs);
     if(av<bv) return -1; if(av>bv) return 1; } return 0; }
-static inline void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
+VW_FN void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
   unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=n;i-->0;){ int64_t si=(int64_t)i-(int64_t)ws;
     uint64_t lo = si>=0 ? VW_RD(a,(unsigned)si) : 0;
     uint64_t hi = si>0 ? VW_RD(a,(unsigned)si-1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo<<bs)|(hi>>(64-bs))); } }
-static inline void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
+VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
   unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=0;i<n;i++){ unsigned si=i+ws;
@@ -158,13 +172,13 @@ static inline void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t 
 /* The low dnb bytes of (a >> amount), where a holds anb bytes: a wide
    bit-select needs only its own result window, not the whole shifted
    source. */
-static inline void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
+VW_FN void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
   unsigned dn=VW_NW(dnb), an=VW_NW(anb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
   for(unsigned i=0;i<dn;i++){ unsigned si=i+ws;
     uint64_t lo = si<an ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<an ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
-static inline void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t packed){
+VW_FN void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t packed){
   uint32_t nb=packed&0xFFFF, width=packed>>16; if(nb==0||width==0) return;
   unsigned n=VW_NW(nb); unsigned sw=(width-1)/64, sb=(width-1)%64;
   uint64_t sign=(VW_RD(a,sw)>>sb)&1;
@@ -173,24 +187,24 @@ static inline void vw_ashr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t 
     unsigned fill_start = amount>=(uint64_t)width ? 0u : (unsigned)((uint64_t)width-amount);
     for(unsigned bp=fill_start; bp<width; bp++){ unsigned w=bp/64, b=bp%64;
       if(w<n) VW_WR(d,w, VW_RD(d,w) | ((uint64_t)1<<b)); } } }
-static inline int64_t vw_is_nonzero(const uint8_t* a,uint32_t nb){
+VW_FN int64_t vw_is_nonzero(const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); for(unsigned i=0;i<n;i++){ if(VW_RD(a,i)!=0) return 1; } return 0; }
-static inline int64_t vw_is_all_ones(const uint8_t* a,uint32_t packed){
+VW_FN int64_t vw_is_all_ones(const uint8_t* a,uint32_t packed){
   uint32_t width=packed>>16; if(width==0) return 1;
   unsigned fw=width/64; uint32_t rem=width%64;
   for(unsigned i=0;i<fw;i++){ if(VW_RD(a,i)!=~(uint64_t)0) return 0; }
   if(rem>0){ uint64_t m=((uint64_t)1<<rem)-1; if((VW_RD(a,fw)&m)!=m) return 0; }
   return 1; }
-static inline int64_t vw_popcnt_parity(const uint8_t* a,uint32_t nb){
+VW_FN int64_t vw_popcnt_parity(const uint8_t* a,uint32_t nb){
   unsigned n=VW_NW(nb); uint32_t total=0;
   for(unsigned i=0;i<n;i++) total^=(uint32_t)__builtin_popcountll(VW_RD(a,i));
   return total&1; }
-static inline void vw_apply_mask(uint8_t* d,const uint8_t* unused,uint32_t packed){
+VW_FN void vw_apply_mask(uint8_t* d,const uint8_t* unused,uint32_t packed){
   (void)unused; uint32_t nb=packed&0xFFFF, width=packed>>16; if(width==0||nb==0) return;
   unsigned n=VW_NW(nb); unsigned fw=width/64; uint32_t rem=width%64;
   if(rem>0 && fw<n){ uint64_t m=((uint64_t)1<<rem)-1; VW_WR(d,fw, VW_RD(d,fw)&m); }
   for(unsigned i=fw+(rem>0?1u:0u); i<n; i++) VW_WR(d,i,0); }
-static inline void vw_fill_ones(uint8_t* d,const uint8_t* unused,uint32_t packed){
+VW_FN void vw_fill_ones(uint8_t* d,const uint8_t* unused,uint32_t packed){
   (void)unused; uint32_t nb=packed&0xFFFF, width=packed>>16; if(nb==0) return;
   unsigned n=VW_NW(nb); unsigned fw=width/64; uint32_t rem=width%64;
   unsigned lim = fw<n?fw:n; for(unsigned i=0;i<lim;i++) VW_WR(d,i,~(uint64_t)0);
@@ -689,6 +703,24 @@ impl LocalAnalysis {
                 }
             }
             ProtoStatement::If(x) => {
+                // A folded condition preserves the enclosing block's write guarantee.
+                let taken = match &x.cond {
+                    None => Some(false),
+                    Some(ProtoExpression::Value {
+                        value: Value::U64(v),
+                        width,
+                        ..
+                    }) if v.width > 0 && v.mask_xz == 0 && (1..=64).contains(width) => {
+                        Some(v.payload & width_mask(*width) != 0)
+                    }
+                    _ => None,
+                };
+                if let Some(taken) = taken {
+                    for stmt in if taken { &x.true_side } else { &x.false_side } {
+                        self.walk_stmt(stmt, i, top);
+                    }
+                    return;
+                }
                 if let Some(c) = &x.cond {
                     self.walk_reads(c, i);
                 }
@@ -2378,6 +2410,9 @@ thread_local! {
     /// Bodies of the event functions `outline_block` split off, in emit
     /// order, so a callee always precedes its callers.
     static OUTLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The arguments an outlined part of a shared template body passes on:
+    /// the body's own, as the part reads the instance's base and inputs.
+    static OUTLINE_ARGS: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Emitted `for` bodies enclosing the current statement: a block there may
     /// `break` or read the loop's C index, so it must stay inline.
     static FOR_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -2419,7 +2454,10 @@ fn outline_block(pieces: Vec<(String, bool)>) -> String {
             o.push(std::mem::take(cur));
             o.len() - 1
         });
-        out.push_str(&format!("veryl_aot_ol{k}{ENTRY_ARGS}; "));
+        match OUTLINE_ARGS.with(|a| a.borrow().clone()) {
+            Some(args) => out.push_str(&format!("veryl_aot_ol{k}({args}); ")),
+            None => out.push_str(&format!("veryl_aot_ol{k}{ENTRY_ARGS}; ")),
+        }
     };
     for (p, may_end) in pieces {
         cur.push_str(&p);
@@ -2445,11 +2483,8 @@ fn take_outlined() -> String {
     out
 }
 
-/// Whether a write to an FF wider than 8 bytes may leave the log unadvanced
-/// when the value it deposits is what its write slot already holds.  Not
-/// narrower FFs: their single entry costs too little to be worth a compare at
-/// every write site.  Sound because the write slot carries the
-/// pending value: a dual-slot FF's next slot accumulates the step's writes,
+/// Whether an FF write may omit a log entry when the write slot already
+/// holds the new value. A dual-slot FF's next slot accumulates the step's writes,
 /// and a packed FF's current slot is written once per event and changed only
 /// by the commit.  Off for reset events: they fire after the clock events of
 /// the same step (`Simulator::eval_assertion_edges`, the derived reset
@@ -2470,9 +2505,8 @@ fn changed_flag(name: &str, cond: &str) -> String {
 const LOG_ADVANCE: &str = "= _lc + 1u;";
 
 /// `push` with its count advance conditional on `changed` (a C expression).
-/// The entry is still written, into a slot the next push then reuses: an
-/// event body runs straight through once per fire, so a branch around the
-/// push costs more in code than the stores it would save.
+/// The next push can reuse the entry, so wide write sites can keep their
+/// straight-line stores and advance only the count conditionally.
 fn guard_push(changed: &str, push: &str) -> String {
     if skip_unchanged() {
         debug_assert!(push.contains(LOG_ADVANCE));
@@ -2482,15 +2516,8 @@ fn guard_push(changed: &str, push: &str) -> String {
     }
 }
 
-/// Inline narrow WriteLogEntry push.  `offset_expr` / `payload_expr`
-/// are C expressions; `wc` is native bytes ∈ {1,2,4,8}.  Unchecked: the
-/// event prologue's bulk reserve guarantees room.
-fn emit_log_push(offset: &LogOffset, payload_expr: &str, wc: usize) -> String {
-    emit_log_push_in(offset, payload_expr, wc, None)
-}
-
-/// `emit_log_push` for a runtime offset known to lie in FF bytes `span`: the
-/// change test reads the runtime slot, the marks cover every reader of `span`.
+/// Push a narrow FF value. For a runtime offset, `span` covers all possible
+/// destinations so the change can mark every reader.
 fn emit_log_push_in(
     offset: &LogOffset,
     payload_expr: &str,
@@ -3898,6 +3925,20 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let packed = dst_raw == cur_off;
     let log_off = LogOffset::constant(cur_off);
     let dst_off = format!("{:#x}", dst_raw);
+    let push_value = |value: &str| {
+        if packed && skip_unchanged() {
+            // A single comparison guards both the reader marks and the log stores.
+            let mark = df_ff_push_target(&log_off, nb, None)
+                .map(|(_, words, kind)| df_mark_set(&words, kind))
+                .unwrap_or_default();
+            let entry = emit_log_entry(&log_off, value, nb);
+            format!(
+                "if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {mark}{entry} }}"
+            )
+        } else {
+            emit_log_push_in(&log_off, value, nb, None)
+        }
+    };
     let dwmask = width_mask(a.dst_width);
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
@@ -3938,7 +3979,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
                 dst = dst_off
             )
         };
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         let (g0, g1) = oob_guard("_di_raw", dyn_sel.index_expr.width(), ne);
         return Some(format!(
             "{{ uint64_t _di_raw = (uint64_t)({idx}); {g0}{body} {store} {push}{g1} }}"
@@ -3969,7 +4010,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             lo = lo,
             dw = dwmask,
         );
-        let push = emit_log_push(&log_off, "_m", nb);
+        let push = push_value("_m");
         if packed {
             Some(format!("{{ uint64_t _m = {merged}; {push} }}"))
         } else {
@@ -3985,7 +4026,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
             rhs = rhs,
             dw = dwmask
         );
-        let push = emit_log_push(&log_off, "_v", nb);
+        let push = push_value("_v");
         if packed {
             Some(format!("{{ uint64_t _v = {payload}; {push} }}"))
         } else {
@@ -4283,6 +4324,16 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     ))
 }
 
+/// Instance storage passed to the generated C entry as a `veryl_instance_t`.
+#[repr(C)]
+pub(crate) struct TemplateInstance {
+    pub ff: *const u8,
+    pub comb: *const u8,
+    pub dirty: *mut u64,
+}
+
+type TemplateBatchFn = unsafe extern "C" fn(*const TemplateInstance, usize, u32, u32, u32);
+
 /// Compiled AOT-C eval handle.  Owns the loaded shared library so the
 /// `func` pointer remains valid.  Drop order: `func` is invalidated when
 /// `_lib` drops, so this struct must outlive every dispatch.
@@ -4293,6 +4344,7 @@ pub struct EmittedModule {
     pub coarse_func: Option<FuncPtr>,
     /// `func` counting `[statements, calls]` through its log argument.
     pub counted: Option<FuncPtr>,
+    pub(crate) template_batch: Option<TemplateBatchFn>,
     /// Keep-alive: dropping unloads the library and invalidates `func`.  The
     /// events of one batch share it.
     _lib: Arc<libloading::Library>,
@@ -4305,6 +4357,8 @@ struct CompileJob {
     cell: AotCell,
     /// A batch's events, filled from its table instead of `cell`.
     fanout: Vec<AotCell>,
+    /// Compilers it runs at once: its translation units, within the pool.
+    slots: usize,
 }
 
 // Largest source first: cold, longest-job-first shortens the makespan; warm,
@@ -4330,27 +4384,45 @@ impl Ord for CompileJob {
 }
 
 struct CompileQueue {
-    jobs: Mutex<BinaryHeap<CompileJob>>,
+    state: Mutex<QueueState>,
     ready: Condvar,
+    /// Compiler slots in all, fixed when the pool starts.
+    slots: usize,
+}
+
+struct QueueState {
+    jobs: BinaryHeap<CompileJob>,
+    /// Compiler slots not taken by a running job.
+    free: usize,
 }
 
 /// Concurrent external `cc` cap — the `-jN` knob for the compile pool (see
-/// [`compile_pool`]).  Default `max(2, available_parallelism / 4)`, override
-/// with `VERYL_AOT_C_COMPILE_JOBS`.  Only a quarter of the cores because
-/// `veryl test` already runs the testbenches on `available_parallelism` sim
-/// threads; sizing this background pool at the core count makes the (mostly
-/// wasted) compiles contend with that useful work and slows the suite.  The
-/// floor of 2 lets a boot compile its comb and clock-event in parallel.
+/// [`compile_pool`]), counted in compiler processes.  Override with
+/// `VERYL_AOT_C_COMPILE_JOBS`.  By default the cores the simulation threads
+/// leave free ([`set_sim_threads`]), so the compiles never contend with that
+/// useful work; a quarter of the cores when the caller has not said.  Never
+/// fewer than 2, so a split source still compiles in parallel.
 fn compile_jobs() -> usize {
     std::env::var("VERYL_AOT_C_COMPILE_JOBS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map(|n| (n.get() / 4).max(2))
-                .unwrap_or(2)
+            let cores = thread::available_parallelism().map_or(1, |n| n.get());
+            match SIM_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => cores / 4,
+                sims => cores.saturating_sub(sims),
+            }
+            .max(2)
         })
+}
+
+static SIM_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many simulation threads the caller runs at once, which sizes the
+/// background compile pool.  Takes effect only before the pool starts.
+pub fn set_sim_threads(n: usize) {
+    SIM_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Background-compile niceness (`VERYL_AOT_C_NICE`, default 10; 0 keeps the
@@ -4391,26 +4463,35 @@ static POOL: OnceLock<Arc<CompileQueue>> = OnceLock::new();
 
 fn compile_pool() -> &'static CompileQueue {
     POOL.get_or_init(|| {
+        let slots = compile_jobs();
         let queue = Arc::new(CompileQueue {
-            jobs: Mutex::new(BinaryHeap::new()),
+            state: Mutex::new(QueueState {
+                jobs: BinaryHeap::new(),
+                free: slots,
+            }),
             ready: Condvar::new(),
+            slots,
         });
-        for _ in 0..compile_jobs() {
+        for _ in 0..slots {
             let queue = Arc::clone(&queue);
             let _ = thread::Builder::new()
                 .name("veryl-aot-cc".into())
                 .spawn(move || {
                     renice_compile_thread();
                     loop {
+                        // The largest job waits for its slots rather than
+                        // letting smaller ones overtake it.
                         let job = {
-                            let Ok(mut jobs) = queue.jobs.lock() else {
+                            let Ok(mut state) = queue.state.lock() else {
                                 break; // poisoned: drop this worker
                             };
                             loop {
-                                if let Some(job) = jobs.pop() {
+                                if state.jobs.peek().is_some_and(|j| j.slots <= state.free) {
+                                    let job = state.jobs.pop().expect("peeked");
+                                    state.free -= job.slots;
                                     break job;
                                 }
-                                jobs = match queue.ready.wait(jobs) {
+                                state = match queue.ready.wait(state) {
                                     Ok(g) => g,
                                     Err(_) => return,
                                 };
@@ -4420,12 +4501,16 @@ fn compile_pool() -> &'static CompileQueue {
                         // the pool (compile_source returns Err for all expected
                         // failures, so this only ever fires on a bug).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let Ok(m) = compile_source(&job.src)
+                            if let Ok(m) = compile_source_with_slots(&job.src, job.slots)
                                 && tev_ready(&job.src)
                             {
                                 publish(m, &job.cell, &job.fanout);
                             }
                         }));
+                        if let Ok(mut state) = queue.state.lock() {
+                            state.free += job.slots;
+                            queue.ready.notify_all();
+                        }
                     }
                 });
         }
@@ -4461,18 +4546,81 @@ fn compile_or_spawn_fanout(src: String, async_mode: bool, fanout: Vec<AotCell>) 
     cell
 }
 
+thread_local! {
+    static COMPILE_BATCH: RefCell<Option<Vec<CompileJob>>> = const { RefCell::new(None) };
+}
+
+/// Holds this thread's background compiles until [`CompileBatch::submit`]
+/// or drop, so the sources of one model reach the pool together and it
+/// starts the largest of them instead of the first one emitted.  Only the
+/// outermost batch of a thread holds; a nested one submits nothing.
+pub struct CompileBatch {
+    owner: bool,
+    // The held jobs live in this thread's slot, so the batch stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl CompileBatch {
+    pub fn begin() -> Self {
+        let owner = COMPILE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.is_some() {
+                return false;
+            }
+            *b = Some(Vec::new());
+            true
+        });
+        Self {
+            owner,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    pub fn submit(&self) {
+        if !self.owner {
+            return;
+        }
+        if let Some(jobs) = COMPILE_BATCH.with(|b| b.borrow_mut().take()) {
+            push_jobs(compile_pool(), jobs);
+        }
+    }
+}
+
+impl Drop for CompileBatch {
+    fn drop(&mut self) {
+        self.submit();
+    }
+}
+
+fn push_jobs(pool: &CompileQueue, jobs: Vec<CompileJob>) {
+    if jobs.is_empty() {
+        return;
+    }
+    // A poisoned queue just leaves the cells empty → Cranelift handles them.
+    if let Ok(mut state) = pool.state.lock() {
+        state.jobs.extend(jobs);
+        pool.ready.notify_all();
+    }
+}
+
 fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCell>) {
     if async_mode {
+        let pool = compile_pool();
         let job = CompileJob {
+            slots: planned_units(&src).min(pool.slots),
             src,
             cell: Arc::clone(&cell),
             fanout,
         };
-        let pool = compile_pool();
-        // A poisoned queue just leaves the cell empty → Cranelift handles it.
-        if let Ok(mut jobs) = pool.jobs.lock() {
-            jobs.push(job);
-            pool.ready.notify_one();
+        let job = COMPILE_BATCH.with(|b| match b.borrow_mut().as_mut() {
+            Some(held) => {
+                held.push(job);
+                None
+            }
+            None => Some(job),
+        });
+        if let Some(job) = job {
+            push_jobs(pool, vec![job]);
         }
     } else if let Ok(m) = compile_source(&src)
         && tev_ready(&src)
@@ -4508,6 +4656,10 @@ pub fn prepare_event(
         index_declined("event", input);
         return None;
     };
+    if max_event_source_bytes() != 0 && src.len() > max_event_source_bytes() {
+        index_declined("event", input);
+        return None;
+    }
     #[cfg(test)]
     EVENT_SOURCES.with(|v| v.borrow_mut().push(src.clone()));
     let marks = DF_EVENT_MARKS.with(|m| m.borrow().clone());
@@ -4730,9 +4882,12 @@ fn event_input_key(
     use std::hash::{Hash, Hasher};
     let mut h = crate::backend::registry::Fp128::new();
     h.write(b"veryl_aot_event");
+    packed_array::fingerprint().hash(&mut h);
     hash_emitter_state(&mut h, stmts, false)?;
     stmts.hash(&mut h);
     skip_unchanged.hash(&mut h);
+    // A decline over the cap is indexed, so raising the cap must miss it.
+    max_event_source_bytes().hash(&mut h);
     for gate in gates {
         (
             gate.lo,
@@ -4972,6 +5127,7 @@ fn batch_slot(m: &EmittedModule, k: usize) -> Option<EmittedModule> {
         func: unsafe { *table().add(k) },
         coarse_func: None,
         counted: None,
+        template_batch: None,
         _lib: Arc::clone(&m._lib),
     })
 }
@@ -5080,11 +5236,19 @@ fn dataflow_event_covered(stmts: &[ProtoStatement], marks: &DataflowMarks) -> bo
 
 const EVENT_GATE_UNCHANGED: &str = "veryl_evg_unchanged(";
 
+/// Past this many spans a gate compares through a span table and a shared
+/// loop instead of one unrolled test per span.  The loop costs every fire a
+/// load and a branch per span that the unrolled tests fold away, so only a
+/// gate whose unrolled compare would outgrow what the host compiler can
+/// hold takes it.
+const GATE_TABLE_MIN_SPANS: usize = 4096;
+
 /// The idle-subtree gates of `emit_event_function`, applied innermost first:
 /// each replaces its statement range with one unit that checks the gate and
 /// calls part functions holding the range, so an enclosing gate then sees it
-/// as one small unit of its own range.  Returns the part functions' C.
-fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
+/// as one small unit of its own range.  Returns the declarations every
+/// translation unit needs, then the part functions' C.
+fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> (String, String) {
     use crate::ir::opt::event_gate::GATE_STATE_HEADER_BYTES;
     use crate::ir::write_log::{
         WRITE_LOG_ENTRY_OFFSET_OFFSET, WRITE_LOG_ENTRY_OFFSET_PAYLOAD,
@@ -5097,7 +5261,40 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
     let mut order: Vec<usize> = (0..gates.len()).collect();
     order.sort_by_key(|&k| gates[k].hi - gates[k].lo);
     let mut fns = String::new();
+    let mut decls = String::new();
     if !gates.is_empty() {
+        // Span-table loops for the gates with many spans, whose unrolled
+        // compares would grow the source with every span.  Declarations,
+        // not movable functions: every translation unit gets its own copy.
+        decls.push_str(
+            "typedef struct { unsigned a, sh, l; unsigned char ff; } veryl_gt_span_t;
+static inline int veryl_gt_differ(const uint8_t *a, const uint8_t *b, unsigned l) {
+  switch (l) {
+    case 1: return *a != *b;
+    case 2: return *(const veryl_u16_ua *)a != *(const veryl_u16_ua *)b;
+    case 4: return *(const veryl_u32_ua *)a != *(const veryl_u32_ua *)b;
+    case 8: return *(const veryl_u64_ua *)a != *(const veryl_u64_ua *)b;
+    default: return __builtin_memcmp(a, b, l) != 0;
+  }
+}
+static __attribute__((noinline, unused)) int veryl_gt_refresh(const uint8_t *ff_values, uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  int run = 0;
+  for (unsigned i = 0; i < n; i++) {
+    const uint8_t *src = (t[i].ff ? ff_values : comb_values) + t[i].a;
+    if (veryl_gt_differ(comb_values + t[i].sh, src, t[i].l)) { __builtin_memcpy(comb_values + t[i].sh, src, t[i].l); run = 1; }
+  }
+  return run;
+}
+static __attribute__((noinline, unused)) void veryl_gt_snap(const uint8_t *ff_values, uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  for (unsigned i = 0; i < n; i++) __builtin_memcpy(comb_values + t[i].sh, (t[i].ff ? ff_values : comb_values) + t[i].a, t[i].l);
+}
+static __attribute__((noinline, unused)) int veryl_gt_held(const uint8_t *comb_values, const veryl_gt_span_t *t, unsigned n) {
+  for (unsigned i = 0; i < n; i++) if (veryl_gt_differ(comb_values + t[i].sh, comb_values + t[i].a, t[i].l)) return 0;
+  return 1;
+}
+
+",
+        );
         // Did every entry pushed since counts `n0` / `w0` repeat the value
         // it would commit?  Narrow entries carry the whole slot, wide ones
         // their chunk of it.
@@ -5176,7 +5373,33 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         }
         let shadow = g.state_off as usize + GATE_STATE_HEADER_BYTES;
         let (mut cmp, mut snap, mut acc) = (String::new(), String::new(), 0usize);
-        for &(is_ff, a, b) in &spans {
+        let tabled = |n: usize| n > GATE_TABLE_MIN_SPANS;
+        let table = |name: &str, rows: &[(bool, usize, usize, usize)], out: &mut String| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|&(ff, a, sh, l)| format!("{{{a:#x}u, {sh:#x}u, {l}u, {}}}", u8::from(ff)))
+                .collect();
+            out.push_str(&format!(
+                "static const veryl_gt_span_t {name}[] = {{{}}};\n",
+                rows.join(", ")
+            ));
+        };
+        if tabled(spans.len()) {
+            let mut rows = Vec::with_capacity(spans.len());
+            for &(is_ff, a, b) in &spans {
+                let l = (b - a) as usize;
+                rows.push((is_ff, a as usize, shadow + acc, l));
+                acc += l;
+            }
+            let name = format!("veryl_gt_{k}_c");
+            table(&name, &rows, &mut decls);
+            let n = rows.len();
+            cmp = format!(
+                "        if (veryl_gt_refresh(ff_values, comb_values, {name}, {n}u)) eg_run = 1;\n"
+            );
+            snap = format!("        veryl_gt_snap(ff_values, comb_values, {name}, {n}u);\n");
+        }
+        for &(is_ff, a, b) in spans.iter().filter(|_| !tabled(spans.len())) {
             let l = (b - a) as usize;
             let buf = if is_ff { "ff_values" } else { "comb_values" };
             let sh = shadow + acc;
@@ -5205,7 +5428,20 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
         // Direct comb writes: shadowed before the run, compared after, so a
         // run that changed none of them counts as having written nothing.
         let (mut osnap, mut ocmp) = (String::new(), String::new());
-        for &(a, b) in &g.out_comb {
+        if tabled(g.out_comb.len()) {
+            let mut rows = Vec::with_capacity(g.out_comb.len());
+            for &(a, b) in &g.out_comb {
+                let l = (b - a) as usize;
+                rows.push((false, a as usize, shadow + acc, l));
+                acc += l;
+            }
+            let name = format!("veryl_gt_{k}_o");
+            table(&name, &rows, &mut decls);
+            let n = rows.len();
+            osnap = format!("        veryl_gt_snap(ff_values, comb_values, {name}, {n}u);\n");
+            ocmp = format!(" && veryl_gt_held(comb_values, {name}, {n}u)");
+        }
+        for &(a, b) in g.out_comb.iter().filter(|_| !tabled(g.out_comb.len())) {
             let l = (b - a) as usize;
             osnap.push_str(&format!(
                 "        __builtin_memcpy(comb_values + {:#x}, comb_values + {a:#x}, {l});\n",
@@ -5270,10 +5506,14 @@ fn apply_event_gates(units: &mut [String], gates: &[EventGate]) -> String {
             u.clear();
         }
     }
-    fns
+    (decls, fns)
 }
 
 thread_local! {
+    /// Template bodies that could not be shared in the event being emitted,
+    /// by the key of `TEV_BODIES`: every instance lays them out, without
+    /// emitting the body again first.
+    static TEV_UNSHARED: RefCell<Vec<(usize, Vec<VarOffset>)>> = const { RefCell::new(Vec::new()) };
     /// The shared template bodies the event being emitted defines: the body's
     /// address and input ports, then its definition and per-call pushes.
     static TEV_BODIES: RefCell<Vec<TevBody>> = const { RefCell::new(Vec::new()) };
@@ -5321,15 +5561,9 @@ fn site_words(
             let first = marks.partition_point(|t| t.1 <= lo);
             let hit: Vec<&crate::ir::opt::dataflow::MarkSpan> =
                 marks[first..].iter().take_while(|t| t.0 < hi).collect();
-            let mut words: Vec<(u32, u64)> = Vec::new();
-            for (_, _, c) in &hit {
-                for &(w, m) in c {
-                    match words.iter_mut().find(|x| x.0 == w) {
-                        Some(x) => x.1 |= m,
-                        None => words.push((w, m)),
-                    }
-                }
-            }
+            let words = crate::ir::opt::dataflow::merge_word_masks(
+                hit.iter().flat_map(|(_, _, c)| c.iter().copied()),
+            );
             Some((words, hit.iter().map(|t| (t.0, t.1)).collect()))
         }
     }
@@ -5411,6 +5645,9 @@ fn emit_hier_events(h: &crate::ir::ProtoHierEvents) -> Option<String> {
         Arc::as_ptr(&h.stmts) as usize,
         inputs.iter().map(|x| x.0).collect::<Vec<_>>(),
     );
+    if TEV_UNSHARED.with(|u| u.borrow().contains(&key)) {
+        return emit_laid_out(h);
+    }
     let found = TEV_BODIES.with(|b| b.borrow().iter().position(|t| t.key == key));
     let k = match found {
         Some(k) => k,
@@ -5421,6 +5658,7 @@ fn emit_hier_events(h: &crate::ir::ProtoHierEvents) -> Option<String> {
                 .unwrap_or_else(|| Arc::new(vec![(h.ff_delta, h.comb_delta)]));
             SHARED_PEERS.with(|p| *p.borrow_mut() = peers);
             let Some(body) = emit_tev_body(k, &h.stmts, &key.1) else {
+                TEV_UNSHARED.with(|u| u.borrow_mut().push(key.clone()));
                 if crate::ir::hier::diag() {
                     eprintln!("[hier] event body of {} statements laid out", h.stmts.len());
                 }
@@ -5523,6 +5761,19 @@ fn emit_tev_body(
     let narrow0 = EVENT_NARROW_PUSHES.with(|c| c.get());
     let wide0 = EVENT_WIDE_PUSHES.with(|c| c.get());
     let outlined0 = OUTLINED.with(|o| o.borrow().len());
+    let mut params = String::from(
+        "uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta, intptr_t _ffr, const veryl_mk_t *_mt, const unsigned *_md",
+    );
+    let mut args = String::from("ff_values, comb_values, write_log, ff_delta, _ffr, _mt, _md");
+    let mut types = String::from(
+        "uint8_t *, uint8_t *, uint64_t *, intptr_t, intptr_t, const veryl_mk_t *, const unsigned *",
+    );
+    for i in 0..inputs.len() {
+        params.push_str(&format!(", const uint8_t *_in{i}"));
+        args.push_str(&format!(", _in{i}"));
+        types.push_str(", const uint8_t *");
+    }
+    OUTLINE_ARGS.with(|a| *a.borrow_mut() = Some(args.clone()));
     SHARED_EVENT.with(|c| c.set(true));
     SHARED_MARKS.with(|s| s.borrow_mut().clear());
     SHARED_INPUTS.with(|v| {
@@ -5540,27 +5791,35 @@ fn emit_tev_body(
         Some(units)
     })();
     SHARED_EVENT.with(|c| c.set(false));
+    OUTLINE_ARGS.with(|a| *a.borrow_mut() = None);
     SHARED_INPUTS.with(|v| v.borrow_mut().clear());
     let sites = SHARED_MARKS.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let narrow = EVENT_NARROW_PUSHES.with(|c| c.replace(narrow0)) - narrow0;
     let wide = EVENT_WIDE_PUSHES.with(|c| c.replace(wide0)) - wide0;
-    // An outlined block takes no `_ffr` or input pointer.
-    let outlined = OUTLINED.with(|o| {
-        let mut o = o.borrow_mut();
-        let grew = o.len() > outlined0;
-        o.truncate(outlined0);
-        grew
+    // The parts split off this body belong to its source, not the event's.
+    // Numbered from the body's own first part, so the body's source, hence
+    // its compile, does not depend on what the calling event outlined first.
+    let outlined: Vec<String> = OUTLINED.with(|o| {
+        o.borrow_mut()
+            .split_off(outlined0)
+            .iter()
+            .map(|body| renumber_outlined(body, outlined0))
+            .collect()
+    });
+    let units = units.map(|units| {
+        units
+            .iter()
+            .map(|u| renumber_outlined(u, outlined0))
+            .collect::<Vec<_>>()
     });
     if crate::ir::hier::diag() {
         eprintln!(
-            "[hier] event body: emitted={} outlined={outlined}",
-            units.is_some()
+            "[hier] event body: emitted={} outlined={}",
+            units.is_some(),
+            outlined.len()
         );
     }
     let units = units?;
-    if outlined {
-        return None;
-    }
     // A read the input hook did not reach would take the port copy, which
     // settles after the event fires.
     for o in inputs {
@@ -5578,26 +5837,14 @@ fn emit_tev_body(
                     .is_some_and(|c| c.is_ascii_hexdigit())
             })
         };
-        if units.iter().any(|u| names(u)) {
+        if units.iter().chain(outlined.iter()).any(|u| names(u)) {
             if crate::ir::hier::diag() {
                 eprintln!("[hier] event body reads input {unreached} directly");
             }
             return None;
         }
     }
-    let mut params = String::from(
-        "uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ write_log, intptr_t ff_delta, intptr_t _ffr, const veryl_mk_t *_mt, const unsigned *_md",
-    );
-    let mut args = String::from("ff_values, comb_values, write_log, ff_delta, _ffr, _mt, _md");
-    let mut types = String::from(
-        "uint8_t *, uint8_t *, uint64_t *, intptr_t, intptr_t, const veryl_mk_t *, const unsigned *",
-    );
-    for i in 0..inputs.len() {
-        params.push_str(&format!(", const uint8_t *_in{i}"));
-        args.push_str(&format!(", _in{i}"));
-        types.push_str(", const uint8_t *");
-    }
-    let src = tev_body_source(&params, &args, &units);
+    let src = tev_body_source(&params, &args, &units, &outlined);
     let (_, _, hash) = compile_key(&src);
     let hash = u64::from_str_radix(&hash, 16).ok()?;
     // Compiled from the first event that needs it, alongside the events.
@@ -5612,11 +5859,46 @@ fn emit_tev_body(
     Some((hash, format!("void (*)({types})"), narrow, wide, sites))
 }
 
+/// The name prefix of the parts a shared template body outlines.
+const TEV_OUTLINED: &str = "veryl_aot_tevol";
+
+/// `text` with every call to an outlined part `base` or later renamed to
+/// the body-local [`TEV_OUTLINED`] numbering.
+fn renumber_outlined(text: &str, base: usize) -> String {
+    const FROM: &str = "veryl_aot_ol";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(FROM) {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let digits = &tail[FROM.len()..];
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        match digits[..end].parse::<usize>() {
+            Ok(k) if k >= base => {
+                out.push_str(TEV_OUTLINED);
+                out.push_str(&(k - base).to_string());
+            }
+            _ => out.push_str(&tail[..FROM.len() + end]),
+        }
+        rest = &digits[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A shared template body as a source of its own, compiled once whatever
 /// events call it: part functions over `units` behind one exported entry.
-fn tev_body_source(params: &str, args: &str, units: &[String]) -> String {
+fn tev_body_source(params: &str, args: &str, units: &[String], outlined: &[String]) -> String {
     let mut src = event_header("// AOT-C event template body; do not edit.\n");
     src.push_str("typedef struct { unsigned w; unsigned long long m; } veryl_mk_t;\n");
+    for (k, body) in outlined.iter().enumerate() {
+        src.push_str(&format!(
+            "static __attribute__((noinline)) void {TEV_OUTLINED}{k}({params}) {{\n{}}}\n\n",
+            df_local_marks(body)
+        ));
+    }
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     for u in units {
@@ -5739,6 +6021,7 @@ fn emit_event_function(
 ) -> Option<String> {
     reset_wide_tmp();
     TEV_BODIES.with(|b| b.borrow_mut().clear());
+    TEV_UNSHARED.with(|u| u.borrow_mut().clear());
     TEV_TABLES.with(|t| t.borrow_mut().clear());
     DF_WRAP_SEQ.with(|c| c.set(0));
     // Localization never applies to the event path; clear any residue a failed
@@ -5754,7 +6037,29 @@ fn emit_event_function(
         // One unit per top-level statement, so `split_entry_function` can lay
         // them over several part functions instead of one enormous body.
         let mut units: Vec<String> = Vec::with_capacity(stmts.len());
+        let pack = packed_array::active();
+        let mut boundaries: Vec<_> = gates
+            .iter()
+            .flat_map(|g| [g.lo, g.hi])
+            .filter(|&b| b < stmts.len())
+            .collect();
+        boundaries.sort_unstable();
         for (i, stmt) in stmts.iter().enumerate() {
+            if i < units.len() {
+                continue;
+            }
+            if pack {
+                let end = boundaries
+                    .get(boundaries.partition_point(|&b| b <= i))
+                    .copied()
+                    .unwrap_or(stmts.len());
+                if let Some((len, group)) = packed_array::group(&stmts[i..end]) {
+                    units.push(group);
+                    // Event gates address units by their original statement indices.
+                    units.resize(i + len, String::new());
+                    continue;
+                }
+            }
             if let ProtoStatement::HierEvents(h) = stmt {
                 units.push(format!("    {}\n", emit_hier_events(h)?));
                 continue;
@@ -5867,7 +6172,7 @@ fn emit_event_function(
         return None;
     };
     let outlined = take_outlined();
-    let gate_fns = apply_event_gates(&mut units, gates);
+    let (gate_decls, gate_fns) = apply_event_gates(&mut units, gates);
     // > u32::MAX pushes per eval can't be reserved in one call; bail to
     // Cranelift (which checks per push) rather than under-reserving.
     let narrow_pushes = u32::try_from(EVENT_NARROW_PUSHES.with(|c| c.get())).ok()?;
@@ -5883,6 +6188,8 @@ fn emit_event_function(
         });
     }
     TEV_BODIES.with(|b| b.borrow_mut().clear());
+    TEV_UNSHARED.with(|u| u.borrow_mut().clear());
+    src.push_str(&gate_decls);
     src.push_str(&outlined);
     src.push_str(&gate_fns);
     // The bulk reserve is the ENTRY PREAMBLE, not body text: split or not it
@@ -6104,8 +6411,13 @@ fn wrap_expect(c: &str) -> String {
 /// Any failure (compile / dlopen / missing symbol) returns `Err`;
 /// `compile_or_spawn` discards it to fall back to Cranelift.
 pub fn compile_source(src: &str) -> Result<EmittedModule, String> {
+    compile_source_with_slots(src, usize::MAX)
+}
+
+/// [`compile_source`] running at most `slots` compilers at once.
+fn compile_source_with_slots(src: &str, slots: usize) -> Result<EmittedModule, String> {
     let cache_dir = aot_c_cache_dir().map_err(|e| format!("cache dir: {e}"))?;
-    compile_source_in(&cache_dir, src)
+    compile_source_in(&cache_dir, src, slots)
 }
 
 fn gc_age() -> Option<Duration> {
@@ -6301,6 +6613,9 @@ fn gc_unused_artifacts(dir: &Path) {
     });
 }
 
+/// How every event source starts, a shared template body included.
+const EVENT_SOURCE_PREFIX: &str = "// AOT-C event";
+
 /// The head of every emitted chunk function.  The emitters and the split
 /// below share it, so the split cannot drift from what they write.
 const CHUNK_FN_MARKER: &str = "static __attribute__((noinline)) void veryl_aot_chunk_";
@@ -6313,10 +6628,41 @@ const CELL_FN_MARKER: &str = "static __attribute__((noinline)) uint64_t veryl_ao
 /// simulation runs on Cranelift until the `.so` lands, and Cranelift is
 /// several times slower than the compiled code.  Splitting shortens that
 /// window without changing how many compiles run at once (the pool decides
-/// that).  The size is what the ceiling is for — parts much smaller than this
-/// spend their time on the header every unit repeats.
+/// that).  A unit stays this large so the header every unit repeats remains a
+/// small share of it.
+///
+/// An event source is cut into part functions of [`ENTRY_PART_BYTES`] already,
+/// so it splits a unit per part instead; at or below
+/// [`ENTRY_SPLIT_MIN_BYTES`] its entry function stays whole and a split would
+/// move only the small outlined blocks.
 const TU_SPLIT_BYTES: usize = 1536 * 1024;
 const TU_SPLIT_MAX: usize = 8;
+
+/// How many compilers `src` runs: one per translation unit
+/// [`split_translation_units`] makes of it, one when it declines or the
+/// artifact is cached already.  Counted from the movable functions alone, so a
+/// source of an unrecognised shape may be planned more than it uses.
+fn planned_units(src: &str) -> usize {
+    let n = tu_split_count(src);
+    if n < 2 || !cfg!(unix) || is_compiled(src) {
+        return 1;
+    }
+    let chunks = src
+        .lines()
+        .filter(|l| split_fn_signature(l).is_some())
+        .count();
+    split_unit_count(n, chunks)
+}
+
+/// Units for a split asked for `n` of a source with `chunks` movable
+/// functions; below 2 the split declines.
+fn split_unit_count(n: usize, chunks: usize) -> usize {
+    // No more units than movable functions, so none is left without one.
+    match n.min(chunks) {
+        0 | 1 => 1,
+        units => units,
+    }
+}
 
 /// How many translation units to compile `src` as.
 ///
@@ -6332,7 +6678,15 @@ fn tu_split_count(src: &str) -> usize {
     if let Ok(v) = std::env::var("VERYL_AOT_C_TU_SPLIT") {
         return v.parse::<usize>().unwrap_or(1).max(1);
     }
-    (src.len() / TU_SPLIT_BYTES).clamp(1, TU_SPLIT_MAX)
+    let bytes = if src.starts_with(EVENT_SOURCE_PREFIX) {
+        if src.len() <= ENTRY_SPLIT_MIN_BYTES {
+            return 1;
+        }
+        ENTRY_PART_BYTES
+    } else {
+        TU_SPLIT_BYTES
+    };
+    (src.len() / bytes).clamp(1, TU_SPLIT_MAX)
 }
 
 // Thread-local so a test that pins the split cannot perturb the tests running
@@ -6342,7 +6696,8 @@ thread_local! {
     static TEST_TU_SPLIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Split one emitted comb source into `n` compilable units.
+/// Split one emitted source into at most `n` compilable units, fewer when it
+/// has fewer movable functions than that.
 ///
 /// The chunk functions are already separate and `noinline`, so nothing that
 /// was inlined stops being inlined; what each unit repeats is the header of
@@ -6360,11 +6715,12 @@ fn split_translation_units(src: &str, n: usize) -> Option<Vec<String>> {
         .filter(|(_, l)| split_fn_signature(l).is_some())
         .map(|(i, _)| i)
         .collect();
-    // Fewer chunks than units would leave empty ones; the entry functions must
-    // follow the last chunk for the tail split below to hold.
-    if chunk_starts.len() < n * 2 {
+    let n = split_unit_count(n, chunk_starts.len());
+    if n < 2 {
         return None;
     }
+    // The entry functions must follow the last chunk for the tail split below
+    // to hold.
     let last_chunk = *chunk_starts.last()?;
     let entry_start = lines
         .iter()
@@ -6628,12 +6984,16 @@ fn compile_toolchain() -> &'static (String, Vec<String>, bool) {
     })
 }
 
+/// Source size from which the wide-op helpers are compiled out of line; see
+/// `compile_key`.
+const VW_OUTLINE_MIN_BYTES: usize = 64 << 20;
+
 /// The compiler, its flags and the cache hash for `src`.
 fn compile_key(src: &str) -> (String, Vec<String>, String) {
     let (cc_name, base_flags, event_noslp) = compile_toolchain();
     let cc_name = cc_name.clone();
     let mut flags = base_flags.clone();
-    if *event_noslp && src.starts_with("// AOT-C event") {
+    if *event_noslp && src.starts_with(EVENT_SOURCE_PREFIX) {
         flags.push("-fno-tree-slp-vectorize".to_string());
     }
     // Comb sources carry the (noslp) header marker when their wide-op
@@ -6641,6 +7001,11 @@ fn compile_key(src: &str) -> (String, Vec<String>, String) {
     // emit_dataflow_function).
     if src.starts_with("// AOT-C generated (noslp)") {
         flags.push("-fno-tree-slp-vectorize".to_string());
+    }
+    // A huge source keeps the wide-op helpers out of line: inlined, every
+    // call unrolls its word loop, which dominates the host compile.
+    if src.len() >= VW_OUTLINE_MIN_BYTES {
+        flags.push("-DVERYL_VW_OUTLINE".to_string());
     }
 
     // Cache key = version + compiler + flags + target arch/OS + source.
@@ -6671,9 +7036,12 @@ fn is_compiled(src: &str) -> bool {
 /// so mutating it from one test perturbs every other test compiling
 /// concurrently (libtest runs tests multi-threaded by default).  Passing it
 /// as an argument keeps each test hermetic without touching shared state.
-fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, String> {
+fn compile_source_in(cache_dir: &Path, src: &str, slots: usize) -> Result<EmittedModule, String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all: {e}"))?;
     gc_orphan_temps(cache_dir);
+    // Only the unix split script runs more than one compiler.
+    #[cfg(not(unix))]
+    let _ = slots;
 
     let (cc_name, flags, hash) = compile_key(src);
     let so_path = cache_dir.join(format!("veryl_aot_{hash}.so"));
@@ -6704,6 +7072,7 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
                 hash: &hash,
             },
             lock_path.as_deref(),
+            slots,
         )?;
         #[cfg(unix)]
         let (tmp_c, log_path) = (staged.tmp_c.clone(), staged.log.clone());
@@ -6730,7 +7099,11 @@ fn compile_source_in(cache_dir: &Path, src: &str) -> Result<EmittedModule, Strin
         #[cfg(unix)]
         let out = {
             let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg(staged.script).args(&staged.args);
+            cmd.arg("-c")
+                .arg(staged.script)
+                .args(&staged.args)
+                // The slot pipe on fd 9 exists only under `HANDOFF_SCRIPT`.
+                .env_remove("VERYL_AOT_TK");
             // Own process group: a group-delivered signal (Ctrl-C on the
             // run, a harness killing its group) must not take the publish
             // down with it.
@@ -6871,6 +7244,9 @@ fn load_module(so_path: &Path) -> Result<EmittedModule, String> {
         func,
         coarse_func,
         counted,
+        template_batch: unsafe { lib.get::<TemplateBatchFn>(b"veryl_aot_template_batch\0") }
+            .ok()
+            .map(|f| *f),
         _lib: Arc::new(lib),
     })
 }
@@ -6888,6 +7264,7 @@ fn batch_modules(m: &EmittedModule, n: usize) -> Option<Vec<EmittedModule>> {
                 func: unsafe { *table.add(k) },
                 coarse_func: None,
                 counted: None,
+                template_batch: None,
                 _lib: Arc::clone(&m._lib),
             })
             .collect(),
@@ -6936,6 +7313,7 @@ fn stage_compile(
     src: &str,
     key: &CompileKey,
     lock: Option<&Path>,
+    slots: usize,
 ) -> Result<StagedCompile, String> {
     let hash = key.hash;
     // Identical sources hash to the same published path, so a `cc -o` straight
@@ -6983,7 +7361,7 @@ fn stage_compile(
     } else {
         (
             SPLIT_COMPILE_SCRIPT,
-            split_script_args(&paths, key.flags, &unit_paths),
+            split_script_args(&paths, key.flags, &unit_paths, slots),
         )
     };
     let mut temps = vec![tmp_c.clone()];
@@ -7005,18 +7383,20 @@ pub fn detach_pending_compiles() {
         return;
     };
     let mut jobs = Vec::new();
-    if let Ok(mut heap) = pool.jobs.lock() {
-        while let Some(job) = heap.pop() {
+    if let Ok(mut state) = pool.state.lock() {
+        while let Some(job) = state.jobs.pop() {
             jobs.push(job);
         }
     }
     if jobs.is_empty() {
         return;
     }
+    // Each runner gets an equal share of the pool's slots.
+    let runners = pool.slots.min(jobs.len());
+    let slots = (pool.slots / runners).max(1);
     let Ok(cache_dir) = aot_c_cache_dir() else {
         return;
     };
-    let quote = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"));
     let mut list = String::new();
     let mut seen = HashSet::default();
     for job in &jobs {
@@ -7031,22 +7411,26 @@ pub fn detach_pending_compiles() {
             flags: &flags,
             hash: &hash,
         };
-        let Ok(staged) = stage_compile(&cache_dir, &job.src, &key, Some(&lock_path)) else {
+        let Ok(staged) = stage_compile(&cache_dir, &job.src, &key, Some(&lock_path), slots) else {
             continue;
         };
         // `exec` keeps the pid written into the lock for the compile.
-        let temps: Vec<String> = staged.temps.iter().map(|t| quote(t.as_os_str())).collect();
+        let temps: Vec<String> = staged
+            .temps
+            .iter()
+            .map(|t| sh_quote(t.as_os_str()))
+            .collect();
         let mut body = format!(
             "rm -f \"$0\"\n[ -e {so} ] && {{ rm -f {t}; exit 0; }}\n( set -C; {rec} > {lk} ) 2>/dev/null || {{ rm -f {t}; exit 0; }}\nexec /bin/sh -c {}",
-            quote(staged.script.as_ref()),
-            so = quote(so_path.as_os_str()),
-            lk = quote(lock_path.as_os_str()),
+            sh_quote(staged.script.as_ref()),
+            so = sh_quote(so_path.as_os_str()),
+            lk = sh_quote(lock_path.as_os_str()),
             rec = LOCK_RECORD_SH,
             t = temps.join(" "),
         );
         for a in &staged.args {
             body.push(' ');
-            body.push_str(&quote(a));
+            body.push_str(&sh_quote(a));
         }
         body.push('\n');
         let job_path = cache_dir.join(format!("veryl_aot_{hash}.{}.job", temp_infix()));
@@ -7064,11 +7448,13 @@ pub fn detach_pending_compiles() {
     }
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
-        .arg(r#"nice -n "$1" xargs -0 -P "$2" -n 1 /bin/sh < "$3"; rm -f "$3""#)
+        .arg(HANDOFF_SCRIPT)
         .arg("sh")
         .arg(compile_nice().to_string())
-        .arg(compile_jobs().to_string())
+        .arg(runners.to_string())
         .arg(&list_path)
+        .arg(pool.slots.to_string())
+        .arg(jobs.len().min(4 * pool.slots).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -7081,6 +7467,24 @@ pub fn detach_pending_compiles() {
 
 #[cfg(not(unix))]
 pub fn detach_pending_compiles() {}
+
+/// Runs the handed-off job files listed NUL-separated in `$3`, at nice `$1`.
+///
+/// The jobs share one pool of `$4` compiler slots: a pipe on fd 9 holding one
+/// byte per slot, which each compile takes and puts back (`$VERYL_AOT_TK` tells
+/// the compile scripts it is there).  A fixed share per job would leave a large
+/// job compiling its units one at a time while the slots of the small jobs that
+/// already finished sit idle.  `$5` jobs run at a time, more than the slots so
+/// that a job waiting on its link does not leave one idle, but bounded: each
+/// running job keeps a shell per unit waiting on the pipe.  Without a FIFO, `$2`
+/// jobs run at a time on their own shares.
+#[cfg(unix)]
+const HANDOFF_SCRIPT: &str = r#"p=$2; f="$3.tk"; if mkfifo "$f" 2>/dev/null; then exec 9<>"$f"; rm -f "$f"; i=0; while [ "$i" -lt "$4" ]; do echo >&9; i=$((i + 1)); done; VERYL_AOT_TK=1; export VERYL_AOT_TK; p=$5; fi; nice -n "$1" xargs -0 -P "$p" -n 1 /bin/sh < "$3"; rm -f "$3""#;
+
+#[cfg(unix)]
+fn sh_quote(s: &std::ffi::OsStr) -> String {
+    format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"))
+}
 
 /// Compile one source and publish it, releasing the compile lock (`$lk`) at
 /// the end — from the script, not just from `Drop`, because the shell outlives
@@ -7096,7 +7500,7 @@ pub fn detach_pending_compiles() {}
 /// that argument list must agree, or a compiler flag silently lands in the
 /// slot after it and never reaches the compile.
 #[cfg(unix)]
-const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; if "$cc" "$@" -o "$tso" "$tc"; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" "$@" -o "$tso" "$tc"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; if [ "$r" = 0 ]; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// [`COMPILE_SCRIPT`] for a source split into units: compile them at once,
 /// link, publish.  Same contract otherwise — one shell owns the publish and
@@ -7106,11 +7510,17 @@ const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; l
 /// take the variadic slot.  `-shared` belongs to the link, so the caller sends
 /// two lists (see [`split_script_args`]).
 ///
-/// The units are backgrounded together rather than fed to one `cc`: a single
-/// invocation compiles them in sequence, which is the latency this exists to
-/// remove.
+/// The units are backgrounded rather than fed to one `cc`: a single invocation
+/// compiles them in sequence, which is the latency this exists to remove.  At
+/// most `$9` run at once, the slots the pool gave the job.  Without a portable
+/// wait for any child, the next unit waits for the oldest running one, so a
+/// slot may idle while that one finishes.
+///
+/// Under [`HANDOFF_SCRIPT`] the units and the link instead draw from its
+/// shared slot pipe, so every unit is started and the pipe bounds how many
+/// compilers run.
 #[cfg(unix)]
-const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; cf="$9"; shift 9; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; ps=""; os=""; for u in "$@"; do "$cc" $cf -c "$u" -o "$u.o" & ps="$ps $!"; os="$os $u.o"; done; ok=1; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || j=$#; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; ( [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" $cf -c "$u" -o "$u.o"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; exit $r ) & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && { [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" -shared -fPIC -o "$tso" $os; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; [ "$r" = 0 ]; }; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// Whether a successful compile keeps its C source beside the `.so`
 /// (`VERYL_AOT_C_KEEP_SOURCE=1`).  Off by default: nothing reads it back, and
@@ -7180,6 +7590,7 @@ fn split_script_args(
     p: &CompileScriptPaths,
     flags: &[String],
     units: &[PathBuf],
+    slots: usize,
 ) -> Vec<std::ffi::OsString> {
     let compile_flags: Vec<&str> = flags
         .iter()
@@ -7200,6 +7611,7 @@ fn split_script_args(
             .unwrap_or_default(),
         p.log.as_os_str().to_os_string(),
         compile_mem_limit_kb().to_string().into(),
+        slots.clamp(1, units.len().max(1)).to_string().into(),
         compile_flags.join(" ").into(),
     ];
     args.extend(units.iter().map(|u| u.as_os_str().to_os_string()));
@@ -7381,6 +7793,24 @@ fn fnv1a_64_hex_parts(parts: &[&str]) -> String {
         h = h.wrapping_mul(FNV_PRIME);
     }
     format!("{h:016x}")
+}
+
+/// Ceiling on a whole event's emitted C (`VERYL_AOT_C_MAX_EVENT_MB`, 0
+/// disables); over it the event stays on Cranelift.
+///
+/// Splitting into translation units bounds the compiler's memory, not its
+/// time: past this size the `.so` lands long after the run that wanted it,
+/// while every run until then emits the source again and queues another
+/// compile.
+fn max_event_source_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VERYL_AOT_C_MAX_EVENT_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024)
+    })
 }
 
 /// Ceiling on one statement's emitted C (`VERYL_AOT_C_MAX_STMT_MB`, 0
@@ -7984,16 +8414,12 @@ fn df_ff_push_target(
 /// The readers' `(word, mask)` of FF bytes `[off, end)`.
 fn ff_mark_words(marks: &DataflowMarks, off: u32, end: u32) -> Vec<(u32, u64)> {
     let first = marks.partition_point(|t| t.1 <= off);
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in marks[first..].iter().take_while(|t| t.0 < end) {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
-    words
+    crate::ir::opt::dataflow::merge_word_masks(
+        marks[first..]
+            .iter()
+            .take_while(|t| t.0 < end)
+            .flat_map(|(_, _, c)| c.iter().copied()),
+    )
 }
 
 /// The `(word, mask)` pairs a write sets in the dirty buffer.
@@ -8164,15 +8590,9 @@ fn df_watch(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<DfWatch> {
     if !shared_event() {
         DF_COVERED.with(|c| c.borrow_mut().extend(hit.iter().map(|t| (t.0, t.1))));
     }
-    let mut words: Vec<(u32, u64)> = Vec::new();
-    for (_, _, c) in &hit {
-        for &(w, m) in c {
-            match words.iter_mut().find(|x| x.0 == w) {
-                Some(x) => x.1 |= m,
-                None => words.push((w, m)),
-            }
-        }
-    }
+    let words = crate::ir::opt::dataflow::merge_word_masks(
+        hit.iter().flat_map(|(_, _, c)| c.iter().copied()),
+    );
     let (a, b) = if shared_event() {
         peers_comb_span(lo, hi)?
     } else {
@@ -9219,8 +9639,9 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
         ProtoStatement::SystemFunctionCall(call) => {
             // $display/$write call into the Rust formatter.  A comb print
             // runs at every settle: the dataflow plan keeps a side-effecting
-            // cell always dirty (`has_side_effects`).  $finish, $assert and
-            // $readmemh are declined: an event containing one stays on
+            // cell always dirty (`has_side_effects`).  An event's $finish goes
+            // through the same callback for the simulator to record.  $assert
+            // and $readmemh are declined: an event containing one stays on
             // Cranelift, a comb containing one gets no dataflow settle.
             match call {
                 ProtoSystemFunctionCall::Display { format_str, args } => {
@@ -9229,6 +9650,10 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 ProtoSystemFunctionCall::Write { format_str, args } => {
                     emit_event_print(format_str, args, false)
                 }
+                ProtoSystemFunctionCall::Finish if event_mode() => Some(format!(
+                    "if (veryl_sysfn_cb) veryl_sysfn_cb(0, 0, 0, 0, (uintptr_t)0, {}u);",
+                    crate::ir::AOT_SYSFN_FINISH
+                )),
                 _ => None,
             }
         }
@@ -9481,6 +9906,33 @@ fn emit_for(for_stmt: &ProtoForStatement) -> Option<String> {
 /// Flat statement sequence → one C-source body.  A single failure
 /// propagates `None`.
 fn emit_block(stmts: &[ProtoStatement]) -> Option<String> {
+    if packed_array::active() {
+        let mut start = 0;
+        let mut i = 0;
+        let mut parts = Vec::new();
+        while i < stmts.len() {
+            if let Some((len, group)) = packed_array::group(&stmts[i..]) {
+                if start < i {
+                    parts.push((emit_plain_block(&stmts[start..i])?, true));
+                }
+                parts.push((group, true));
+                i += len;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if !parts.is_empty() {
+            if start < i {
+                parts.push((emit_plain_block(&stmts[start..i])?, true));
+            }
+            return Some(outline_block(parts));
+        }
+    }
+    emit_plain_block(stmts)
+}
+
+fn emit_plain_block(stmts: &[ProtoStatement]) -> Option<String> {
     if let Some(marks) = df_marks() {
         return emit_block_watched(stmts, &marks);
     }
@@ -10483,6 +10935,12 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
         } => {
             if matches!(op, Op::BitOr)
                 && let Some(s) = emit_onehot_encode(expr)
+            {
+                return Some(s);
+            }
+            if *op == Op::LogicOr
+                && masked_decode::enabled()
+                && let Some(s) = masked_decode::emit(expr)
             {
                 return Some(s);
             }
@@ -11559,14 +12017,13 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             //   idx = clamp(index_expr.to_usize(), 0..num_elements-1)
             //   ptr = base + stride * idx
             //   value = *((Tn*)ptr); if select: extract bits
-            // Falls back to Cranelift for width > 64.
             if let Some(dyn_sel) = dynamic_select {
                 // Dynamic bit-select off a dynamically indexed element
                 // (`arr[i][j]`): read the FULL element, then extract `window`
                 // bits at bit offset clamp(sel_idx)*elem_width.  eval ignores a
                 // static `select` when dynamic_select is present — mirror that.
-                // Wide (>8-byte) elements stay on Cranelift.
-                if *element_native_bytes > 8 || *num_elements == 0 {
+                // Elements past 16 bytes stay on Cranelift.
+                if *element_native_bytes > 16 || *num_elements == 0 {
                     return None;
                 }
                 if dyn_sel.elem_width == 0 || dyn_sel.elem_width >= 64 {
@@ -11578,7 +12035,17 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 if dyn_sel.num_elements == 0 {
                     return None;
                 }
-                let cty = native_c_type(*element_native_bytes)?;
+                // A 9..16-byte element is read whole as `__uint128_t`; every
+                // clamped window must then lie inside it.
+                let wide = *element_native_bytes > 8;
+                if wide && (dyn_sel.num_elements - 1) * dyn_sel.elem_width + dyn_sel.window > 128 {
+                    return None;
+                }
+                let (cty, el_ty) = if wide {
+                    ("veryl_u128_ua", "__uint128_t")
+                } else {
+                    (native_c_type(*element_native_bytes)?, "uint64_t")
+                };
                 let (buf, base_off) = match base_offset {
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
@@ -11590,7 +12057,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 let mask = (1u64 << dyn_sel.window) - 1;
                 let value = oob_read(
                     format!(
-                        "(_el >> (_bsel * {ew})) & 0x{mask:x}ULL",
+                        "(uint64_t)(_el >> (_bsel * {ew})) & 0x{mask:x}ULL",
                         ew = dyn_sel.elem_width
                     ),
                     &[
@@ -11605,12 +12072,13 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 return Some(format!(
                     "({{ uint64_t _idx_raw = (uint64_t)({idx}); \
                         uint64_t _idx = _idx_raw < {maxi} ? _idx_raw : {maxi}; \
-                        uint64_t _el = (uint64_t)*((const {ct}*)({b} + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)); \
+                        {et} _el = ({et})*((const {ct}*)({b} + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)); \
                         uint64_t _bsel_raw = (uint64_t)({bsel}); \
                         uint64_t _bsel = _bsel_raw < {maxs} ? _bsel_raw : {maxs}; \
                         ({value}); }})",
                     idx = idx_str,
                     maxi = max_idx,
+                    et = el_ty,
                     ct = cty,
                     b = buf,
                     off = base_off,
@@ -11996,11 +12464,10 @@ fn local_sets_of(units: &[&[&ProtoStatement]]) -> Vec<HashSet<(isize, usize)>> {
 }
 
 /// Compares the watched range `[a, a + len)` with its shadow copy and sets
-/// `marks` when they differ.  A range of at most two words does it without a
-/// branch: its change pattern is often unpredictable, a cell can watch many
-/// ranges, and refreshing an equal shadow costs a store or two.  A longer
-/// range keeps the branch, which is small next to its compare, so an
-/// unchanged range is not copied too.
+/// `marks` when they differ. For a short range whose readers are all in the
+/// current dirty word, merge the mask into the register returned by the cell.
+/// When a reader is in another word, skip the dirty-array read/modify/write
+/// and the shadow refresh if the output is unchanged.
 fn emit_watched_range(
     c: &mut String,
     shadow_at: u32,
@@ -12011,7 +12478,7 @@ fn emit_watched_range(
 ) {
     let compare = format!("__builtin_memcmp(_sh + {shadow_at}, comb_values + {a:#x}, {len}) != 0");
     let copy = format!("__builtin_memcpy(_sh + {shadow_at}, comb_values + {a:#x}, {len});");
-    let branchless = len <= 16 && !marks.is_empty();
+    let branchless = len <= 16 && matches!(marks, [(w, _)] if *w == own);
     if branchless {
         c.push_str(&format!(
             "    {{ uint64_t _ch = -(uint64_t)({compare});\n      {copy}\n"
@@ -12123,10 +12590,22 @@ fn emit_dataflow_cells(
         for off in offs {
             c.push_str(&format!("    uint64_t {} = 0;\n", local_name(off)));
         }
-        for st in stmts {
-            c.push_str("    ");
-            c.push_str(&emit_stmt(st)?);
-            c.push('\n');
+        let mut rest = stmts;
+        while !rest.is_empty() {
+            let (count, code) = tag_scatter::group(rest);
+            let (group, tail) = rest.split_at(count);
+            if let Some(code) = code {
+                c.push_str("    ");
+                c.push_str(&code);
+                c.push('\n');
+            } else {
+                for stmt in group {
+                    c.push_str("    ");
+                    c.push_str(&emit_stmt(stmt)?);
+                    c.push('\n');
+                }
+            }
+            rest = tail;
         }
         clear_current_local();
         Some(c)
@@ -12346,11 +12825,12 @@ fn emit_dataflow_cells(
     }
     // A counting copy for the runtime to weigh against the whole-settle
     // entry; only probes take it, as counting costs every call.
+    debug_assert_eq!(plan.cell_weight.len(), n);
     body.push_str(&format!(
         "static const uint32_t veryl_cell_stmts[{n}] = {{{}}};\n",
-        cells
+        plan.cell_weight
             .iter()
-            .map(|c| c.len().to_string())
+            .map(|w| w.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -12501,6 +12981,7 @@ pub fn emit_hier_template(
     let mut part_fns = String::new();
     let mut cell_fns = String::new();
     let mut next_part = n;
+    let reads: Vec<_> = cells.iter().map(bit_readers::BitReads::of).collect();
     let mut shadow_at = 0u32;
     for (k, cell) in cells.iter().enumerate() {
         let own = (k / 64) as u32;
@@ -12532,7 +13013,15 @@ pub fn emit_hier_template(
             ));
             for (r, &(a, b)) in cell.boundary.iter().enumerate() {
                 let len = b - a;
-                emit_watched_range(&mut c, shadow_at, a, len, &cell.on_change[r], own);
+                bit_readers::emit_watched_range(
+                    &mut c,
+                    &reads,
+                    shadow_at,
+                    a,
+                    len,
+                    &cell.on_change[r],
+                    own,
+                );
                 shadow_at += len;
             }
         }
@@ -12572,20 +13061,56 @@ pub fn emit_hier_template(
         body.push_str("    0,\n");
     }
     body.push_str("};\n");
-    // A cell marking an earlier one leaves it for the next run, as the
-    // in-order scan of the interpreter does.
-    body.push_str(
-        "static void veryl_run_word(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty, unsigned w, uint64_t ahead, uint64_t always) {\n\
-         \x20   for (;;) {\n\
-         \x20       uint64_t p = (dirty[w] | always) & ahead;\n\
-         \x20       if (!p) return;\n\
+    // Cells return their own word's marks and store marks for other words.
+    // When all local edges point forward, an executed bit stays clear even
+    // if the class is forced. Otherwise keep earlier marks for the next run.
+    let forward = cells.iter().enumerate().all(|(k, cell)| {
+        cell.on_run
+            .iter()
+            .chain(cell.on_change.iter().flatten())
+            .all(|&(w, mask)| w as usize != k / 64 || mask.trailing_zeros() as usize > k % 64)
+    });
+    let advance = if forward {
+        ""
+    } else {
+        "        ahead &= ~(b | (b - 1));\n"
+    };
+    body.push_str(&format!(
+        "static void veryl_run_word(uint8_t *__restrict__ ff_values, uint8_t *__restrict__ comb_values, uint64_t *__restrict__ dirty, unsigned w, uint64_t ahead, uint64_t always) {{\n\
+         \x20   uint64_t word = dirty[w] | always;\n\
+         \x20   uint64_t p = word & ahead;\n\
+         \x20   if (!p) return;\n\
+         \x20   do {{\n\
          \x20       uint64_t b = p & (0 - p);\n\
-         \x20       ahead &= ~(b | (b - 1));\n\
-         \x20       dirty[w] &= ~b;\n\
-         \x20       dirty[w] |= veryl_cells[w * 64u + (unsigned)__builtin_ctzll(b)](ff_values, comb_values, dirty);\n\
-         \x20   }\n\
-         }\n",
-    );
+         {advance}\
+         \x20       word = (word & ~b) | veryl_cells[w * 64u + (unsigned)__builtin_ctzll(p)](ff_values, comb_values, dirty);\n\
+         \x20       p = word & ahead;\n\
+         \x20   }} while (p);\n\
+         \x20   dirty[w] = word;\n\
+         }}\n"
+    ));
+    if n != 0 {
+        let masks = (0..n.div_ceil(64))
+            .map(|w| format!("{:#x}ULL", always_bits.get(w).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            "typedef struct {{ uint8_t *ff, *comb; uint64_t *dirty; }} veryl_instance_t;\n\
+             {ENTRY_ATTR}\n\
+             void veryl_aot_template_batch(const veryl_instance_t *inst, uintptr_t n, unsigned lo, unsigned hi, unsigned force) {{\n\
+                 static const uint64_t always[] = {{{masks}}};\n\
+                 for (unsigned w = lo / 64u; w < (hi + 63ull) / 64u; ++w) {{\n\
+                     uint64_t mask = ~0ULL;\n\
+                     if (w == lo / 64u) mask <<= lo % 64u;\n\
+                     if (w == hi / 64u) mask &= (1ULL << (hi % 64u)) - 1;\n\
+                     uint64_t fixed = force ? mask : always[w] & mask;\n\
+                     for (uintptr_t i = 0; i < n; ++i) {{\n\
+                         veryl_run_word(inst[i].ff, inst[i].comb, inst[i].dirty, w, mask, fixed);\n\
+                     }}\n\
+                 }}\n\
+             }}\n"
+        ));
+    }
     let mut cases = String::new();
     for (c, &(lo, hi)) in class_range.iter().enumerate() {
         if lo == hi {
@@ -12768,7 +13293,7 @@ mod tests {
         }
     }
 
-    fn dummy_token() -> TokenRange {
+    pub(super) fn dummy_token() -> TokenRange {
         TokenRange::default()
     }
 
@@ -13276,7 +13801,7 @@ mod tests {
         })
     }
 
-    fn const_expr(payload: u64, width: usize) -> ProtoExpression {
+    pub(super) fn const_expr(payload: u64, width: usize) -> ProtoExpression {
         ProtoExpression::Value {
             value: val_u64(payload, width),
             width,
@@ -13556,6 +14081,7 @@ mod tests {
             ];
             let plan = crate::ir::opt::dataflow::DataflowPlan {
                 cells: vec![vec![0, 1]],
+                cell_weight: vec![2],
                 boundary: vec![Vec::new()],
                 consumers: vec![Vec::new()],
                 mark_always: vec![false],
@@ -13587,6 +14113,155 @@ mod tests {
         assert_eq!(other.0, 1);
     }
 
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn hierarchy_marks_only_readers_of_changed_output_bits() {
+        if !cc_available() {
+            return;
+        }
+        let field = |hi, lo| ProtoExpression::Variable {
+            var_offset: VarOffset::Comb(3),
+            select: Some((hi, lo)),
+            dynamic_select: None,
+            width: hi - lo + 1,
+            var_full_width: 16,
+            expr_context: ctx(hi - lo + 1, false),
+        };
+        let mut stmts: Vec<_> = (0..65).map(|_| cassign(8, 8, const_expr(0, 8))).collect();
+        stmts[0] = cassign(3, 16, var_expr(VarOffset::Comb(0), 16));
+        stmts[1] = cassign(9, 8, field(8, 7));
+        stmts[2] = cassign(10, 16, var_expr(VarOffset::Comb(3), 16));
+        stmts[64] = cassign(12, 8, field(12, 12));
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: vec![],
+                on_change: vec![],
+                on_run: vec![],
+            })
+            .collect();
+        cells[0].boundary = vec![(3, 5)];
+        cells[0].on_change = vec![vec![(0, 6), (1, 1)]];
+        let src = emit_hier_template(&cells, &[(0, 1), (1, 65)], &[], 2).unwrap();
+        assert!(src.contains("diff & 0x180ULL"));
+        let Some(module) =
+            compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_bit_readers")
+        else {
+            return;
+        };
+        let mut comb = [0u8; 16];
+        let mut dirty = [0u64; 3];
+        let inst = TemplateInstance {
+            ff: std::ptr::null(),
+            comb: comb.as_mut_ptr(),
+            dirty: dirty.as_mut_ptr(),
+        };
+        let batch = module.template_batch.unwrap();
+        for (v, first, second) in [
+            (1u16, 4, 0),
+            (0x81, 6, 0),
+            (0x181, 6, 0),
+            (0x1181, 4, 1),
+            (0x1181, 0, 0),
+        ] {
+            comb[..2].copy_from_slice(&v.to_le_bytes());
+            dirty[..2].copy_from_slice(&[1, 0]);
+            unsafe { batch(&inst, 1, 0, 1, 0) };
+            assert_eq!(dirty, [first, second, u64::from(v)]);
+        }
+    }
+
+    #[test]
+    fn a_template_batch_preserves_each_instances_dirty_bits_and_class_range() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..66).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        cells[1].on_run.push((1, 1));
+        cells[64].on_run.push((0, 2));
+        let src = emit_hier_template(&cells, &[(1, 65)], &[4, 0], 2).unwrap();
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_batch")
+        else {
+            return;
+        };
+        let batch = module.template_batch.expect("missing template batch entry");
+        let mut comb = [[0u8; 66]; 2];
+        let mut bits = [[3u64, 2], [0, 2]];
+        let instances: Vec<_> = comb
+            .iter_mut()
+            .zip(&mut bits)
+            .map(|(c, d)| TemplateInstance {
+                ff: std::ptr::null(),
+                comb: c.as_mut_ptr(),
+                dirty: d.as_mut_ptr(),
+            })
+            .collect();
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 0) };
+        assert_eq!(&comb[0][..3], &[0, 1, 1]);
+        assert_eq!(&comb[1][..3], &[0, 0, 1]);
+        assert_eq!(comb[0][64], 1);
+        assert_eq!(comb[1][64], 0);
+        assert_eq!(bits, [[3, 2], [0, 2]]);
+        unsafe { batch(instances.as_ptr(), 2, 1, 65, 1) };
+        for c in comb {
+            assert_eq!(c[0], 0);
+            assert!(c[1..65].iter().all(|&b| b == 1));
+            assert_eq!(c[65], 0);
+        }
+        assert_eq!(bits, [[3, 2], [2, 2]]);
+    }
+
+    #[test]
+    fn a_template_word_runs_forward_marks_and_keeps_deferred_marks() {
+        if !cc_available() {
+            return;
+        }
+        let stmts: Vec<_> = (0..6).map(|i| cassign(i, 8, const_expr(1, 8))).collect();
+        let mut cells: Vec<_> = stmts
+            .iter()
+            .map(|s| TemplateCell {
+                stmts: vec![s],
+                boundary: Vec::new(),
+                on_change: Vec::new(),
+                on_run: Vec::new(),
+            })
+            .collect();
+        // The class spans cells 1..5. Cell 1 marks cell 3 inside the class
+        // and cell 5 outside it. Optionally cell 3 marks the earlier cell 2.
+        cells[1].on_run.push((0, (1 << 3) | (1 << 5)));
+        for backward in [false, true] {
+            if backward {
+                cells[3].on_run.push((0, 1 << 2));
+            }
+            let src = emit_hier_template(&cells, &[(1, 5)], &[1 << 1], 1).unwrap();
+            let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "template_word")
+            else {
+                return;
+            };
+            let mut comb = [0u8; 6];
+            let mut dirty = 1u64;
+            let instance = TemplateInstance {
+                ff: std::ptr::null(),
+                comb: comb.as_mut_ptr(),
+                dirty: &mut dirty,
+            };
+            let batch = module.template_batch.unwrap();
+            unsafe { batch(&instance, 1, 1, 5, 0) };
+            assert_eq!(comb, [0, 1, 0, 1, 0, 0]);
+            assert_eq!(dirty, 1 | (1 << 5) | (u64::from(backward) << 2));
+        }
+    }
+
     #[test]
     fn a_dataflow_comb_over_the_cap_gets_no_whole_settle_entry() {
         let stmts: Vec<ProtoStatement> = (0..40_000)
@@ -13611,6 +14286,7 @@ mod tests {
             .collect();
         let n = cells.len();
         let plan = crate::ir::opt::dataflow::DataflowPlan {
+            cell_weight: cells.iter().map(|c| c.len() as u32).collect(),
             cells,
             boundary: vec![Vec::new(); n],
             consumers: vec![Vec::new(); n],
@@ -13780,7 +14456,11 @@ mod tests {
     /// Run an emitted event function over a hand-built `WriteLogBuffer` and
     /// return the entries it pushed, wide then narrow, as
     /// `(offset, payload_bytes)`.
-    fn run_wide_ff_event(src: &str, what: &str, ff: &mut [u8]) -> Option<Vec<(u32, Vec<u8>)>> {
+    pub(super) fn run_wide_ff_event(
+        src: &str,
+        what: &str,
+        ff: &mut [u8],
+    ) -> Option<Vec<(u32, Vec<u8>)>> {
         let mut comb = vec![0u8; 256];
         run_wide_ff_event_in(src, what, ff, &mut comb)
     }
@@ -14195,7 +14875,7 @@ mod tests {
             .collect()
     }
 
-    fn if_on(cond_off: isize, body: Vec<ProtoStatement>) -> ProtoStatement {
+    pub(super) fn if_on(cond_off: isize, body: Vec<ProtoStatement>) -> ProtoStatement {
         ProtoStatement::If(ProtoIfStatement {
             cond: Some(var_expr(VarOffset::Comb(cond_off), 1)),
             true_side: body,
@@ -15498,7 +16178,7 @@ mod tests {
         for _ in 0..4 {
             let dir = tmp.clone();
             handles.push(thread::spawn(move || {
-                compile_source_in(&dir, src).map(|_| ())
+                compile_source_in(&dir, src, usize::MAX).map(|_| ())
             }));
         }
         let mut skip = false;
@@ -16369,12 +17049,19 @@ mod tests {
     }
 
     #[test]
-    fn emit_expr_dynamic_variable_with_dynamic_select_wide_elem_rejects() {
-        // >8-byte elements stay on Cranelift.
-        let e = ProtoExpression::DynamicVariable {
+    fn a_shared_body_numbers_its_outlined_parts_from_its_own_first() {
+        let text = "veryl_aot_ol3(a); veryl_aot_ol5(b); veryl_aot_ol12(c); veryl_aot_old;";
+        assert_eq!(
+            renumber_outlined(text, 5),
+            "veryl_aot_ol3(a); veryl_aot_tevol0(b); veryl_aot_tevol7(c); veryl_aot_old;"
+        );
+    }
+
+    fn dynamic_select_of_elements(bytes: usize, bits: usize) -> ProtoExpression {
+        ProtoExpression::DynamicVariable {
             base_offset: VarOffset::Comb(0x200),
-            stride: 16,
-            element_native_bytes: 16,
+            stride: bytes as isize,
+            element_native_bytes: bytes,
             index_expr: Box::new(const_expr(0, 4)),
             num_elements: 4,
             select: None,
@@ -16384,12 +17071,23 @@ mod tests {
                 index_expr: Box::new(const_expr(0, 8)),
                 elem_width: 1,
                 window: 1,
-                num_elements: 128,
+                num_elements: bits,
             }),
             width: 1,
             expr_context: ctx(1, false),
-        };
-        assert!(emit_expr(&e).is_none());
+        }
+    }
+
+    #[test]
+    fn emit_expr_dynamic_variable_with_dynamic_select_reads_a_16_byte_elem_whole() {
+        let s = emit_expr(&dynamic_select_of_elements(16, 128)).unwrap();
+        assert!(s.contains("__uint128_t _el"));
+    }
+
+    #[test]
+    fn emit_expr_dynamic_variable_with_dynamic_select_wider_elem_rejects() {
+        // Past 16 bytes no C integer holds the element: Cranelift keeps it.
+        assert!(emit_expr(&dynamic_select_of_elements(32, 256)).is_none());
     }
 
     #[test]
@@ -17391,7 +18089,7 @@ mod tests {
             let (script, args) = if split {
                 (
                     SPLIT_COMPILE_SCRIPT,
-                    split_script_args(&paths, &flags, &units),
+                    split_script_args(&paths, &flags, &units, units.len()),
                 )
             } else {
                 (COMPILE_SCRIPT, compile_script_args(&paths, &flags))
@@ -17418,6 +18116,169 @@ mod tests {
     }
 
     #[test]
+    fn compile_batch_holds_jobs_until_the_outermost_submits() {
+        let outer = CompileBatch::begin();
+        let inner = CompileBatch::begin();
+        assert!(outer.owner && !inner.owner);
+        for n in [3, 40, 7] {
+            compile_into("x".repeat(n), true, Arc::new(OnceLock::new()), Vec::new());
+        }
+        inner.submit();
+        drop(inner);
+        let held = COMPILE_BATCH
+            .with(|b| b.borrow_mut().take())
+            .expect("still held");
+        assert_eq!(held.len(), 3);
+        drop(outer);
+        let pool = CompileQueue {
+            state: Mutex::new(QueueState {
+                jobs: BinaryHeap::new(),
+                free: 1,
+            }),
+            ready: Condvar::new(),
+            slots: 1,
+        };
+        push_jobs(&pool, held);
+        let mut state = pool.state.lock().unwrap();
+        let order: Vec<usize> =
+            std::iter::from_fn(|| state.jobs.pop().map(|j| j.src.len())).collect();
+        assert_eq!(order, [40, 7, 3]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_script_runs_no_more_compilers_than_its_slots() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_slots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Each compile marks itself running, records how many are, and ends.
+        let fake_cc = tmp.join("slow_cc.sh");
+        write_executable(
+            &fake_cc,
+            &format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 : > \"$out.run\"\nls {d}/*.run | wc -l >> {d}/seen\nsleep 0.2\n\
+                 rm -f \"$out.run\"\n: > \"$out\"\n",
+                d = tmp.display()
+            ),
+        );
+        let cc = fake_cc.to_string_lossy();
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+        let tmp_c = tmp.join("t.c");
+        let so_path = tmp.join("p.so");
+        fs::write(&tmp_c, b"").unwrap();
+        let units: Vec<PathBuf> = (0..5).map(|i| tmp.join(format!("t.u{i}.c"))).collect();
+        for u in &units {
+            fs::write(u, b"").unwrap();
+        }
+        let paths = CompileScriptPaths {
+            cc: &cc,
+            tmp_so: &tmp.join("t.so"),
+            tmp_c: &tmp_c,
+            published_c: None,
+            published_so: &so_path,
+            lock: None,
+            log: &tmp.join("p.log"),
+        };
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SPLIT_COMPILE_SCRIPT)
+            .args(split_script_args(&paths, &flags, &units, 2))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(so_path.exists(), "every unit must still compile and link");
+        let seen: Vec<usize> = fs::read_to_string(tmp.join("seen"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        // The link runs the same `cc` once more, alone.
+        assert_eq!(seen.len(), units.len() + 1);
+        assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
+        assert!(seen.contains(&2), "the slots must be used: {seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_jobs_share_their_slots() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_handoff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_cc = tmp.join("slow_cc.sh");
+        write_executable(
+            &fake_cc,
+            &format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 : > \"$out.run\"\nls {d}/*.run | wc -l >> {d}/seen\nsleep 0.2\n\
+                 rm -f \"$out.run\"\n: > \"$out\"\n",
+                d = tmp.display()
+            ),
+        );
+        let cc = fake_cc.to_string_lossy();
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+        let mut list = String::new();
+        let mut published = Vec::new();
+        for job in 0..2 {
+            let tmp_c = tmp.join(format!("j{job}.c"));
+            fs::write(&tmp_c, b"").unwrap();
+            let units: Vec<PathBuf> = (0..4).map(|i| tmp.join(format!("j{job}.u{i}.c"))).collect();
+            for u in &units {
+                fs::write(u, b"").unwrap();
+            }
+            let so_path = tmp.join(format!("p{job}.so"));
+            let paths = CompileScriptPaths {
+                cc: &cc,
+                tmp_so: &tmp.join(format!("j{job}.so")),
+                tmp_c: &tmp_c,
+                published_c: None,
+                published_so: &so_path,
+                lock: None,
+                log: &tmp.join(format!("j{job}.log")),
+            };
+            // A share of one slot each, which the shared pipe overrides.
+            let args = split_script_args(&paths, &flags, &units, 1);
+            let mut body = format!(
+                "exec /bin/sh -c {}",
+                sh_quote(SPLIT_COMPILE_SCRIPT.as_ref())
+            );
+            for a in &args {
+                body.push(' ');
+                body.push_str(&sh_quote(a));
+            }
+            let job_path = tmp.join(format!("j{job}.job"));
+            fs::write(&job_path, body).unwrap();
+            list.push_str(&job_path.to_string_lossy());
+            list.push('\0');
+            published.push(so_path);
+        }
+        let list_path = tmp.join("handoff.list");
+        fs::write(&list_path, list).unwrap();
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(HANDOFF_SCRIPT)
+            .args(["sh", "0", "1"])
+            .arg(&list_path)
+            .args(["3", "2"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            published.iter().all(|p| p.exists()),
+            "both jobs must publish"
+        );
+        let seen: Vec<usize> = fs::read_to_string(tmp.join("seen"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert!(seen.iter().all(|&n| n <= 3), "{seen:?}");
+        assert!(seen.contains(&3), "the shared slots must be used: {seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn aot_cache_publish_survives_process_exit() {
         // A short run exits while cc is still going, so the publish must not
@@ -17428,7 +18289,7 @@ mod tests {
         if let Ok(dir) = std::env::var(CHILD_DIR) {
             let dir = PathBuf::from(dir);
             thread::spawn(move || {
-                let _ = compile_source_in(&dir, "// AOT-C publish probe\n");
+                let _ = compile_source_in(&dir, "// AOT-C publish probe\n", usize::MAX);
             });
             thread::sleep(Duration::from_millis(200));
             std::process::exit(0);
@@ -17477,7 +18338,7 @@ mod tests {
     /// can't load on this host (e.g. cross-arch `cc` on Windows-on-ARM).
     /// Genuine compile failures still panic.
     fn compile_for_test(cache_dir: &Path, src: &str, what: &str) -> Option<EmittedModule> {
-        match compile_source_in(cache_dir, src) {
+        match compile_source_in(cache_dir, src, usize::MAX) {
             Ok(m) => Some(m),
             Err(e) if e.starts_with("dlopen") || e.starts_with("dlsym") => {
                 eprintln!("{what}: shared object not loadable on this host ({e}); skipping");
@@ -18006,22 +18867,34 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn split_units_of_an_event_compile_to_the_same_behaviour() {
+        split_event_runs_every_part(6, 3, "split_units_of_an_event");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_into_fewer_units_than_asked_compiles_to_the_same_behaviour() {
+        split_event_runs_every_part(2, TU_SPLIT_MAX, "split_into_fewer_units");
+    }
+
+    /// Compiles the event stub split `n` ways and checks every part and
+    /// outlined block still runs.
+    #[cfg(unix)]
+    fn split_event_runs_every_part(parts: usize, n: usize, tag: &str) {
         if !crate::backend::aot_c::cc_available() {
             return;
         }
-        const PARTS: usize = 6;
-        let src = event_stub_source(PARTS);
+        let src = event_stub_source(parts);
         assert!(
-            split_translation_units(&src, 3).is_some(),
+            split_translation_units(&src, n).is_some(),
             "the event stub must have the shape the split recognises"
         );
-        let tmp = std::env::temp_dir().join(format!("veryl_aot_split_ev_{}", std::process::id()));
-        TEST_TU_SPLIT.with(|c| c.set(Some(3)));
-        let module = compile_for_test(&tmp, &src, "split_units_of_an_event");
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_{tag}_{}", std::process::id()));
+        TEST_TU_SPLIT.with(|c| c.set(Some(n)));
+        let module = compile_for_test(&tmp, &src, tag);
         TEST_TU_SPLIT.with(|c| c.set(None));
         let Some(module) = module else { return };
         let mut ff = vec![0u8; 16];
-        let mut comb = vec![0u8; PARTS * 8];
+        let mut comb = vec![0u8; parts * 8];
         let mut log = vec![0u64; 16];
         unsafe {
             (module.func)(
@@ -18031,10 +18904,10 @@ mod tests {
                 0,
             );
         }
-        for i in 0..PARTS {
+        for i in 0..parts {
             let word = |k: usize| u32::from_le_bytes(comb[k * 4..k * 4 + 4].try_into().unwrap());
             assert_eq!(word(i), i as u32 + 1, "outlined block {i} did not run");
-            assert_eq!(word(PARTS + i), 1, "part {i} did not reach the helper");
+            assert_eq!(word(parts + i), 1, "part {i} did not reach the helper");
         }
     }
 
@@ -18199,12 +19072,12 @@ mod tests {
         // Anything without the chunked shape must compile whole rather than
         // be cut at a guess.
         assert!(split_translation_units("int main(void) { return 0; }", 4).is_none());
-        // Too few chunks to fill the units.
+        // A single chunk leaves nothing to split.
         assert!(
             split_translation_units(
                 &{
                     let mut s = String::new();
-                    for i in 0..3 {
+                    for i in 0..1 {
                         s.push_str(&format!("{CHUNK_FN_MARKER}{i}(void) {{}}\n"));
                     }
                     s
@@ -18235,6 +19108,36 @@ mod tests {
             tu_split_count(&"x".repeat(TU_SPLIT_BYTES * (TU_SPLIT_MAX + 4))),
             TU_SPLIT_MAX
         );
+        // An event source splits a unit per part function, once its entry
+        // function is large enough to be cut into parts.
+        let event = |parts: usize| {
+            format!(
+                "{EVENT_SOURCE_PREFIX}{}",
+                "x".repeat(ENTRY_PART_BYTES * parts)
+            )
+        };
+        assert!(event(3).len() < TU_SPLIT_BYTES);
+        assert_eq!(tu_split_count(&event(3)), 3);
+        assert!(event(2).len() <= ENTRY_SPLIT_MIN_BYTES);
+        assert_eq!(tu_split_count(&event(2)), 1);
+    }
+
+    #[test]
+    fn split_takes_fewer_units_than_asked_when_functions_are_few() {
+        // An event has a handful of large parts, fewer than the units asked
+        // for; each still gets a unit of its own.
+        let src = event_stub_source(2);
+        let movable: Vec<&str> = src.lines().filter_map(|l| split_fn_signature(l)).collect();
+        assert!(movable.len() < TU_SPLIT_MAX);
+        let units = split_translation_units(&src, TU_SPLIT_MAX).unwrap();
+        assert_eq!(units.len(), movable.len());
+        for sig in &movable {
+            let defined = units
+                .iter()
+                .filter(|u| u.contains(&format!("{sig} {{")))
+                .count();
+            assert_eq!(defined, 1, "{sig}");
+        }
     }
 
     // --- Chunk-local localization (local_sets_of) ---
@@ -18297,7 +19200,7 @@ mod tests {
         // carries the latch/hold value when the branch is not taken, so it must
         // never become a chunk-local.
         let c0 = vec![ProtoStatement::If(ProtoIfStatement {
-            cond: Some(const_expr(1, 1)),
+            cond: Some(var_expr(VarOffset::Comb(0x40), 1)),
             true_side: vec![comb_assign(0x10, 32, None, const_expr(0, 32))],
             false_side: vec![],
         })];
@@ -18306,6 +19209,32 @@ mod tests {
             !sets[0].contains(&0x10),
             "conditional write must not localize"
         );
+    }
+
+    #[test]
+    fn localize_only_the_taken_constant_branch() {
+        for (cond, selected) in [
+            (None, 0x20),
+            (Some(const_expr(0, 8)), 0x20),
+            (Some(const_expr(2, 8)), 0x10),
+        ] {
+            let stmt = ProtoStatement::If(ProtoIfStatement {
+                cond,
+                true_side: vec![comb_assign(0x10, 8, None, const_expr(7, 8))],
+                false_side: vec![comb_assign(0x20, 8, None, const_expr(3, 8))],
+            });
+            let unit = vec![stmt.clone()];
+            assert_eq!(
+                localize_sets(&[&unit], &[], &[])[0],
+                [selected].into_iter().collect()
+            );
+            let nested = vec![ProtoStatement::If(ProtoIfStatement {
+                cond: Some(var_expr(VarOffset::Comb(0x40), 1)),
+                true_side: vec![stmt],
+                false_side: vec![],
+            })];
+            assert!(localize_sets(&[&nested], &[], &[])[0].is_empty());
+        }
     }
 
     #[test]
@@ -18707,6 +19636,154 @@ mod tests {
         })
     }
 
+    #[test]
+    fn scatter_tag_rows_preserve_other_bits_and_follow_earlier_lanes() {
+        let eq = |off, tag| ProtoExpression::Binary {
+            x: Box::new(var_expr(VarOffset::Comb(off), 8)),
+            op: Op::Eq,
+            y: Box::new(const_expr(tag, 8)),
+            width: 1,
+            expr_context: ctx(1, false),
+        };
+        let rows = |tag0, count| {
+            (0..count)
+                .map(|i| {
+                    let dst = 8 + 2 * i;
+                    let tag = 4 + i as u64;
+                    ProtoStatement::SequentialBlock(vec![
+                        comb_assign(dst, 5, Some((1, 1)), eq(tag0, tag)),
+                        comb_assign(dst, 5, Some((3, 3)), eq(1, tag)),
+                        cassign(
+                            dst + 1,
+                            1,
+                            bjoin(Op::LogicAnd, vec![bit(dst, 1, 5), bit(2, 0, 8)]),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>()
+        };
+        let stmts = rows(0, 8);
+        // The last row writes this selector, so clearing the rows up front
+        // would change the tag seen by the preceding rows.
+        assert_eq!(
+            tag_scatter::group(&rows(22, 8).iter().collect::<Vec<_>>()),
+            (8, None)
+        );
+        // A selector in the middle leaves the following eight rows eligible.
+        let overlap = rows(23, 16);
+        let refs: Vec<_> = overlap.iter().collect();
+        let (skip, code) = tag_scatter::group(&refs);
+        assert_eq!((skip, code), (8, None));
+        assert!(matches!(tag_scatter::group(&refs[skip..]), (8, Some(_))));
+        // Both operands of a concatenation read the old byte, even when
+        // the low bit of the new byte is itself a tag decode.
+        let self_reads = (0..8)
+            .map(|i| {
+                let off = 8 + i;
+                cassign(
+                    off,
+                    2,
+                    ProtoExpression::Concatenation {
+                        elements: vec![
+                            (Box::new(bit(off, 0, 2)), 1, 1),
+                            (Box::new(eq(0, i as u64)), 1, 1),
+                        ],
+                        width: 2,
+                        expr_context: ctx(2, false),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tag_scatter::group(&self_reads.iter().collect::<Vec<_>>()),
+            (1, None)
+        );
+        let plan = crate::ir::opt::dataflow::DataflowPlan {
+            cells: vec![(0..8).collect()],
+            boundary: vec![vec![]],
+            mark_always: vec![false],
+            cell_weight: vec![8],
+            ..Default::default()
+        };
+        let src = emit_dataflow_function(&stmts, &plan).unwrap();
+        assert!(src.contains("_rows = comb_values"));
+        if !crate::tests::aot_c_loads() {
+            return;
+        }
+        let module = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "tag_rows").unwrap();
+        for tag0 in 2..14 {
+            for tag1 in 2..14 {
+                for enable in [0, 1] {
+                    let mut bytes = [0xff; 24];
+                    bytes[..3].copy_from_slice(&[tag0, tag1, enable]);
+                    let mut dirty = 1u64;
+                    unsafe {
+                        (module.func)(
+                            std::ptr::null(),
+                            bytes.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            (&mut dirty as *mut u64) as isize,
+                        )
+                    };
+                    for i in 0..8 {
+                        let first = u8::from(tag0 == 4 + i as u8);
+                        let second = u8::from(tag1 == 4 + i as u8);
+                        assert_eq!(bytes[8 + i * 2], 0xf5 | first << 1 | second << 3);
+                        assert_eq!(bytes[9 + i * 2], first & enable);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_decoder_matches_overlapping_patterns_across_words() {
+        let binary = |x, op, y, width| ProtoExpression::Binary {
+            x: Box::new(x),
+            op,
+            y: Box::new(y),
+            width,
+            expr_context: ctx(width, false),
+        };
+        let input = var_expr(VarOffset::Comb(0), 10);
+        let masked = |input, mask, value| {
+            let and = binary(input, Op::BitAnd, const_expr(mask, 10), 10);
+            binary(and, Op::Eq, const_expr(value, 10), 1)
+        };
+        let mut expr = const_expr(0, 1);
+        let mut patterns = Vec::new();
+        for i in 0..80u64 {
+            let mask = if i % 2 == 0 { 0x17f } else { 0x2ff };
+            let value = (i * 13) & mask;
+            patterns.push((mask, value));
+            expr = binary(expr, Op::LogicOr, masked(input.clone(), mask, value), 1);
+        }
+        let other = masked(var_expr(VarOffset::Comb(4), 10), 0x3ff, 0);
+        assert!(masked_decode::emit(&binary(expr.clone(), Op::LogicOr, other, 1)).is_none());
+        let src = emit_test_function(&[cassign(2, 1, expr)]).unwrap();
+        assert_eq!(
+            src.contains("static const uint64_t _md0_"),
+            masked_decode::enabled()
+        );
+        assert_eq!(src.contains("_md1_"), masked_decode::enabled());
+        if !cc_available() {
+            return;
+        }
+        let Some(module) = compile_for_test(&aot_c_cache_dir().unwrap(), &src, "masked_decoder")
+        else {
+            return;
+        };
+        let mut comb = [0u8; 3];
+        for word in 0..1024u16 {
+            comb[..2].copy_from_slice(&word.to_ne_bytes());
+            unsafe { (module.func)(std::ptr::null(), comb.as_mut_ptr(), std::ptr::null_mut(), 0) };
+            let hit = patterns
+                .iter()
+                .any(|&(mask, value)| u64::from(word) & mask == value);
+            assert_eq!(comb[2], u8::from(hit), "word {word}");
+        }
+    }
+
     // A `case` that only ever stores constants to one signal becomes a table
     // plus one indexed load — no comparisons at all.
     #[test]
@@ -18936,9 +20013,8 @@ mod tests {
 
     #[test]
     fn emit_event_clock_wide_write_skips_the_log_push_of_an_unchanged_value() {
-        // A clock-event wide write compares against its write slot and
-        // advances the log only when the value differs; a reset event, and a
-        // narrow write on any event, keep the unconditional push.
+        // Wide writes guard the count advance. A narrow packed write guards
+        // the entire entry and its reader marks with the same unaligned load.
         let wide = || ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -18951,13 +20027,13 @@ mod tests {
             token: dummy_token(),
         };
         let narrow = || ProtoAssignStatement {
-            dst: VarOffset::Ff(0x40),
+            dst: VarOffset::Ff(0x43),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
             expr: const_expr(0x1234, 32),
-            dst_ff_current_offset: 0x40,
+            dst_ff_current_offset: 0x43,
             comb_direct: false,
             token: dummy_token(),
         };
@@ -18966,8 +20042,13 @@ mod tests {
         };
         assert!(emit(wide(), true).contains("? 1u : 0u"));
         assert!(!emit(wide(), false).contains("? 1u : 0u"));
-        assert!(!emit(narrow(), true).contains("? 1u : 0u"));
-        assert!(emit(narrow(), true).contains("_lc + 1u"));
+        set_dataflow_ff_marks(Some(Arc::new(vec![(0x43, 0x47, vec![(0, 1)])])));
+        let src = emit(narrow(), true);
+        set_dataflow_ff_marks(None);
+        assert!(src.contains("const veryl_u32_ua*)(ff_values + 0x43)"));
+        assert_eq!(src.matches("ff_values + 0x43").count(), 1);
+        assert!(src.contains("_dfm_0 |= 0x1ULL"));
+        assert!(src.contains("_lc + 1u"));
     }
 
     #[test]
@@ -18995,6 +20076,44 @@ mod tests {
             assert!(!uncovered, "width {width}: the push was left unplaced");
             assert!(src.contains("_dfm_0 |= 0x1ULL"), "width {width}: {src}");
         }
+    }
+
+    #[test]
+    fn only_a_clock_event_can_skip_a_repeated_packed_ff_write() {
+        if !cc_available() {
+            return;
+        }
+        let stmt = ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Ff(3),
+            dst_width: 17,
+            select: Some((12, 8)),
+            dynamic_select: None,
+            rhs_select: None,
+            expr: const_expr(0x15, 5),
+            dst_ff_current_offset: 3,
+            comb_direct: false,
+            token: dummy_token(),
+        });
+        let mut ff = vec![0; 8];
+        ff[3] = 0xab;
+        let clock = emit_event_function(std::slice::from_ref(&stmt), true, &[]).unwrap();
+        let reset = emit_event_function(&[stmt], false, &[]).unwrap();
+        let changed = vec![(3, 0x15abu32.to_le_bytes().to_vec())];
+        let Some(entries) = run_wide_ff_event(&clock, "packed_change", &mut ff) else {
+            return;
+        };
+        assert_eq!(entries, changed);
+        assert_eq!(ff[4], 0);
+        ff[4] = 0x15;
+        assert!(
+            run_wide_ff_event(&clock, "packed_repeat", &mut ff)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            run_wide_ff_event(&reset, "packed_reset", &mut ff).unwrap(),
+            changed
+        );
     }
 
     #[test]

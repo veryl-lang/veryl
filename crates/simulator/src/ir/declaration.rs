@@ -2029,12 +2029,15 @@ fn coalesce_interface_references(
         }
         let first = &meta.elements[0];
         let stride = meta.elements[1].current_offset() - first.current_offset();
-        meta.uniform_buffer = meta.elements.iter().enumerate().all(|(i, element)| {
+        let uniform = meta.elements.iter().enumerate().all(|(i, element)| {
             element.is_ff() == first.is_ff()
                 && element.current_offset() == first.current_offset() + stride * i as isize
                 && (!first.is_ff()
                     || element.next_offset == first.next_offset + stride * i as isize)
         });
+        if meta.uniform_buffer != uniform {
+            std::sync::Arc::make_mut(&mut meta.shape).uniform_buffer = uniform;
+        }
     }
 }
 
@@ -2615,8 +2618,22 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         let mut child_analyzer_context = veryl_analyzer::conv::Context::default();
         child_analyzer_context.variables = child_module.variables.clone();
-        child_analyzer_context.functions = child_module.functions.clone();
-        crate::ir::module::lower_function_loops(child_module, &mut child_analyzer_context);
+        let component = Arc::as_ptr(&src.component);
+        match context.lowered_functions.get(&component) {
+            Some(Some(functions)) => child_analyzer_context.functions = functions.clone(),
+            Some(None) => child_analyzer_context.functions = child_module.functions.clone(),
+            None => {
+                child_analyzer_context.functions = child_module.functions.clone();
+                let changed = crate::ir::module::lower_function_loops(
+                    child_module,
+                    &mut child_analyzer_context,
+                );
+                context.lowered_functions.insert(
+                    component,
+                    changed.then(|| child_analyzer_context.functions.clone()),
+                );
+            }
+        }
         let peeled = context
             .peel_cache
             .entry(Arc::as_ptr(&src.component))
@@ -2752,7 +2769,11 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 }
                 // Drop initial_values so fill_buffers_recursive doesn't
                 // overwrite parent storage with the child port's default.
-                entry.initial_values.clear();
+                if !entry.initial_values.is_empty() {
+                    std::sync::Arc::make_mut(&mut entry.shape)
+                        .initial_values
+                        .clear();
+                }
                 aliased_input_ids.insert(input.id);
             }
         }
@@ -2810,7 +2831,11 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     entry.elements[i].current = parent_elem.current;
                     entry.elements[i].next_offset = parent_elem.next_offset;
                 }
-                entry.initial_values.clear();
+                if !entry.initial_values.is_empty() {
+                    std::sync::Arc::make_mut(&mut entry.shape)
+                        .initial_values
+                        .clear();
+                }
                 aliased_output_ids.insert(output.id);
                 already_aliased_parent_ids.insert(parent_dst.id);
             }
@@ -2924,6 +2949,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     &child_module.declarations,
                 ),
                 func_offset_index: None,
+                ff_shadow_offsets: None,
             };
             context.scope_contexts.push(child_scope);
 
@@ -3594,7 +3620,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         };
         let tb_variable = |meta: &VariableMeta, id: air::VarId, handle: Option<StrId>| {
             let mut meta = meta.clone();
-            meta.path = prefixed_path(&meta.path);
+            std::sync::Arc::make_mut(&mut meta.shape).path = prefixed_path(&meta.path);
             TbVariable {
                 id,
                 meta,
@@ -3602,7 +3628,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             }
         };
         for x in &mut all_tb_variables {
-            x.meta.path = prefixed_path(&x.meta.path);
+            std::sync::Arc::make_mut(&mut x.meta.shape).path = prefixed_path(&x.meta.path);
             x.handle = x.handle.map(prefixed);
         }
         // The id each clock and reset is re-keyed to, for the component

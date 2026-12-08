@@ -629,6 +629,28 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
 
     let read_index = ReadIndex::new(&reads);
 
+    // A run of a subtree's statements ends at a blocked or foreign-owned
+    // statement, so two of its owned, unblocked statements share a run iff no
+    // owned or blocked statement lies between them: the subtree's own ones
+    // would sit between them in its list.  Scanning only the subtree's
+    // statements keeps the planner off `nodes x stmts`.
+    let mut breakers = Vec::with_capacity(stmts.len() + 1);
+    let mut mass_before = Vec::with_capacity(stmts.len() + 1);
+    breakers.push(0u32);
+    mass_before.push(0usize);
+    for i in 0..stmts.len() {
+        breakers.push(breakers[i] + u32::from(blocked[i] || node[i].is_some()));
+        mass_before.push(mass_before[i] + mass[i]);
+    }
+    let mut owned_by_entry: Vec<(u32, usize)> = node
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !blocked[i])
+        .filter_map(|(i, m)| m.map(|m| (tour.entry(m), i)))
+        .collect();
+    owned_by_entry.sort_unstable();
+    let mut members: Vec<usize> = Vec::new();
+
     // Candidate subtrees: every node owning event statements, outer nodes
     // first so the emitter nests the inner gates.  A node qualifies exactly
     // when it is an owner or an owner's ancestor.
@@ -661,28 +683,28 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
         // subtree's own statements: unowned ones at either end would let the
         // runs of two unrelated subtrees overlap, and the emitter can only
         // nest gates.
+        let (entry_lo, entry_hi) = (tour.entry(n), tour.exit(n));
+        let first = owned_by_entry.partition_point(|&(t, _)| t < entry_lo);
+        let last = owned_by_entry.partition_point(|&(t, _)| t < entry_hi);
+        members.clear();
+        members.extend(owned_by_entry[first..last].iter().map(|&(_, i)| i));
+        members.sort_unstable();
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-        let mut start: Option<usize> = None;
-        for i in 0..=stmts.len() {
-            let member =
-                i < stmts.len() && node[i].is_none_or(|m| tour.is_desc(m, n)) && !blocked[i];
-            match (start, member) {
-                (None, true) => start = Some(i),
-                (Some(a), false) => {
-                    let owned = |j: &usize| node[*j].is_some();
-                    if let Some(lo) = (a..i).find(owned) {
-                        let hi = (a..i).rev().find(owned).unwrap() + 1;
-                        let total_mass: usize = mass[lo..hi].iter().sum();
-                        // Dropping it here may spare the subtree's comb scan.
-                        if total_mass < MIN_MASS {
-                            counts[0] += 1;
-                        } else {
-                            runs.push((lo, hi, total_mass));
-                        }
-                    }
-                    start = None;
-                }
-                _ => {}
+        let mut k = 0;
+        while k < members.len() {
+            let lo = members[k];
+            let mut hi = lo + 1;
+            k += 1;
+            while k < members.len() && breakers[members[k]] == breakers[hi] {
+                hi = members[k] + 1;
+                k += 1;
+            }
+            let total_mass = mass_before[hi] - mass_before[lo];
+            // Dropping it here may spare the subtree's comb scan.
+            if total_mass < MIN_MASS {
+                counts[0] += 1;
+            } else {
+                runs.push((lo, hi, total_mass));
             }
         }
         if runs.is_empty() {

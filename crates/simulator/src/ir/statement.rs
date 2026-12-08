@@ -1079,6 +1079,20 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
     }
 }
 
+/// The `newline` code of [`veryl_aot_sysfn_print`] that stands for `$finish`.
+pub(crate) const AOT_SYSFN_FINISH: u32 = 2;
+
+thread_local! {
+    /// A `$finish` an AOT-C event ran, for the simulator to record once the
+    /// event returns: the compiled code has no `SimStatus` to set.
+    static AOT_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an AOT-C event ran `$finish` since the last call.
+pub(crate) fn take_aot_finish() -> bool {
+    AOT_FINISH.with(|f| f.replace(false))
+}
+
 /// Callback invoked by AOT-C event `.so` code for `$display` / `$write`.
 /// Mirrors `SystemFunctionCall::{Display,Write}::eval_step` so emitted output is
 /// byte-identical and flows through the same thread-local `output_buffer` (which
@@ -1086,7 +1100,8 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
 /// format-string bytes; `widths` carries `n` packed argument widths and `vals`
 /// their payloads, `ceil(width / 64)` words per argument, least significant
 /// first; `newline` is 1 for `$display`,
-/// 0 for `$write`.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
+/// 0 for `$write`, and [`AOT_SYSFN_FINISH`] for an event's `$finish`, which
+/// takes no format.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
 /// in `compile_source`.
 ///
 /// # Safety
@@ -1101,6 +1116,12 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
     n: usize,
     newline: u32,
 ) {
+    if newline == AOT_SYSFN_FINISH {
+        if !output_buffer::muted() {
+            AOT_FINISH.with(|f| f.set(true));
+        }
+        return;
+    }
     let fmt = if fmt.is_null() || fmt_len == 0 {
         ""
     } else {
@@ -4931,6 +4952,9 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
 impl Conv<&air::AssignStatement> for Vec<ProtoStatement> {
     fn conv(context: &mut Context, src: &air::AssignStatement) -> Result<Self, SimulatorError> {
         let mut result = conv_assign_statements(context, src)?;
+        if context.in_initial {
+            append_ff_next_copies(context.scope(), &mut result);
+        }
         result.append(&mut context.comb_ff_mirror);
         Ok(result)
     }
@@ -4958,16 +4982,12 @@ fn conv_assign_statements(
     )?;
     if remaining_array_shape(context, &dst.id, &dst.index).is_none() {
         let expr = ProtoExpression::conv_for(context, &src.expr, &dst.comptime.r#type)?;
-        let mut result = vec![ProtoStatement::conv_local_assignment(
+        return Ok(vec![ProtoStatement::conv_local_assignment(
             context,
             src,
             dst,
             Some(expr),
-        )?];
-        if context.in_initial {
-            append_ff_next_copies(&mut result);
-        }
-        return Ok(result);
+        )?]);
     }
     // A whole array of `string`s, copied element by element.
     let mut x = src.clone();
@@ -5012,9 +5032,6 @@ fn conv_assign_statements_inner(
                             ProtoStatement::conv_local_assignment(context, src, &dst, Some(expr))?;
                         result.push(assign);
                     }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
-                    }
                     return Ok(result);
                 }
 
@@ -5047,9 +5064,6 @@ fn conv_assign_statements_inner(
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
                     }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
-                    }
                     return Ok(result);
                 }
 
@@ -5080,9 +5094,6 @@ fn conv_assign_statements_inner(
                         };
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
-                    }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
                     }
                     return Ok(result);
                 }
@@ -5117,9 +5128,6 @@ fn conv_assign_statements_inner(
                         };
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
-                    }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
                     }
                     return Ok(result);
                 }
@@ -5195,9 +5203,6 @@ fn conv_assign_statements_inner(
                             token: src.token,
                         }));
                     }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
-                    }
                     return Ok(result);
                 }
             }
@@ -5240,19 +5245,12 @@ fn conv_assign_statements_inner(
                 let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                 result.push(ProtoStatement::Assign(proto));
             }
-            if in_initial {
-                append_ff_next_copies(&mut result);
-            }
             return Ok(result);
         }
 
         if src.dst.len() <= 1 {
             let stmt: ProtoStatement = Conv::conv(context, src)?;
-            let mut result = vec![stmt];
-            if in_initial {
-                append_ff_next_copies(&mut result);
-            }
-            return Ok(result);
+            return Ok(vec![stmt]);
         }
 
         // Each destination takes a window of its type's width, which for a
@@ -5409,10 +5407,6 @@ fn conv_assign_statements_inner(
                 }));
             }
         }
-
-        if in_initial {
-            append_ff_next_copies(&mut result);
-        }
         Ok(result)
     }
 }
@@ -5524,31 +5518,29 @@ fn emit_ff_log(
     }
 }
 
-/// Duplicate FF assigns in initial blocks to also write the `next`
-/// slot so the value persists across ff_swap (same pattern as
-/// $readmemh dual write).
-fn append_ff_next_copies(stmts: &mut Vec<ProtoStatement>) {
+/// Initial writes mirror to a distinct next slot only when the layout has one.
+fn append_ff_next_copies(
+    scope: &mut super::context::ScopeContext,
+    stmts: &mut Vec<ProtoStatement>,
+) {
     let mut extras = Vec::new();
     for s in stmts.iter() {
         match s {
             ProtoStatement::Assign(a) if a.dst.is_ff() => {
-                // FF layout: [current][next] contiguously, each calc_native_bytes wide.
-                // next_offset = current_offset + native_bytes.
-                let nb = calc_native_bytes(a.dst_width) as isize;
-                let next_offset = a.dst_ff_current_offset + nb;
-                extras.push(ProtoStatement::Assign(ProtoAssignStatement {
-                    dst: VarOffset::Ff(next_offset),
-                    ..a.clone()
-                }));
+                if let Some(offset) = scope.ff_shadow_offset(a.dst_ff_current_offset) {
+                    extras.push(ProtoStatement::Assign(ProtoAssignStatement {
+                        dst: VarOffset::Ff(offset),
+                        ..a.clone()
+                    }));
+                }
             }
             ProtoStatement::AssignDynamic(a) if a.dst_base.is_ff() => {
-                // For dynamic index FF: base_next = base_current + native_bytes
-                let nb = calc_native_bytes(a.dst_width) as isize;
-                let next_base = a.dst_ff_current_base_offset + nb;
-                extras.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                    dst_base: VarOffset::Ff(next_base),
-                    ..a.clone()
-                }));
+                if let Some(offset) = scope.ff_shadow_offset(a.dst_ff_current_base_offset) {
+                    extras.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+                        dst_base: VarOffset::Ff(offset),
+                        ..a.clone()
+                    }));
+                }
             }
             _ => {}
         }

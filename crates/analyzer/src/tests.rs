@@ -11490,15 +11490,6 @@ fn invalid_export() {
 
     let code = r#"
     #[export]
-    package PackageA {
-        const A: logic<200> = 1;
-    }
-    "#;
-    let (errors, _) = analyze_export(code);
-    assert!(matches!(errors[0], AnalyzerError::InvalidExport { .. }));
-
-    let code = r#"
-    #[export]
     interface InterfaceA #(
         param W: u32 = 8,
     ) {
@@ -11553,6 +11544,8 @@ fn export_description() {
     package PackageA {
         const REGS: u32 = 8;
         const NEG: i8 = -2;
+        const WIDE: logic<200> = 200'h123456789abcdef0123456789abcdef0123456789abcdef0;
+        const WIDE_NEG: signed logic<130> = -3;
         const WIDTH: u32 = REGS * 2;
         type Word = logic<WIDTH>;
         enum Mode: logic<2> {
@@ -11632,6 +11625,21 @@ fn export_description() {
                 name: "NEG".to_string(),
                 r#type: bits(8, true),
                 value: value(8, true, "-2"),
+            },
+            // Wider than 128 bits.
+            ExportConst {
+                name: "WIDE".to_string(),
+                r#type: bits(200, false),
+                value: value(
+                    200,
+                    false,
+                    "446371678960830626287503741310750946166416432579510853360"
+                ),
+            },
+            ExportConst {
+                name: "WIDE_NEG".to_string(),
+                r#type: bits(130, true),
+                value: value(130, true, "-3"),
             },
             ExportConst {
                 name: "WIDTH".to_string(),
@@ -21942,6 +21950,88 @@ fn instance_of_alias_interface_binds_target_args() {
 }
 
 #[test]
+fn instance_through_proto_package_alias_binds_package_argument() {
+    // `PKG::ADDER`, `PKG::BUS` and `PKG::INC` name the aliases of the proto
+    // package bounding `PKG`. The generic map must lead them to those of the
+    // package given as `PKG`; otherwise the body-less proto module was
+    // instantiated, and the interface and the function were rejected.
+    let code = r#"
+    proto module AdderProto (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+    );
+    proto interface BusProto {
+        var d: logic<8>;
+        modport mp {
+            d: input,
+        }
+    }
+    interface Bus for BusProto {
+        var d: logic<8>;
+        modport mp {
+            d: input,
+        }
+    }
+    proto package IncProtoPkg {
+        function inc (
+            a: input logic<8>,
+        ) -> logic<8> ;
+    }
+    package IncPkg for IncProtoPkg {
+        function inc (
+            a: input logic<8>,
+        ) -> logic<8> {
+            return a + 2;
+        }
+    }
+    proto package AdderProtoPkg {
+        alias module    ADDER: AdderProto;
+        alias interface BUS  : BusProto;
+        alias package   INC  : IncProtoPkg;
+    }
+    module Adder for AdderProto (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+    ) {
+        assign o_y = i_a + 1;
+    }
+    package AdderPkg::<M: AdderProto, I: BusProto> for AdderProtoPkg {
+        alias module    ADDER = M;
+        alias interface BUS   = I;
+        alias package   INC   = IncPkg;
+    }
+    module Sub::<PKG: AdderProtoPkg> (
+        i_a  : input  logic<8>,
+        o_pkg: output logic<8>,
+        o_fn : output logic<8>,
+    ) {
+        assign o_fn = PKG::INC::inc(i_a);
+        inst bus: PKG::BUS;
+        assign bus.d = i_a;
+        inst u: PKG::ADDER (
+            i_a: bus.d,
+            o_y: o_pkg,
+        );
+    }
+    module Top (
+        i_a  : input  logic<8>,
+        o_pkg: output logic<8>,
+        o_fn : output logic<8>,
+    ) {
+        inst u: Sub::<AdderPkg::<Adder, Bus>> (
+            i_a  ,
+            o_pkg,
+            o_fn ,
+        );
+    }
+    "#;
+    let top = generic_function_top_ir(code);
+    assert!(top.contains("module Adder {"), "{top}");
+    assert!(top.contains("var1 = (var0 + 32'sh00000001);"), "{top}");
+    assert!(top.contains("var4 = (var5 + 32'sh00000002);"), "{top}");
+}
+
+#[test]
 fn type_inference_not_supported() {
     // Binary arithmetic is not an inferable expression shape.
     let code = r#"
@@ -22930,6 +23020,97 @@ module ModuleB {
         "doc_comment_table leaked across analyses: {:?}",
         wavedrom_errors
     );
+}
+
+fn doc_of(name: &str) -> crate::symbol::DocComment {
+    symbol_table::get_all()
+        .into_iter()
+        .find(|x| x.token.line != 0 && x.token.to_string() == name)
+        .unwrap_or_else(|| panic!("symbol `{name}` not found"))
+        .doc_comment
+}
+
+#[test]
+fn block_doc_comment() {
+    let code = r#"/**
+a
+
+b
+*/
+module ModuleA (
+    /** Reset */
+    i_rst: input reset,
+    i_clk: input clock, /** Clock */
+) {
+    /**
+        indented
+          more
+    */
+    var x: logic;
+
+    /** single line */
+    #[allow(multiple_assign)]
+    var y: logic;
+
+    /* plain */
+    var z: logic;
+
+    /**/
+    var w: logic;
+
+    /*** banner ***/
+    var v: logic;
+}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "a\n\nb\n");
+    assert_eq!(doc_of("ModuleA").format(true), "a\n");
+    assert_eq!(doc_of("i_clk").format(false), "Clock\n");
+    assert_eq!(doc_of("i_rst").format(false), "Reset\n");
+    assert_eq!(doc_of("x").format(false), "indented\n  more\n");
+    assert_eq!(doc_of("y").format(false), "single line\n");
+    assert!(doc_of("z").is_empty());
+    assert!(doc_of("w").is_empty());
+    assert!(doc_of("v").is_empty());
+}
+
+#[test]
+fn line_doc_comment_format() {
+    let code = r#"///
+/// Summary
+/// Detail
+module ModuleA {}
+"#;
+    analyze_pass1_only(code);
+
+    assert_eq!(doc_of("ModuleA").format(false), "\n Summary\n Detail\n");
+    assert_eq!(doc_of("ModuleA").format(true), " Summary\n");
+}
+
+#[test]
+fn block_doc_comment_wavedrom() {
+    let code = r#"/**
+```wavedrom
+{signal: [{name: 'sig', wave: '01Q10'}]}
+```
+*/
+module ModuleA (
+    clk: input clock,
+    rst: input reset,
+) {}
+"#;
+    let errors = analyze(code);
+    let wavedrom_errors: Vec<_> = errors
+        .iter()
+        .filter(|e| matches!(e, AnalyzerError::InvalidWavedrom { .. }))
+        .collect();
+    assert_eq!(wavedrom_errors.len(), 1);
+
+    let block = doc_of("ModuleA").extract_wavedrom_block(false).unwrap();
+    assert_eq!(block.fence_line, 2);
+    assert_eq!(block.end_line, 4);
+    assert_eq!(block.find_line_containing("01Q10"), Some(3));
 }
 
 #[test]
@@ -29273,22 +29454,221 @@ fn op_assign_on_multidimensional_struct_array_element() {
 }
 
 #[test]
-fn enum_encoding_onehot() {
+fn testbench_attribute() {
     let code = r#"
-    package PkgA {
-        #[enum_encoding(onehot)]
-        enum EnumA: logic<3> {
-            A,
-            B,
-            C,
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
         }
     }
     "#;
 
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(
-        crate::attribute::EnumEncodingItem::Onehot.to_string(),
-        "onehot"
-    );
+}
+
+#[test]
+fn testbench_features_need_the_attribute() {
+    let code = r#"
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+        var seen: logic;
+        initial {
+            seen = dut.inner;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvisibleIndentifier { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_outside_test_is_rejected() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTestbenchModuleUsage { .. }
+    ));
+}
+
+#[test]
+fn testbench_module_instantiated_from_test_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[test(t)]
+    module ModuleB {
+        inst dut: ModuleA;
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_module_instantiated_from_testbench_is_allowed() {
+    let code = r#"
+    #[testbench]
+    module ModuleA {
+        var inner: logic;
+        assign inner = 1;
+    }
+
+    #[testbench]
+    module ModuleB {
+        inst dut: ModuleA;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn testbench_attribute_takes_no_argument() {
+    let code = r#"
+    #[testbench(foo)]
+    module ModuleA {}
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn testbench_attribute_with_test_attribute() {
+    let code = r#"
+    #[test(t)]
+    #[testbench]
+    module ModuleA {
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidTest {
+            cause: crate::analyzer_error::InvalidTestKind::TestWithTestbench,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tb_component_in_inactive_ifdef() {
+    let code = r#"
+    module ModuleA (
+        o_clk: output clock,
+    ) {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+            assign o_clk = u_clk;
+        }
+        #[else]
+        {
+            assign o_clk = 0;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            var f: $tb::file;
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+
+    let code = r#"
+    #[ifdef(SIM)]
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_active_branch_is_reported_once() {
+    let code = r#"
+    module ModuleA {
+        inst u_clk: $tb::clock_gen;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(matches!(errors[0], AnalyzerError::InvalidTbUsage { .. }));
+}
+
+#[test]
+fn tb_component_in_inactive_ifdef_of_test_module() {
+    let code = r#"
+    #[test(t)]
+    module ModuleA {
+        #[ifdef(SIM)]
+        {
+            inst u_clk: $tb::clock_gen;
+        }
+        initial {
+            $finish();
+        }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
 }

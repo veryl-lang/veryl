@@ -643,12 +643,7 @@ impl SimCtx {
     pub fn write_words(&mut self, port: OutputPort, words: &[u64]) {
         let n = words_for(port.width);
         debug_assert!(words.len() >= n, "write_words buffer smaller than the port");
-        let top_bits = port.width as usize - 64 * (n - 1);
-        let top_mask = if top_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << top_bits) - 1
-        };
+        let top_mask = top_mask(port.width);
         if !port.words_ptr.is_null() {
             unsafe {
                 std::ptr::copy_nonoverlapping(words.as_ptr(), port.words_ptr, n);
@@ -694,6 +689,45 @@ impl SimCtx {
         } else {
             self.read_words(port, out);
         }
+    }
+
+    /// Calls `f` with a port's payload words (LSB-first) as two-state bits,
+    /// as [`Self::read_two_state`] reads them. Under a two-state simulation
+    /// they are the host's buffer itself when it is shared, so no copy is made.
+    pub(crate) fn read_two_state_with<R>(
+        &mut self,
+        port: InputPort,
+        f: impl FnOnce(&[u64]) -> R,
+    ) -> R {
+        let n = words_for(port.width);
+        if !self.four_state && !port.words_ptr.is_null() {
+            // SAFETY: the host's buffer holds the port's `n` words.
+            return f(unsafe { std::slice::from_raw_parts(port.words_ptr, n) });
+        }
+        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, n);
+        self.read_two_state(port, &mut words);
+        f(&words)
+    }
+
+    /// Drives an output port with the words `f` writes (LSB-first; it writes
+    /// all `words_for(width)` of them), as [`Self::write_words`] does. They
+    /// are written into the host's buffer itself when it is shared, so no
+    /// copy is made.
+    pub(crate) fn write_words_with(&mut self, port: OutputPort, f: impl FnOnce(&mut [u64])) {
+        let n = words_for(port.width);
+        if !port.words_ptr.is_null() {
+            // SAFETY: the host's buffers hold the port's `n` words.
+            f(unsafe { std::slice::from_raw_parts_mut(port.words_ptr, n) });
+            unsafe {
+                *port.words_ptr.add(n - 1) &= top_mask(port.width);
+                std::ptr::write_bytes(port.mask_ptr, 0, n);
+                *port.dirty_ptr = 1;
+            }
+            return;
+        }
+        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, n);
+        f(&mut words);
+        self.write_words(port, &words);
     }
 
     /// True when the simulation is four-state, so input X/Z masks are
@@ -862,5 +896,15 @@ impl std::io::Seek for CtxFile<'_> {
 impl Drop for CtxFile<'_> {
     fn drop(&mut self) {
         unsafe { (self.api().file_close)(self.ctx, self.handle) };
+    }
+}
+
+/// The mask of the bits of the top word of a value of `width` bits.
+fn top_mask(width: u32) -> u64 {
+    let top_bits = width - 64 * (words_for(width) as u32 - 1);
+    if top_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << top_bits) - 1
     }
 }

@@ -64,10 +64,10 @@ fn mask(width: u32) -> u64 {
 /// component method's argument, a variable's value, a field of a struct of an
 /// exported package.
 ///
-/// Implemented for `bool`, the integers up to 128 bits, `BigUint` and
-/// `BigInt` (any width), [`Value`], arrays of them, and the types
-/// `import!` generates. A value is truncated to the width it is packed
-/// into.
+/// Implemented for `bool`, the integers up to 128 bits, `bnum`'s integers
+/// (up to their width), `BigUint` and `BigInt` (any width), [`Value`],
+/// arrays of them, and the types `import!` generates. A value is truncated
+/// to the width it is packed into.
 pub trait Packed: Sized {
     /// Whether a value of `width` bits converts to this type.
     fn fits(width: u32) -> bool;
@@ -132,6 +132,13 @@ pub trait Packed: Sized {
 /// package.
 pub trait FixedWidth: Packed {
     const WIDTH: u32;
+}
+
+/// An enum of an exported package, whose variants are listed with their
+/// values: converting between them is a lookup, without `pack` / `unpack`.
+pub trait Enum: FixedWidth + Copy + 'static {
+    /// The variants with their values, in declaration order.
+    const VARIANTS: &'static [(Self, u128)];
 }
 
 fn type_name<T>() -> &'static str {
@@ -347,6 +354,90 @@ impl Packed for BigInt {
     }
 }
 
+/// The width of the `index`-th 64-bit chunk of a value of `width` bits: 64
+/// below the top, 0 above it.
+#[inline]
+fn chunk_width(width: u32, index: usize) -> u32 {
+    width.saturating_sub(index as u32 * 64).min(64)
+}
+
+/// A `bnum` integer of the value of `width` bits whose `index`-th 64-bit
+/// chunk is `word(index)`, extended by its top bit when it is signed.
+#[inline]
+fn bnum_from_words<const S: bool, const N: usize, const B: usize, const OM: u8>(
+    width: u32,
+    word: impl Fn(usize) -> u64,
+) -> bnum::Integer<S, N, B, OM> {
+    let negative = S && (word(((width - 1) / 64) as usize) >> ((width - 1) % 64)) & 1 != 0;
+    let mut bytes = [0u8; N];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let chunk_width = chunk_width(width, i);
+        let mut word = word(i) & mask(chunk_width);
+        if negative {
+            word |= !mask(chunk_width);
+        }
+        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+    }
+    bnum::Integer::from_bytes(bytes)
+}
+
+/// The `index`-th 64-bit chunk of a `bnum` integer.
+#[inline]
+fn bnum_word<const S: bool, const N: usize, const B: usize, const OM: u8>(
+    value: &bnum::Integer<S, N, B, OM>,
+    index: usize,
+) -> u64 {
+    let mut word = [0u8; 8];
+    if let Some(chunk) = value.as_bytes().chunks(8).nth(index) {
+        word[..chunk.len()].copy_from_slice(chunk);
+    }
+    u64::from_le_bytes(word)
+}
+
+/// `bnum`'s integers of any width, unsigned (`Uint`, such as `U256`) and
+/// signed (`Int`, such as `I256`). A variable is read and driven straight
+/// through its port, without a buffer.
+impl<const S: bool, const N: usize, const B: usize, const OM: u8> Packed
+    for bnum::Integer<S, N, B, OM>
+{
+    #[inline]
+    fn fits(width: u32) -> bool {
+        (1..=Self::BITS).contains(&width)
+    }
+    #[inline]
+    fn unpack(words: &[u64], offset: u32, width: u32) -> Result<Self> {
+        Ok(bnum_from_words(width, |i| {
+            get_bits(words, offset + i as u32 * 64, chunk_width(width, i))
+        }))
+    }
+    #[inline]
+    fn pack(&self, words: &mut [u64], offset: u32, width: u32) {
+        for i in 0..words_for(width) {
+            set_bits(
+                words,
+                offset + i as u32 * 64,
+                chunk_width(width, i),
+                bnum_word(self, i),
+            );
+        }
+    }
+    #[inline]
+    fn read(ctx: &mut SimCtx, port: InputPort) -> Result<Self> {
+        let width = port.width();
+        Ok(ctx.read_two_state_with(port, |words| {
+            bnum_from_words(width, |i| words.get(i).copied().unwrap_or(0))
+        }))
+    }
+    #[inline]
+    fn write(&self, ctx: &mut SimCtx, port: OutputPort) {
+        ctx.write_words_with(port, |words| {
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = bnum_word(self, i);
+            }
+        });
+    }
+}
+
 impl Packed for Value {
     fn fits(width: u32) -> bool {
         width >= 1
@@ -549,6 +640,8 @@ pub trait InputOnly: Modport {}
 mod tests {
     use super::*;
 
+    const WIDE: u128 = (1 << 99) | 0x1234_5678_9abc_def0_1122;
+
     fn roundtrip<T: Packed + PartialEq + fmt::Debug>(value: T, offset: u32, width: u32) {
         let mut words = [u64::MAX; 4];
         value.pack(&mut words, offset, width);
@@ -585,6 +678,49 @@ mod tests {
         );
         roundtrip(BigInt::from(-77), 3, 180);
         roundtrip([1u8, 2, 3], 5, 12);
+    }
+
+    #[test]
+    fn bnum_roundtrip() {
+        use bnum::types::{I256, U256};
+        let hex = |x: &str| U256::from_str_radix(x, 16).unwrap();
+        roundtrip(
+            hex("123456789abcdef0112233445566778899aabbccddeeff00"),
+            3,
+            200,
+        );
+        roundtrip(hex("5"), 70, 3);
+        roundtrip(I256::try_from(-77i128).unwrap(), 3, 200);
+        roundtrip(I256::try_from(-3i128).unwrap(), 61, 4);
+        // Bytes not filling a word.
+        roundtrip(
+            bnum::Uint::<3>::from_str_radix("abcde", 16).unwrap(),
+            60,
+            20,
+        );
+        roundtrip(bnum::Int::<3>::try_from(-5i128).unwrap(), 60, 20);
+        // Bits not filling a byte.
+        roundtrip(bnum::Uint::<13, 100>::try_from(WIDE).unwrap(), 7, 100);
+        roundtrip(bnum::Int::<13, 100>::try_from(-5i128).unwrap(), 7, 100);
+        roundtrip(bnum::Int::<13, 100>::try_from(-5i128).unwrap(), 7, 90);
+
+        // A signed value extends the top bit of its width.
+        let words = [0b1110u64, 0, 0, 0];
+        assert_eq!(
+            I256::unpack(&words, 0, 4).unwrap(),
+            I256::try_from(-2i128).unwrap()
+        );
+        assert_eq!(U256::unpack(&words, 0, 4).unwrap(), hex("e"));
+        // A value is truncated to its width.
+        let mut words = [0u64; 4];
+        hex("1ff").pack(&mut words, 0, 8);
+        assert_eq!(words, [0xff, 0, 0, 0]);
+
+        assert!(U256::fits(1));
+        assert!(U256::fits(256));
+        assert!(!U256::fits(257));
+        assert!(bnum::Int::<13, 100>::fits(100));
+        assert!(!bnum::Int::<13, 100>::fits(101));
     }
 
     #[test]
