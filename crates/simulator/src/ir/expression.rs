@@ -3766,20 +3766,22 @@ pub(crate) fn snapshot_selectors(
         scope.variable_meta.insert(
             id,
             super::variable::VariableMeta {
-                path: air::VarPath::new(veryl_parser::resource_table::insert_str(&format!(
-                    "slice.index.{id}"
-                ))),
-                r#type: comptime.r#type.clone(),
-                width,
-                native_bytes,
+                shape: std::sync::Arc::new(super::variable::VariableShape {
+                    path: air::VarPath::new(veryl_parser::resource_table::insert_str(&format!(
+                        "slice.index.{id}"
+                    ))),
+                    r#type: comptime.r#type.clone(),
+                    width,
+                    native_bytes,
+                    initial_values: vec![],
+                    uniform_buffer: true,
+                    string_width: None,
+                }),
                 elements: vec![super::variable::VariableElement {
                     native_bytes,
                     current: var_offset,
                     next_offset: 0,
                 }],
-                initial_values: vec![],
-                uniform_buffer: true,
-                string_width: None,
             },
         );
         *index = air::Expression::Term(Box::new(air::Factor::Variable(

@@ -565,21 +565,22 @@ fn reloc_stmts(
 }
 
 fn reloc_var_meta(m: &VariableMeta, ff_delta: isize, comb_delta: isize) -> VariableMeta {
-    let mut nm = m.clone();
-    nm.elements = m
-        .elements
-        .iter()
-        .map(|e| VariableElement {
-            native_bytes: e.native_bytes,
-            current: e.current.adjust(ff_delta, comb_delta),
-            next_offset: if e.current.is_ff() {
-                e.next_offset + ff_delta
-            } else {
-                e.next_offset
-            },
-        })
-        .collect();
-    nm
+    VariableMeta {
+        shape: Arc::clone(&m.shape),
+        elements: m
+            .elements
+            .iter()
+            .map(|e| VariableElement {
+                native_bytes: e.native_bytes,
+                current: e.current.adjust(ff_delta, comb_delta),
+                next_offset: if e.current.is_ff() {
+                    e.next_offset + ff_delta
+                } else {
+                    e.next_offset
+                },
+            })
+            .collect(),
+    }
 }
 
 fn reloc_module_meta(
