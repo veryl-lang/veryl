@@ -4403,18 +4403,130 @@ struct QueueState {
 /// useful work; a quarter of the cores when the caller has not said.  Never
 /// fewer than 2, so a split source still compiles in parallel.
 fn compile_jobs() -> usize {
+    compile_jobs_override().unwrap_or_else(|| {
+        let cores = thread::available_parallelism().map_or(1, |n| n.get());
+        match SIM_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => cores / 4,
+            sims => cores.saturating_sub(sims),
+        }
+        .max(2)
+    })
+}
+
+fn compile_jobs_override() -> Option<usize> {
     std::env::var("VERYL_AOT_C_COMPILE_JOBS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            let cores = thread::available_parallelism().map_or(1, |n| n.get());
-            match SIM_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => cores / 4,
-                sims => cores.saturating_sub(sims),
-            }
+}
+
+/// Concurrent external `cc` cap for synchronous compiles, across all threads
+/// of the process (see [`sync_gate`]).  `VERYL_AOT_C_COMPILE_JOBS` overrides
+/// it as well.  By default the usable cores, not the ones the simulation
+/// threads leave free as for the pool: a synchronous compile stalls the
+/// thread that asked for it, so with every thread compiling at the start of a
+/// cold run that share would leave most cores idle.  Never fewer than 2.
+fn sync_compile_jobs() -> usize {
+    compile_jobs_override().unwrap_or_else(|| {
+        thread::available_parallelism()
+            .map_or(1, |n| n.get())
             .max(2)
-        })
+    })
+}
+
+/// Counting semaphore over compiler processes.  Slots are granted in arrival
+/// order, so a compile waiting for many is not overtaken forever by a stream
+/// of compiles wanting one.
+struct CompileGate {
+    state: Mutex<GateState>,
+    turn: Condvar,
+    slots: usize,
+}
+
+struct GateState {
+    free: usize,
+    next_ticket: u64,
+    serving: u64,
+}
+
+impl CompileGate {
+    fn new(slots: usize) -> Self {
+        let slots = slots.max(1);
+        Self {
+            state: Mutex::new(GateState {
+                free: slots,
+                next_ticket: 0,
+                serving: 0,
+            }),
+            turn: Condvar::new(),
+            slots,
+        }
+    }
+
+    /// Waits for `want` slots, clamped to `1..=slots` so that no request can
+    /// exceed what the gate will ever have free.
+    fn acquire(&self, want: usize) -> GateSlots<'_> {
+        let n = want.clamp(1, self.slots);
+        // The counters stay consistent under a panic elsewhere, so a
+        // poisoned lock is still usable.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        while state.serving != ticket || state.free < n {
+            state = self.turn.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.free -= n;
+        state.serving += 1;
+        drop(state);
+        // The next in line may fit in what is left.
+        self.turn.notify_all();
+        GateSlots { gate: self, n }
+    }
+}
+
+/// Slots taken from a [`CompileGate`], returned on drop.
+struct GateSlots<'a> {
+    gate: &'a CompileGate,
+    n: usize,
+}
+
+impl Drop for GateSlots<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.free += self.n;
+        drop(state);
+        self.gate.turn.notify_all();
+    }
+}
+
+/// The gate every synchronous compile of this process runs its compilers
+/// under.  Without it each thread compiling at once runs up to
+/// [`TU_SPLIT_MAX`] compilers of its own.
+fn sync_gate() -> &'static CompileGate {
+    static GATE: OnceLock<CompileGate> = OnceLock::new();
+    GATE.get_or_init(|| CompileGate::new(sync_compile_jobs()))
+}
+
+/// How many compilers one compile may run.
+#[derive(Clone, Copy)]
+enum CompilerSlots<'a> {
+    /// A count the caller already holds, as a pool job does.
+    Fixed(usize),
+    /// Taken from the gate once the compile is known to run, and held until
+    /// its compilers exit.
+    Gated(&'a CompileGate),
+}
+
+impl<'a> CompilerSlots<'a> {
+    fn take(self, src: &str) -> (usize, Option<GateSlots<'a>>) {
+        match self {
+            CompilerSlots::Fixed(n) => (n, None),
+            CompilerSlots::Gated(gate) => {
+                let held = gate.acquire(uncached_units(src));
+                (held.n, Some(held))
+            }
+        }
+    }
 }
 
 static SIM_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -6410,14 +6522,17 @@ fn wrap_expect(c: &str) -> String {
 ///
 /// Any failure (compile / dlopen / missing symbol) returns `Err`;
 /// `compile_or_spawn` discards it to fall back to Cranelift.
+///
+/// The compilers run under the process-wide [`sync_gate`].
 pub fn compile_source(src: &str) -> Result<EmittedModule, String> {
-    compile_source_with_slots(src, usize::MAX)
+    let cache_dir = aot_c_cache_dir().map_err(|e| format!("cache dir: {e}"))?;
+    compile_source_in(&cache_dir, src, CompilerSlots::Gated(sync_gate()))
 }
 
 /// [`compile_source`] running at most `slots` compilers at once.
 fn compile_source_with_slots(src: &str, slots: usize) -> Result<EmittedModule, String> {
     let cache_dir = aot_c_cache_dir().map_err(|e| format!("cache dir: {e}"))?;
-    compile_source_in(&cache_dir, src, slots)
+    compile_source_in(&cache_dir, src, CompilerSlots::Fixed(slots))
 }
 
 fn gc_age() -> Option<Duration> {
@@ -6643,8 +6758,16 @@ const TU_SPLIT_MAX: usize = 8;
 /// artifact is cached already.  Counted from the movable functions alone, so a
 /// source of an unrecognised shape may be planned more than it uses.
 fn planned_units(src: &str) -> usize {
+    if tu_split_count(src) < 2 || !cfg!(unix) || is_compiled(src) {
+        return 1;
+    }
+    uncached_units(src)
+}
+
+/// [`planned_units`] for a source known not to be cached.
+fn uncached_units(src: &str) -> usize {
     let n = tu_split_count(src);
-    if n < 2 || !cfg!(unix) || is_compiled(src) {
+    if n < 2 || !cfg!(unix) {
         return 1;
     }
     let chunks = src
@@ -7036,12 +7159,13 @@ fn is_compiled(src: &str) -> bool {
 /// so mutating it from one test perturbs every other test compiling
 /// concurrently (libtest runs tests multi-threaded by default).  Passing it
 /// as an argument keeps each test hermetic without touching shared state.
-fn compile_source_in(cache_dir: &Path, src: &str, slots: usize) -> Result<EmittedModule, String> {
+fn compile_source_in(
+    cache_dir: &Path,
+    src: &str,
+    slots: CompilerSlots,
+) -> Result<EmittedModule, String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all: {e}"))?;
     gc_orphan_temps(cache_dir);
-    // Only the unix split script runs more than one compiler.
-    #[cfg(not(unix))]
-    let _ = slots;
 
     let (cc_name, flags, hash) = compile_key(src);
     let so_path = cache_dir.join(format!("veryl_aot_{hash}.so"));
@@ -7062,6 +7186,12 @@ fn compile_source_in(cache_dir: &Path, src: &str, slots: usize) -> Result<Emitte
         CompileTicket::Published | CompileTicket::Unlocked => None,
     };
     if !matches!(ticket, CompileTicket::Published) && !so_path.exists() {
+        // Taken under the hash lock, so a thread waiting for that lock holds
+        // no slots, and only the owner of the lock ever waits for slots.
+        let (slots, _held) = slots.take(src);
+        // Only the unix split script runs more than one compiler.
+        #[cfg(not(unix))]
+        let _ = slots;
         #[cfg(unix)]
         let staged = stage_compile(
             cache_dir,
@@ -16178,7 +16308,7 @@ mod tests {
         for _ in 0..4 {
             let dir = tmp.clone();
             handles.push(thread::spawn(move || {
-                compile_source_in(&dir, src, usize::MAX).map(|_| ())
+                compile_source_in(&dir, src, CompilerSlots::Fixed(usize::MAX)).map(|_| ())
             }));
         }
         let mut skip = false;
@@ -18289,7 +18419,11 @@ mod tests {
         if let Ok(dir) = std::env::var(CHILD_DIR) {
             let dir = PathBuf::from(dir);
             thread::spawn(move || {
-                let _ = compile_source_in(&dir, "// AOT-C publish probe\n", usize::MAX);
+                let _ = compile_source_in(
+                    &dir,
+                    "// AOT-C publish probe\n",
+                    CompilerSlots::Fixed(usize::MAX),
+                );
             });
             thread::sleep(Duration::from_millis(200));
             std::process::exit(0);
@@ -18338,7 +18472,7 @@ mod tests {
     /// can't load on this host (e.g. cross-arch `cc` on Windows-on-ARM).
     /// Genuine compile failures still panic.
     fn compile_for_test(cache_dir: &Path, src: &str, what: &str) -> Option<EmittedModule> {
-        match compile_source_in(cache_dir, src, usize::MAX) {
+        match compile_source_in(cache_dir, src, CompilerSlots::Fixed(usize::MAX)) {
             Ok(m) => Some(m),
             Err(e) if e.starts_with("dlopen") || e.starts_with("dlsym") => {
                 eprintln!("{what}: shared object not loadable on this host ({e}); skipping");
@@ -19094,6 +19228,63 @@ mod tests {
         }
         extra.push_str("__attribute__((visibility(\"default\")))\nvoid veryl_aot_eval(void) {}\n");
         assert!(split_translation_units(&extra, 4).is_none());
+    }
+
+    #[test]
+    fn compile_gate_never_grants_more_than_its_slots() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = Arc::new(CompileGate::new(3));
+        let in_use = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|t| {
+                let (gate, in_use, peak) = (gate.clone(), in_use.clone(), peak.clone());
+                thread::spawn(move || {
+                    for i in 0..40 {
+                        // Some requests exceed the gate: they must be clamped,
+                        // not wait for slots that never come.
+                        let held = gate.acquire((t + i) % 6);
+                        assert!((1..=3).contains(&held.n));
+                        let now = in_use.fetch_add(held.n, Ordering::SeqCst) + held.n;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        thread::yield_now();
+                        in_use.fetch_sub(held.n, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+        assert_eq!(gate.state.lock().unwrap().free, 3);
+    }
+
+    #[test]
+    fn compile_gate_serves_a_large_request_before_later_small_ones() {
+        let gate = Arc::new(CompileGate::new(2));
+        let first = gate.acquire(1);
+        let queued = |want: usize| {
+            let waiter = gate.clone();
+            let before = gate.state.lock().unwrap().next_ticket;
+            let handle = thread::spawn(move || {
+                let _held = waiter.acquire(want);
+                std::time::Instant::now()
+            });
+            while gate.state.lock().unwrap().next_ticket == before {
+                thread::yield_now();
+            }
+            handle
+        };
+        let large = queued(2);
+        let small = queued(1);
+        // One slot is free, enough for the small request, yet it must wait
+        // its turn behind the large one.
+        thread::sleep(Duration::from_millis(50));
+        assert!(!small.is_finished());
+        drop(first);
+        let (large_at, small_at) = (large.join().unwrap(), small.join().unwrap());
+        assert!(large_at <= small_at);
     }
 
     #[test]
