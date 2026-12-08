@@ -176,9 +176,10 @@ pub struct OptCheck {
     #[arg(long = "format-version")]
     pub format_version: Option<u32>,
 
-    /// Explain an analyzer diagnostic code (e.g. `unused_variable` or `list`)
-    #[arg(long, value_name = "CODE")]
-    pub explain: Option<String>,
+    /// Explain an analyzer diagnostic code (e.g. `unused_variable`), or list
+    /// every code when CODE is omitted. Runs without a project.
+    #[arg(long, value_name = "CODE", conflicts_with_all = ["files", "fix"])]
+    pub explain: Option<Option<String>>,
 }
 
 /// Build the target codes corresponding to the current project

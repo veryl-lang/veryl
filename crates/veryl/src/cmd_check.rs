@@ -192,8 +192,8 @@ impl CmdCheck {
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
         check_format_version(self.opt.format, self.opt.format_version)?;
 
-        if let Some(code) = self.opt.explain.as_deref() {
-            return crate::explain::exec(code, self.opt.format);
+        if let Some(code) = &self.opt.explain {
+            return crate::explain::exec(code.as_deref(), self.opt.format);
         }
 
         if self.opt.fix {
@@ -770,7 +770,7 @@ module ModuleA (
     fn check_explain_with_dummy_metadata_succeeds() {
         let mut metadata = Metadata::create_default("dummy").unwrap();
         let cmd = CmdCheck::new(OptCheck {
-            explain: Some("unused_variable".to_string()),
+            explain: Some(Some("unused_variable".to_string())),
             format: Format::Json,
             ..Default::default()
         });
