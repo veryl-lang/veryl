@@ -3,7 +3,7 @@ use crate::HashMap;
 use crate::attribute::{AllowItem, Attribute};
 use crate::attribute_table;
 use crate::conv::Context;
-use crate::ir::assign_table::{AssignTable, ReferencedEntry};
+use crate::ir::assign_table::AssignTable;
 use crate::ir::{
     Declaration, FfTable, Function, Signature, Type, TypeKind, VarId, VarIndex, VarKind, VarPath,
     Variable, WriteSummary,
@@ -40,10 +40,6 @@ pub struct Module {
     pub write_summary: WriteSummary,
     pub declarations: Vec<Declaration>,
     pub suppress_unassigned: bool,
-    /// Per-declaration `AssignTable.refernced` snapshot, captured at the end
-    /// of each `Declaration::eval_assign` for use by the combinational-loop
-    /// detector. Keyed by declaration index in `declarations`.
-    pub per_decl_refs: HashMap<usize, HashMap<VarId, ReferencedEntry>>,
     /// Per-variable assignment-site tokens, captured from the merged
     /// `AssignTable` during `eval_assign`. Used by the combinational-loop
     /// detector to highlight assign statements in error reports.
@@ -112,14 +108,9 @@ impl Module {
 
         let mut assign_table = AssignTable::new(context);
 
-        for (i, x) in self.declarations.iter().enumerate() {
+        for x in &self.declarations {
             let mut new_table = AssignTable::new(context);
             x.eval_assign(context, &mut new_table);
-            // Snapshot per-decl reference masks before `new_table` is dropped.
-            // `Declaration::eval_assign` no longer clears `refernced`, so the
-            // accumulated reads/writes are still in place here.
-            let snapshot = std::mem::take(&mut new_table.refernced);
-            self.per_decl_refs.insert(i, snapshot);
             assign_table.merge_by_or(&mut new_table);
         }
 
