@@ -6668,6 +6668,7 @@ impl Conv<&air::Module> for ProtoModule {
             }
             comb_layout::translate_meta_map(&mut variable_meta, &sched);
             let mut memo = cached.layout_meta.lock().unwrap();
+            comb_layout::prune_meta_memo(&mut memo);
             for child in &mut all_child_modules {
                 comb_layout::translate_meta_shared(child, &sched, &mut memo);
             }

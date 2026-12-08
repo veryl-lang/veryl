@@ -799,8 +799,23 @@ type MetaList = std::sync::Arc<Vec<ModuleVariableMeta>>;
 /// keeps alive so the address cannot be reused.
 pub type MetaMemo = HashMap<usize, (MetaList, MetaList)>;
 
-/// `translate_meta_map` over a whole child-module tree.  A child list held
-/// elsewhere too, as a reused subtree's is, is translated once per `memo`.
+/// Drop the entries whose source list only `memo` still holds: no later
+/// build can hand such a list in again, so keeping it would retain every
+/// finished build's metadata.  An entry's source holds the nested lists it
+/// contains, so one removal can release another.
+pub fn prune_meta_memo(memo: &mut MetaMemo) {
+    loop {
+        let before = memo.len();
+        memo.retain(|_, (src, _)| std::sync::Arc::strong_count(src) > 1);
+        if memo.len() == before {
+            break;
+        }
+    }
+}
+
+/// `translate_meta_map` over a whole child-module tree.  Every child list is
+/// memoized, so a subtree that later builds reuse is translated once per
+/// `memo`; `prune_meta_memo` drops the lists nobody else holds.
 pub fn translate_meta_shared(
     node: &mut ModuleVariableMeta,
     sched: &CombLayoutSchedule,
@@ -822,12 +837,10 @@ pub fn translate_meta_shared(
             })
             .collect(),
     );
-    if std::sync::Arc::strong_count(src) > 1 {
-        memo.insert(
-            key,
-            (std::sync::Arc::clone(src), std::sync::Arc::clone(&done)),
-        );
-    }
+    memo.insert(
+        key,
+        (std::sync::Arc::clone(src), std::sync::Arc::clone(&done)),
+    );
     node.children = done;
 }
 
@@ -842,6 +855,35 @@ mod tests {
             hot_units: 0,
             total_units: 0,
         }
+    }
+
+    fn meta(children: Vec<ModuleVariableMeta>) -> ModuleVariableMeta {
+        ModuleVariableMeta {
+            name: Default::default(),
+            hierarchy: vec![],
+            variable_meta: Default::default(),
+            children: std::sync::Arc::new(children),
+        }
+    }
+
+    #[test]
+    fn memo_keeps_only_lists_a_later_build_can_hand_in() {
+        let s = sched(vec![], 0);
+        // Held by the session, as a reused subtree's list is.
+        let shared = meta(vec![]);
+        let mut memo = MetaMemo::default();
+        for _ in 0..4 {
+            prune_meta_memo(&mut memo);
+            // One build: its own list, with a nested list of its own and the
+            // shared subtree below it.
+            let build = meta(vec![meta(vec![meta(vec![])]), shared.clone()]);
+            let mut node = build.clone();
+            translate_meta_shared(&mut node, &s, &mut memo);
+            assert!(memo.contains_key(&(std::sync::Arc::as_ptr(&build.children) as usize)));
+        }
+        prune_meta_memo(&mut memo);
+        assert_eq!(memo.len(), 1);
+        assert!(memo.contains_key(&(std::sync::Arc::as_ptr(&shared.children) as usize)));
     }
 
     #[test]
