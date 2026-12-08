@@ -19169,29 +19169,32 @@ fn hazard_block_phantom_cycle_not_a_loop() {
     }
 }
 
-// Regression (#3543): a bitwise operator keeps each result bit tied to the
-// same bit of its operands, so `v[4] = m[8]` with `m = f(v)` reads only
-// `v[8]` and closes no loop.  Inside a child instance `v` is split into the
-// parts it is written by, and `f` then sees their concatenation.
+// Regression (#3543, #3841): a bitwise operator or an `as` cast keeps each
+// result bit tied to the same bit of its operands, so `v[4] = m[8]` with
+// `m = f(v)` reads only `v[8]` and closes no loop.  Inside a child instance
+// `v` is split into the parts it is written by, and `f` then sees their
+// concatenation.
 #[test]
 fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
     type Model = fn(u64) -> u64;
-    let cases: [(&str, Model); 4] = [
-        ("16'h0110 & v", |v| 0x0110 & v),
-        ("16'h0000 | v", |v| v),
-        ("v ^ 16'h00ff", |v| v ^ 0x00ff),
-        ("~v", |v| !v & 0xffff),
+    let cases: [(&str, usize, Model); 6] = [
+        ("16'h0110 & v", 16, |v| 0x0110 & v),
+        ("16'h0000 | v", 16, |v| v),
+        ("v ^ 16'h00ff", 16, |v| v ^ 0x00ff),
+        ("~v", 16, |v| !v & 0xffff),
+        ("v as 16", 16, |v| v),
+        ("v as 32", 32, |v| v),
     ];
 
-    for (expr, f) in cases {
+    for (expr, width, f) in cases {
         let code = format!(
             r#"
     module Core (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         var v: logic<16>;
-        var m: logic<16>;
+        var m: logic<{width}>;
 
         assign m       = {expr};
         assign v[4]    = m[8];
@@ -19203,7 +19206,7 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
 
     module Top (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         inst u: Core ( a, o );
     }}
@@ -19219,7 +19222,7 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
                     let v = (a & !0x0010) | (((f(a) >> 8) & 1) << 4);
                     sim.set("a", Value::new(a, 16, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), 16, false));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), width, false));
                 }
             }
         }
