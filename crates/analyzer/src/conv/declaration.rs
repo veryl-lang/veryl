@@ -683,7 +683,7 @@ impl Conv<&PortDeclarationItem> for () {
                     let r#type = x.part_select.last().unwrap().r#type.clone();
                     let mut comptime = Comptime::from_type(r#type, clock_domain, variable_token);
                     let path = x.path.clone();
-                    comptime.part_select = Some(x);
+                    comptime.part_select = Some(Box::new(x));
                     context.insert_var_path_with_id(path, id, comptime);
                 }
 

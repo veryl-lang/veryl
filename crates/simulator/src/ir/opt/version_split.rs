@@ -2115,14 +2115,14 @@ mod tests {
             index_expr: Box::new(lit(0, 8)),
             num_elements: 4,
             select: None,
-            dynamic_select: Some(crate::ir::ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(crate::ir::ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(deep),
                 elem_width: 8,
                 window: 1,
                 num_elements: 4,
-            }),
+            })),
             width: 8,
             expr_context: ctx(8),
         };

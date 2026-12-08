@@ -113,7 +113,7 @@ impl VarPathSelect {
             }
 
             let width_select = if let Some(part_select) = &comptime.part_select {
-                comptime.member_enum = part_select.selected_enum_write(&width_select);
+                comptime.member_enum = part_select.selected_enum_write(&width_select).map(Box::new);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;
@@ -276,7 +276,7 @@ impl VarPathSelect {
                 comptime.member_signed = None;
             }
             let width_select = if let Some(part_select) = &comptime.part_select {
-                comptime.member_enum = part_select.selected_enum_read(&width_select);
+                comptime.member_enum = part_select.selected_enum_read(&width_select).map(Box::new);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;
@@ -673,7 +673,7 @@ impl VarIndex {
             first,
             Op::As,
             Expression::Term(Box::new(Factor::Value(Comptime {
-                value: ValueVariant::Type(coordinate_type),
+                value: ValueVariant::Type(Box::new(coordinate_type)),
                 r#type: target_type,
                 is_const: true,
                 is_global: true,

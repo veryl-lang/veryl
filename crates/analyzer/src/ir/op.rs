@@ -440,7 +440,7 @@ impl Op {
                         ));
                     }
 
-                    dst.r#type = y_value.clone();
+                    dst.r#type = (**y_value).clone();
                 } else if !context.in_generic && !y.value.is_unknown() {
                     // A generic component's RHS is unevaluated, and a cast width can
                     // be unevaluable elsewhere too (e.g. a const reached through a

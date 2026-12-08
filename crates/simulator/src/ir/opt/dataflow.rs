@@ -2079,7 +2079,7 @@ mod tests {
                 signed: false,
             },
         };
-        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
             dst_base: VarOffset::Comb(base),
             dst_stride: stride,
             dst_num_elements: n,
@@ -2091,7 +2091,7 @@ mod tests {
             expr: index,
             dst_ff_current_base_offset: -1,
             comb_direct: false,
-        })
+        }))
     }
 
     #[test]

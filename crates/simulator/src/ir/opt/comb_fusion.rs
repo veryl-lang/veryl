@@ -2305,7 +2305,7 @@ mod tests {
         use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoForStatement};
         let stmts = vec![
             assign(0x0, 8, var(0x100, 8)),
-            ProtoStatement::For(ProtoForStatement {
+            ProtoStatement::For(Box::new(ProtoForStatement {
                 var_offset: VarOffset::Comb(0x50),
                 var_width: 32,
                 var_native_bytes: 4,
@@ -2318,7 +2318,7 @@ mod tests {
                     step: 1,
                 },
                 body: vec![assign(0x8, 8, var(0x0, 8))],
-            }),
+            })),
         ];
         assert_eq!(run(stmts).len(), 2);
     }
@@ -3151,14 +3151,14 @@ mod tests {
     fn keeps_a_field_def_also_read_inside_a_runtime_bit_index() {
         let mut arr = dyn_read(0x110, 3);
         if let ProtoExpression::DynamicVariable { dynamic_select, .. } = &mut arr {
-            *dynamic_select = Some(crate::ir::expression::ProtoDynamicBitSelect {
+            *dynamic_select = Some(Box::new(crate::ir::expression::ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(var_sel(0x0, 3, 0, 4, false)),
                 elem_width: 1,
                 window: 1,
                 num_elements: 8,
-            });
+            }));
         }
         let hidden = assign(0x10, 1, arr);
         assert_eq!(
@@ -3270,19 +3270,20 @@ mod tests {
         // An event dynamically writes the whole array: re-running the comb
         // def every settle is what clobbers the event's value, so the
         // middle element's def must stay.
-        let ev_write = ProtoStatement::AssignDynamic(crate::ir::ProtoAssignDynamicStatement {
-            dst_base: VarOffset::Comb(0x0),
-            dst_stride: 8,
-            dst_num_elements: 3,
-            dst_index_expr: var(0x300, 1),
-            dst_width: 8,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: var(0x308, 8),
-            dst_ff_current_base_offset: 0,
-            comb_direct: false,
-        });
+        let ev_write =
+            ProtoStatement::AssignDynamic(Box::new(crate::ir::ProtoAssignDynamicStatement {
+                dst_base: VarOffset::Comb(0x0),
+                dst_stride: 8,
+                dst_num_elements: 3,
+                dst_index_expr: var(0x300, 1),
+                dst_width: 8,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: var(0x308, 8),
+                dst_ff_current_base_offset: 0,
+                comb_direct: false,
+            }));
         let stmts = vec![
             assign(0x8, 8, var(0x100, 8)),
             assign(0x20, 8, var(0x8, 8)),

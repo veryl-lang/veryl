@@ -952,7 +952,7 @@ impl Factor {
                             .restore_member(comptime.member_signed, clock_reset.as_ref());
                         comptime
                             .r#type
-                            .restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
+                            .restore_selected_enum(enum_elem, comptime.member_enum.as_deref());
                     }
 
                     // A select/index expression is a data-dependent read: an

@@ -13351,7 +13351,7 @@ mod tests {
                 dst: VarOffset::Comb(0),
                 dst_width: width,
                 select: None,
-                dynamic_select: Some(ds.clone()),
+                dynamic_select: Some(Box::new(ds.clone())),
                 rhs_select: None,
                 expr: var_expr(VarOffset::Comb(0), width),
                 dst_ff_current_offset: 0,
@@ -13361,7 +13361,7 @@ mod tests {
             let read = ProtoExpression::Variable {
                 var_offset: VarOffset::Comb(0),
                 select: None,
-                dynamic_select: Some(ds),
+                dynamic_select: Some(Box::new(ds)),
                 width: window,
                 var_full_width: width,
                 expr_context: ctx(window, false),
@@ -13468,25 +13468,25 @@ mod tests {
                         num_elements: width,
                     };
                     let stmt = if dynamic {
-                        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+                        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
                             dst_base: VarOffset::Ff(next as isize),
                             dst_stride: nb as isize,
                             dst_num_elements: 2,
                             dst_index_expr: const_expr(1, 1),
                             dst_width: width,
                             select: None,
-                            dynamic_select: Some(ds),
+                            dynamic_select: Some(Box::new(ds)),
                             rhs_select: None,
                             expr: const_expr(0xa5, 8),
                             dst_ff_current_base_offset: 0,
                             comb_direct: false,
-                        })
+                        }))
                     } else {
                         ProtoStatement::Assign(ProtoAssignStatement {
                             dst: VarOffset::Ff(next as isize),
                             dst_width: width,
                             select: None,
-                            dynamic_select: Some(ds),
+                            dynamic_select: Some(Box::new(ds)),
                             rhs_select: None,
                             expr: const_expr(0xa5, 8),
                             dst_ff_current_offset: 0,
@@ -13567,39 +13567,39 @@ mod tests {
             let nb = native_bytes(width);
             for dynamic in [false, true] {
                 let selected = if dynamic {
-                    ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+                    ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
                         dst_base: VarOffset::Ff((2 * nb) as isize),
                         dst_stride: nb as isize,
                         dst_num_elements: 2,
                         dst_index_expr: const_expr(1, 1),
                         dst_width: width,
                         select: None,
-                        dynamic_select: Some(ProtoDynamicBitSelect {
+                        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                             low_adjust: 7,
                             row_elements: None,
                             index_expr: Box::new(var_expr(VarOffset::Comb(0), 64)),
                             elem_width: 1,
                             window: 8,
                             num_elements: width,
-                        }),
+                        })),
                         rhs_select: None,
                         expr: const_expr(0, 8),
                         dst_ff_current_base_offset: 0,
                         comb_direct: false,
-                    })
+                    }))
                 } else {
                     ProtoStatement::Assign(ProtoAssignStatement {
                         dst: VarOffset::Ff((2 * nb) as isize),
                         dst_width: width,
                         select: None,
-                        dynamic_select: Some(ProtoDynamicBitSelect {
+                        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                             low_adjust: 7,
                             row_elements: None,
                             index_expr: Box::new(var_expr(VarOffset::Comb(0), 64)),
                             elem_width: 1,
                             window: 8,
                             num_elements: width,
-                        }),
+                        })),
                         rhs_select: None,
                         expr: const_expr(0, 8),
                         dst_ff_current_offset: 0,
@@ -13689,14 +13689,14 @@ mod tests {
             dst: VarOffset::Comb(0),
             dst_width: 64,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 7,
                 row_elements: None,
                 index_expr: Box::new(var_expr(VarOffset::Comb(16), 64)),
                 elem_width: 1,
                 window: 8,
                 num_elements: 64,
-            }),
+            })),
             rhs_select: None,
             expr: var_expr(VarOffset::Comb(32), 128),
             dst_ff_current_offset: 0,
@@ -13965,14 +13965,14 @@ mod tests {
             dst: VarOffset::Comb(0x20),
             dst_width: 40,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(var_expr(VarOffset::Comb(0x8), 8)),
                 elem_width: 4,
                 window: 4,
                 num_elements: 10,
-            }),
+            })),
             rhs_select: None,
             expr: const_expr(0xa, 4),
             dst_ff_current_offset: 0,
@@ -14737,14 +14737,14 @@ mod tests {
             dst: VarOffset::Ff(0),
             dst_width: 72,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(const_expr(70, 8)),
                 elem_width: 1,
                 window: 1,
                 num_elements: 72,
-            }),
+            })),
             rhs_select: None,
             expr: const_expr(1, 1),
             dst_ff_current_offset: 0,
@@ -14780,14 +14780,14 @@ mod tests {
             dst: VarOffset::Ff(0),
             dst_width: 72,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(const_expr(71, 8)),
                 elem_width: 1,
                 window: 8,
                 num_elements: 72,
-            }),
+            })),
             rhs_select: None,
             expr: const_expr(0xff, 8),
             dst_ff_current_offset: 0,
@@ -14934,7 +14934,7 @@ mod tests {
             },
             body,
         };
-        let src = emit_event_function(&[ProtoStatement::For(for_stmt)], false, &[])
+        let src = emit_event_function(&[ProtoStatement::For(Box::new(for_stmt))], false, &[])
             .expect("must emit as a function");
         assert!(
             !src.contains("veryl_aot_ol"),
@@ -14963,7 +14963,7 @@ mod tests {
                 },
                 body: comb_chain(4),
             };
-            let stmts = [ProtoStatement::For(for_stmt)];
+            let stmts = [ProtoStatement::For(Box::new(for_stmt))];
             (
                 event_input_key(&stmts, false, &[]),
                 emit_event_function(&stmts, false, &[]),
@@ -15080,14 +15080,14 @@ mod tests {
             dst: VarOffset::Ff(0),
             dst_width: 72,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(const_expr(16, 8)), // 16 * 8 = 128 >= 72
                 elem_width: 8,
                 window: 8,
                 num_elements: 17,
-            }),
+            })),
             rhs_select: None,
             expr: const_expr(0xff, 8),
             dst_ff_current_offset: 0,
@@ -16612,14 +16612,14 @@ mod tests {
             ProtoExpression::Variable {
                 var_offset: VarOffset::Comb(base),
                 select: None,
-                dynamic_select: Some(ProtoDynamicBitSelect {
+                dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                     low_adjust: 0,
                     row_elements: None,
                     index_expr: Box::new(var_expr(VarOffset::Comb(idx_off), 32)),
                     elem_width: ew,
                     window: ew,
                     num_elements: ne,
-                }),
+                })),
                 width: ew,
                 var_full_width: vfw,
                 expr_context: ctx(ew, false),
@@ -16750,14 +16750,14 @@ mod tests {
         let dyn_read = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0),
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(var_expr(VarOffset::Comb(72), 32)),
                 elem_width: 192,
                 window: 192,
                 num_elements: 3,
-            }),
+            })),
             width: 192,
             var_full_width: 576,
             expr_context: ctx(192, false),
@@ -16916,14 +16916,14 @@ mod tests {
         let e = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0x80),
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 4,
                 window: 4,
                 num_elements: 8,
-            }),
+            })),
             width: 4,
             var_full_width: 32,
             expr_context: ctx(4, false),
@@ -16945,14 +16945,14 @@ mod tests {
         let e = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0),
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 4,
                 window: 4,
                 num_elements: 4,
-            }),
+            })),
             width: 4,
             var_full_width: 96,
             expr_context: ctx(4, false),
@@ -16972,14 +16972,14 @@ mod tests {
         let e = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0),
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(idx),
                 elem_width: 8,
                 window: 8,
                 num_elements: 16,
-            }),
+            })),
             width: 8,
             var_full_width: 256,
             expr_context: ctx(8, false),
@@ -17027,14 +17027,14 @@ mod tests {
             index_expr: Box::new(const_expr(2, 4)),
             num_elements: 8,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(const_expr(5, 8)),
                 elem_width: 1,
                 window: 1,
                 num_elements: 32,
-            }),
+            })),
             width: 1,
             expr_context: ctx(1, false),
         };
@@ -17065,14 +17065,14 @@ mod tests {
             index_expr: Box::new(const_expr(0, 4)),
             num_elements: 4,
             select: None,
-            dynamic_select: Some(ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(const_expr(0, 8)),
                 elem_width: 1,
                 window: 1,
                 num_elements: bits,
-            }),
+            })),
             width: 1,
             expr_context: ctx(1, false),
         }
@@ -17366,7 +17366,7 @@ mod tests {
             dst_ff_current_base_offset: 0,
             comb_direct: false,
         };
-        let s = emit_stmt(&ProtoStatement::AssignDynamic(a)).unwrap();
+        let s = emit_stmt(&ProtoStatement::AssignDynamic(Box::new(a))).unwrap();
         assert!(s.contains("_idx_raw"));
         assert!(s.contains("_idx_raw < 3 ?"));
         assert!(s.contains("comb_values + 0x100"));
@@ -17391,7 +17391,7 @@ mod tests {
             dst_ff_current_base_offset: 0x40,
             comb_direct: false,
         };
-        assert!(emit_stmt(&ProtoStatement::AssignDynamic(a)).is_none());
+        assert!(emit_stmt(&ProtoStatement::AssignDynamic(Box::new(a))).is_none());
     }
 
     #[test]
@@ -17789,7 +17789,7 @@ mod tests {
             },
             body: vec![body_assign],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(s.contains("_lo = ((int64_t)0LL), _hi = ((int64_t)8LL)"));
         assert!(s.contains("int64_t _it0 = ((int64_t)(((uint64_t)(_lo)) & 0xffffffffULL))"));
         assert!(s.contains(") < ((uint64_t)((int64_t)(_hi)))"));
@@ -17822,7 +17822,7 @@ mod tests {
                 var_expr(VarOffset::Comb(0x40), 8),
             )],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(
             !s.contains("(const uint8_t*)(comb_values + 0x40)"),
             "still loads the index from storage: {s}"
@@ -17851,7 +17851,7 @@ mod tests {
                 comb_assign(0x80, 8, None, var_expr(VarOffset::Comb(0x40), 8)),
             ],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(
             s.contains("(const uint8_t*)(comb_values + 0x40)"),
             "substituted an index the body overwrites: {s}"
@@ -17874,7 +17874,7 @@ mod tests {
             },
             body: vec![],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(s.contains("_hi = ((int64_t)7LL)"));
         assert!(s.contains(") <= ((uint64_t)((int64_t)(_hi)))"));
     }
@@ -17897,7 +17897,7 @@ mod tests {
             },
             body: vec![],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(s.contains("_lo = ((int64_t)0LL)"));
         assert!(s.contains("int64_t _it0 = "));
         assert!(s.contains(") < ((uint64_t)((int64_t)(((uint64_t)(_hi)) & 0xffffffffULL)))"));
@@ -17921,7 +17921,7 @@ mod tests {
             },
             body: vec![],
         };
-        let s = emit_stmt(&ProtoStatement::For(for_stmt)).unwrap();
+        let s = emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).unwrap();
         assert!(s.contains("int64_t _it0 = ((int64_t)(((uint64_t)(_hi - 1)) & 0xffffffffULL))"));
         assert!(s.contains(") >= ((uint64_t)((int64_t)(_lo)))"));
         assert!(s.contains("(_it0 - 1LL)"));
@@ -17944,7 +17944,7 @@ mod tests {
             },
             body: vec![],
         };
-        assert!(emit_stmt(&ProtoStatement::For(for_stmt)).is_none());
+        assert!(emit_stmt(&ProtoStatement::For(Box::new(for_stmt))).is_none());
     }
 
     #[test]

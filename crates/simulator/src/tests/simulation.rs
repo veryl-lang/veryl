@@ -2500,7 +2500,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
 
     // 2. Byte lane of a RUNTIME-indexed wide element: `mem[idx][7:0] <= b`
     //    over 320-bit elements.
-    let dyn_lane = ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+    let dyn_lane = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
         dst_base: VarOffset::Ff(0x2000),
         dst_stride: 40,
         dst_num_elements: 8,
@@ -2512,7 +2512,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         expr: val(8),
         dst_ff_current_base_offset: 0x1800,
         comb_direct: false,
-    });
+    }));
 
     // 3. Runtime-indexed 92-bit element of a 64 x 92 packed array: the stride
     //    is not a whole number of words and the window is wider than one.
@@ -2520,14 +2520,14 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         dst: VarOffset::Ff(0x3000),
         dst_width: 5888,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2.clone()),
             elem_width: 92,
             window: 92,
             num_elements: 64,
-        }),
+        })),
         rhs_select: None,
         expr: val(92),
         dst_ff_current_offset: 0x2800,
@@ -2542,14 +2542,14 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         dst: VarOffset::Ff(0x5000),
         dst_width: 1536,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2),
             elem_width: 1,
             window: 32,
             num_elements: 1536,
-        }),
+        })),
         rhs_select: None,
         expr: val(32),
         dst_ff_current_offset: 0x4800,
@@ -29456,14 +29456,14 @@ fn wide_dynamic_bit_select_store_gate() {
         dst: VarOffset::Comb(0),
         dst_width,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(index.clone()),
             elem_width: 1,
             window,
             num_elements,
-        }),
+        })),
         rhs_select: None,
         expr: ProtoExpression::Value {
             value: Value::new(1, 1, false),
@@ -35847,7 +35847,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         })
     };
     // `a[k] = v` over 24 elements of 4 bytes each, based at 100.
-    let writer = ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+    let writer = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
         dst_base: VarOffset::Comb(100),
         dst_stride: 4,
         dst_num_elements: 24,
@@ -35859,7 +35859,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         expr: value(7),
         dst_ff_current_base_offset: 0,
         comb_direct: false,
-    });
+    }));
 
     // Readers of element 0 (the base), element 5, element 23 (the last) and
     // of an offset that is INSIDE the span but not on its stride.

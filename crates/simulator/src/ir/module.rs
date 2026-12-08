@@ -8881,7 +8881,7 @@ mod event_written_comb_tests {
     }
 
     fn cdyn_write(base: isize, stride: isize, num: usize) -> ProtoStatement {
-        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
             dst_base: VarOffset::Comb(base),
             dst_stride: stride,
             dst_num_elements: num,
@@ -8893,7 +8893,7 @@ mod event_written_comb_tests {
             expr: lit(0, 32),
             dst_ff_current_base_offset: 0,
             comb_direct: false,
-        })
+        }))
     }
 
     fn events(stmts: Vec<ProtoStatement>) -> HashMap<Event, Vec<ProtoStatement>> {

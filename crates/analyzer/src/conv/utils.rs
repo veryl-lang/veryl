@@ -792,7 +792,7 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
     let mut full = dst.comptime.r#type.clone();
     if dst.comptime.part_select.is_some() {
         if let Some(member_enum) = &dst.comptime.member_enum {
-            return member_enum.clone();
+            return (**member_enum).clone();
         }
         // A member destination carries the whole variable's type. It must not
         // be checked as a whole struct having clock/reset members, so it is
@@ -1070,7 +1070,7 @@ fn insert_const_variable(
         let mut comptime = Comptime::from_type(r#type, ClockDomain::None, token);
         comptime.is_const = true;
         let path = x.path.clone();
-        comptime.part_select = Some(x);
+        comptime.part_select = Some(Box::new(x));
         context.insert_var_path_with_id(path, id, comptime);
     }
 
@@ -1203,7 +1203,7 @@ pub fn eval_const_assign(
                         // Carry the field's bit offset so a member read selects
                         // that field instead of truncating the whole struct to
                         // its lowest field.
-                        comptime.part_select = Some(x);
+                        comptime.part_select = Some(Box::new(x));
                         context.insert_var_path_with_id(path, id, comptime);
                     }
 
@@ -1273,7 +1273,7 @@ pub fn eval_variable(
         let r#type = x.part_select.last().unwrap().r#type.clone();
         let mut comptime = Comptime::from_type(r#type, clock_domain, token);
         let path = x.path.clone();
-        comptime.part_select = Some(x);
+        comptime.part_select = Some(Box::new(x));
         context.insert_var_path_with_id(path, id, comptime);
     }
 
@@ -2743,7 +2743,8 @@ pub fn to_hier_assign_destination(
         Some(elem)
     } else {
         None
-    };
+    }
+    .map(Box::new);
     let width_select = if let Some(part_select) = &part_select {
         part_select.to_base_select(context, &width_select)
     } else {
@@ -2855,7 +2856,7 @@ fn eval_factor_path_inner(
             comptime.member_signed = None;
         }
         let width_select = if let Some(part_select) = &comptime.part_select {
-            comptime.member_enum = part_select.selected_enum_read(&width_select);
+            comptime.member_enum = part_select.selected_enum_read(&width_select).map(Box::new);
             let (select, domain) = part_select
                 .to_base_select_with_domain(context, &width_select)
                 .ok_or_else(|| ir_error!(token))?;
@@ -3654,7 +3655,7 @@ pub fn eval_factor_symbol(
             };
             let r#type = r#type.to_ir_type(context, TypePosition::Variable)?;
             let x = Comptime {
-                value: ValueVariant::Type(r#type),
+                value: ValueVariant::Type(Box::new(r#type)),
                 r#type: ir::Type::new(ir::TypeKind::Type),
                 is_const: true,
                 is_global: true,
