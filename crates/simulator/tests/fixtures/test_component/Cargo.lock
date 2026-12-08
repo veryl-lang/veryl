@@ -15,6 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "bnum"
+version = "0.14.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1b08cb4ecbb540b940016b0a0f35b7e48ab0cc372ab88150c351de4cc469959"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -162,9 +168,10 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "veryl-component"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "bnum",
  "num-bigint",
  "smallvec",
  "veryl-component-macros",
@@ -173,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-macros"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -184,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-sys"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "zmij"

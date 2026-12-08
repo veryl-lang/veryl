@@ -36,6 +36,38 @@
           }
         },
         {
+          "name": "WIDE_VALUE",
+          "type": {
+            "bits": {
+              "width": 200,
+              "signed": false
+            }
+          },
+          "value": {
+            "bits": {
+              "width": 200,
+              "signed": false,
+              "value": "446371678960830626286080337945852903235380997131890261760"
+            }
+          }
+        },
+        {
+          "name": "WIDE_NEG",
+          "type": {
+            "bits": {
+              "width": 130,
+              "signed": true
+            }
+          },
+          "value": {
+            "bits": {
+              "width": 130,
+              "signed": true,
+              "value": "-3"
+            }
+          }
+        },
+        {
           "name": "ENABLE",
           "type": {
             "bits": {
@@ -166,6 +198,33 @@
           "type": {
             "bits": {
               "width": 16,
+              "signed": false
+            }
+          }
+        },
+        {
+          "name": "WideWord",
+          "type": {
+            "bits": {
+              "width": 200,
+              "signed": false
+            }
+          }
+        },
+        {
+          "name": "WideDelta",
+          "type": {
+            "bits": {
+              "width": 129,
+              "signed": true
+            }
+          }
+        },
+        {
+          "name": "HugeWord",
+          "type": {
+            "bits": {
+              "width": 8200,
               "signed": false
             }
           }

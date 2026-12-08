@@ -389,10 +389,6 @@ impl Describer {
         let raw = (bits >> offset) & ((BigUint::from(1u8) << elem_width) - 1u8);
         match &r#type.kind {
             ir::TypeKind::Bit | ir::TypeKind::Logic => {
-                if elem_width > 128 {
-                    self.error("constant wider than 128 bits is not supported", token);
-                    return None;
-                }
                 let value = if r#type.signed && raw.bit(elem_width as u64 - 1) {
                     format!("-{}", (BigUint::from(1u8) << elem_width) - &raw)
                 } else {
