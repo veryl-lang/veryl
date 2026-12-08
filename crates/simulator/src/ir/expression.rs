@@ -5016,9 +5016,17 @@ impl Conv<&air::Expression> for ProtoExpression {
                 for ((_name, expr), member_type) in members.iter().zip(struct_members.iter()) {
                     let converted: ProtoExpression = Conv::conv(context, expr)?;
                     let elem_width = member_type.width().unwrap();
-                    // An unsized literal is 32 bits, and the concatenation
-                    // joins elements at their value width, not `elem_width`.
-                    let converted = extend_to_width(converted, elem_width);
+                    // A member occupies its declared width even when its value is
+                    // a run-time expression with a wider self-determined width.
+                    let converted = if converted.width() > elem_width {
+                        let ctx = ExpressionContext {
+                            width: elem_width,
+                            ..*converted.expr_context()
+                        };
+                        resize_to_width(converted, elem_width, ctx)
+                    } else {
+                        extend_to_width(converted, elem_width)
+                    };
                     debug_assert_eq!(converted.width(), elem_width);
                     elements.push((Box::new(converted), 1, elem_width));
                 }
