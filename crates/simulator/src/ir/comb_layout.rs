@@ -1028,7 +1028,7 @@ mod tests {
     /// space.
     #[test]
     fn for_counter_gets_a_unit() {
-        let for_stmt = ProtoStatement::For(crate::ir::statement::ProtoForStatement {
+        let for_stmt = ProtoStatement::For(Box::new(crate::ir::statement::ProtoForStatement {
             var_offset: VarOffset::Comb(0x40),
             var_width: 32,
             var_native_bytes: 8,
@@ -1041,7 +1041,7 @@ mod tests {
                 step: 1,
             },
             body: vec![],
-        });
+        }));
         let unified = vec![assign(0, 0), for_stmt];
         let events = HashMap::default();
         let sched = build_schedule(&[(0, 4)], &unified, &events, &[], 0x48).unwrap();

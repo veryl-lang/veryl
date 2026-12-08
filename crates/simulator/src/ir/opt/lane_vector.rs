@@ -1382,7 +1382,7 @@ mod tests {
         let indexed = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0x90),
             select: None,
-            dynamic_select: Some(crate::ir::expression::ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(crate::ir::expression::ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(ProtoExpression::Variable {
@@ -1396,7 +1396,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 4,
-            }),
+            })),
             width: 1,
             var_full_width: 4,
             expr_context: ctx(1),

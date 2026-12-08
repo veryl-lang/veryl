@@ -1320,7 +1320,7 @@ pub enum ProtoExpression {
     Variable {
         var_offset: VarOffset,
         select: Option<(usize, usize)>,
-        dynamic_select: Option<ProtoDynamicBitSelect>,
+        dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
         width: usize,
         /// Full bit width of the underlying variable, independent of
         /// `select`. Bit-select reads must size `native_bytes` by this
@@ -1372,7 +1372,7 @@ pub enum ProtoExpression {
         index_expr: Box<ProtoExpression>,
         num_elements: usize,
         select: Option<(usize, usize)>,
-        dynamic_select: Option<ProtoDynamicBitSelect>,
+        dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
         width: usize,
         expr_context: ExpressionContext,
     },
@@ -1387,7 +1387,7 @@ pub enum ProtoExpression {
         x: Box<ProtoExpression>,
         bytes: usize,
         select: Option<(usize, usize)>,
-        dynamic_select: Option<ProtoDynamicBitSelect>,
+        dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
         width: usize,
         expr_context: ExpressionContext,
     },
@@ -1449,7 +1449,10 @@ impl ProtoExpression {
     /// hierarchical reference is resolved before any caller can ask, so it
     /// never compares equal.
     pub fn same_structure(&self, other: &ProtoExpression) -> bool {
-        fn same_dyn(a: &Option<ProtoDynamicBitSelect>, b: &Option<ProtoDynamicBitSelect>) -> bool {
+        fn same_dyn(
+            a: &Option<Box<ProtoDynamicBitSelect>>,
+            b: &Option<Box<ProtoDynamicBitSelect>>,
+        ) -> bool {
             match (a, b) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same_structure(b),
@@ -3510,7 +3513,8 @@ fn normalize_ranges(ranges: &mut Vec<(usize, usize)>) {
 /// storage are refused.
 fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) -> bool {
     let rec = |x: &ProtoExpression| reads_written(x, fresh_from, written);
-    let dyn_ok = |d: &Option<ProtoDynamicBitSelect>| d.as_ref().is_none_or(|d| rec(&d.index_expr));
+    let dyn_ok =
+        |d: &Option<Box<ProtoDynamicBitSelect>>| d.as_ref().is_none_or(|d| rec(&d.index_expr));
     match expr {
         ProtoExpression::HierVariable(_) => false,
         ProtoExpression::Value { .. } => true,
@@ -4301,7 +4305,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                             var_offset: meta.elements[0].current,
                             select: None,
                             width: dynamic_select.window,
-                            dynamic_select: Some(dynamic_select),
+                            dynamic_select: Some(Box::new(dynamic_select)),
                             var_full_width: meta.width,
                             expr_context: (&comptime.expr_context).into(),
                         });
@@ -4415,7 +4419,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                             |select, width, expr_context| ProtoExpression::Variable {
                                 var_offset: element.current,
                                 select,
-                                dynamic_select,
+                                dynamic_select: dynamic_select.map(Box::new),
                                 width,
                                 var_full_width,
                                 expr_context,
@@ -4463,7 +4467,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                                 index_expr: Box::new(index_proto),
                                 num_elements,
                                 select,
-                                dynamic_select,
+                                dynamic_select: dynamic_select.map(Box::new),
                                 width,
                                 expr_context,
                             },

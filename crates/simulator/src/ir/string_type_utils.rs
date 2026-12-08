@@ -259,7 +259,7 @@ pub fn conv_bits(
             x,
             bytes,
             select: None,
-            dynamic_select: Some(dynamic_select),
+            dynamic_select: Some(Box::new(dynamic_select)),
             width,
             expr_context: ExpressionContext {
                 width: expr_context.width.max(width),

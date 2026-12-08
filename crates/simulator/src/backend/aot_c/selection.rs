@@ -35,7 +35,7 @@ fn selected(expr: &ProtoExpression) -> Option<&ProtoDynamicBitSelect> {
     match expr {
         ProtoExpression::Variable { dynamic_select, .. }
         | ProtoExpression::DynamicVariable { dynamic_select, .. } => {
-            dynamic_select.as_ref().filter(|d| d.adjusted())
+            dynamic_select.as_deref().filter(|d| d.adjusted())
         }
         _ => None,
     }

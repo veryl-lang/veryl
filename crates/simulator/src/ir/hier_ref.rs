@@ -327,7 +327,7 @@ fn resolve_hier_assign(
                 dst,
                 dst_width,
                 select,
-                dynamic_select: dynamic_select.clone(),
+                dynamic_select: dynamic_select.clone().map(Box::new),
                 rhs_select: None,
                 expr,
                 dst_ff_current_offset: if is_ff { current_offset } else { 0 },
@@ -361,19 +361,19 @@ fn resolve_hier_assign(
         resolve_expr(&mut index_expr, context, children)?;
 
         let assign = |dst_base: VarOffset, expr: ProtoExpression| {
-            ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+            ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
                 dst_base,
                 dst_stride: stride,
                 dst_num_elements: num_elements,
                 dst_index_expr: index_expr.clone(),
                 dst_width,
                 select,
-                dynamic_select: dynamic_select.clone(),
+                dynamic_select: dynamic_select.clone().map(Box::new),
                 rhs_select: None,
                 expr,
                 dst_ff_current_base_offset: if is_ff { base_current } else { 0 },
                 comb_direct: false,
-            })
+            }))
         };
 
         if !is_ff {
@@ -472,7 +472,7 @@ pub(crate) fn resolve_expr(
                     |select, width, expr_context| ProtoExpression::Variable {
                         var_offset: element.current,
                         select,
-                        dynamic_select,
+                        dynamic_select: dynamic_select.map(Box::new),
                         width,
                         var_full_width,
                         expr_context,
@@ -512,7 +512,7 @@ pub(crate) fn resolve_expr(
                         index_expr: Box::new(index_proto),
                         num_elements,
                         select,
-                        dynamic_select,
+                        dynamic_select: dynamic_select.map(Box::new),
                         width,
                         expr_context,
                     },

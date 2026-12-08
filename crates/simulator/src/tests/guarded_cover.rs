@@ -102,7 +102,7 @@ fn dynamic_write_to_an_interior_guard_does_not_prove_cover() {
     let mut statements = pieces(true);
     statements.insert(
         1,
-        ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
             dst_base: VarOffset::Comb(0),
             dst_stride: 8,
             dst_num_elements: 3,
@@ -114,7 +114,7 @@ fn dynamic_write_to_an_interior_guard_does_not_prove_cover() {
             expr: read(INPUT),
             dst_ff_current_base_offset: 0,
             comb_direct: false,
-        }),
+        })),
     );
     assert_ne!(hint(statements), Some(1));
 }
@@ -282,7 +282,7 @@ fn runtime_indexed_guard_covers_until_any_element_is_rewritten() {
     // The middle element is not one of the two the offset gather names.
     assert_ne!(hint(pieces(vec![assign(MIDDLE, INPUT)])), Some(1));
     assert_ne!(
-        hint(pieces(vec![ProtoStatement::AssignDynamic(
+        hint(pieces(vec![ProtoStatement::AssignDynamic(Box::new(
             ProtoAssignDynamicStatement {
                 dst_base: ARRAY,
                 dst_stride: 8,
@@ -296,7 +296,7 @@ fn runtime_indexed_guard_covers_until_any_element_is_rewritten() {
                 dst_ff_current_base_offset: 0,
                 comb_direct: false,
             }
-        )])),
+        ))])),
         Some(1)
     );
 }

@@ -1349,7 +1349,7 @@ pub struct ProtoAssignDynamicStatement {
     pub dst_index_expr: ProtoExpression,
     pub dst_width: usize,
     pub select: Option<(usize, usize)>,
-    pub dynamic_select: Option<ProtoDynamicBitSelect>,
+    pub dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
     pub rhs_select: Option<(usize, usize)>,
     pub expr: ProtoExpression,
     /// Canonical (current) base byte offset for FF variables.
@@ -1712,13 +1712,14 @@ impl std::hash::Hash for ProtoForStatement {
     }
 }
 
+/// The variants few statements use are boxed to keep the common ones small.
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoStatement {
     Assign(ProtoAssignStatement),
-    AssignDynamic(ProtoAssignDynamicStatement),
+    AssignDynamic(Box<ProtoAssignDynamicStatement>),
     If(ProtoIfStatement),
     Case(ProtoCaseStatement),
-    For(ProtoForStatement),
+    For(Box<ProtoForStatement>),
     Break,
     SystemFunctionCall(ProtoSystemFunctionCall),
     CompiledBlock(CompiledBlockStatement),
@@ -3981,7 +3982,7 @@ pub struct ProtoAssignStatement {
     pub dst: VarOffset,
     pub dst_width: usize,
     pub select: Option<(usize, usize)>,
-    pub dynamic_select: Option<ProtoDynamicBitSelect>,
+    pub dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
     pub rhs_select: Option<(usize, usize)>,
     pub expr: ProtoExpression,
     /// Canonical (current) byte offset for FF variables.
@@ -4921,7 +4922,7 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     },
                 };
 
-                vec![ProtoStatement::For(ProtoForStatement {
+                vec![ProtoStatement::For(Box::new(ProtoForStatement {
                     var_offset,
                     var_width,
                     var_native_bytes,
@@ -4929,7 +4930,7 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     range,
                     body,
                     token: x.token,
-                })]
+                }))]
             }
             air::Statement::Unsupported(token) => {
                 return Err(SimulatorError::unsupported_description(token));
@@ -5362,7 +5363,7 @@ fn conv_assign_statements_inner(
                     dst: dst_var,
                     dst_width,
                     select,
-                    dynamic_select,
+                    dynamic_select: dynamic_select.map(Box::new),
                     rhs_select,
                     expr: dst_expr,
                     dst_ff_current_offset: element.current_offset(),
@@ -5392,19 +5393,21 @@ fn conv_assign_statements_inner(
 
                 let index_proto = build_linear_index_expr(context, &array_shape, &dst.index)?;
 
-                result.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                    dst_base,
-                    dst_stride: stride,
-                    dst_num_elements: num_elements,
-                    dst_index_expr: index_proto,
-                    dst_width,
-                    select,
-                    dynamic_select,
-                    rhs_select,
-                    expr: dst_expr,
-                    dst_ff_current_base_offset: base_current,
-                    comb_direct,
-                }));
+                result.push(ProtoStatement::AssignDynamic(Box::new(
+                    ProtoAssignDynamicStatement {
+                        dst_base,
+                        dst_stride: stride,
+                        dst_num_elements: num_elements,
+                        dst_index_expr: index_proto,
+                        dst_width,
+                        select,
+                        dynamic_select: dynamic_select.map(Box::new),
+                        rhs_select,
+                        expr: dst_expr,
+                        dst_ff_current_base_offset: base_current,
+                        comb_direct,
+                    },
+                )));
             }
         }
         Ok(result)
@@ -5536,10 +5539,12 @@ fn append_ff_next_copies(
             }
             ProtoStatement::AssignDynamic(a) if a.dst_base.is_ff() => {
                 if let Some(offset) = scope.ff_shadow_offset(a.dst_ff_current_base_offset) {
-                    extras.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                        dst_base: VarOffset::Ff(offset),
-                        ..a.clone()
-                    }));
+                    extras.push(ProtoStatement::AssignDynamic(Box::new(
+                        ProtoAssignDynamicStatement {
+                            dst_base: VarOffset::Ff(offset),
+                            ..(**a).clone()
+                        },
+                    )));
                 }
             }
             _ => {}
@@ -5790,7 +5795,7 @@ impl ProtoStatement {
                 dst: offset,
                 dst_width: meta.width,
                 select: None,
-                dynamic_select: Some(dynamic_select),
+                dynamic_select: Some(Box::new(dynamic_select)),
                 rhs_select: None,
                 expr,
                 dst_ff_current_offset: element.current_offset(),
@@ -5917,7 +5922,7 @@ impl ProtoStatement {
                         dst: VarOffset::Ff(next_offset),
                         dst_width,
                         select,
-                        dynamic_select: dynamic_select.clone(),
+                        dynamic_select: dynamic_select.clone().map(Box::new),
                         rhs_select: None,
                         expr: expr.clone(),
                         dst_ff_current_offset: current_offset,
@@ -5930,7 +5935,7 @@ impl ProtoStatement {
                 dst,
                 dst_width,
                 select,
-                dynamic_select,
+                dynamic_select: dynamic_select.map(Box::new),
                 rhs_select: None,
                 expr,
                 dst_ff_current_offset: current_offset,
@@ -5972,19 +5977,21 @@ impl ProtoStatement {
                 dst_width,
             );
 
-            Ok(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                dst_base,
-                dst_stride: stride,
-                dst_num_elements: num_elements,
-                dst_index_expr: index_proto,
-                dst_width,
-                select,
-                dynamic_select,
-                rhs_select: None,
-                expr,
-                dst_ff_current_base_offset: base_current,
-                comb_direct,
-            }))
+            Ok(ProtoStatement::AssignDynamic(Box::new(
+                ProtoAssignDynamicStatement {
+                    dst_base,
+                    dst_stride: stride,
+                    dst_num_elements: num_elements,
+                    dst_index_expr: index_proto,
+                    dst_width,
+                    select,
+                    dynamic_select: dynamic_select.map(Box::new),
+                    rhs_select: None,
+                    expr,
+                    dst_ff_current_base_offset: base_current,
+                    comb_direct,
+                },
+            )))
         }
     }
 }
@@ -6089,7 +6096,7 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             dst: dst_var,
             dst_width,
             select,
-            dynamic_select,
+            dynamic_select: dynamic_select.map(Box::new),
             rhs_select: None,
             expr,
             dst_ff_current_offset: current_offset,

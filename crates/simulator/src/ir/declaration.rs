@@ -3480,7 +3480,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                         dst: dst_var,
                         dst_width: parent_width,
                         select: parent_select,
-                        dynamic_select: parent_dynamic_select.clone(),
+                        dynamic_select: parent_dynamic_select.clone().map(Box::new),
                         rhs_select,
                         expr: child_expr,
                         dst_ff_current_offset: parent_element.current_offset(),

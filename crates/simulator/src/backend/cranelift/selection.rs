@@ -12,7 +12,7 @@ pub(super) fn selected(expr: &ProtoExpression) -> Option<&ProtoDynamicBitSelect>
     match expr {
         ProtoExpression::Variable { dynamic_select, .. }
         | ProtoExpression::DynamicVariable { dynamic_select, .. } => {
-            dynamic_select.as_ref().filter(|d| {
+            dynamic_select.as_deref().filter(|d| {
                 d.row_elements.is_some()
                     || (d.low_adjust != 0
                         && (d.window > 64
