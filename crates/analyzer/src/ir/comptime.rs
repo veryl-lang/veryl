@@ -546,6 +546,7 @@ impl ExpressionContext {
     }
 }
 
+/// Every expression node carries one, so the fields few nodes set are boxed.
 #[derive(Default, Debug)]
 pub struct Comptime {
     pub value: ValueVariant,
@@ -561,7 +562,7 @@ pub struct Comptime {
     /// when cloning metadata, which may be reused for a different expression.
     pub elaboration_const: Option<bool>,
     pub is_global: bool,
-    pub part_select: Option<PartSelectPath>,
+    pub part_select: Option<Box<PartSelectPath>>,
     /// Packed base-variable domain retained from the member path and the
     /// constant coordinates before this access's first dynamic coordinate.
     pub member_select_domain: Option<MemberSelectDomain>,
@@ -573,7 +574,7 @@ pub struct Comptime {
     pub member_clock_reset: Option<TypeKind>,
     /// Enum type resolved from a member-relative select before `to_base_select`
     /// replaces it with a flat bit range.
-    pub member_enum: Option<Type>,
+    pub member_enum: Option<Box<Type>>,
     pub clock_domain: ClockDomain,
     pub expr_context: ExpressionContext,
     pub evaluated: bool,
@@ -692,7 +693,7 @@ impl Comptime {
 pub enum ValueVariant {
     Numeric(Value),
     NumericArray(Vec<Value>),
-    Type(Type),
+    Type(Box<Type>),
     #[default]
     Unknown,
 }

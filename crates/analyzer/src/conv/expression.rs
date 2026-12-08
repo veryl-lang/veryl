@@ -148,7 +148,7 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
                 comptime.member_signed,
                 comptime.select_clock_reset().as_ref(),
             );
-            r#type.restore_selected_enum(enum_elem, comptime.member_enum.as_ref());
+            r#type.restore_selected_enum(enum_elem, comptime.member_enum.as_deref());
             Some(r#type)
         }
         _ => None,
@@ -331,7 +331,7 @@ impl Conv<&FactorType> for ir::Factor {
         };
         let r#type = Type::new(TypeKind::Type);
         let ret = Comptime {
-            value: ValueVariant::Type(value),
+            value: ValueVariant::Type(Box::new(value)),
             r#type,
             is_const: true,
             is_global,
@@ -483,7 +483,7 @@ impl Conv<&CastingType> for ir::Factor {
         let mut r#type = Type::new(TypeKind::Type);
         r#type.signed = value.signed;
         let ret = Comptime {
-            value: ValueVariant::Type(value),
+            value: ValueVariant::Type(Box::new(value)),
             r#type,
             is_const: true,
             is_global: true,
@@ -789,7 +789,7 @@ impl Conv<&Factor> for ir::Expression {
                 let (comptime, _) = eval_expr(context, None, &x.type_expression.expression, false)?;
                 let r#type = Type::new(TypeKind::Type);
                 let ret = Comptime {
-                    value: ValueVariant::Type(comptime.r#type),
+                    value: ValueVariant::Type(Box::new(comptime.r#type)),
                     r#type,
                     is_const: true,
                     is_global: comptime.is_global,

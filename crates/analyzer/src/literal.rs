@@ -27,7 +27,7 @@ impl Literal {
                     t.set_concrete_width(Shape::new(vec![Some(1)]));
                     t
                 };
-                (ValueVariant::Type(x.into()), r#type)
+                (ValueVariant::Type(Box::new(x.into())), r#type)
             }
             Literal::Boolean(x) => {
                 let value = Value::new((*x).into(), 1, false);

@@ -354,7 +354,8 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             let ctx_type = hier_dst
                                 .comptime
                                 .member_enum
-                                .clone()
+                                .as_deref()
+                                .cloned()
                                 .unwrap_or_else(|| hier_dst.comptime.r#type.clone());
                             let (_, expr) = eval_expr(
                                 context,
