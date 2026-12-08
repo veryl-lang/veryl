@@ -5,6 +5,8 @@ on:
     branches:
       - master
   pull_request:
+  # Dispatched by master_cache_refresh.yml for master commits that got no push run.
+  workflow_dispatch:
 
 permissions:
   contents: read
