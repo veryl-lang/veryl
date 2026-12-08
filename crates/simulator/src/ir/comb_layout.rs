@@ -795,22 +795,16 @@ pub fn translate_meta_map(metas: &mut HashMap<VarId, VariableMeta>, sched: &Comb
 
 type MetaList = std::sync::Arc<Vec<ModuleVariableMeta>>;
 
-/// Translated child lists by the address of their source, which each entry
-/// keeps alive so the address cannot be reused.
-pub type MetaMemo = HashMap<usize, (MetaList, MetaList)>;
+/// Translated child lists by the address of their source.  An entry holds its
+/// source weakly: that keeps the address from being reused without keeping
+/// the source's metadata alive once no build holds it.
+pub type MetaMemo = HashMap<usize, (std::sync::Weak<Vec<ModuleVariableMeta>>, MetaList)>;
 
-/// Drop the entries whose source list only `memo` still holds: no later
-/// build can hand such a list in again, so keeping it would retain every
-/// finished build's metadata.  An entry's source holds the nested lists it
-/// contains, so one removal can release another.
+/// Drop the entries whose source no build holds any more: none can hand it
+/// in again, so keeping its translation would retain every finished build's
+/// metadata.
 pub fn prune_meta_memo(memo: &mut MetaMemo) {
-    loop {
-        let before = memo.len();
-        memo.retain(|_, (src, _)| std::sync::Arc::strong_count(src) > 1);
-        if memo.len() == before {
-            break;
-        }
-    }
+    memo.retain(|_, (src, _)| src.strong_count() > 0);
 }
 
 /// `translate_meta_map` over a whole child-module tree.  Every child list is
@@ -839,7 +833,7 @@ pub fn translate_meta_shared(
     );
     memo.insert(
         key,
-        (std::sync::Arc::clone(src), std::sync::Arc::clone(&done)),
+        (std::sync::Arc::downgrade(src), std::sync::Arc::clone(&done)),
     );
     node.children = done;
 }
