@@ -7098,8 +7098,9 @@ fn compile_toolchain() -> &'static (String, Vec<String>, bool) {
 }
 
 /// Source size from which the wide-op helpers are compiled out of line; see
-/// `compile_key`.
-const VW_OUTLINE_MIN_BYTES: usize = 64 << 20;
+/// `compile_key`.  Out of line costs run time even on sources of a few hundred
+/// MiB, so only sources past that range trade it for the compile.
+const VW_OUTLINE_MIN_BYTES: usize = 512 << 20;
 
 /// The compiler, its flags and the cache hash for `src`.
 fn compile_key(src: &str) -> (String, Vec<String>, String) {
