@@ -3818,6 +3818,100 @@ fn inst_port_default_value_connected_not_folded() {
 }
 
 #[test]
+fn inst_array_port_default_value() {
+    // An unpacked array input port takes an array literal as its default,
+    // which an unconnected instance reads element by element.
+    let code = r#"
+    module Sub (
+        i_a: input  logic<8> [4] = '{default: 8'h5a}         ,
+        i_b: input  logic<8> [4] = '{8'h1, 8'h2, 8'h3, 8'h4},
+        o_a: output logic<8>                                 ,
+        o_b: output logic<8>                                 ,
+    ) {
+        assign o_a = i_a[0] ^ i_a[3] ^ i_b[2];
+        assign o_b = i_b[0] + i_b[3];
+    }
+
+    module Top (
+        o_open_a: output logic<8>,
+        o_open_b: output logic<8>,
+        o_conn_b: output logic<8>,
+    ) {
+        var arr: logic<8> [4];
+        assign arr = '{8'h10, 8'h20, 8'h30, 8'h40};
+        inst s_open: Sub (
+            o_a: o_open_a,
+            o_b: o_open_b,
+        );
+        inst s_conn: Sub (
+            i_b: arr     ,
+            o_a: _       ,
+            o_b: o_conn_b,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_open_a").unwrap(), Value::new(0x03, 8, false));
+        assert_eq!(sim.get("o_open_b").unwrap(), Value::new(0x05, 8, false));
+        assert_eq!(sim.get("o_conn_b").unwrap(), Value::new(0x50, 8, false));
+    }
+}
+
+#[test]
+fn inst_multi_dim_array_port_default_value() {
+    // A multi-dimensional array port and an array of structs take their
+    // defaults element by element in the same row-major order.
+    let code = r#"
+    package Pkg {
+        struct Pair {
+            hi: logic<4>,
+            lo: logic<4>,
+        }
+    }
+
+    module Sub (
+        i_m: input  logic<8>  [2, 3] = '{'{8'h1, 8'h2, 8'h3}, '{8'h4, 8'h5, 8'h6}},
+        i_s: input  Pkg::Pair [2]    = '{default: 8'hc3}                         ,
+        o_m: output logic<8>                                                     ,
+        o_s: output logic<8>                                                     ,
+    ) {
+        assign o_m = {i_m[0][2], 4'h0} | i_m[1][0];
+        assign o_s = {i_s[1].lo, i_s[0].hi};
+    }
+
+    module Top (
+        o_m: output logic<8>,
+        o_s: output logic<8>,
+    ) {
+        inst s: Sub (
+            o_m,
+            o_s,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_m").unwrap(), Value::new(0x34, 8, false));
+        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x3c, 8, false));
+    }
+}
+
+#[test]
 fn inst_array_input_port() {
     let code = r#"
     module Top (
