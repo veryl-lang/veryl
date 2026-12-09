@@ -24183,7 +24183,7 @@ fn inst_output_concat_narrower_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24215,7 +24215,7 @@ fn inst_output_concat_wider_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24247,7 +24247,7 @@ fn inst_output_concat_entirely_above_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));

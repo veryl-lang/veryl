@@ -2,9 +2,9 @@ module Module14 {
     const A: u32 = 1;
     const X: u32 = 1;
 
-    let a  : logic = 1;
-    let aa : logic = 1;
-    let bbb: logic = 1;
+    let a  : logic<32> = 1;
+    let aa : logic<32> = 1;
+    let bbb: logic<32> = 1;
 
     // module instantiation
     inst x: Module14B;
