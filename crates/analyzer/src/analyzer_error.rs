@@ -5603,6 +5603,12 @@ pub enum MismatchAssignmentKind {
     /// The unpacked dimensions disagree, which no SystemVerilog tool accepts
     /// and which the simulator reports for itself when it reaches one.
     ArrayShape,
+    /// A port connection of another width, which is truncated or extended.
+    PortWidth {
+        port: usize,
+        connection: usize,
+        truncated: bool,
+    },
 }
 
 impl fmt::Display for MismatchAssignmentKind {
@@ -5611,6 +5617,17 @@ impl fmt::Display for MismatchAssignmentKind {
             MismatchAssignmentKind::Normal => "".fmt(f),
             MismatchAssignmentKind::ArrayShape => {
                 "the unpacked dimensions disagree; give both sides the same ones".fmt(f)
+            }
+            MismatchAssignmentKind::PortWidth {
+                port,
+                connection,
+                truncated,
+            } => {
+                let effect = if *truncated { "truncated" } else { "extended" };
+                write!(
+                    f,
+                    "the port is {port} bits wide but the connection is {connection} bits, so it is {effect}; connect a value of the port's width, or cast it with `as`"
+                )
             }
         }
     }

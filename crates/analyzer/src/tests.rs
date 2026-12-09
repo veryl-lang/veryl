@@ -8929,6 +8929,121 @@ fn mismatch_assignment() {
 }
 
 #[test]
+fn mismatch_port_width() {
+    fn port_width(errors: &[AnalyzerError]) -> Vec<(usize, usize, bool)> {
+        errors
+            .iter()
+            .filter_map(|x| match x {
+                AnalyzerError::MismatchAssignment {
+                    kind:
+                        crate::analyzer_error::MismatchAssignmentKind::PortWidth {
+                            port,
+                            connection,
+                            truncated,
+                        },
+                    ..
+                } => Some((*port, *connection, *truncated)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let code = r#"
+    module ModuleB (
+        i_a: input  logic<8>,
+        o_b: output logic<8>,
+    ) {
+        assign o_b = i_a;
+    }
+    module ModuleA (
+        i_a: input  logic<4> ,
+        o_b: output logic<16>,
+    ) {
+        inst u: ModuleB (
+            i_a     ,
+            o_b     ,
+        );
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert_eq!(
+        port_width(&errors),
+        vec![(8, 4, false), (8, 16, false)],
+        "{errors:?}"
+    );
+
+    let code = r#"
+    module ModuleB (
+        i_a: input  logic<8>,
+        o_b: output logic<8>,
+    ) {
+        assign o_b = i_a;
+    }
+    module ModuleA (
+        i_a: input  logic<16>   ,
+        o_b: output logic<4>    ,
+        o_c: output logic<4> [2],
+    ) {
+        inst u: ModuleB (
+            i_a: i_a[11:0],
+            o_b: o_b      ,
+        );
+        inst v: ModuleC (
+            i_a: i_a[7:0],
+            o_b: o_c     ,
+        );
+    }
+    module ModuleC (
+        i_a: input  logic<8>    ,
+        o_b: output logic<8> [2],
+    ) {
+        assign o_b = '{i_a, i_a};
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert_eq!(
+        port_width(&errors),
+        vec![(8, 12, true), (8, 4, true), (8, 4, true)],
+        "{errors:?}"
+    );
+
+    // An operation is evaluated at the port's width and a constant is sized
+    // by it, so neither is a mismatch; nor is a value of the port's width.
+    let code = r#"
+    module ModuleB (
+        i_a: input  logic<8>,
+        i_b: input  logic<8>,
+        i_c: input  logic<8>,
+        i_d: input  logic<8>,
+        o_b: output logic<8>,
+    ) {
+        assign o_b = i_a ^ i_b ^ i_c ^ i_d;
+    }
+    module ModuleA #(
+        param W: u32 = 8,
+    ) (
+        i_a: input  logic<4>,
+        i_b: input  logic<W>,
+        o_b: output logic<8>,
+    ) {
+        inst u: ModuleB (
+            i_a: i_a + 1,
+            i_b: i_b    ,
+            i_c: 1      ,
+            i_d: W      ,
+            o_b: _      ,
+        );
+        assign o_b = 0;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(port_width(&errors).is_empty(), "{errors:?}");
+}
+
+#[test]
 fn missing_if_reset() {
     let code = r#"
     module ModuleA (
@@ -14267,7 +14382,7 @@ fn unassignable_output() {
     }
 
     module ModuleB (
-        x: output logic,
+        x: output logic<2>,
     ) {
         assign x = 1;
     }
