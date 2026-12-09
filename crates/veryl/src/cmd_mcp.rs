@@ -235,6 +235,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
                 fix: false,
                 format: Format::Json,
                 format_version: Some(1),
+                explain: None,
             });
             let report = cmd.report(&mut metadata);
             let root = metadata.project_path();
@@ -320,6 +321,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
                 fix: false,
                 format: Format::Json,
                 format_version: Some(1),
+                explain: None,
             });
             if let Ok(check_error) = cmd.analyze(&mut metadata, false) {
                 apply_fixes(&check_error, &metadata.project_path()).map_err(|e| e.to_string())?;
