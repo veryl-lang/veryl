@@ -2483,12 +2483,15 @@ fn take_outlined() -> String {
     out
 }
 
-/// Whether an FF write may omit a log entry when the write slot already
-/// holds the new value. A dual-slot FF's next slot accumulates the step's writes,
-/// and a packed FF's current slot is written once per event and changed only
-/// by the commit.  Off for reset events: they fire after the clock events of
-/// the same step (`Simulator::eval_assertion_edges`, the derived reset
-/// batch), and a packed FF written by both must still take the reset value.
+/// Whether a write to an FF wider than 8 bytes may omit its log entry when the
+/// write slot already holds the new value.  Not narrower FFs: the compare is a
+/// data-dependent branch at every write site, which costs more in mispredicts
+/// than the single entry it saves.  A dual-slot FF's next slot accumulates the
+/// step's writes, and a packed FF's current slot is written once per event and
+/// changed only by the commit.  Off for reset events: they fire after the
+/// clock events of the same step (`Simulator::eval_assertion_edges`, the
+/// derived reset batch), and a packed FF written by both must still take the
+/// reset value.
 fn skip_unchanged() -> bool {
     EVENT_SKIP_UNCHANGED.with(|c| c.get())
 }
@@ -3925,20 +3928,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let packed = dst_raw == cur_off;
     let log_off = LogOffset::constant(cur_off);
     let dst_off = format!("{:#x}", dst_raw);
-    let push_value = |value: &str| {
-        if packed && skip_unchanged() {
-            // A single comparison guards both the reader marks and the log stores.
-            let mark = df_ff_push_target(&log_off, nb, None)
-                .map(|(_, words, kind)| df_mark_set(&words, kind))
-                .unwrap_or_default();
-            let entry = emit_log_entry(&log_off, value, nb);
-            format!(
-                "if (*((const {cty}*)(ff_values + {dst_off})) != ({cty}){value}) {{ {mark}{entry} }}"
-            )
-        } else {
-            emit_log_push_in(&log_off, value, nb, None)
-        }
-    };
+    let push_value = |value: &str| emit_log_push_in(&log_off, value, nb, None);
     let dwmask = width_mask(a.dst_width);
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
@@ -20204,8 +20194,9 @@ mod tests {
 
     #[test]
     fn emit_event_clock_wide_write_skips_the_log_push_of_an_unchanged_value() {
-        // Wide writes guard the count advance. A narrow packed write guards
-        // the entire entry and its reader marks with the same unaligned load.
+        // A clock-event wide write compares against its write slot and
+        // advances the log only when the value differs; a reset event, and a
+        // narrow write on any event, keep the unconditional push.
         let wide = || ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -20218,13 +20209,13 @@ mod tests {
             token: dummy_token(),
         };
         let narrow = || ProtoAssignStatement {
-            dst: VarOffset::Ff(0x43),
+            dst: VarOffset::Ff(0x40),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
             expr: const_expr(0x1234, 32),
-            dst_ff_current_offset: 0x43,
+            dst_ff_current_offset: 0x40,
             comb_direct: false,
             token: dummy_token(),
         };
@@ -20233,13 +20224,8 @@ mod tests {
         };
         assert!(emit(wide(), true).contains("? 1u : 0u"));
         assert!(!emit(wide(), false).contains("? 1u : 0u"));
-        set_dataflow_ff_marks(Some(Arc::new(vec![(0x43, 0x47, vec![(0, 1)])])));
-        let src = emit(narrow(), true);
-        set_dataflow_ff_marks(None);
-        assert!(src.contains("const veryl_u32_ua*)(ff_values + 0x43)"));
-        assert_eq!(src.matches("ff_values + 0x43").count(), 1);
-        assert!(src.contains("_dfm_0 |= 0x1ULL"));
-        assert!(src.contains("_lc + 1u"));
+        assert!(!emit(narrow(), true).contains("? 1u : 0u"));
+        assert!(emit(narrow(), true).contains("_lc + 1u"));
     }
 
     #[test]
@@ -20267,44 +20253,6 @@ mod tests {
             assert!(!uncovered, "width {width}: the push was left unplaced");
             assert!(src.contains("_dfm_0 |= 0x1ULL"), "width {width}: {src}");
         }
-    }
-
-    #[test]
-    fn only_a_clock_event_can_skip_a_repeated_packed_ff_write() {
-        if !cc_available() {
-            return;
-        }
-        let stmt = ProtoStatement::Assign(ProtoAssignStatement {
-            dst: VarOffset::Ff(3),
-            dst_width: 17,
-            select: Some((12, 8)),
-            dynamic_select: None,
-            rhs_select: None,
-            expr: const_expr(0x15, 5),
-            dst_ff_current_offset: 3,
-            comb_direct: false,
-            token: dummy_token(),
-        });
-        let mut ff = vec![0; 8];
-        ff[3] = 0xab;
-        let clock = emit_event_function(std::slice::from_ref(&stmt), true, &[]).unwrap();
-        let reset = emit_event_function(&[stmt], false, &[]).unwrap();
-        let changed = vec![(3, 0x15abu32.to_le_bytes().to_vec())];
-        let Some(entries) = run_wide_ff_event(&clock, "packed_change", &mut ff) else {
-            return;
-        };
-        assert_eq!(entries, changed);
-        assert_eq!(ff[4], 0);
-        ff[4] = 0x15;
-        assert!(
-            run_wide_ff_event(&clock, "packed_repeat", &mut ff)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            run_wide_ff_event(&reset, "packed_reset", &mut ff).unwrap(),
-            changed
-        );
     }
 
     #[test]
