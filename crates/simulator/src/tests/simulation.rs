@@ -40464,3 +40464,104 @@ fn testbench_attribute_child_owns_tb_clock() {
         }
     }
 }
+
+#[test]
+fn package_type_widths_ignore_same_named_locals() {
+    // Every width below names a package constant that `Top` redeclares with a
+    // different value; the package's own constant is the one it means.
+    let code = r#"
+    package pkg {
+        const AW: u32 = 8;
+        const N : u32 = 4;
+        struct Ent {
+            addr: logic<AW>,
+        }
+        struct Arr {
+            a: logic<AW, N>,
+        }
+        struct Nest {
+            e: Ent,
+            x: logic<AW>,
+        }
+        enum Kind: logic<AW> {
+            A,
+            B,
+        }
+        type T = logic<AW>;
+        function f () -> logic<AW> {
+            return '1;
+        }
+    }
+
+    package gpkg::<W: u32> {
+        const GW: u32 = W + 1;
+        struct G {
+            g: logic<GW>,
+        }
+    }
+
+    module Top (
+        o_addr: output logic<32>,
+        o_ent : output logic<32>,
+        o_arr : output logic<32>,
+        o_nest: output logic<32>,
+        o_kind: output logic<32>,
+        o_t   : output logic<32>,
+        o_f   : output logic<32>,
+        o_g   : output logic<32>,
+        o_loc : output logic<32>,
+    ) {
+        const AW: u32 = 3;
+        const N : u32 = 2;
+        const GW: u32 = 1;
+        var e: pkg::Ent;
+        var a: pkg::Arr;
+        var n: pkg::Nest;
+        var k: pkg::Kind;
+        var t: pkg::T;
+        var g: gpkg::<5>::G;
+        var l: logic<AW>;
+        assign e.addr = 8'hff;
+        assign a      = 0;
+        assign n      = 0;
+        assign k      = pkg::Kind::A;
+        assign t      = 0;
+        assign g      = 0;
+        assign l      = 0;
+        assign o_addr = e.addr;
+        assign o_ent  = $bits(e);
+        assign o_arr  = $bits(a);
+        assign o_nest = $bits(n);
+        assign o_kind = $bits(k);
+        assign o_t    = $bits(t);
+        assign o_f    = pkg::f();
+        assign o_g    = $bits(g);
+        assign o_loc  = $bits(l);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        for (port, expected) in [
+            ("o_addr", 0xff),
+            ("o_ent", 8),
+            ("o_arr", 32),
+            ("o_nest", 16),
+            ("o_kind", 8),
+            ("o_t", 8),
+            ("o_f", 0xff),
+            ("o_g", 6),
+            ("o_loc", 3),
+        ] {
+            assert_eq!(
+                sim.get(port).unwrap(),
+                Value::new(expected, 32, false),
+                "{port}"
+            );
+        }
+    }
+}

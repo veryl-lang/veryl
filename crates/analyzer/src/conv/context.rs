@@ -1458,6 +1458,28 @@ impl Context {
         self.var_paths.get(path).cloned()
     }
 
+    /// Whether `path` names a package member while something other than that
+    /// package is being converted, as a package constant named in a package
+    /// struct is. The variable table holds the converted scope's names, so a
+    /// local sharing the name must not answer for such a path.
+    pub fn is_foreign_package_member(&self, path: &GenericSymbolPath) -> bool {
+        let Some(current) = self.namespaces.last() else {
+            return false;
+        };
+        let Ok(symbol) = symbol_table::resolve(path) else {
+            return false;
+        };
+        let Some(head) = symbol
+            .full_path
+            .first()
+            .and_then(|x| symbol_table::get_rc(*x))
+        else {
+            return false;
+        };
+        head.get_parent().is_some_and(|x| x.is_package(true))
+            && head.namespace.paths != current.paths
+    }
+
     pub fn get_variable(&self, id: &VarId) -> Option<Variable> {
         self.variables.get(id).cloned()
     }

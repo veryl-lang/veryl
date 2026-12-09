@@ -4893,3 +4893,36 @@ fn modport_keeps_interface_constants_for_imported_functions() {
 
     check_ir(code, exp);
 }
+
+#[test]
+fn package_type_width_names_the_package_constant() {
+    let code = r#"
+    package Pkg {
+        const A: u32 = 8;
+        struct S {
+            x: logic<A>,
+        }
+        type T = logic<A>;
+    }
+    module ModuleA {
+        const A: u32 = 3;
+        var s: Pkg::S;
+        var t: Pkg::T;
+        let w: u32 = $bits(s) + $bits(t);
+    }
+    "#;
+
+    let exp = r#"module ModuleA {
+  const var0(A): bit<32> = 32'h00000003;
+  var var1(s): struct {x: logic<8>} = 8'hxx;
+  var var2(t): logic<8> = 8'hxx;
+  let var3(w): bit<32> = 32'hxxxxxxxx;
+
+  comb {
+    var3 = 32'sh00000010;
+  }
+}
+"#;
+
+    check_ir(code, exp);
+}
