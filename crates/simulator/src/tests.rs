@@ -614,6 +614,7 @@ mod dataflow;
 mod derived_clock;
 mod dut_reuse;
 mod error;
+mod event_threads;
 mod guarded_cover;
 mod hier;
 mod hier_ref;

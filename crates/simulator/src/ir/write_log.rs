@@ -348,6 +348,18 @@ impl WriteLogBuffer {
         self.narrow_count == 0 && self.wide_count == 0
     }
 
+    /// Push `other`'s entries after this buffer's, as if pushed here.
+    pub(crate) fn append(&mut self, other: &WriteLogBuffer) {
+        let (n, w) = (other.narrow_count, other.wide_count);
+        self.reserve_narrow(n);
+        self.reserve_wide(w);
+        let (n0, w0) = (self.narrow_count as usize, self.wide_count as usize);
+        self._narrow_owner[n0..n0 + n as usize].copy_from_slice(&other._narrow_owner[..n as usize]);
+        self._wide_owner[w0..w0 + w as usize].copy_from_slice(&other._wide_owner[..w as usize]);
+        self.narrow_count += n;
+        self.wide_count += w;
+    }
+
     pub fn reset(&mut self) {
         self.narrow_count = 0;
         self.wide_count = 0;

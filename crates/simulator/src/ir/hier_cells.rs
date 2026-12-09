@@ -962,110 +962,11 @@ impl Drop for SettleEnd {
     }
 }
 
-/// `VERYL_HIER_THREADS=N`: run batches of independent class runs on `N`
-/// threads.
-pub(crate) fn hier_threads() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("VERYL_HIER_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    });
-    *N
-}
-
-struct Batch {
-    runs: Vec<*const HierClassRun>,
-    next: std::sync::atomic::AtomicUsize,
-    done: std::sync::atomic::AtomicUsize,
-    force: bool,
-}
-
-struct Pool {
-    /// The batch being run, published with a new generation.
-    batch: std::sync::atomic::AtomicPtr<Batch>,
-    generation: std::sync::atomic::AtomicU64,
-    /// Workers holding the batch pointer: the publisher waits them out
-    /// before the batch goes away.
-    active: std::sync::atomic::AtomicUsize,
-    /// Workers waiting on `wake`; the publisher notifies only when there are.
-    sleeping: std::sync::atomic::AtomicUsize,
-    sleep: std::sync::Mutex<()>,
-    wake: std::sync::Condvar,
-    busy: std::sync::Mutex<()>,
-}
-
-// SAFETY: a batch's runs address buffers of the settle that waits for it.
-unsafe impl Sync for Pool {}
-
-/// How long an idle worker polls for the next batch before it sleeps: long
-/// enough to bridge the batches of one settle, short enough to leave the
-/// cores to others between settles.
-const SPIN: std::time::Duration = std::time::Duration::from_micros(200);
-
-fn pool() -> &'static Pool {
-    static POOL: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            batch: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            generation: std::sync::atomic::AtomicU64::new(0),
-            active: std::sync::atomic::AtomicUsize::new(0),
-            sleeping: std::sync::atomic::AtomicUsize::new(0),
-            sleep: std::sync::Mutex::new(()),
-            wake: std::sync::Condvar::new(),
-            busy: std::sync::Mutex::new(()),
-        }));
-        for _ in 1..hier_threads() {
-            std::thread::spawn(move || worker(pool));
-        }
-        pool
-    })
-}
-
-fn worker(pool: &Pool) {
-    use std::sync::atomic::Ordering;
-    let mut seen = 0u64;
-    loop {
-        let since = std::time::Instant::now();
-        let mut spins = 0u32;
-        while pool.generation.load(Ordering::SeqCst) == seen {
-            spins += 1;
-            if spins.is_multiple_of(64) && since.elapsed() > SPIN {
-                let guard = pool.sleep.lock().unwrap();
-                pool.sleeping.fetch_add(1, Ordering::SeqCst);
-                let guard = pool
-                    .wake
-                    .wait_while(guard, |_| pool.generation.load(Ordering::SeqCst) == seen)
-                    .unwrap();
-                pool.sleeping.fetch_sub(1, Ordering::SeqCst);
-                drop(guard);
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        seen = pool.generation.load(Ordering::SeqCst);
-        pool.active.fetch_add(1, Ordering::SeqCst);
-        let b = pool.batch.load(Ordering::SeqCst);
-        if !b.is_null() {
-            // SAFETY: the publisher keeps the batch alive while `active`
-            // counts this worker.
-            unsafe { work(&*b) };
-        }
-        pool.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Take runs off `b` until none is left.
-unsafe fn work(b: &Batch) {
-    use std::sync::atomic::Ordering;
-    let prev = FORCE_ALL.with(|f| f.replace(b.force));
-    loop {
-        let i = b.next.fetch_add(1, Ordering::AcqRel);
-        if i >= b.runs.len() {
-            break;
-        }
-        unsafe { (*b.runs[i]).run() };
-        b.done.fetch_add(1, Ordering::AcqRel);
+/// Run `runs` in order on this thread.
+unsafe fn run_each(runs: &[*const HierClassRun], force: bool) {
+    let prev = FORCE_ALL.with(|f| f.replace(force));
+    for &r in runs {
+        unsafe { (*r).run() };
     }
     FORCE_ALL.with(|f| f.set(prev));
 }
@@ -1123,7 +1024,6 @@ unsafe fn run_template_batch(runs: &[*const HierClassRun], force: bool) -> bool 
 /// # Safety
 /// As `veryl_aot_hier_run`, for each of the runs.
 pub unsafe extern "C" fn veryl_aot_hier_run_batch(n: u32, run_ids: *const u32) {
-    use std::sync::atomic::Ordering;
     let all = unsafe { &*ACTIVE.with(|a| a.get()) };
     let ids = unsafe { std::slice::from_raw_parts(run_ids, n as usize) };
     let mut parallel = BATCH_RUNS.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -1140,41 +1040,47 @@ pub unsafe extern "C" fn veryl_aot_hier_run_batch(n: u32, run_ids: *const u32) {
             unsafe { run.run() };
         }
     }
-    let batch = Batch {
-        runs: parallel,
-        next: std::sync::atomic::AtomicUsize::new(0),
-        done: std::sync::atomic::AtomicUsize::new(0),
-        force: FORCE_ALL.with(|f| f.get()),
-    };
-    if hier_threads() < 2 {
-        #[cfg(not(target_family = "wasm"))]
-        let ran = unsafe { run_template_batch(&batch.runs, batch.force) };
-        #[cfg(target_family = "wasm")]
-        let ran = false;
-        if !ran {
-            unsafe { work(&batch) };
-        }
-    } else {
-        let pool = pool();
-        match pool.busy.try_lock() {
-            Ok(_guard) => {
-                pool.batch
-                    .store(&batch as *const Batch as *mut Batch, Ordering::SeqCst);
-                pool.generation.fetch_add(1, Ordering::SeqCst);
-                if pool.sleeping.load(Ordering::SeqCst) > 0 {
-                    let _guard = pool.sleep.lock().unwrap();
-                    pool.wake.notify_all();
-                }
-                unsafe { work(&batch) };
-                while batch.done.load(Ordering::Acquire) < batch.runs.len() {
-                    std::hint::spin_loop();
-                }
-                pool.batch.store(std::ptr::null_mut(), Ordering::SeqCst);
-                while pool.active.load(Ordering::SeqCst) > 0 {
-                    std::hint::spin_loop();
-                }
+    let force = FORCE_ALL.with(|f| f.get());
+    // On threads, one run per task: the instances' work is too uneven for a
+    // class's runs to keep together.  The largest classes go first so the
+    // last tasks to finish are short ones.
+    let pooled = crate::sim_threads::pool()
+        .filter(|_| parallel.len() > 1)
+        .and_then(|pool| {
+            parallel.sort_by_key(|&r| {
+                // SAFETY: as the caller's.
+                let r = unsafe { &*r };
+                let (lo, hi) = r.cells.class_range[r.class as usize];
+                std::cmp::Reverse(hi - lo)
+            });
+            let runs = crate::sim_threads::Shared::new(parallel.as_slice());
+            pool.run(
+                parallel.len(),
+                // SAFETY: the runs address buffers of the settle that waits here.
+                &|i, _| unsafe { run_each(&runs.get()[i..=i], force) },
+                || (),
+            )
+        });
+    if pooled.is_none() {
+        // The runs are independent, so the instances of one class may go
+        // together whatever templates the batch mixes.
+        parallel.sort_by_key(|&r| {
+            // SAFETY: as the caller's.
+            let r = unsafe { &*r };
+            (Arc::as_ptr(&r.cells), r.class)
+        });
+        for group in parallel.chunk_by(|&a, &b| {
+            // SAFETY: as the caller's.
+            let (a, b) = unsafe { (&*a, &*b) };
+            Arc::ptr_eq(&a.cells, &b.cells) && a.class == b.class
+        }) {
+            #[cfg(not(target_family = "wasm"))]
+            let batched = unsafe { run_template_batch(group, force) };
+            #[cfg(target_family = "wasm")]
+            let batched = false;
+            if !batched {
+                unsafe { run_each(group, force) };
             }
-            Err(_) => unsafe { work(&batch) },
         }
     }
     PRE_RAN.with(|p| {
@@ -1187,7 +1093,7 @@ pub unsafe extern "C" fn veryl_aot_hier_run_batch(n: u32, run_ids: *const u32) {
             p.push(run as *const HierClassRun);
         }
     });
-    BATCH_RUNS.with(|b| *b.borrow_mut() = batch.runs);
+    BATCH_RUNS.with(|b| *b.borrow_mut() = parallel);
 }
 
 thread_local! {
