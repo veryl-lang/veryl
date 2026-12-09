@@ -1496,7 +1496,9 @@ pub fn eval_type(
     let mut is_positive = false;
 
     let (resolved, mapped) = context.resolve_path_mapped(path.clone());
-    let var_path = if mapped {
+    let var_path = if context.is_foreign_package_member(&resolved) {
+        None
+    } else if mapped {
         resolved.to_var_path()
     } else {
         path.to_var_path()
@@ -2825,7 +2827,9 @@ fn eval_factor_path_inner(
         return Ok(ir::Factor::Anonymous(comptime));
     }
 
-    let found = if let Some(path) = generic_path.to_var_path()
+    let found = if context.is_foreign_package_member(&generic_path) {
+        None
+    } else if let Some(path) = generic_path.to_var_path()
         && let Some((var_id, comptime)) = context.find_path(&path)
     {
         Some((var_id, comptime))
