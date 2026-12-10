@@ -19323,6 +19323,124 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
     }
 }
 
+// A truncating cast reads only the bits it keeps: `w = v as 8` does not read
+// `v[12]`, so `v[12] = w[4]` closes no loop.  Inside a child instance `v` is
+// the concatenation of the parts it is written by.  A loop through a kept bit
+// is still found.
+#[test]
+fn truncating_cast_is_not_a_comb_loop_at_bit_level() {
+    for ty in ["logic<16>", "signed logic<16>"] {
+        for (low, looped) in [("a[11:0]", false), ("{a[11:5], ~w[4], a[3:0]}", true)] {
+            let code = format!(
+                r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        var v: {ty};
+        var w: logic<8>;
+
+        assign w        = v as 8;
+        assign v[12]    = w[4];
+        assign v[15:13] = a[15:13];
+        assign v[11:0]  = {low};
+
+        assign o = {{v[15:8], w}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+            );
+
+            for top in ["Core", "Top"] {
+                for config in Config::all() {
+                    dbg!(ty, low, top, &config);
+                    if looped {
+                        assert!(analyze_top_allowing_comb_loop(&code, &config, top).is_err());
+                        continue;
+                    }
+                    let ir = analyze_top(&code, &config, top).unwrap();
+                    let mut sim = Simulator::new(ir, None);
+                    for a in [0x0000, 0x0010, 0xefef, 0xffff, 0x1234] {
+                        let v = (a & !0x1000) | (((a >> 4) & 1) << 12);
+                        sim.set("a", Value::new(a, 16, false));
+                        sim.step(&Event::clock(VarId::SYNTHETIC));
+                        assert_eq!(sim.get("o").unwrap(), Value::new(v, 16, false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A concatenation destructure reads only the part of the source each target
+// takes: `x[0]` is `v[12]`, so `v[4] = x[0]` closes no loop.  A sign extension
+// reads the top bit, a select reads its condition whole.
+#[test]
+fn concat_destructure_is_not_a_comb_loop_at_bit_level() {
+    type Model = fn(u64, u64) -> u64;
+    let cases: [(&str, &str, Model); 5] = [
+        ("logic<16>", "{4'h0, v}", |_, v| v),
+        ("logic<16>", "v as 20", |_, v| v),
+        ("signed logic<16>", "v as 20", |_, v| {
+            if v & 0x8000 != 0 { v | 0xf_0000 } else { v }
+        }),
+        ("logic<16>", "{v[3:0], v[15:8] repeat 2}", |_, v| {
+            ((v & 0xf) << 16) | ((v >> 8) << 8) | (v >> 8)
+        }),
+        ("logic<16>", "if a[15] ? {4'h0, v} : {4'hf, v}", |a, v| {
+            if a & 0x8000 != 0 { v } else { v | 0xf_0000 }
+        }),
+    ];
+    for (ty, expr, f) in cases {
+        let code = format!(
+            r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        var v: {ty};
+        var x: logic<8>;
+        var y: logic<12>;
+
+        assign {{x, y}}  = {expr};
+        assign v[4]    = x[0];
+        assign v[15:5] = a[15:5];
+        assign v[3:0]  = a[3:0];
+
+        assign o = {{x, y}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+        );
+
+        for top in ["Core", "Top"] {
+            for config in Config::all() {
+                dbg!(ty, expr, top, &config);
+                let ir = analyze_top(&code, &config, top).unwrap();
+                let mut sim = Simulator::new(ir, None);
+                for a in [0x0000, 0x1000, 0xefef, 0xffff, 0x1234] {
+                    let v = (a & !0x0010) | (((a >> 12) & 1) << 4);
+                    sim.set("a", Value::new(a, 16, false));
+                    sim.step(&Event::clock(VarId::SYNTHETIC));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(a, v), 20, false));
+                }
+            }
+        }
+    }
+}
+
 // Regression: sequential reassignment must survive analyze_dependency's
 // Phase-2 flatten AND reorder_by_level's leveling. Two always_comb blocks
 // cross-reference m/z so Phase-1 sees a phantom cycle and drops into Phase 2,
