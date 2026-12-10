@@ -22,13 +22,15 @@ jobs:
           # fat-LTO `bench` default.
           - package: veryl-tests
             build_args: ""
+            benches: "--bench benchmark"
           # The simulator's hot loop is JIT-compiled native code that LTO
           # barely touches; build it lto=false (release-verylup) to skip the
           # fat-LTO link that OOM-kills the 2-core runner via wasmtime+cranelift.
           - package: veryl-simulator
             build_args: "--profile release-verylup"
+            benches: "--bench benchmark --bench heliodor"
 
-    name: Run benchmarks
+    name: Run benchmarks (${{ matrix.package }})
     runs-on: ubuntu-24.04
     # The CodSpeed runner's apt valgrind install has no timeout of its own and
     # has hung to the 6h job limit; successful runs peak around 16 min.
@@ -48,6 +50,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      # The heliodor benchmarks need only this submodule; the others are large
+      # and unused here.
+      - name: Checkout heliodor
+        run: git submodule update --init --depth 1 testcases/heliodor
 
       - name: Setup rust toolchain, cache and cargo-codspeed binary
         uses: moonrepo/setup-rust@v1.3.0
@@ -84,7 +91,7 @@ jobs:
           restore-keys: sccache-codspeed-${{ matrix.package }}-
 
       - name: Build the benchmark target(s)
-        run: cargo codspeed build -p ${{ matrix.package }} --bench benchmark ${{ matrix.build_args }}
+        run: cargo codspeed build -p ${{ matrix.package }} ${{ matrix.benches }} ${{ matrix.build_args }}
 
       - name: sccache stats
         if: always()

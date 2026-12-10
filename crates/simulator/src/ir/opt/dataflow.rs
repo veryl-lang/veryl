@@ -1873,7 +1873,7 @@ pub fn cache_get(key: u128) -> Result<std::sync::Arc<DataflowRt>, Option<CacheCl
 }
 
 /// Forget every settle `cache_put` kept, so the next build compiles again.
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn cache_clear() {
     if let Ok(mut c) = CACHE.lock() {
         *c = None;
