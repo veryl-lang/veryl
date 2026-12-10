@@ -674,9 +674,9 @@ impl ProtoExpression {
         }
     }
 
-    /// Bits `[hi:lo]` of a bit-parallel expression, or `None`.  Every level must
-    /// be exactly its parent's width: a widened or sign-extended operand is not
-    /// bit-parallel above its own width.
+    /// Bits `[hi:lo]` of a bit-parallel expression, or `None`.  Below a cast,
+    /// every level must be exactly its parent's width: only a cast changes the
+    /// width, and a sign-extending one is not bit-parallel above its operand.
     pub(crate) fn bit_parallel_window(&self, hi: usize, lo: usize) -> Option<ProtoExpression> {
         let width = self.width();
         if width == 0 || lo > hi || hi >= width {
@@ -804,7 +804,7 @@ impl ProtoExpression {
                         if expr.width() != *w {
                             return None;
                         }
-                        if bottom <= hi && lo < top {
+                        if bottom < top && bottom <= hi && lo < top {
                             let (ehi, elo) = (hi.min(top - 1), lo.max(bottom));
                             let part = expr.bit_parallel_window(ehi - bottom, elo - bottom)?;
                             parts.push((Box::new(part), 1, ehi - elo + 1));
@@ -903,17 +903,56 @@ impl ProtoExpression {
                 x.gather_reads_in_window_inner(hi, lo, out)
                     && y.gather_reads_in_window_inner(hi, lo, out)
             }
-            // The zero extension of a cast reads nothing; see
-            // `bit_parallel_window`.
+            // The zero extension of a cast reads nothing, and a sign extension
+            // reads the top bit of the operand.
             ProtoExpression::Resize { x, sign_extend, .. } => {
                 let xw = x.width();
-                if *sign_extend && width > xw {
-                    false
-                } else if lo >= xw {
+                if lo >= xw && !*sign_extend {
                     true
+                } else if xw == 0 {
+                    false
                 } else {
-                    x.gather_reads_in_window_inner(hi.min(xw - 1), lo, out)
+                    x.gather_reads_in_window_inner(hi.min(xw - 1), lo.min(xw - 1), out)
                 }
+            }
+            ProtoExpression::Ternary {
+                cond,
+                true_expr,
+                false_expr,
+                ..
+            } if true_expr.width() == width && false_expr.width() == width => {
+                cond.gather_reads_with_ranges(out);
+                true_expr.gather_reads_in_window_inner(hi, lo, out)
+                    && false_expr.gather_reads_in_window_inner(hi, lo, out)
+            }
+            ProtoExpression::Concatenation { elements, .. } => {
+                let total: usize = elements.iter().map(|(_, r, w)| r * w).sum();
+                if total != width {
+                    return false;
+                }
+                // Elements are most-significant first.
+                let mut top = width;
+                for (expr, repeat, w) in elements {
+                    for _ in 0..*repeat {
+                        let bottom = top - w;
+                        if expr.width() != *w {
+                            return false;
+                        }
+                        if bottom < top
+                            && bottom <= hi
+                            && lo < top
+                            && !expr.gather_reads_in_window_inner(
+                                hi.min(top - 1) - bottom,
+                                lo.max(bottom) - bottom,
+                                out,
+                            )
+                        {
+                            return false;
+                        }
+                        top = bottom;
+                    }
+                }
+                true
             }
             _ => false,
         }
@@ -941,6 +980,11 @@ impl ProtoExpression {
                 }
             }
             ProtoExpression::Value { .. } => (),
+            // A truncation reads only the bits it keeps.
+            ProtoExpression::Resize { x, width, .. }
+                if *width > 0
+                    && *width < x.width()
+                    && x.gather_reads_in_window(width - 1, 0, out) => {}
             ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
                 x.gather_reads_with_ranges(out)
             }
