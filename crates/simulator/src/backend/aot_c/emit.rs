@@ -4635,8 +4635,8 @@ fn pipe_bytes(pipe: &impl std::os::fd::AsRawFd) -> Option<usize> {
     usize::try_from(n).ok()
 }
 
-#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
-fn pipe_bytes(_pipe: &impl std::os::fd::AsRawFd) -> Option<usize> {
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn pipe_bytes<T>(_pipe: &T) -> Option<usize> {
     None
 }
 
