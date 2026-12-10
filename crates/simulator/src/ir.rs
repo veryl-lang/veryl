@@ -1639,6 +1639,14 @@ pub fn build_ir(ir: &air::Ir, top: StrId, config: &Config) -> Result<Ir, Simulat
 }
 
 /// Build using a cache already bound to its session's IR and configuration.
+/// Forget the dataflow settles kept across build sessions, so the next build
+/// compiles them again: benchmarks measure a cold build with it.
+#[doc(hidden)]
+pub fn clear_dataflow_cache() {
+    #[cfg(not(target_family = "wasm"))]
+    opt::dataflow::cache_clear();
+}
+
 pub fn build_ir_cached(top: StrId, cache: &mut ProtoModuleCache<'_>) -> Result<Ir, SimulatorError> {
     cache.build_ir(top)
 }

@@ -22,11 +22,17 @@ jobs:
           # fat-LTO `bench` default.
           - package: veryl-tests
             build_args: ""
+            modes: "simulation"
+            build_modes: "-m simulation"
           # The simulator's hot loop is JIT-compiled native code that LTO
           # barely touches; build it lto=false (release-verylup) to skip the
           # fat-LTO link that OOM-kills the 2-core runner via wasmtime+cranelift.
+          # memory adds peak RSS and allocation counts, which instruction
+          # counts miss; it runs each benchmark once, so it costs little.
           - package: veryl-simulator
             build_args: "--profile release-verylup"
+            modes: "simulation,memory"
+            build_modes: "-m simulation -m memory"
 
     name: Run benchmarks
     runs-on: ubuntu-24.04
@@ -48,6 +54,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      # The heliodor benchmarks need only this submodule; the others are large
+      # and unused here.
+      - name: Checkout heliodor
+        run: git submodule update --init --depth 1 testcases/heliodor
 
       - name: Setup rust toolchain, cache and cargo-codspeed binary
         uses: moonrepo/setup-rust@v1.3.0
@@ -84,7 +95,7 @@ jobs:
           restore-keys: sccache-codspeed-${{ matrix.package }}-
 
       - name: Build the benchmark target(s)
-        run: cargo codspeed build -p ${{ matrix.package }} --bench benchmark ${{ matrix.build_args }}
+        run: cargo codspeed build -p ${{ matrix.package }} ${{ matrix.build_modes }} ${{ matrix.build_args }}
 
       - name: sccache stats
         if: always()
@@ -101,5 +112,5 @@ jobs:
         uses: CodSpeedHQ/action@v5.8.0
         with:
           run: cargo codspeed run -p ${{ matrix.package }}
-          mode: "simulation"
+          mode: ${{ matrix.modes }}
           token: ${{ secrets.CODSPEED_TOKEN }}
