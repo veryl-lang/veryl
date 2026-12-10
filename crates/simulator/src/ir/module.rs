@@ -3384,6 +3384,25 @@ fn bit_parallel_sources(
                 && bit_parallel_sources(x, at, out)
                 && bit_parallel_sources(y, at, out)
         }
+        // A cast keeps the bits of its operand in place: a truncation drops
+        // the ones above the result, a zero extension reads nothing above the
+        // operand.  A sign extension reads the top bit of the operand into
+        // every bit above it, so it is not bit-parallel.
+        ProtoExpression::Resize { x, sign_extend, .. } => {
+            if *sign_extend && width > x.width() {
+                return false;
+            }
+            let mut inner = Vec::new();
+            if !bit_parallel_sources(x, at, &mut inner) {
+                return false;
+            }
+            let top = at + width;
+            out.extend(inner.into_iter().filter(|s| s.at < top).map(|mut s| {
+                s.width = s.width.min(top - s.at);
+                s
+            }));
+            true
+        }
         // A child instance reads a variable split into parts as the
         // concatenation of them, so an operator over it sees one.
         ProtoExpression::Concatenation { elements, .. } => {

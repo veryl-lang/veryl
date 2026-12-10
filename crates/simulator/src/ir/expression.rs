@@ -744,6 +744,46 @@ impl ProtoExpression {
                 width: out_width,
                 expr_context: ctx(expr_context.signed),
             }),
+            // A cast keeps each bit of its operand where it was: a window
+            // inside the operand is a window of it, one above it is the zero
+            // extension.  A sign extension copies the top bit of the operand
+            // into every bit above it, so it is not bit-parallel.
+            ProtoExpression::Resize { x, sign_extend, .. } => {
+                let xw = x.width();
+                if *sign_extend && width > xw {
+                    return None;
+                }
+                if hi < xw {
+                    x.bit_parallel_window(hi, lo)
+                } else if lo >= xw {
+                    Some(ProtoExpression::Value {
+                        value: Value::new(0, out_width, false),
+                        width: out_width,
+                        expr_context: ctx(false),
+                    })
+                } else {
+                    let ext = hi - xw + 1;
+                    Some(ProtoExpression::Concatenation {
+                        elements: vec![
+                            (
+                                Box::new(ProtoExpression::Value {
+                                    value: Value::new(0, ext, false),
+                                    width: ext,
+                                    expr_context: ExpressionContext {
+                                        width: ext,
+                                        signed: false,
+                                    },
+                                }),
+                                1,
+                                ext,
+                            ),
+                            (Box::new(x.bit_parallel_window(xw - 1, lo)?), 1, xw - lo),
+                        ],
+                        width: out_width,
+                        expr_context: ctx(false),
+                    })
+                }
+            }
             // Each element overlapping the window gives its own window; one
             // element alone needs no concatenation around it.
             ProtoExpression::Concatenation {
@@ -862,6 +902,18 @@ impl ProtoExpression {
             } if x.width() == width && y.width() == width => {
                 x.gather_reads_in_window_inner(hi, lo, out)
                     && y.gather_reads_in_window_inner(hi, lo, out)
+            }
+            // The zero extension of a cast reads nothing; see
+            // `bit_parallel_window`.
+            ProtoExpression::Resize { x, sign_extend, .. } => {
+                let xw = x.width();
+                if *sign_extend && width > xw {
+                    false
+                } else if lo >= xw {
+                    true
+                } else {
+                    x.gather_reads_in_window_inner(hi.min(xw - 1), lo, out)
+                }
             }
             _ => false,
         }
