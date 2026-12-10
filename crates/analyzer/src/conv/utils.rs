@@ -1496,7 +1496,9 @@ pub fn eval_type(
     let mut is_positive = false;
 
     let (resolved, mapped) = context.resolve_path_mapped(path.clone());
-    let var_path = if mapped {
+    let var_path = if context.is_foreign_package_member(&resolved) {
+        None
+    } else if mapped {
         resolved.to_var_path()
     } else {
         path.to_var_path()
@@ -2825,7 +2827,9 @@ fn eval_factor_path_inner(
         return Ok(ir::Factor::Anonymous(comptime));
     }
 
-    let found = if let Some(path) = generic_path.to_var_path()
+    let found = if context.is_foreign_package_member(&generic_path) {
+        None
+    } else if let Some(path) = generic_path.to_var_path()
         && let Some((var_id, comptime)) = context.find_path(&path)
     {
         Some((var_id, comptime))
@@ -4871,12 +4875,21 @@ pub fn get_port_connects(
         )?;
 
         check_compatibility(context, port_type, &comptime, &token);
+        // An anonymous or unassignable output connection is reported as such.
+        let checked = if allow_anonymous {
+            expr.is_assignable()
+                && !matches!(&expr, ir::Expression::Term(x) if matches!(x.as_ref(), ir::Factor::Anonymous(_)))
+        } else {
+            expr.is_self_determined()
+        };
+        check_port_width(context, port_type, expr.comptime(), checked, &token);
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
         check_compatibility(context, port_type, &comptime, &token);
+        check_port_width(context, port_type, &comptime, true, &token);
 
         comptime.token = token;
         let expr = ir::Expression::Term(Box::new(ir::Factor::Variable(
@@ -5511,6 +5524,60 @@ pub fn check_compatibility(
             &[],
         ));
     }
+}
+
+/// Report a port connected to a value of another width, which SystemVerilog
+/// truncates or extends in silence. Only a value having a width of its own is
+/// reported: an operation is evaluated at the port's width, and a constant
+/// is sized by it.
+pub fn check_port_width(
+    context: &mut Context,
+    port_type: &ir::Type,
+    src: &Comptime,
+    self_determined: bool,
+    token: &TokenRange,
+) {
+    let src_type = &src.r#type;
+    // A generic body is analyzed without its arguments, so an instance of a
+    // generic module parameter has the proto's port widths.
+    if context.in_generic
+        || !self_determined
+        || src.is_const
+        || port_type.is_unknown()
+        || port_type.is_systemverilog()
+        || src_type.is_unknown()
+        || src_type.is_systemverilog()
+        || port_type.is_string()
+        || src_type.is_string()
+        || port_type.is_array() != src_type.is_array()
+        || port_type.array_shape_mismatch(src)
+        || !port_type.compatible(src, false)
+    {
+        return;
+    }
+    let (Some(port), Some(connection)) = (port_type.total_width(), src_type.total_width()) else {
+        return;
+    };
+    if port == connection || port == 0 || connection == 0 {
+        return;
+    }
+    // An output port's value flows into the connection.
+    let (from, to, truncated) = if matches!(context.inst_port_kind, Some(VarKind::Output)) {
+        (port_type, src_type, port > connection)
+    } else {
+        (src_type, port_type, connection > port)
+    };
+    context.insert_error(AnalyzerError::mismatch_assignment(
+        &from.to_string(),
+        &to.to_string(),
+        MismatchAssignmentKind::PortWidth {
+            port,
+            connection,
+            truncated,
+        },
+        token,
+        &[],
+    ));
 }
 
 /// Report a struct or union bound to a function argument of another struct or

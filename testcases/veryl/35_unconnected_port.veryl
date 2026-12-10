@@ -1,5 +1,5 @@
 module Module35 {
-    let aa: logic = 1;
+    let aa: logic<32> = 1;
 
     inst xx: Module35B (
         aa     ,

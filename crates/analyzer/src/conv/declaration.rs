@@ -659,15 +659,16 @@ impl Conv<&PortDeclarationItem> for () {
 
                 if x.is_anonymous_expression() {
                     None
+                } else if let ValueVariant::NumericArray(values) = &comptime.value {
+                    Some(values.clone())
                 } else {
-                    let value = comptime.get_value()?.clone();
-                    Some((value, comptime))
+                    Some(vec![comptime.get_value()?.clone()])
                 }
             } else {
                 None
             };
 
-            if let Some((value, _)) = default_value {
+            if let Some(values) = default_value {
                 // The default seeds the port's *storage* (used when an instance
                 // leaves the port unconnected), but the port itself must stay a
                 // runtime variable: the module IR is shared by every instance,
@@ -676,7 +677,6 @@ impl Conv<&PortDeclarationItem> for () {
                 // expressions over the port to the default for all instances.
                 let comptime = Comptime::from_type(r#type.clone(), clock_domain, variable_token);
 
-                // TODO for array
                 let id = context.insert_var_path(path.clone(), comptime);
 
                 for x in r#type.expand_struct_union(&path, &[], None) {
@@ -693,7 +693,7 @@ impl Conv<&PortDeclarationItem> for () {
                     path,
                     kind,
                     r#type,
-                    vec![value.clone()],
+                    values,
                     context.get_affiliation(),
                     &variable_token,
                     array_limit,
