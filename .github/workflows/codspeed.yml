@@ -24,6 +24,7 @@ jobs:
             build_args: ""
             modes: "simulation"
             build_modes: "-m simulation"
+            benches: "--bench benchmark"
           # The simulator's hot loop is JIT-compiled native code that LTO
           # barely touches; build it lto=false (release-verylup) to skip the
           # fat-LTO link that OOM-kills the 2-core runner via wasmtime+cranelift.
@@ -33,8 +34,9 @@ jobs:
             build_args: "--profile release-verylup"
             modes: "simulation,memory"
             build_modes: "-m simulation -m memory"
+            benches: "--bench benchmark --bench heliodor"
 
-    name: Run benchmarks
+    name: Run benchmarks (${{ matrix.package }})
     runs-on: ubuntu-24.04
     # The CodSpeed runner's apt valgrind install has no timeout of its own and
     # has hung to the 6h job limit; successful runs peak around 16 min.
@@ -95,7 +97,7 @@ jobs:
           restore-keys: sccache-codspeed-${{ matrix.package }}-
 
       - name: Build the benchmark target(s)
-        run: cargo codspeed build -p ${{ matrix.package }} ${{ matrix.build_modes }} ${{ matrix.build_args }}
+        run: cargo codspeed build -p ${{ matrix.package }} ${{ matrix.benches }} ${{ matrix.build_modes }} ${{ matrix.build_args }}
 
       - name: sccache stats
         if: always()
