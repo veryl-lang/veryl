@@ -472,8 +472,7 @@ fn disjoint_bits<'a>(
         }
     }
     let (read, written) = (in_span(&r.bits), in_span(&w));
-    // Elements a runtime index can never reach are not read at all.
-    if read.is_empty() && r.unreached.iter().any(in_this) {
+    if read.is_empty() && r.unread.iter().any(in_this) {
         return true;
     }
     // Nothing found in the span means the walk could not place the access.
@@ -488,8 +487,9 @@ fn disjoint_bits<'a>(
 struct Reads {
     /// `(variable, lo, hi)` relative to each variable.
     bits: Vec<(VarOffset, usize, usize)>,
-    /// Array elements a runtime index can never select.
-    unreached: Vec<VarOffset>,
+    /// Variables named but never read: array elements a runtime index can
+    /// never select, and the ones a truncation drops whole.
+    unread: Vec<VarOffset>,
 }
 
 /// An inclusive `[lo, hi]` range of unsigned values.
@@ -664,13 +664,42 @@ fn expr_read_bits(e: &ProtoExpression, out: &mut Reads) -> bool {
                     out.bits
                         .push((off, 0, element_native_bytes.max(&1) * 8 - 1));
                 } else {
-                    out.unreached.push(off);
+                    out.unread.push(off);
                 }
             }
             expr_read_bits(index_expr, out)
                 && dynamic_select
                     .as_ref()
                     .is_none_or(|d| expr_read_bits(&d.index_expr, out))
+        }
+        // A truncation reads only the bits it keeps, as the comb sort counts
+        // it; counting more would decline an order the sort chose by it.
+        ProtoExpression::Resize { x, width, .. } if *width > 0 && *width < x.width() => {
+            let mut kept = Vec::new();
+            let mut named = Reads::default();
+            if !expr_read_bits(x, &mut named) {
+                return false;
+            }
+            if x.gather_reads_in_window(width - 1, 0, &mut kept)
+                && kept.iter().all(|(_, range)| range.is_some())
+            {
+                out.unread.extend(
+                    named
+                        .bits
+                        .iter()
+                        .map(|&(o, ..)| o)
+                        .filter(|o| kept.iter().all(|(k, _)| k != o)),
+                );
+                out.unread.extend(named.unread);
+                out.bits.extend(
+                    kept.into_iter()
+                        .filter_map(|(o, range)| range.map(|(hi, lo)| (o, lo, hi))),
+                );
+            } else {
+                out.bits.extend(named.bits);
+                out.unread.extend(named.unread);
+            }
+            true
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             expr_read_bits(x, out)
