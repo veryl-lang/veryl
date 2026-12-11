@@ -4347,15 +4347,34 @@ struct CompileJob {
     cell: AotCell,
     /// A batch's events, filled from its table instead of `cell`.
     fanout: Vec<AotCell>,
-    /// Compilers it runs at once: its translation units, within the pool.
+    rank: JobRank,
+    /// Slots it holds while it runs: its translation units, within the pool.
+    /// Zero when the pool's [`SlotBroker`] meters each compiler instead.
     slots: usize,
 }
 
-// Largest source first: cold, longest-job-first shortens the makespan; warm,
-// the biggest module, where the run spends its time, loads before the small ones.
+/// The order jobs start in and, under a [`SlotBroker`], get slots in.  Short
+/// sources first: each takes a module off Cranelift for little compile time,
+/// so a large job does not keep them waiting.  Then the largest first: it is
+/// the longest job, and the module the run spends its time in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct JobRank {
+    short: bool,
+    len: usize,
+}
+
+impl JobRank {
+    fn of(src: &str) -> Self {
+        Self {
+            short: src.len() < TU_SPLIT_BYTES,
+            len: src.len(),
+        }
+    }
+}
+
 impl PartialEq for CompileJob {
     fn eq(&self, other: &Self) -> bool {
-        self.src.len() == other.src.len()
+        self.cmp(other).is_eq()
     }
 }
 
@@ -4369,7 +4388,7 @@ impl PartialOrd for CompileJob {
 
 impl Ord for CompileJob {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.src.len().cmp(&other.src.len())
+        self.rank.cmp(&other.rank)
     }
 }
 
@@ -4378,26 +4397,34 @@ struct CompileQueue {
     ready: Condvar,
     /// Compiler slots in all, fixed when the pool starts.
     slots: usize,
+    /// Meters the slots per compiler.  Held per job instead, a large job
+    /// keeps the slots of its finished units idle until its last one ends.
+    broker: Option<Arc<SlotBroker>>,
 }
 
 struct QueueState {
     jobs: BinaryHeap<CompileJob>,
     /// Compiler slots not taken by a running job.
     free: usize,
+    /// Jobs the workers are compiling.
+    running: usize,
 }
 
 /// Concurrent external `cc` cap — the `-jN` knob for the compile pool (see
 /// [`compile_pool`]), counted in compiler processes.  Override with
 /// `VERYL_AOT_C_COMPILE_JOBS`.  By default the cores the simulation threads
-/// leave free ([`set_sim_threads`]), so the compiles never contend with that
-/// useful work; a quarter of the cores when the caller has not said.  Never
-/// fewer than 2, so a split source still compiles in parallel.
+/// leave free ([`set_sim_threads`]), so the compiles rarely contend with that
+/// useful work; a quarter of the cores when the caller has not said.  Still
+/// enough for the [`TU_SPLIT_MAX`] units of one source when the cores allow:
+/// one unit left over waits for a whole second round, while the niced
+/// compilers cost the simulation little.  Never fewer than 2, so a split
+/// source still compiles in parallel.
 fn compile_jobs() -> usize {
     compile_jobs_override().unwrap_or_else(|| {
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
         match SIM_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
             0 => cores / 4,
-            sims => cores.saturating_sub(sims),
+            sims => cores.saturating_sub(sims).max(TU_SPLIT_MAX.min(cores)),
         }
         .max(2)
     })
@@ -4505,12 +4532,24 @@ enum CompilerSlots<'a> {
     /// Taken from the gate once the compile is known to run, and held until
     /// its compilers exit.
     Gated(&'a CompileGate),
+    /// Granted to each compiler by the broker, at the job's rank.
+    Brokered(&'a SlotBroker, JobRank),
 }
 
 impl<'a> CompilerSlots<'a> {
+    fn broker(self) -> Option<(&'a SlotBroker, JobRank)> {
+        match self {
+            CompilerSlots::Brokered(broker, rank) => Some((broker, rank)),
+            CompilerSlots::Fixed(_) | CompilerSlots::Gated(_) => None,
+        }
+    }
+
     fn take(self, src: &str) -> (usize, Option<GateSlots<'a>>) {
         match self {
             CompilerSlots::Fixed(n) => (n, None),
+            // The scripts ignore the count once granted slots, and compile
+            // one unit at a time if the grant pipe cannot be made.
+            CompilerSlots::Brokered(..) => (1, None),
             CompilerSlots::Gated(gate) => {
                 let held = gate.acquire(uncached_units(src));
                 (held.n, Some(held))
@@ -4553,6 +4592,240 @@ fn renice_compile_thread() {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn renice_compile_thread() {}
 
+/// Tokens a slot pipe can be trusted to hold: one page, the least a pipe
+/// buffer is ever given.  Filling past its buffer would block forever.
+const SLOT_PIPE_MAX: usize = 4096;
+
+/// An unnamed FIFO holding `slots` tokens, or `None` if one cannot be made.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn slot_pipe(slots: usize) -> Option<fs::File> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    if slots > SLOT_PIPE_MAX {
+        return None;
+    }
+    let path = std::env::temp_dir().join(format!("veryl_aot_slots.{}", temp_infix()));
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: plain syscall wrapper on a NUL-terminated path.
+    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+        return None;
+    }
+    // Read and write, so the open does not wait for a peer and the pipe
+    // never sees end-of-file.
+    let pipe = fs::OpenOptions::new().read(true).write(true).open(&path);
+    let _ = fs::remove_file(&path);
+    let mut pipe = pipe.ok()?;
+    pipe.write_all(&vec![b'\n'; slots]).ok()?;
+    Some(pipe)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn slot_pipe(_slots: usize) -> Option<fs::File> {
+    None
+}
+
+/// Bytes waiting in a pipe.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn pipe_bytes(pipe: &impl std::os::fd::AsRawFd) -> Option<usize> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int through the pointer.
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut n) } != 0 {
+        return None;
+    }
+    usize::try_from(n).ok()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn pipe_bytes<T>(_pipe: &T) -> Option<usize> {
+    None
+}
+
+/// Hands the pool's compiler slots to the compilers waiting for one, the
+/// highest ranked job's first.  Left to race on the pipe, the units of
+/// whichever job started a moment earlier take every slot.
+///
+/// The slots live as one byte each in `pipe`.  A compiler puts its slot back
+/// there itself, so one that outlives this process still does, and after
+/// this process exits the waiting compilers take theirs from it directly
+/// (see [`COMPILE_SCRIPT`]).
+struct SlotBroker {
+    pipe: fs::File,
+    slots: usize,
+    state: Mutex<BrokerState>,
+    wake: Condvar,
+}
+
+struct BrokerState {
+    claims: Vec<SlotClaimEntry>,
+    next_id: u64,
+    /// No compile runs, so every slot should be back in the pipe.
+    idle: bool,
+}
+
+/// A running compile's wait for slots, granted through its own pipe.
+struct SlotClaimEntry {
+    id: u64,
+    rank: JobRank,
+    grant: std::io::PipeWriter,
+    wanted: usize,
+}
+
+impl SlotBroker {
+    fn start(slots: usize) -> Option<Arc<Self>> {
+        let pipe = slot_pipe(slots)?;
+        let reader = pipe.try_clone().ok()?;
+        let broker = Arc::new(Self {
+            pipe,
+            slots,
+            state: Mutex::new(BrokerState {
+                claims: Vec::new(),
+                next_id: 0,
+                idle: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&broker);
+        thread::Builder::new()
+            .name("veryl-aot-slots".into())
+            .spawn(move || worker.run(reader))
+            .ok()?;
+        Some(broker)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BrokerState> {
+        // The state stays consistent under a panic elsewhere.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run(&self, mut pipe: fs::File) {
+        use std::io::{Read, Write};
+        let mut token = [0u8; 1];
+        loop {
+            {
+                let mut state = self.lock();
+                loop {
+                    if std::mem::take(&mut state.idle) {
+                        self.refill();
+                    }
+                    if state.claims.iter().any(|c| c.wanted > 0) {
+                        break;
+                    }
+                    state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if pipe.read_exact(&mut token).is_err() {
+                return;
+            }
+            let mut state = self.lock();
+            let next = state
+                .claims
+                .iter_mut()
+                .filter(|c| c.wanted > 0)
+                .max_by_key(|c| (c.rank, std::cmp::Reverse(c.id)));
+            let granted = match next {
+                Some(claim) if (&claim.grant).write_all(&token).is_ok() => {
+                    claim.wanted -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if !granted {
+                let _ = (&self.pipe).write_all(&token);
+            }
+        }
+    }
+
+    /// Puts back the slots a killed compiler took with it.
+    fn refill(&self) {
+        use std::io::Write;
+        if let Some(held) = pipe_bytes(&self.pipe) {
+            let missing = self.slots.saturating_sub(held);
+            if missing > 0 {
+                let _ = (&self.pipe).write_all(&vec![b'\n'; missing]);
+            }
+        }
+    }
+
+    fn mark_idle(&self) {
+        self.lock().idle = true;
+        self.wake.notify_all();
+    }
+
+    #[cfg(unix)]
+    fn claim(&self, rank: JobRank, wanted: usize) -> Option<SlotClaim<'_>> {
+        let (reader, grant) = std::io::pipe().ok()?;
+        let mut state = self.lock();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.claims.push(SlotClaimEntry {
+            id,
+            rank,
+            grant,
+            wanted,
+        });
+        drop(state);
+        self.wake.notify_all();
+        Some(SlotClaim {
+            broker: self,
+            id,
+            reader,
+        })
+    }
+}
+
+/// The slots one compile waits for, read by its compilers from `reader`.
+/// Dropped once they have exited; a slot granted but never taken goes back.
+#[cfg(unix)]
+struct SlotClaim<'a> {
+    broker: &'a SlotBroker,
+    id: u64,
+    reader: std::io::PipeReader,
+}
+
+#[cfg(unix)]
+impl SlotClaim<'_> {
+    /// The compile scripts find the grants on stdin and the slot pipe on
+    /// stdout, and move them to fd 8 and 9 (`VERYL_AOT_TK=0`).  Not with
+    /// `pre_exec`: that turns the spawn into a fork of this whole process.
+    fn pass(&self, cmd: &mut Command) -> std::io::Result<()> {
+        let grants = self.reader.try_clone()?;
+        let pipe = self.broker.pipe.try_clone()?;
+        cmd.env("VERYL_AOT_TK", "0")
+            .stdin(Stdio::from(grants))
+            .stdout(Stdio::from(pipe));
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SlotClaim<'_> {
+    fn drop(&mut self) {
+        use std::io::{Read, Write};
+        let mut state = self.broker.lock();
+        state.claims.retain(|c| c.id != self.id);
+        drop(state);
+        let unread = pipe_bytes(&self.reader).unwrap_or(0);
+        let mut back = vec![0u8; unread];
+        if (&self.reader).read_exact(&mut back).is_ok() {
+            let _ = (&self.broker.pipe).write_all(&back);
+        }
+    }
+}
+
+/// Hands the slot pipe to the handoff shell `cmd` runs, on stdin, which
+/// [`HANDOFF_SCRIPT`] moves to fd 9 (`VERYL_AOT_TK=0`).
+#[cfg(unix)]
+fn pass_slot_pipe(cmd: &mut Command, pipe: Option<&fs::File>) {
+    match pipe.and_then(|p| p.try_clone().ok()) {
+        Some(pipe) => {
+            cmd.env("VERYL_AOT_TK", "0").stdin(Stdio::from(pipe));
+        }
+        None => {
+            cmd.env_remove("VERYL_AOT_TK");
+        }
+    }
+}
+
 /// Lazily-started global pool of `compile_jobs()` workers draining a shared
 /// queue.
 ///
@@ -4570,9 +4843,11 @@ fn compile_pool() -> &'static CompileQueue {
             state: Mutex::new(QueueState {
                 jobs: BinaryHeap::new(),
                 free: slots,
+                running: 0,
             }),
             ready: Condvar::new(),
             slots,
+            broker: SlotBroker::start(slots),
         });
         for _ in 0..slots {
             let queue = Arc::clone(&queue);
@@ -4581,8 +4856,9 @@ fn compile_pool() -> &'static CompileQueue {
                 .spawn(move || {
                     renice_compile_thread();
                     loop {
-                        // The largest job waits for its slots rather than
-                        // letting smaller ones overtake it.
+                        // Without the slot pipe, the first job waits for the
+                        // slots it holds rather than letting later ones
+                        // overtake it.
                         let job = {
                             let Ok(mut state) = queue.state.lock() else {
                                 break; // poisoned: drop this worker
@@ -4591,6 +4867,7 @@ fn compile_pool() -> &'static CompileQueue {
                                 if state.jobs.peek().is_some_and(|j| j.slots <= state.free) {
                                     let job = state.jobs.pop().expect("peeked");
                                     state.free -= job.slots;
+                                    state.running += 1;
                                     break job;
                                 }
                                 state = match queue.ready.wait(state) {
@@ -4603,7 +4880,11 @@ fn compile_pool() -> &'static CompileQueue {
                         // the pool (compile_source returns Err for all expected
                         // failures, so this only ever fires on a bug).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let Ok(m) = compile_source_with_slots(&job.src, job.slots)
+                            let slots = match &queue.broker {
+                                Some(broker) => CompilerSlots::Brokered(broker, job.rank),
+                                None => CompilerSlots::Fixed(job.slots),
+                            };
+                            if let Ok(m) = compile_source_with_slots(&job.src, slots)
                                 && tev_ready(&job.src)
                             {
                                 publish(m, &job.cell, &job.fanout);
@@ -4611,6 +4892,12 @@ fn compile_pool() -> &'static CompileQueue {
                         }));
                         if let Ok(mut state) = queue.state.lock() {
                             state.free += job.slots;
+                            state.running -= 1;
+                            if state.running == 0
+                                && let Some(broker) = &queue.broker
+                            {
+                                broker.mark_idle();
+                            }
                             queue.ready.notify_all();
                         }
                     }
@@ -4709,7 +4996,12 @@ fn compile_into(src: String, async_mode: bool, cell: AotCell, fanout: Vec<AotCel
     if async_mode {
         let pool = compile_pool();
         let job = CompileJob {
-            slots: planned_units(&src).min(pool.slots),
+            rank: JobRank::of(&src),
+            slots: if pool.broker.is_some() {
+                0
+            } else {
+                planned_units(&src).min(pool.slots)
+            },
             src,
             cell: Arc::clone(&cell),
             fanout,
@@ -6519,10 +6811,10 @@ pub fn compile_source(src: &str) -> Result<EmittedModule, String> {
     compile_source_in(&cache_dir, src, CompilerSlots::Gated(sync_gate()))
 }
 
-/// [`compile_source`] running at most `slots` compilers at once.
-fn compile_source_with_slots(src: &str, slots: usize) -> Result<EmittedModule, String> {
+/// [`compile_source`] running its compilers under `slots`.
+fn compile_source_with_slots(src: &str, slots: CompilerSlots) -> Result<EmittedModule, String> {
     let cache_dir = aot_c_cache_dir().map_err(|e| format!("cache dir: {e}"))?;
-    compile_source_in(&cache_dir, src, CompilerSlots::Fixed(slots))
+    compile_source_in(&cache_dir, src, slots)
 }
 
 fn gc_age() -> Option<Duration> {
@@ -7179,10 +7471,11 @@ fn compile_source_in(
     if !matches!(ticket, CompileTicket::Published) && !so_path.exists() {
         // Taken under the hash lock, so a thread waiting for that lock holds
         // no slots, and only the owner of the lock ever waits for slots.
+        let broker = slots.broker();
         let (slots, _held) = slots.take(src);
         // Only the unix split script runs more than one compiler.
         #[cfg(not(unix))]
-        let _ = slots;
+        let _ = (slots, broker);
         #[cfg(unix)]
         let staged = stage_compile(
             cache_dir,
@@ -7223,8 +7516,13 @@ fn compile_source_in(
             cmd.arg("-c")
                 .arg(staged.script)
                 .args(&staged.args)
-                // The slot pipe on fd 9 exists only under `HANDOFF_SCRIPT`.
                 .env_remove("VERYL_AOT_TK");
+            // Dropped once the shell exits, after its compilers.
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            // After the pipes above: it replaces stdin and stdout.
+            let _claim = broker
+                .and_then(|(b, rank)| b.claim(rank, staged.compilers))
+                .filter(|claim| claim.pass(&mut cmd).is_ok());
             // Own process group: a group-delivered signal (Ctrl-C on the
             // run, a harness killing its group) must not take the publish
             // down with it.
@@ -7232,7 +7530,6 @@ fn compile_source_in(
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
             }
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("spawn sh/cc: {e} (set VERYL_AOT_CC to override)"))?;
@@ -7423,6 +7720,8 @@ struct CompileKey<'a> {
 struct StagedCompile {
     script: &'static str,
     args: Vec<std::ffi::OsString>,
+    /// Compilers that take a slot: one per unit.
+    compilers: usize,
     tmp_c: PathBuf,
     log: PathBuf,
     temps: Vec<PathBuf>,
@@ -7485,10 +7784,12 @@ fn stage_compile(
             split_script_args(&paths, key.flags, &unit_paths, slots),
         )
     };
+    let compilers = unit_paths.len().max(1);
     let mut temps = vec![tmp_c.clone()];
     temps.extend(unit_paths);
     Ok(StagedCompile {
         script,
+        compilers,
         args,
         tmp_c,
         log,
@@ -7579,6 +7880,9 @@ pub fn detach_pending_compiles() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // The pool's own pipe, so the handed-off jobs share the slots with the
+    // compiles still running.
+    pass_slot_pipe(&mut cmd, pool.broker.as_ref().map(|b| &b.pipe));
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
@@ -7593,14 +7897,15 @@ pub fn detach_pending_compiles() {}
 ///
 /// The jobs share one pool of `$4` compiler slots: a pipe on fd 9 holding one
 /// byte per slot, which each compile takes and puts back (`$VERYL_AOT_TK` tells
-/// the compile scripts it is there).  A fixed share per job would leave a large
-/// job compiling its units one at a time while the slots of the small jobs that
-/// already finished sit idle.  `$5` jobs run at a time, more than the slots so
-/// that a job waiting on its link does not leave one idle, but bounded: each
-/// running job keeps a shell per unit waiting on the pipe.  Without a FIFO, `$2`
-/// jobs run at a time on their own shares.
+/// the compile scripts it is there).  It is the pool's own when that arrives on
+/// stdin (`VERYL_AOT_TK=0`), made here otherwise.  A fixed share per job would
+/// leave a large job compiling its units one at a time while the slots of the
+/// small jobs that already finished sit idle.  `$5` jobs run at a time, more
+/// than the slots so that a job waiting on its link does not leave one idle,
+/// but bounded: each running job keeps a shell per unit waiting on the pipe.
+/// Without a FIFO, `$2` jobs run at a time on their own shares.
 #[cfg(unix)]
-const HANDOFF_SCRIPT: &str = r#"p=$2; f="$3.tk"; if mkfifo "$f" 2>/dev/null; then exec 9<>"$f"; rm -f "$f"; i=0; while [ "$i" -lt "$4" ]; do echo >&9; i=$((i + 1)); done; VERYL_AOT_TK=1; export VERYL_AOT_TK; p=$5; fi; nice -n "$1" xargs -0 -P "$p" -n 1 /bin/sh < "$3"; rm -f "$3""#;
+const HANDOFF_SCRIPT: &str = r#"exec 8</dev/null; p=$2; f="$3.tk"; if [ "$VERYL_AOT_TK" = 0 ]; then exec 9<&0 </dev/null; VERYL_AOT_TK=1; p=$5; elif mkfifo "$f" 2>/dev/null; then exec 9<>"$f"; rm -f "$f"; i=0; while [ "$i" -lt "$4" ]; do echo >&9; i=$((i + 1)); done; VERYL_AOT_TK=1; export VERYL_AOT_TK; p=$5; fi; nice -n "$1" xargs -0 -P "$p" -n 1 /bin/sh < "$3"; rm -f "$3""#;
 
 #[cfg(unix)]
 fn sh_quote(s: &std::ffi::OsStr) -> String {
@@ -7620,8 +7925,14 @@ fn sh_quote(s: &std::ffi::OsStr) -> String {
 /// Read the parameters with [`compile_script_args`]: the `shift` count here and
 /// that argument list must agree, or a compiler flag silently lands in the
 /// slot after it and never reaches the compile.
+///
+/// Under `VERYL_AOT_TK` the compiler takes a slot first and puts it back in
+/// the slot pipe on fd 9.  It takes it from its grants on fd 8, and from the
+/// slot pipe once those end: the [`SlotBroker`] that granted them has exited,
+/// or there was none.  With `VERYL_AOT_TK=0` the grants arrive on stdin and
+/// the slot pipe on stdout.
 #[cfg(unix)]
-const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" "$@" -o "$tso" "$tc"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; if [ "$r" = 0 ]; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const COMPILE_SCRIPT: &str = r#"if [ "$VERYL_AOT_TK" = 0 ]; then exec 8<&0 9>&1 </dev/null; VERYL_AOT_TK=1; fi; cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; shift 8; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || { read _t <&8 || read _t <&9; }; "$cc" "$@" -o "$tso" "$tc"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; if [ "$r" = 0 ]; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg"; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso"; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// [`COMPILE_SCRIPT`] for a source split into units: compile them at once,
 /// link, publish.  Same contract otherwise — one shell owns the publish and
@@ -7637,11 +7948,12 @@ const COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; l
 /// wait for any child, the next unit waits for the oldest running one, so a
 /// slot may idle while that one finishes.
 ///
-/// Under [`HANDOFF_SCRIPT`] the units and the link instead draw from its
-/// shared slot pipe, so every unit is started and the pipe bounds how many
-/// compilers run.
+/// Under `VERYL_AOT_TK` the units instead take their slots as in
+/// [`COMPILE_SCRIPT`], so every unit is started and the slots bound how many
+/// compilers run.  The link takes none: it is short, and waiting for a slot
+/// behind the units of other jobs held the `.so` back long after its units.
 #[cfg(unix)]
-const SPLIT_COMPILE_SCRIPT: &str = r#"cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || j=$#; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; ( [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" $cf -c "$u" -o "$u.o"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; exit $r ) & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && { [ -z "$VERYL_AOT_TK" ] || read _t <&9; "$cc" -shared -fPIC -o "$tso" $os; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; [ "$r" = 0 ]; }; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
+const SPLIT_COMPILE_SCRIPT: &str = r#"if [ "$VERYL_AOT_TK" = 0 ]; then exec 8<&0 9>&1 </dev/null; VERYL_AOT_TK=1; fi; cc="$1"; tso="$2"; tc="$3"; pc="$4"; pso="$5"; lk="$6"; lg="$7"; mem="$8"; j="$9"; cf="${10}"; shift 10; exec > "$lg" 2>&1; if [ "$mem" != 0 ]; then ulimit -v "$mem" 2>/dev/null || true; fi; [ -z "$VERYL_AOT_TK" ] || j=$#; ps=""; os=""; ok=1; for u in "$@"; do if [ "$j" -le 0 ]; then p="${ps%% *}"; case "$ps" in *" "*) ps="${ps#* }" ;; *) ps="" ;; esac; wait "$p" || ok=0; j=$((j + 1)); fi; ( [ -z "$VERYL_AOT_TK" ] || { read _t <&8 || read _t <&9; }; "$cc" $cf -c "$u" -o "$u.o"; r=$?; [ -z "$VERYL_AOT_TK" ] || echo >&9; exit $r ) & ps="${ps:+$ps }$!"; j=$((j - 1)); os="$os $u.o"; done; for p in $ps; do wait "$p" || ok=0; done; if [ "$ok" = 1 ] && "$cc" -shared -fPIC -o "$tso" $os; then if [ -n "$pc" ]; then mv -f "$tc" "$pc"; else rm -f "$tc"; fi; rm -f "$lg" "$@" $os; mv -f "$tso" "$pso"; rc=0; else rm -f "$tso" $os; rc=1; fi; if [ -n "$lk" ]; then rm -f "$lk"; fi; exit $rc"#;
 
 /// Whether a successful compile keeps its C source beside the `.so`
 /// (`VERYL_AOT_C_KEEP_SOURCE=1`).  Off by default: nothing reads it back, and
@@ -18255,15 +18567,221 @@ mod tests {
             state: Mutex::new(QueueState {
                 jobs: BinaryHeap::new(),
                 free: 1,
+                running: 0,
             }),
             ready: Condvar::new(),
             slots: 1,
+            broker: None,
         };
         push_jobs(&pool, held);
         let mut state = pool.state.lock().unwrap();
         let order: Vec<usize> =
             std::iter::from_fn(|| state.jobs.pop().map(|j| j.src.len())).collect();
         assert_eq!(order, [40, 7, 3]);
+    }
+
+    #[test]
+    fn short_jobs_start_before_long_ones() {
+        let long = TU_SPLIT_BYTES;
+        let job = |n: usize| {
+            let src = "x".repeat(n);
+            CompileJob {
+                rank: JobRank::of(&src),
+                src,
+                cell: Arc::new(OnceLock::new()),
+                fanout: Vec::new(),
+                slots: 0,
+            }
+        };
+        let mut jobs: BinaryHeap<CompileJob> =
+            [long + 40, 3, long + 90, 7].into_iter().map(job).collect();
+        let order: Vec<usize> = std::iter::from_fn(|| jobs.pop().map(|j| j.src.len())).collect();
+        assert_eq!(order, [7, 3, long + 90, long + 40]);
+    }
+
+    /// A `cc` that sleeps briefly and, when it compiles a unit (`-c`), records
+    /// in `dir/seen` how many unit compiles were running at once.
+    #[cfg(unix)]
+    fn fake_unit_cc(dir: &Path) -> PathBuf {
+        let cc = dir.join("slow_cc.sh");
+        write_executable(
+            &cc,
+            &format!(
+                "#!/bin/sh\nunit=0\nwhile [ $# -gt 0 ]; do [ \"$1\" = -c ] && unit=1; \
+                 [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 if [ $unit = 1 ]; then : > \"$out.run\"; ls {d}/*.run | wc -l >> {d}/seen; fi\n\
+                 sleep 0.2\nrm -f \"$out.run\"\n: > \"$out\"\n",
+                d = dir.display()
+            ),
+        );
+        cc
+    }
+
+    /// [`SPLIT_COMPILE_SCRIPT`] arguments for job `job` of `units` units in
+    /// `dir`, and the path it publishes to.
+    #[cfg(unix)]
+    fn split_job(
+        dir: &Path,
+        cc: &Path,
+        job: usize,
+        units: usize,
+    ) -> (Vec<std::ffi::OsString>, PathBuf) {
+        let tmp_c = dir.join(format!("j{job}.c"));
+        fs::write(&tmp_c, b"").unwrap();
+        let unit_paths: Vec<PathBuf> = (0..units)
+            .map(|i| dir.join(format!("j{job}.u{i}.c")))
+            .collect();
+        for u in &unit_paths {
+            fs::write(u, b"").unwrap();
+        }
+        let so_path = dir.join(format!("p{job}.so"));
+        let cc = cc.to_string_lossy();
+        let paths = CompileScriptPaths {
+            cc: &cc,
+            tmp_so: &dir.join(format!("j{job}.so")),
+            tmp_c: &tmp_c,
+            published_c: None,
+            published_so: &so_path,
+            lock: None,
+            log: &dir.join(format!("j{job}.log")),
+        };
+        let flags = ["-O3".to_string(), "-shared".to_string()];
+        // A share of one slot each, which the slot pipe overrides.
+        (split_script_args(&paths, &flags, &unit_paths, 1), so_path)
+    }
+
+    #[cfg(unix)]
+    fn seen_running(dir: &Path) -> Vec<usize> {
+        fs::read_to_string(dir.join("seen"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn wait_for_bytes(pipe: &impl std::os::fd::AsRawFd, n: usize) {
+        for _ in 0..500 {
+            if pipe_bytes(pipe) == Some(n) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the pipe never held {n} bytes: {:?}", pipe_bytes(pipe));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn brokered_split_compiles_stay_within_the_slots() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_broker_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cc = fake_unit_cc(&tmp);
+        let broker = SlotBroker::start(2).expect("slot broker");
+        let mut running = Vec::new();
+        for job in 0..2 {
+            let (args, so_path) = split_job(&tmp, &cc, job, 3);
+            let rank = JobRank {
+                short: true,
+                len: job,
+            };
+            let claim = broker.claim(rank, 3).expect("claim");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(SPLIT_COMPILE_SCRIPT).args(args);
+            claim.pass(&mut cmd).unwrap();
+            running.push((cmd.spawn().unwrap(), claim, so_path));
+        }
+        for (mut child, claim, so_path) in running {
+            assert!(child.wait().unwrap().success());
+            drop(claim);
+            assert!(so_path.exists(), "both jobs must publish");
+        }
+        let seen = seen_running(&tmp);
+        assert_eq!(seen.len(), 6);
+        assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
+        assert!(seen.contains(&2), "the slots must be used: {seen:?}");
+        wait_for_bytes(&broker.pipe, 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn compilers_take_slots_from_the_pipe_once_their_grants_end() {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_orphan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cc = fake_unit_cc(&tmp);
+        let pipe = slot_pipe(2).expect("slot pipe");
+        // The broker gone: the grants end without one.
+        let (grants, _) = std::io::pipe().unwrap();
+        let (args, so_path) = split_job(&tmp, &cc, 0, 3);
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SPLIT_COMPILE_SCRIPT)
+            .args(args)
+            .env("VERYL_AOT_TK", "0")
+            .stdin(Stdio::from(grants))
+            .stdout(Stdio::from(pipe.try_clone().unwrap()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(so_path.exists());
+        let seen = seen_running(&tmp);
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
+        assert_eq!(pipe_bytes(&pipe), Some(2), "every slot must come back");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn the_broker_grants_the_highest_ranked_claim_first() {
+        use std::io::{Read, Write};
+        let broker = SlotBroker::start(1).expect("slot broker");
+        let long = |len| JobRank { short: false, len };
+        let mut token = [0u8; 1];
+        let first = broker.claim(long(1), 1).unwrap();
+        (&first.reader).read_exact(&mut token).unwrap();
+        let low = broker.claim(long(2), 1).unwrap();
+        let high = broker
+            .claim(
+                JobRank {
+                    short: true,
+                    len: 1,
+                },
+                1,
+            )
+            .unwrap();
+        (&broker.pipe).write_all(b"\n").unwrap();
+        (&high.reader).read_exact(&mut token).unwrap();
+        assert_eq!(pipe_bytes(&low.reader), Some(0));
+        (&broker.pipe).write_all(b"\n").unwrap();
+        (&low.reader).read_exact(&mut token).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_dropped_claim_gives_back_an_untaken_slot() {
+        let broker = SlotBroker::start(1).expect("slot broker");
+        let rank = JobRank {
+            short: true,
+            len: 1,
+        };
+        let claim = broker.claim(rank, 1).unwrap();
+        wait_for_bytes(&claim.reader, 1);
+        drop(claim);
+        wait_for_bytes(&broker.pipe, 1);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn an_idle_broker_refills_a_lost_slot() {
+        use std::io::Read;
+        let broker = SlotBroker::start(3).expect("slot broker");
+        let mut token = [0u8; 1];
+        (&broker.pipe).read_exact(&mut token).unwrap();
+        broker.mark_idle();
+        wait_for_bytes(&broker.pipe, 3);
     }
 
     #[test]
@@ -18321,45 +18839,18 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
+    /// Hands off two split jobs of four units with `$4` = 3 slots, under
+    /// `pool_pipe` when given, and returns how many compilers each saw running.
     #[cfg(unix)]
-    fn handoff_jobs_share_their_slots() {
-        let tmp = std::env::temp_dir().join(format!("veryl_aot_handoff_{}", std::process::id()));
+    fn run_handoff(name: &str, pool_pipe: Option<&fs::File>) -> Vec<usize> {
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let fake_cc = tmp.join("slow_cc.sh");
-        write_executable(
-            &fake_cc,
-            &format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
-                 : > \"$out.run\"\nls {d}/*.run | wc -l >> {d}/seen\nsleep 0.2\n\
-                 rm -f \"$out.run\"\n: > \"$out\"\n",
-                d = tmp.display()
-            ),
-        );
-        let cc = fake_cc.to_string_lossy();
-        let flags = ["-O3".to_string(), "-shared".to_string()];
+        let cc = fake_unit_cc(&tmp);
         let mut list = String::new();
         let mut published = Vec::new();
         for job in 0..2 {
-            let tmp_c = tmp.join(format!("j{job}.c"));
-            fs::write(&tmp_c, b"").unwrap();
-            let units: Vec<PathBuf> = (0..4).map(|i| tmp.join(format!("j{job}.u{i}.c"))).collect();
-            for u in &units {
-                fs::write(u, b"").unwrap();
-            }
-            let so_path = tmp.join(format!("p{job}.so"));
-            let paths = CompileScriptPaths {
-                cc: &cc,
-                tmp_so: &tmp.join(format!("j{job}.so")),
-                tmp_c: &tmp_c,
-                published_c: None,
-                published_so: &so_path,
-                lock: None,
-                log: &tmp.join(format!("j{job}.log")),
-            };
-            // A share of one slot each, which the shared pipe overrides.
-            let args = split_script_args(&paths, &flags, &units, 1);
+            let (args, so_path) = split_job(&tmp, &cc, job, 4);
             let mut body = format!(
                 "exec /bin/sh -c {}",
                 sh_quote(SPLIT_COMPILE_SCRIPT.as_ref())
@@ -18376,27 +18867,38 @@ mod tests {
         }
         let list_path = tmp.join("handoff.list");
         fs::write(&list_path, list).unwrap();
-        let status = Command::new("/bin/sh")
-            .arg("-c")
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
             .arg(HANDOFF_SCRIPT)
             .args(["sh", "0", "1"])
             .arg(&list_path)
-            .args(["3", "2"])
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .args(["3", "2"]);
+        pass_slot_pipe(&mut cmd, pool_pipe);
+        assert!(cmd.status().unwrap().success());
         assert!(
             published.iter().all(|p| p.exists()),
             "both jobs must publish"
         );
-        let seen: Vec<usize> = fs::read_to_string(tmp.join("seen"))
-            .unwrap()
-            .lines()
-            .map(|l| l.trim().parse().unwrap())
-            .collect();
+        let seen = seen_running(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        seen
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_jobs_share_their_slots() {
+        let seen = run_handoff("handoff", None);
         assert!(seen.iter().all(|&n| n <= 3), "{seen:?}");
         assert!(seen.contains(&3), "the shared slots must be used: {seen:?}");
-        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn handoff_jobs_draw_from_the_pool_slot_pipe() {
+        let pipe = slot_pipe(2).expect("slot pipe");
+        let seen = run_handoff("handoff_pool", Some(&pipe));
+        assert!(seen.iter().all(|&n| n <= 2), "{seen:?}");
+        assert!(seen.contains(&2), "the pool's slots must be used: {seen:?}");
     }
 
     #[test]
@@ -19078,6 +19580,28 @@ mod tests {
             let got = u32::from_le_bytes(comb[i * 4..i * 4 + 4].try_into().unwrap());
             assert_eq!(got, i as u32 + 1, "chunk {i} did not run");
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn split_units_compile_under_the_slot_broker() {
+        if !crate::backend::aot_c::cc_available() {
+            return;
+        }
+        let src = chunked_stub_source(12);
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_brokered_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let broker = SlotBroker::start(2).expect("slot broker");
+        TEST_TU_SPLIT.with(|c| c.set(Some(4)));
+        let module = compile_source_in(
+            &tmp,
+            &src,
+            CompilerSlots::Brokered(&broker, JobRank::of(&src)),
+        );
+        TEST_TU_SPLIT.with(|c| c.set(None));
+        assert!(module.is_ok(), "{:?}", module.err());
+        wait_for_bytes(&broker.pipe, 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 
