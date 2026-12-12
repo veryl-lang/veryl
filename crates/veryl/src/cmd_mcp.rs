@@ -783,8 +783,8 @@ fn veryl_exe() -> std::result::Result<PathBuf, String> {
     if let Some(path) = option_env!("CARGO_BIN_EXE_veryl") {
         return Ok(PathBuf::from(path));
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate veryl executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate veryl executable: {e}"))?;
     if exe.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("deps"))
         && let Some(profile_dir) = exe.parent().and_then(|p| p.parent())
     {
