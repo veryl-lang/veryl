@@ -343,9 +343,10 @@ impl Server {
             self.background_analyze(&path, &task.metadata, pre);
             let pcnt = ((task.total - task.paths.len()) * 100 / task.total) as u32;
             let should_report = task.last_progress_pcnt != Some(pcnt)
-                && task
-                    .last_progress_at
-                    .is_none_or(|t| t.elapsed() >= PROGRESS_REPORT_INTERVAL);
+                && (pcnt == 100
+                    || task
+                        .last_progress_at
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_REPORT_INTERVAL));
             if should_report {
                 self.progress_report(
                     &format!("{}", path.src.file_name().unwrap().to_string_lossy()),
@@ -988,6 +989,11 @@ impl Server {
             if let (Some(inc), Some(wm)) = (self.incremental.get(metadata), watermark.as_ref()) {
                 inc.capture(path, &text, wm, cacheable);
             }
+
+            block_on(self.client.log_message(
+                MessageType::INFO,
+                format!("background_analyze: {}", src.to_string_lossy()),
+            ));
         }
     }
 
