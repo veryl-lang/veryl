@@ -15,7 +15,8 @@ fn run_mcp(requests: &[String]) -> Vec<serde_json::Value> {
         .spawn()
         .unwrap();
     {
-        let stdin = child.stdin.as_mut().unwrap();
+        // Take ownership so dropping it closes the pipe and the server sees EOF.
+        let mut stdin = child.stdin.take().unwrap();
         for req in requests {
             writeln!(stdin, "{req}").unwrap();
         }
