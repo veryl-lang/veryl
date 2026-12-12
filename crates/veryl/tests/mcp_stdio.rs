@@ -6,8 +6,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn mcp_stdio_smoke() {
-    let base =
-        std::env::temp_dir().join(format!("veryl_mcp_stdio_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("veryl_mcp_stdio_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("src")).unwrap();
     std::fs::write(
@@ -72,7 +71,11 @@ fn mcp_stdio_smoke() {
         .iter()
         .map(|r| r["id"].as_i64().expect("response id"))
         .collect();
-    assert_eq!(ids, [1, 2, 3, 4, 5, 6], "notification must not get a response");
+    assert_eq!(
+        ids,
+        [1, 2, 3, 4, 5, 6],
+        "notification must not get a response"
+    );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11);
@@ -93,5 +96,10 @@ fn mcp_stdio_smoke() {
 
     let info: serde_json::Value = serde_json::from_str(&text_of(5)).unwrap();
     assert_eq!(info["stats"]["veryl_check"]["calls"], 1, "{info}");
-    assert!(info["stats"]["veryl_check"]["response_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        info["stats"]["veryl_check"]["response_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 }

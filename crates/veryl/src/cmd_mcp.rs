@@ -152,10 +152,18 @@ fn handle_line_state(line: &str, state: &mut McpState) -> Option<Value> {
     let id = req.get("id")?.clone();
 
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(json_error(id, -32600, "invalid request: jsonrpc must be \"2.0\""));
+        return Some(json_error(
+            id,
+            -32600,
+            "invalid request: jsonrpc must be \"2.0\"",
+        ));
     }
     let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return Some(json_error(id, -32600, "invalid request: method must be a string"));
+        return Some(json_error(
+            id,
+            -32600,
+            "invalid request: method must be a string",
+        ));
     };
     let method = method.to_string();
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -184,9 +192,16 @@ fn handle_line_state(line: &str, state: &mut McpState) -> Option<Value> {
         "ping" => json_ok(id, json!({})),
         "tools/list" => {
             if params.get("cursor").is_some() {
-                json_error(id, -32602, "invalid params: pagination is not supported, omit cursor")
+                json_error(
+                    id,
+                    -32602,
+                    "invalid params: pagination is not supported, omit cursor",
+                )
             } else {
-                json_ok(id, json!({ "tools": tool_definitions(state.negotiated() != MCP_PROTOCOL_VERSION) }))
+                json_ok(
+                    id,
+                    json!({ "tools": tool_definitions(state.negotiated() != MCP_PROTOCOL_VERSION) }),
+                )
             }
         }
         "tools/call" => {
@@ -231,13 +246,12 @@ fn handle_line_state(line: &str, state: &mut McpState) -> Option<Value> {
 /// (unknown/invalid arguments), as opposed to execution failures.
 fn validate_call(name: &str, args: &Value) -> Result<(), String> {
     if !args.is_object() && !args.is_null() {
-        return Err(format!("invalid params: arguments for {name} must be an object"));
+        return Err(format!(
+            "invalid params: arguments for {name} must be an object"
+        ));
     }
     if !PROJECT_FREE_TOOLS.contains(&name)
-        && args
-            .get("project_dir")
-            .and_then(Value::as_str)
-            .is_none()
+        && args.get("project_dir").and_then(Value::as_str).is_none()
     {
         return Err("invalid params: missing required argument `project_dir` (string)".into());
     }
@@ -252,7 +266,9 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
         if let Some(v) = args.get(num)
             && !v.is_u64()
         {
-            return Err(format!("invalid params: `{num}` must be a non-negative integer"));
+            return Err(format!(
+                "invalid params: `{num}` must be a non-negative integer"
+            ));
         }
     }
     Ok(())
@@ -403,9 +419,7 @@ fn tool_definitions(annotated: bool) -> Value {
             if let Some(schema) = tool.get_mut("inputSchema") {
                 schema["additionalProperties"] = json!(false);
             }
-            if annotated
-                && let Some(name) = tool.get("name").and_then(Value::as_str)
-            {
+            if annotated && let Some(name) = tool.get("name").and_then(Value::as_str) {
                 let annotations = match name {
                     "veryl_fmt" | "veryl_build" | "veryl_repair" | "veryl_test" => json!({
                         "readOnlyHint": false,
@@ -426,7 +440,11 @@ fn tool_definitions(annotated: bool) -> Value {
     tools
 }
 
-fn call_tool(name: &str, args: &Value, state: &McpState) -> std::result::Result<ToolOutcome, String> {
+fn call_tool(
+    name: &str,
+    args: &Value,
+    state: &McpState,
+) -> std::result::Result<ToolOutcome, String> {
     match name {
         "veryl_explain" => return tool_explain(args),
         "veryl_server_info" => {
@@ -529,7 +547,10 @@ fn call_tool(name: &str, args: &Value, state: &McpState) -> std::result::Result<
         }
         "veryl_outline" => {
             let collector = collect_project(&mut metadata)?;
-            let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
             let value = match limit {
                 Some(limit) if collector.entries.len() > limit => json!({
                     "total": collector.entries.len(),
@@ -678,7 +699,11 @@ fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
         .and_then(Value::as_u64)
         .unwrap_or(5)
         .clamp(1, 50) as usize;
-    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
     let definitions = tool_definitions(false);
     let mut matches = Vec::new();
     if let Some(tools) = definitions.as_array() {
@@ -686,7 +711,9 @@ fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
             let haystack = format!(
                 "{} {}",
                 tool.get("name").and_then(Value::as_str).unwrap_or(""),
-                tool.get("description").and_then(Value::as_str).unwrap_or(""),
+                tool.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
             )
             .to_lowercase();
             if terms.iter().all(|t| haystack.contains(t)) {
@@ -708,8 +735,8 @@ fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
 /// `CmdTest::exec` prints the JSON report itself, so calling it in-process
 /// would corrupt the JSON-RPC stream on stdout.
 fn tool_test(metadata: &Metadata, args: &Value) -> std::result::Result<ToolOutcome, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate veryl executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate veryl executable: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("test")
         .arg("--format")
@@ -1412,8 +1439,7 @@ module Top #(
         assert_eq!(check["annotations"]["readOnlyHint"], true);
         assert_eq!(check["inputSchema"]["additionalProperties"], false);
 
-        let list24 =
-            handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let list24 = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let check24 = list24["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1504,7 +1530,12 @@ module Top #(
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let info: Value = serde_json::from_str(text).unwrap();
         assert_eq!(info["stats"]["veryl_check"]["calls"], 1, "{info}");
-        assert!(info["stats"]["veryl_check"]["response_bytes"].as_u64().unwrap() > 0);
+        assert!(
+            info["stats"]["veryl_check"]["response_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
     }
 
     #[test]
@@ -1514,7 +1545,11 @@ module Top #(
             "module ModuleA {\n    let _a: logic = undefined_x;\n    let _b: logic = undefined_y;\n}\n",
         )]);
         let report = call_tool_json("veryl_check", &dir, json!({"max_diagnostics": 1}));
-        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(
+            report["diagnostics"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
         assert_eq!(report["truncated_diagnostics"], 1, "{report}");
         assert_eq!(report["error_count"], 2);
     }
