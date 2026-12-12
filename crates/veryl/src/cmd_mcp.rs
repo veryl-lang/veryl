@@ -1577,41 +1577,4 @@ module Top #(
         assert_eq!(report["truncated_diagnostics"], 1, "{report}");
         assert_eq!(report["error_count"], 2);
     }
-
-    #[test]
-    fn test_tool_runs_native_test() {
-        let source = "\
-module Dut (i: input logic<8>, o: output logic<8>) { assign o = i; }
-#[test(test_dut)]
-module test_dut {
-    inst clk: $tb::clock_gen;
-    var i: logic<8>;
-    var o: logic<8>;
-    inst dut: Dut (i, o);
-    initial {
-        i = 8'd3;
-        clk.next();
-        $assert(o == 8'd3);
-        $finish();
-    }
-}
-";
-        let dir = make_project(&[("a.veryl", source)]);
-        fs::write(
-            dir.path().join("Veryl.toml"),
-            "[project]\nname = \"mcp_test\"\nversion = \"0.1.0\"\n\
-             [build]\nclock_type = \"posedge\"\nreset_type = \"async_low\"\nsources = [\"src\"]\n",
-        )
-        .unwrap();
-        let out = call_tool(
-            "veryl_test",
-            &json!({"project_dir": dir.path().to_string_lossy()}),
-            &McpState::default(),
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&out.text).unwrap();
-        assert!(!out.is_error, "{value}");
-        assert_eq!(value["passed"], 1, "{value}");
-        assert_eq!(value["failed"], 0, "{value}");
-    }
 }

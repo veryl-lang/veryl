@@ -43,6 +43,7 @@ jobs:
           cargo test --locked -p veryl --lib cmd_mcp 2>&1 | tee unit.log
           rc=${PIPESTATUS[0]}
           grep -E "FAILED|failures:|panicked|assertion|left:|right:|error\[|^error" unit.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
+          grep -A2 "panicked at" unit.log | head -30 | while IFS= read -r l; do echo "::error::$l"; done
           exit $rc
       - name: stdio smoke integration test
         run: |
