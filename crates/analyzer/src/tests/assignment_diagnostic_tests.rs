@@ -148,14 +148,18 @@ fn legal_scalar_conversions_remain_warnings() {
         "module Top { let _a: bit<8> = \"A\"; }",
         "module Top { let _a: bit<8> = (\"A\"); }",
     ] {
-        let errors = analyze(code);
-        assert_eq!(errors.len(), 1, "{code}\n{errors:#?}");
-        assert!(matches!(
-            errors[0],
-            AnalyzerError::MismatchAssignment { .. }
-        ));
-        assert_eq!(errors[0].severity(), Some(Severity::Warning));
+        assert_conversion_warning(code);
     }
+}
+
+fn assert_conversion_warning(code: &str) {
+    let errors = analyze(code);
+    assert_eq!(errors.len(), 1, "{code}\n{errors:#?}");
+    assert!(
+        matches!(errors[0], AnalyzerError::MismatchAssignment { .. }),
+        "{code}\n{errors:#?}"
+    );
+    assert_eq!(errors[0].severity(), Some(Severity::Warning));
 }
 
 #[test]
@@ -174,5 +178,124 @@ fn compatible_or_unknown_types_are_not_rejected() {
              module Top(a: input {actual}) {{ inst u: Leaf(p: {expr}); }}"
         ));
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+}
+
+#[test]
+fn string_literal_expressions_keep_integral_conversions() {
+    // IEEE 1800-2023 6.16 and 11.4.12.2. A string object in a result
+    // operand changes the type, even when the object is constant.
+    for (expr, warning) in [
+        (r#"{"A", "B"}"#, true),
+        (r#"{"A" repeat 2}"#, true),
+        (r#"if c ? ("A") : {"B", "C"}"#, true),
+        (r#"case c { 1'b0: "A", default: "B", }"#, true),
+        (r#"switch { c: "A", default: "B", }"#, true),
+        (r#"{"A", S}"#, false),
+        (r#"if c ? "A" : S"#, false),
+        (r#"if 1'b1 ? "A" : S"#, false),
+    ] {
+        let code = format!(
+            r#"module Top(c: input logic, y: output bit<16>) {{
+                const S: string = "S";
+                assign y = {expr};
+            }}"#
+        );
+        if warning {
+            assert_conversion_warning(&code);
+        } else {
+            assert_incompatible(&code);
+        }
+    }
+}
+
+#[test]
+fn unpacked_concatenation_uses_the_destination_shape() {
+    // IEEE 1800-2023 10.10. The same braces can form a packed vector or
+    // supply individual elements of an unpacked array.
+    for expr in [
+        "{a, b}",
+        "({a, b})",
+        "{8'd1, 8'd2}",
+        "if c ? {a, b} : {b, a}",
+    ] {
+        for body in [
+            format!("assign y = {expr};"),
+            format!("inst u: Leaf(p: {expr}, y);"),
+        ] {
+            let code = format!(
+                "module Leaf(p: input logic<8>[2], y: output logic<8>[2]) {{ assign y = p; }}
+                 module Top(a: input logic<8>, b: input logic<8>, c: input logic, y: output logic<8>[2]) {{
+                    {body}
+                 }}"
+            );
+            assert_conversion_warning(&code);
+        }
+    }
+    assert_incompatible(
+        "module Top(a: input logic<8>, y: output logic<8>[3]) { assign y = {a, a}; }",
+    );
+    assert_incompatible("module Top(a: input logic<16>, y: output logic<8>[2]) { assign y = a; }");
+}
+
+#[test]
+fn clock_bundle_arrays_require_equivalent_elements() {
+    // Packed integral element types can be equivalent despite the clock
+    // annotation in Veryl (IEEE 1800-2023 6.22.2 and 7.6).
+    for (src, equivalent) in [
+        ("logic<2>", true),
+        ("p::Other", true),
+        ("bit<2>", false),
+        ("signed logic<2>", false),
+        ("logic<3>", false),
+    ] {
+        let code = format!(
+            "package p {{
+                struct Clocks {{ a: clock, b: clock, }}
+                struct Other {{ x: clock, y: clock, }}
+             }}
+             module Top(a: input {src}[2], y: output p::Clocks[2]) {{ assign y = a; }}"
+        );
+        if equivalent {
+            assert_conversion_warning(&code);
+        } else {
+            assert_incompatible(&code);
+        }
+    }
+}
+
+#[test]
+fn packed_and_real_conversions_do_not_block_builds() {
+    // The types deliberately differ in width, signedness and state count.
+    // A packed struct or union participates as an integral value (6.22.3).
+    let types = [
+        "bit<8>",
+        "signed bit<16>",
+        "logic<16>",
+        "signed logic<8>",
+        "logic<2, 4>",
+        "p::S",
+        "p::U",
+        "f32",
+        "f64",
+    ];
+    for src in types {
+        for dst in types {
+            let code = format!(
+                "package p {{
+                    struct S {{ lo: bit<4>, hi: bit<4>, }}
+                    union U {{ x: logic<8>, y: logic<2, 4>, }}
+                 }}
+                 module Top(a: input {src}, y: output {dst}) {{ assign y = a; }}"
+            );
+            let errors = analyze(&code);
+            assert!(
+                errors
+                    .iter()
+                    .all(|e| matches!(e, AnalyzerError::MismatchAssignment { .. })
+                        && e.severity() == Some(Severity::Warning)),
+                "{src} -> {dst}: {errors:#?}"
+            );
+        }
     }
 }

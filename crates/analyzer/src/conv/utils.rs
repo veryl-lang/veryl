@@ -193,12 +193,11 @@ fn format_positive_type_name(r#type: &ir::Type) -> Option<String> {
 pub fn eval_expr(
     context: &mut Context,
     dst_type: Option<ir::Type>,
-    expr: &Expression,
+    syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
-    let token: TokenRange = expr.into();
-    let string_literal = is_string_literal(expr);
-    let expr: IrResult<ir::Expression> = Conv::conv(context, expr);
+    let token: TokenRange = syntax.into();
+    let expr: IrResult<ir::Expression> = Conv::conv(context, syntax);
 
     if let Ok(mut expr) = expr {
         check_anonymous(context, &expr, allow_anonymous, token);
@@ -206,7 +205,7 @@ pub fn eval_expr(
         let mut comptime = if let Some(dst_type) = dst_type {
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
-            check_compatibility_inner(context, &dst_type, &comptime, &token, string_literal);
+            check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
             check_strict_array_literal(context, &dst_type, &expr);
 
             comptime.r#type = dst_type;
@@ -5461,17 +5460,74 @@ pub fn check_compatibility(
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
-    check_compatibility_inner(context, dst, src, token, false);
+    check_compatibility_inner(context, dst, src, token, None);
 }
 
-// A string literal is an integral value in SV, unlike a string-typed object
-// (IEEE 1800-2023 6.16). Keep that distinction before evaluation folds values.
-fn is_string_literal(expr: &Expression) -> bool {
-    match expr.unwrap_factor() {
-        Some(Factor::StringLiteral(_)) => true,
-        Some(Factor::LParenExpressionRParen(x)) => is_string_literal(&x.expression),
-        _ => false,
+// Folding can hide both a concatenation and the difference between a string
+// literal and a string object. Inspect the original result expressions only,
+// excluding conditions, case labels and replication counts.
+fn all_results(expr: &Expression, matches: &impl Fn(&Factor) -> bool) -> bool {
+    let conditional = &expr.if_expression;
+    let last = &conditional.expression01;
+    let operand = &last.expression02;
+    if !last.expression01_list.is_empty()
+        || !operand.expression02_list.is_empty()
+        || operand.expression02_opt.is_some()
+        || !conditional
+            .if_expression_list
+            .iter()
+            .all(|x| all_results(&x.expression0, matches))
+    {
+        return false;
     }
+    match operand.factor.as_ref() {
+        Factor::LParenExpressionRParen(x) => all_results(&x.expression, matches),
+        Factor::CaseExpression(x) => {
+            let x = &x.case_expression;
+            all_results(&x.expression0, matches)
+                && all_results(&x.expression1, matches)
+                && x.case_expression_list
+                    .iter()
+                    .all(|arm| all_results(&arm.expression, matches))
+        }
+        Factor::SwitchExpression(x) => {
+            let x = &x.switch_expression;
+            all_results(&x.expression, matches)
+                && all_results(&x.expression0, matches)
+                && x.switch_expression_list
+                    .iter()
+                    .all(|arm| all_results(&arm.expression, matches))
+        }
+        factor => matches(factor),
+    }
+}
+
+// IEEE 1800-2023 6.16 and 11.4.12.2 allow a concatenation of literals
+// to act as an integral value, even when the analyzer gives it type string.
+fn is_literal_string(expr: &Expression) -> bool {
+    all_results(expr, &|factor| match factor {
+        Factor::StringLiteral(_) => true,
+        Factor::LBraceConcatenationListRBrace(x) => {
+            let items: Vec<_> = x.concatenation_list.as_ref().into();
+            items.iter().all(|item| is_literal_string(&item.expression))
+        }
+        _ => false,
+    })
+}
+
+// In a one-dimensional unpacked array context each scalar item supplies one
+// element (IEEE 1800-2023 10.10). The packed width inferred for the braces
+// alone cannot establish a shape mismatch.
+fn is_unpacked_concat(dst: &ir::Type, expr: &Expression) -> bool {
+    let [size] = dst.array.as_slice() else {
+        return false;
+    };
+    all_results(expr, &|factor| {
+        let Factor::LBraceConcatenationListRBrace(x) = factor else {
+            return false;
+        };
+        size.is_none_or(|n| n == x.concatenation_list.concatenation_list_list.len() + 1)
+    })
 }
 
 fn check_compatibility_inner(
@@ -5479,7 +5535,7 @@ fn check_compatibility_inner(
     dst: &ir::Type,
     src: &ir::Comptime,
     token: &TokenRange,
-    string_literal: bool,
+    syntax: Option<&Expression>,
 ) {
     if check_strict_type_assignment(context, dst, &src.r#type, token)
         || (context.inst_port_kind == Some(VarKind::Inout)
@@ -5503,52 +5559,54 @@ fn check_compatibility_inner(
         check_implicit_clock_conversion(context, dst, src, token);
         return;
     }
-    // The unpacked dimensions are asked on their own axis rather than inside
-    // `compatible`, which answers from the element kind for a 2-state, clock or
-    // reset destination and never reaches its array branch for one. A known
-    // shape mismatch is illegal under IEEE 1800-2023 7.6 and must stop emission.
-    if dst.array_shape_mismatch(src) {
-        context.insert_error(AnalyzerError::incompatible_assignment(
-            &src.r#type.to_string(),
-            &dst.to_string(),
-            IncompatibleAssignmentKind::ArrayShape,
+    let shape_mismatch = dst.array_shape_mismatch(src);
+    if !shape_mismatch && dst.compatible(src, context.in_generic) {
+        return;
+    }
+
+    let from = &src.r#type;
+    let warning = if shape_mismatch {
+        syntax.is_some_and(|expr| is_unpacked_concat(dst, expr))
+    } else if dst.is_array() || from.is_array() {
+        // The clock annotation is specific to Veryl. The packed elements
+        // can still be equivalent under IEEE 1800-2023 6.22.2 and 7.6.
+        dst.is_array()
+            && from.is_array()
+            && dst.has_clock_reset_member()
+            && from.is_4state()
+            && !from.is_scalar_enum()
+            && dst.signed == from.signed
+            && dst
+                .total_width()
+                .zip(from.total_width())
+                .is_none_or(|(a, b)| a == b)
+    } else {
+        // Integral and real conversions can lose information (6.22.3).
+        !dst.is_scalar_enum()
+            && (dst.is_2state() || dst.is_clock() || dst.is_reset() || dst.has_clock_reset_member())
+            && (from.kind.is_bit_sized()
+                || from.kind.is_float()
+                || (from.is_string() && syntax.is_some_and(is_literal_string)))
+    };
+    let src_type = from.to_string();
+    let dst_type = dst.to_string();
+    let error = if warning {
+        AnalyzerError::mismatch_assignment(
+            &src_type,
+            &dst_type,
+            MismatchAssignmentKind::Normal,
             token,
             &[],
-        ));
-    } else if !dst.compatible(src, context.in_generic) {
-        // Integral/real scalar conversions are legal, even when they lose X/Z
-        // or change the meaning of a clock/reset binding (6.12.1, 6.22.3,
-        // 11.3.4). Enum destinations and unpacked arrays have stricter rules
-        // (6.19.3, 7.6); interface and type/value mismatches are errors too.
-        let scalar_conversion = !dst.is_array()
-            && !src.r#type.is_array()
-            && !dst.is_scalar_enum()
-            && (dst.is_2state()
-                || dst.is_clock()
-                || dst.is_reset()
-                || dst.has_clock_reset_member())
-            && (src.r#type.kind.is_bit_sized() || src.r#type.kind.is_float() || string_literal);
-        let src_type = src.r#type.to_string();
-        let dst_type = dst.to_string();
-        let error = if scalar_conversion {
-            AnalyzerError::mismatch_assignment(
-                &src_type,
-                &dst_type,
-                MismatchAssignmentKind::Normal,
-                token,
-                &[],
-            )
+        )
+    } else {
+        let kind = if shape_mismatch {
+            IncompatibleAssignmentKind::ArrayShape
         } else {
-            AnalyzerError::incompatible_assignment(
-                &src_type,
-                &dst_type,
-                IncompatibleAssignmentKind::Normal,
-                token,
-                &[],
-            )
+            IncompatibleAssignmentKind::Normal
         };
-        context.insert_error(error);
-    }
+        AnalyzerError::incompatible_assignment(&src_type, &dst_type, kind, token, &[])
+    };
+    context.insert_error(error);
 }
 
 /// Report a port connected to a value of another width, which SystemVerilog
