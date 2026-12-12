@@ -755,6 +755,7 @@ fn tool_test(metadata: &Metadata, args: &Value) -> std::result::Result<ToolOutco
     }
     let output = cmd
         .current_dir(metadata.project_path())
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("failed to run `veryl test`: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
