@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
+use std::process::Command;
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
 use veryl_parser::resource_table;
@@ -17,7 +18,75 @@ use veryl_parser::veryl_grammar_trait::*;
 use veryl_parser::veryl_walker::VerylWalker;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_SAMPLE_LOCATIONS: usize = 3;
+
+/// Tool names, in the order returned by `tools/list`.
+const TOOL_NAMES: [&str; 11] = [
+    "veryl_check",
+    "veryl_fmt",
+    "veryl_build",
+    "veryl_metadata",
+    "veryl_outline",
+    "veryl_hierarchy",
+    "veryl_repair",
+    "veryl_explain",
+    "veryl_test",
+    "veryl_search_tools",
+    "veryl_server_info",
+];
+
+/// Tools that do not need a loaded project.
+const PROJECT_FREE_TOOLS: [&str; 3] = ["veryl_explain", "veryl_search_tools", "veryl_server_info"];
+
+/// Per-tool usage counters surfaced by `veryl_server_info`.
+#[derive(Serialize, Default)]
+struct ToolStat {
+    calls: u64,
+    response_bytes: u64,
+    errors: u64,
+}
+
+/// Mutable server state threaded through the stdio loop.
+#[derive(Default)]
+struct McpState {
+    protocol_version: String,
+    stats: BTreeMap<String, ToolStat>,
+}
+
+impl McpState {
+    fn negotiated(&self) -> &str {
+        if self.protocol_version.is_empty() {
+            MCP_PROTOCOL_VERSION
+        } else {
+            &self.protocol_version
+        }
+    }
+
+    fn record(&mut self, name: &str, text_len: usize, is_error: bool) {
+        let stat = self.stats.entry(name.to_string()).or_default();
+        stat.calls += 1;
+        stat.response_bytes += text_len as u64;
+        if is_error {
+            stat.errors += 1;
+        }
+    }
+}
+
+/// Result of one tool execution.
+struct ToolOutcome {
+    text: String,
+    is_error: bool,
+}
+
+impl ToolOutcome {
+    fn succeeded(text: String) -> Self {
+        Self {
+            text,
+            is_error: false,
+        }
+    }
+}
 
 /// Native Model Context Protocol (MCP) server over stdio.
 pub struct CmdMcp {
@@ -37,6 +106,7 @@ impl CmdMcp {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
+        let mut state = McpState::default();
 
         for line in stdin.lock().lines() {
             let line = line.into_diagnostic()?;
@@ -44,7 +114,7 @@ impl CmdMcp {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(response) = handle_line(trimmed) {
+            if let Some(response) = handle_line_state(trimmed, &mut state) {
                 let encoded = serde_json::to_string(&response).into_diagnostic()?;
                 writeln!(writer, "{encoded}").into_diagnostic()?;
                 writer.flush().into_diagnostic()?;
@@ -55,6 +125,10 @@ impl CmdMcp {
 }
 
 fn handle_line(line: &str) -> Option<Value> {
+    handle_line_state(line, &mut McpState::default())
+}
+
+fn handle_line_state(line: &str, state: &mut McpState) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
@@ -66,51 +140,122 @@ fn handle_line(line: &str) -> Option<Value> {
         }
     };
 
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if !req.is_object() {
+        return Some(json_error(
+            Value::Null,
+            -32600,
+            "invalid request: expected a JSON object",
+        ));
+    }
+
+    // Notifications (objects without `id`) do not receive a response.
+    let id = req.get("id")?.clone();
+
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(json_error(id, -32600, "invalid request: jsonrpc must be \"2.0\""));
+    }
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return Some(json_error(id, -32600, "invalid request: method must be a string"));
+    };
+    let method = method.to_string();
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
-    // Notifications (requests without `id`) do not receive a JSON-RPC response.
-    let id = id?;
-
-    let response = match method {
-        "initialize" => json_ok(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "veryl-mcp",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        ),
+    let response = match method.as_str() {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(Value::as_str);
+            let negotiated = match requested {
+                Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v.to_string(),
+                _ => MCP_PROTOCOL_VERSION.to_string(),
+            };
+            state.protocol_version = negotiated.clone();
+            json_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "veryl-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "Local stdio server; tools operate only on the given project_dir. Read-only: veryl_check, veryl_metadata, veryl_outline, veryl_hierarchy, veryl_explain, veryl_search_tools, veryl_server_info. Mutating (write project files): veryl_fmt, veryl_build, veryl_repair, veryl_test.",
+                }),
+            )
+        }
         "ping" => json_ok(id, json!({})),
-        "tools/list" => json_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            if params.get("cursor").is_some() {
+                json_error(id, -32602, "invalid params: pagination is not supported, omit cursor")
+            } else {
+                json_ok(id, json!({ "tools": tool_definitions(state.negotiated() != MCP_PROTOCOL_VERSION) }))
+            }
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            match call_tool(name, &args) {
-                Ok(text) => json_ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false,
-                    }),
-                ),
-                Err(err) => json_ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": err }],
-                        "isError": true,
-                    }),
-                ),
+            if !TOOL_NAMES.contains(&name) {
+                json_error(id, -32602, &format!("unknown tool: {name}"))
+            } else if let Err(err) = validate_call(name, &args) {
+                json_error(id, -32602, &err)
+            } else {
+                match call_tool(name, &args, state) {
+                    Ok(outcome) => {
+                        state.record(name, outcome.text.len(), outcome.is_error);
+                        json_ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": outcome.text }],
+                                "isError": outcome.is_error,
+                            }),
+                        )
+                    }
+                    Err(err) => {
+                        state.record(name, err.len(), true);
+                        json_ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": err }],
+                                "isError": true,
+                            }),
+                        )
+                    }
+                }
             }
         }
         _ => json_error(id, -32601, &format!("method not found: {method}")),
     };
 
     Some(response)
+}
+
+/// Validates tool arguments that must be rejected as JSON-RPC `-32602`
+/// (unknown/invalid arguments), as opposed to execution failures.
+fn validate_call(name: &str, args: &Value) -> Result<(), String> {
+    if !args.is_object() && !args.is_null() {
+        return Err(format!("invalid params: arguments for {name} must be an object"));
+    }
+    if !PROJECT_FREE_TOOLS.contains(&name)
+        && args
+            .get("project_dir")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Err("invalid params: missing required argument `project_dir` (string)".into());
+    }
+    for flag in ["compact", "snippet", "check"] {
+        if let Some(v) = args.get(flag)
+            && !v.is_boolean()
+        {
+            return Err(format!("invalid params: `{flag}` must be a boolean"));
+        }
+    }
+    for num in ["max_diagnostics", "limit"] {
+        if let Some(v) = args.get(num)
+            && !v.is_u64()
+        {
+            return Err(format!("invalid params: `{num}` must be a non-negative integer"));
+        }
+    }
+    Ok(())
 }
 
 fn json_ok(id: Value, result: Value) -> Value {
@@ -125,8 +270,8 @@ fn json_error(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn tool_definitions() -> Value {
-    json!([
+fn tool_definitions(annotated: bool) -> Value {
+    let mut tools = json!([
         {
             "name": "veryl_check",
             "description": "Parse and analyze a Veryl project and return structured diagnostics.",
@@ -135,7 +280,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." },
                     "compact": { "type": "boolean", "description": "Group repeated diagnostics by (code, severity, message) with a count and up to 3 sample locations." },
-                    "snippet": { "type": "boolean", "description": "Attach a 3-line source snippet around each diagnostic location." }
+                    "snippet": { "type": "boolean", "description": "Attach a 3-line source snippet around each diagnostic location." },
+                    "max_diagnostics": { "type": "integer", "minimum": 0, "description": "Cap the number of diagnostics returned; sets truncated_diagnostics when cut." }
                 },
                 "required": ["project_dir"]
             }
@@ -205,15 +351,93 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." },
                     "compact": { "type": "boolean", "description": "Group repeated diagnostics in the final report." },
-                    "snippet": { "type": "boolean", "description": "Attach 3-line source snippets in the final report." }
+                    "snippet": { "type": "boolean", "description": "Attach 3-line source snippets in the final report." },
+                    "max_diagnostics": { "type": "integer", "minimum": 0, "description": "Cap the number of diagnostics/groups returned; sets truncated_diagnostics when cut." }
                 },
                 "required": ["project_dir"]
             }
+        },
+        {
+            "name": "veryl_explain",
+            "description": "Explain a diagnostic code (e.g. unused_variable), or list all codes when omitted. Returns entries with message, help, and doc URL, plus suggestions on a miss. No project required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "Diagnostic code to explain; omit to list all codes." }
+                }
+            }
+        },
+        {
+            "name": "veryl_test",
+            "description": "Run project tests via `veryl test --format json` (subprocess, so stdout stays pure JSON-RPC) and return the parsed report. Mutating: may write build products.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." },
+                    "test": { "type": "string", "description": "Test name filter (substring match), like `veryl test -t`." },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Optional target files passed to `veryl test`." }
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "veryl_search_tools",
+            "description": "Search tool definitions by keywords in name/description. Use to discover tools without loading every schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Space-separated keywords; all must match." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum tools returned (default 5)." }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "veryl_server_info",
+            "description": "Server banner: negotiated protocol version, tool names, and per-tool call/byte/error counters for this session.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
-    ])
+    ]);
+    if let Some(tools) = tools.as_array_mut() {
+        for tool in tools.iter_mut() {
+            if let Some(schema) = tool.get_mut("inputSchema") {
+                schema["additionalProperties"] = json!(false);
+            }
+            if annotated
+                && let Some(name) = tool.get("name").and_then(Value::as_str)
+            {
+                let annotations = match name {
+                    "veryl_fmt" | "veryl_build" | "veryl_repair" | "veryl_test" => json!({
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": true,
+                        "openWorldHint": false,
+                    }),
+                    _ => json!({
+                        "readOnlyHint": true,
+                        "idempotentHint": true,
+                        "openWorldHint": false,
+                    }),
+                };
+                tool["annotations"] = annotations;
+            }
+        }
+    }
+    tools
 }
 
-fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
+fn call_tool(name: &str, args: &Value, state: &McpState) -> std::result::Result<ToolOutcome, String> {
+    match name {
+        "veryl_explain" => return tool_explain(args),
+        "veryl_server_info" => {
+            return Ok(ToolOutcome::succeeded(
+                serde_json::to_string_pretty(&server_info_value(state))
+                    .map_err(|e| e.to_string())?,
+            ));
+        }
+        "veryl_search_tools" => return tool_search_tools(args),
+        _ => {}
+    }
     let dir = args
         .get("project_dir")
         .and_then(Value::as_str)
@@ -239,8 +463,14 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
             });
             let report = cmd.report(&mut metadata);
             let root = metadata.project_path();
-            let value = check_report_value(&report, &root, compact, snippet)?;
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            let max_diagnostics = args
+                .get("max_diagnostics")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let value = check_report_value(&report, &root, compact, snippet, max_diagnostics)?;
+            serde_json::to_string_pretty(&value)
+                .map(ToolOutcome::succeeded)
+                .map_err(|e| e.to_string())
         }
         "veryl_fmt" => {
             let check = args.get("check").and_then(Value::as_bool).unwrap_or(false);
@@ -249,7 +479,10 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
                 check,
             });
             let ok = cmd.exec(&mut metadata, true).map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": ok, "check": check }).to_string())
+            Ok(ToolOutcome {
+                text: json!({ "ok": ok, "check": check }).to_string(),
+                is_error: check && !ok,
+            })
         }
         "veryl_build" => {
             let check = args.get("check").and_then(Value::as_bool).unwrap_or(false);
@@ -271,7 +504,10 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
                 )
                 .map_err(|e| e.to_string())?;
             metadata.save_build_info().map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": ok, "check": check }).to_string())
+            Ok(ToolOutcome {
+                text: json!({ "ok": ok, "check": check }).to_string(),
+                is_error: check && !ok,
+            })
         }
         "veryl_metadata" => {
             let paths = metadata
@@ -287,17 +523,31 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
                 "project_path": metadata.project_path().to_string_lossy(),
                 "files": files,
             });
-            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
+            serde_json::to_string_pretty(&summary)
+                .map(ToolOutcome::succeeded)
+                .map_err(|e| e.to_string())
         }
         "veryl_outline" => {
             let collector = collect_project(&mut metadata)?;
-            let value = serde_json::to_value(&collector.entries).map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+            let value = match limit {
+                Some(limit) if collector.entries.len() > limit => json!({
+                    "total": collector.entries.len(),
+                    "returned": limit,
+                    "entries": collector.entries[..limit].iter().collect::<Vec<_>>(),
+                }),
+                _ => serde_json::to_value(&collector.entries).map_err(|e| e.to_string())?,
+            };
+            serde_json::to_string_pretty(&value)
+                .map(ToolOutcome::succeeded)
+                .map_err(|e| e.to_string())
         }
         "veryl_hierarchy" => {
             let collector = collect_project(&mut metadata)?;
             let value = hierarchy_value(&collector);
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            serde_json::to_string_pretty(&value)
+                .map(ToolOutcome::succeeded)
+                .map_err(|e| e.to_string())
         }
         "veryl_repair" => {
             let compact = args
@@ -329,9 +579,16 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<String, String> {
             }
             let report = cmd.report(&mut metadata);
             let root = metadata.project_path();
-            let value = check_report_value(&report, &root, compact, snippet)?;
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            let max_diagnostics = args
+                .get("max_diagnostics")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let value = check_report_value(&report, &root, compact, snippet, max_diagnostics)?;
+            serde_json::to_string_pretty(&value)
+                .map(ToolOutcome::succeeded)
+                .map_err(|e| e.to_string())
         }
+        "veryl_test" => tool_test(&metadata, args),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -354,6 +611,7 @@ fn check_report_value(
     root: &Path,
     compact: bool,
     snippet: bool,
+    max_diagnostics: Option<usize>,
 ) -> std::result::Result<Value, String> {
     let mut value = serde_json::to_value(report).map_err(|e| e.to_string())?;
     if compact {
@@ -362,7 +620,143 @@ fn check_report_value(
     if snippet {
         attach_snippets(&mut value, root);
     }
+    if let Some(max) = max_diagnostics
+        && let Some(diagnostics) = value.get_mut("diagnostics").and_then(Value::as_array_mut)
+        && diagnostics.len() > max
+    {
+        let omitted = diagnostics.len() - max;
+        diagnostics.truncate(max);
+        value["truncated_diagnostics"] = json!(omitted);
+    }
     Ok(value)
+}
+
+fn server_info_value(state: &McpState) -> Value {
+    json!({
+        "protocolVersion": state.negotiated(),
+        "serverInfo": {
+            "name": "veryl-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "tools": TOOL_NAMES,
+        "stats": state.stats,
+    })
+}
+
+fn tool_explain(args: &Value) -> std::result::Result<ToolOutcome, String> {
+    let code = args.get("code").and_then(Value::as_str);
+    // `render` (not `exec`) so nothing is printed to the JSON-RPC stdout.
+    let (rendered, _success) =
+        crate::explain::render(code, Format::Json).map_err(|e| e.to_string())?;
+    if code.is_none() {
+        let parsed: Value = serde_json::from_str(&rendered).map_err(|e| e.to_string())?;
+        let codes: Vec<&str> = parsed
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| e.get("code").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value = json!({ "format_version": 1, "count": codes.len(), "codes": codes });
+        return Ok(ToolOutcome::succeeded(
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(ToolOutcome::succeeded(rendered))
+}
+
+fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required argument `query`".to_string())?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 50) as usize;
+    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let definitions = tool_definitions(false);
+    let mut matches = Vec::new();
+    if let Some(tools) = definitions.as_array() {
+        for tool in tools {
+            let haystack = format!(
+                "{} {}",
+                tool.get("name").and_then(Value::as_str).unwrap_or(""),
+                tool.get("description").and_then(Value::as_str).unwrap_or(""),
+            )
+            .to_lowercase();
+            if terms.iter().all(|t| haystack.contains(t)) {
+                matches.push(tool.clone());
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    let value = json!({ "query": query, "matches": matches.len(), "tools": matches });
+    Ok(ToolOutcome::succeeded(
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+    ))
+}
+
+/// Runs `veryl test` as a subprocess (argv only, no shell).
+///
+/// `CmdTest::exec` prints the JSON report itself, so calling it in-process
+/// would corrupt the JSON-RPC stream on stdout.
+fn tool_test(metadata: &Metadata, args: &Value) -> std::result::Result<ToolOutcome, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate veryl executable: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("test")
+        .arg("--format")
+        .arg("json")
+        .arg("--format-version")
+        .arg("1");
+    if let Some(filter) = args.get("test").and_then(Value::as_str) {
+        cmd.arg("-t").arg(filter);
+    }
+    if let Some(files) = args.get("files").and_then(Value::as_array) {
+        for file in files {
+            if let Some(file) = file.as_str() {
+                cmd.arg(file);
+            }
+        }
+    }
+    let output = cmd
+        .current_dir(metadata.project_path())
+        .output()
+        .map_err(|e| format!("failed to run `veryl test`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let Some(start) = stdout.find('{') else {
+        return Err(format!(
+            "`veryl test` produced no JSON report ({}).\nstdout tail: {}\nstderr tail: {}",
+            output.status,
+            tail(&stdout, 2000),
+            tail(&stderr, 2000),
+        ));
+    };
+    let report: Value = serde_json::from_str(&stdout[start..])
+        .map_err(|e| format!("failed to parse `veryl test` report: {e}"))?;
+    Ok(ToolOutcome {
+        text: serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+        is_error: !output.status.success(),
+    })
+}
+
+fn tail(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut idx = s.len() - max;
+    while !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    &s[idx..]
 }
 
 /// Groups diagnostics by (code, severity, message), preserving first-seen
@@ -747,7 +1141,7 @@ mod tests {
         let list = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list returns response");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), TOOL_NAMES.len());
         let names: Vec<&str> = tools.iter().map(|x| x["name"].as_str().unwrap()).collect();
         for expected in [
             "veryl_check",
@@ -757,6 +1151,10 @@ mod tests {
             "veryl_outline",
             "veryl_hierarchy",
             "veryl_repair",
+            "veryl_explain",
+            "veryl_test",
+            "veryl_search_tools",
+            "veryl_server_info",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -822,7 +1220,7 @@ mod tests {
         if let Value::Object(map) = extra {
             args.as_object_mut().unwrap().extend(map);
         }
-        let text = call_tool(name, &args).unwrap();
+        let text = call_tool(name, &args, &McpState::default()).unwrap().text;
         serde_json::from_str(&text).unwrap()
     }
 
@@ -989,5 +1387,166 @@ module Top #(
         assert_eq!(report["success"], true, "{report}");
         let content = fs::read_to_string(dir.path().join("src").join("a.veryl")).unwrap();
         assert!(content.contains("let _a: logic = 0;"), "{content}");
+    }
+
+    #[test]
+    fn negotiation_echoes_2025_and_gates_annotations() {
+        let mut state = McpState::default();
+        let init = handle_line_state(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        let list = handle_line_state(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &mut state,
+        )
+        .unwrap();
+        let check = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "veryl_check")
+            .unwrap();
+        assert_eq!(check["annotations"]["readOnlyHint"], true);
+        assert_eq!(check["inputSchema"]["additionalProperties"], false);
+
+        let list24 =
+            handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let check24 = list24["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "veryl_check")
+            .unwrap();
+        assert!(check24.get("annotations").is_none());
+    }
+
+    #[test]
+    fn unknown_tool_and_bad_args_are_invalid_params() {
+        let err = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"veryl_nope","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+
+        let missing = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"veryl_check","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+        let bad_type = handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"veryl_check","arguments":{"project_dir":".","compact":"yes"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_type["error"]["code"], -32602, "{bad_type}");
+    }
+
+    #[test]
+    fn explain_tool_hit_and_list() {
+        let hit = call_tool(
+            "veryl_explain",
+            &json!({"code": "unused_variable"}),
+            &McpState::default(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&hit.text).unwrap();
+        assert_eq!(value["success"], true, "{value}");
+        assert_eq!(value["entries"][0]["code"], "unused_variable");
+
+        let all = call_tool("veryl_explain", &json!({}), &McpState::default()).unwrap();
+        let value: Value = serde_json::from_str(&all.text).unwrap();
+        assert!(value["count"].as_u64().unwrap() > 10, "{value}");
+        assert!(
+            value["codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "unused_variable"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn search_tools_finds_by_keyword() {
+        let out = call_tool(
+            "veryl_search_tools",
+            &json!({"query": "explain diagnostic"}),
+            &McpState::default(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&out.text).unwrap();
+        assert!(
+            value["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "veryl_explain"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn server_info_counts_calls() {
+        let dir = make_project(&[("a.veryl", "module ModuleA {}\n")]);
+        let proj = dir.path().to_string_lossy().replace('\\', "\\\\");
+        let mut state = McpState::default();
+        let chk = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"veryl_check","arguments":{{"project_dir":"{proj}"}}}}}}"#
+        );
+        let resp = handle_line_state(&chk, &mut state).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+
+        let info_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"veryl_server_info","arguments":{}}}"#;
+        let resp = handle_line_state(info_req, &mut state).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let info: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(info["stats"]["veryl_check"]["calls"], 1, "{info}");
+        assert!(info["stats"]["veryl_check"]["response_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn check_max_diagnostics_truncates_with_count() {
+        let dir = make_project(&[(
+            "a.veryl",
+            "module ModuleA {\n    let _a: logic = undefined_x;\n    let _b: logic = undefined_y;\n}\n",
+        )]);
+        let report = call_tool_json("veryl_check", &dir, json!({"max_diagnostics": 1}));
+        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(report["truncated_diagnostics"], 1, "{report}");
+        assert_eq!(report["error_count"], 2);
+    }
+
+    #[test]
+    fn test_tool_runs_native_test() {
+        let source = "\
+module Dut (i: input logic<8>, o: output logic<8>) { assign o = i; }
+#[test(test_dut)]
+module test_dut {
+    inst clk: $tb::clock_gen;
+    var i: logic<8>;
+    var o: logic<8>;
+    inst dut: Dut (i, o);
+    initial {
+        i = 8'd3;
+        clk.next();
+        $assert(o == 8'd3);
+        $finish();
+    }
+}
+";
+        let dir = make_project(&[("a.veryl", source)]);
+        let out = call_tool(
+            "veryl_test",
+            &json!({"project_dir": dir.path().to_string_lossy()}),
+            &McpState::default(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&out.text).unwrap();
+        assert!(!out.is_error, "{value}");
+        assert_eq!(value["passed"], 1, "{value}");
+        assert_eq!(value["failed"], 0, "{value}");
     }
 }
