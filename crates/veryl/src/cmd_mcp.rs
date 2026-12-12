@@ -124,6 +124,7 @@ impl CmdMcp {
     }
 }
 
+#[cfg(test)]
 fn handle_line(line: &str) -> Option<Value> {
     handle_line_state(line, &mut McpState::default())
 }
@@ -660,7 +661,7 @@ fn server_info_value(state: &McpState) -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "tools": TOOL_NAMES,
-        "stats": state.stats,
+        "stats": serde_json::to_value(&state.stats).unwrap_or(Value::Null),
     })
 }
 
