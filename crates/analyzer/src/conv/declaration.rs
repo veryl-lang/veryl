@@ -1,5 +1,5 @@
 use crate::analyzer_error::{
-    AnalyzerError, ComponentInterfaceMismatchKind, MismatchAssignmentKind, MismatchTypeKind,
+    AnalyzerError, ComponentInterfaceMismatchKind, IncompatibleAssignmentKind, MismatchTypeKind,
     UnevaluableValueKind,
 };
 use crate::attribute::{AllowItem, Attribute};
@@ -404,10 +404,10 @@ impl Conv<&WithGenericParameterItem> for () {
                                 ));
                             }
                         } else {
-                            context.insert_error(AnalyzerError::mismatch_assignment(
+                            context.insert_error(AnalyzerError::incompatible_assignment(
                                 "number",
                                 &x.bound.to_string(),
-                                MismatchAssignmentKind::Normal,
+                                IncompatibleAssignmentKind::Normal,
                                 &token,
                                 &[],
                             ));
@@ -415,10 +415,10 @@ impl Conv<&WithGenericParameterItem> for () {
                     }
                     WithGenericArgumentItem::FixedType(_) => {
                         if !matches!(x.bound, GenericBoundKind::Type) {
-                            context.insert_error(AnalyzerError::mismatch_assignment(
+                            context.insert_error(AnalyzerError::incompatible_assignment(
                                 "type",
                                 &x.bound.to_string(),
-                                MismatchAssignmentKind::Normal,
+                                IncompatibleAssignmentKind::Normal,
                                 &token,
                                 &[],
                             ));
@@ -1761,8 +1761,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                                 .get(&path)
                                 .and_then(|id| component.variables.get(id))
                                 .map(|v| v.kind);
-                            let connects =
-                                get_port_connects(context, component, port, &path, dst_type, token);
+                            let connects = get_port_connects(context, port, &path, dst_type, token);
                             context.inst_port_kind = None;
                             let Ok(connects) = connects else {
                                 continue;
