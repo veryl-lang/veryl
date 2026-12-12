@@ -250,6 +250,47 @@ fn a_declined_dataflow_settle_is_reported() {
     assert!(!listed(name), "a module below the size floor");
 }
 
+/// `h` names `f` but its truncation drops it, so the sort puts `h` ahead of
+/// the writer of `f`: that read is no read of the previous settle.
+#[test]
+fn a_truncation_dropping_a_variable_whole_keeps_the_cells() {
+    if !crate::tests::dataflow_on() {
+        return;
+    }
+    let code = r#"
+    module Top (
+        a: input  logic   ,
+        b: input  logic<8>,
+        o: output logic<8>,
+        p: output logic   ,
+    ) {
+        var f: logic   ;
+        var g: logic<8>;
+        var h: logic<8>;
+        assign h = {f, g} as 8;
+        assign g = b + 8'd1;
+        assign f = h[0] ^ a;
+        assign o = h;
+        assign p = f;
+    }
+    "#;
+    let config = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let ir = analyze(code, &config);
+    assert!(ir.dataflow.as_ref().and_then(|d| d.root_set()).is_some());
+    let mut sim = Simulator::new(ir, None);
+    for (a, b) in [(0u64, 0u64), (1, 4), (0, 255), (1, 255)] {
+        sim.set("a", Value::new(a, 1, false));
+        sim.set("b", Value::new(b, 8, false));
+        sim.ensure_comb_updated();
+        let h = (b + 1) & 0xff;
+        assert_eq!(sim.get("o").unwrap().payload_u64(), h);
+        assert_eq!(sim.get("p").unwrap().payload_u64(), (h & 1) ^ a);
+    }
+}
+
 /// Two cells (`x`, and `o` reading it with other inputs) plus an unrelated
 /// cell `q` that drives settles without touching the others.
 const TWO_CELLS: &str = r#"
