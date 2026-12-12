@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
@@ -736,8 +736,7 @@ fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
 /// `CmdTest::exec` prints the JSON report itself, so calling it in-process
 /// would corrupt the JSON-RPC stream on stdout.
 fn tool_test(metadata: &Metadata, args: &Value) -> std::result::Result<ToolOutcome, String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("cannot locate veryl executable: {e}"))?;
+    let exe = veryl_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("test")
         .arg("--format")
@@ -774,6 +773,30 @@ fn tool_test(metadata: &Metadata, args: &Value) -> std::result::Result<ToolOutco
         text: serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
         is_error: !output.status.success(),
     })
+}
+
+/// Locates the `veryl` CLI binary to spawn for `veryl_test`.
+///
+/// Under `cargo test`, `current_exe()` is the test harness in
+/// `target/<profile>/deps/`; the CLI binary sits one directory up.
+fn veryl_exe() -> std::result::Result<PathBuf, String> {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_veryl") {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate veryl executable: {e}"))?;
+    if exe.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("deps"))
+        && let Some(profile_dir) = exe.parent().and_then(|p| p.parent())
+    {
+        let mut candidate = profile_dir.join("veryl");
+        if let Some(ext) = exe.extension() {
+            candidate.set_extension(ext);
+        }
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(exe)
 }
 
 fn tail(s: &str, max: usize) -> &str {
@@ -1574,6 +1597,12 @@ module test_dut {
 }
 ";
         let dir = make_project(&[("a.veryl", source)]);
+        fs::write(
+            dir.path().join("Veryl.toml"),
+            "[project]\nname = \"mcp_test\"\nversion = \"0.1.0\"\n\
+             [build]\nclock_type = \"posedge\"\nreset_type = \"async_low\"\nsources = [\"src\"]\n",
+        )
+        .unwrap();
         let out = call_tool(
             "veryl_test",
             &json!({"project_dir": dir.path().to_string_lossy()}),

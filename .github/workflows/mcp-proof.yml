@@ -38,9 +38,19 @@ jobs:
       - name: clippy (-D warnings)
         run: cargo clippy --locked -p veryl --all-targets -- -D warnings
       - name: cmd_mcp unit tests
-        run: cargo test --locked -p veryl --lib cmd_mcp
+        run: |
+          set +e
+          cargo test --locked -p veryl --lib cmd_mcp 2>&1 | tee unit.log
+          rc=${PIPESTATUS[0]}
+          grep -E "FAILED|failures:|panicked|assertion|left:|right:|error\[|^error" unit.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
+          exit $rc
       - name: stdio smoke integration test
-        run: cargo test --locked -p veryl --test mcp_stdio -- --nocapture
+        run: |
+          set +e
+          cargo test --locked -p veryl --test mcp_stdio -- --nocapture 2>&1 | tee smoke.log
+          rc=${PIPESTATUS[0]}
+          grep -E "FAILED|failures:|panicked|assertion|left:|right:|error\[|^error" smoke.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
+          exit $rc
       - name: Build debug binary
         run: cargo build --locked -p veryl --bin veryl
       - name: Token-consumption bench
