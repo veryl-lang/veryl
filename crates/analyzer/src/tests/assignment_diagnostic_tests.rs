@@ -560,10 +560,20 @@ fn clock_reset_inputs_check_unpacked_dimensions() {
 #[test]
 fn instance_array_checks_unbased_unsized_literals_at_one_bit() {
     for expr in ["'0", "'1", "'x", "'z", "('0)", "if c ? '0 : '1"] {
-        assert_incompatible(&format!(
+        let errors = analyze(&format!(
             "module Leaf(p: input logic<8>) {{}}
              module Top(c: input logic) {{ inst u: Leaf [2] (p: {expr}); }}"
         ));
+        assert!(
+            matches!(errors.as_slice(), [AnalyzerError::IncompatibleAssignment {
+                src,
+                kind: crate::analyzer_error::IncompatibleAssignmentKind::InstanceWidth {
+                    width: 8, total: 16,
+                },
+                ..
+            }] if src == "fill literal"),
+            "{expr}: {errors:#?}"
+        );
     }
     for (port, instances, expr) in [
         ("logic<8>", "", "'0"),
@@ -581,4 +591,19 @@ fn instance_array_checks_unbased_unsized_literals_at_one_bit() {
         assert!(errors.is_empty(), "{code}\n{errors:#?}");
     }
     assert_incompatible("module Leaf(p: input bit<8>[2]) {} module Top { inst u: Leaf(p: '0); }");
+}
+
+#[test]
+fn invalid_port_width_does_not_trigger_a_fill_literal_error() {
+    // Constant folding can leave a zero-width result even when only one arm is a fill.
+    for expr in ["if 1'b1 ? a : '0", "if 1'b1 ? '0 : a"] {
+        let errors = analyze(&format!(
+            "module Leaf(p: input logic<8>) {{}}
+             module Top(a: input logic<0>) {{ inst u: Leaf [2] (p: {expr}); }}"
+        ));
+        assert!(
+            matches!(errors.as_slice(), [AnalyzerError::ZeroSize { .. }]),
+            "{expr}: {errors:#?}"
+        );
+    }
 }
