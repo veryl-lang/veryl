@@ -211,6 +211,13 @@ pub(crate) fn eval_assignment_rhs(
         if has_pattern(expr) || (dst.is_array() && matches!(expr, ir::Expression::Ternary(..))) {
             error = check_pattern(context, expr, dst);
         }
+        // A packed fold would discard the item boundaries of an unpacked
+        // concatenation, including one selected by a constant condition.
+        !(dst.is_array()
+            && matches!(
+                expr,
+                ir::Expression::Concatenation(..) | ir::Expression::Ternary(..)
+            ))
     });
     error
 }
@@ -428,6 +435,18 @@ pub struct ArrayLiteralExpression {
 }
 
 impl ArrayLiteralExpression {
+    /// A conditional can supply a row at any nesting depth. Its two arms
+    /// share the dimensions not consumed by the surrounding braces.
+    pub fn conditional_row_type(&self, dst: &ir::Type) -> Option<ir::Type> {
+        if self.index.len() >= dst.array.dims() || !matches!(self.expr, ir::Expression::Ternary(..))
+        {
+            return None;
+        }
+        let mut row = dst.clone();
+        row.array.drain(..self.index.len());
+        Some(row)
+    }
+
     /// An item can supply several elements through a whole row or a slice.
     pub fn array_reference(&self) -> Option<&ir::Factor> {
         if let ir::Expression::Term(factor) = &self.expr
@@ -918,6 +937,25 @@ pub(crate) fn lower_assignment_pattern(
         }
         return;
     }
+    // In an unpacked concatenation each operand supplies one element
+    // here (10.10). A packed replication stays inside that element.
+    if let ir::Expression::Concatenation(items, comptime) = expr
+        && matches_unpacked_concatenation(ty, items.len())
+    {
+        let mut values = Vec::with_capacity(items.len());
+        for (mut value, repeat) in std::mem::take(items) {
+            if repeat.is_some() {
+                let token = value.token_range();
+                value = ir::Expression::Concatenation(
+                    vec![(value, repeat)],
+                    Box::new(Comptime::create_unknown(token)),
+                );
+                value.eval_comptime(context, None);
+            }
+            values.push(ir::ArrayLiteralItem::Value(Box::new(value), None));
+        }
+        *expr = ir::Expression::ArrayLiteral(values, comptime.clone());
+    }
     match expr {
         ir::Expression::Ternary(_, yes, no, _) => {
             lower_assignment_pattern(context, yes, ty);
@@ -1263,24 +1301,25 @@ fn eval_array_literal_expressions(
 
     let mut value: Option<Value> = None;
     let mut prev = None;
-    for expr in exprs {
+    for mut expr in exprs {
+        if prev.as_ref() != Some(&expr.index)
+            && let Some(part) = value.take()
+        {
+            ret.push(part);
+        }
+        if let Some(ty) = expr.conditional_row_type(r#type) {
+            let Some(values) = eval_array_literal_values(context, &ty, &mut expr.expr)? else {
+                return Ok(None);
+            };
+            ret.extend(values);
+            continue;
+        }
         if let Some(factor) = expr.array_reference() {
             let Some(values) = factor.array_values(context) else {
                 return Ok(None);
             };
-            if let Some(part) = value.take() {
-                ret.push(part);
-            }
             ret.extend(values);
-            prev = None;
             continue;
-        }
-
-        if prev != Some(expr.index.clone())
-            && let Some(x) = value
-        {
-            ret.push(x);
-            value = None;
         }
 
         let mut part_type = r#type.clone();

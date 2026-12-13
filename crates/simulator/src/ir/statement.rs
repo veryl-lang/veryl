@@ -198,7 +198,17 @@ fn array_pattern_elements(
 
     let mut out = Vec::with_capacity(elements);
     for array_expr in &array_exprs {
-        if let Some(factor) = array_expr.array_reference() {
+        if let Some(row) = array_expr.conditional_row_type(r#type) {
+            let Some(count) = row.total_array() else {
+                return Ok(None);
+            };
+            let Some(values) =
+                array_pattern_elements(context, &array_expr.expr, &row, width, count)?
+            else {
+                return Ok(None);
+            };
+            out.extend(values);
+        } else if let Some(factor) = array_expr.array_reference() {
             out.extend(super::expression::array_reference_elements(
                 context,
                 factor,

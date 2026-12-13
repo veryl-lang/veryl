@@ -1074,9 +1074,9 @@ impl AssignStatement {
                 .resize(count, template);
         }
         if let Some(dst) = self.dst.first()
-            && self.expr.comptime().r#type.is_array()
-            && let Some(count) = self.expr.comptime().r#type.total_array()
-            && let Some(values) = super::function::array_arg_values(context, &self.expr, count)
+            && dst.comptime.r#type.is_array()
+            && let Some(values) =
+                super::function::array_assignment_values(context, &self.expr, &dst.comptime.r#type)
             && let Some(prefix) = dst.index.eval_value(context)
             && let Some(variable) = context.variables.get(&dst.id)
             && let Some((start, end)) = variable.r#type.array.calc_range(&prefix)

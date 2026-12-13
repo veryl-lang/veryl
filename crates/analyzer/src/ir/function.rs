@@ -193,14 +193,24 @@ pub(crate) struct FunctionValueCache {
     values: HashMap<FunctionValueKey, Value>,
 }
 
-/// The element values behind an unpacked-array actual argument: the folded
-/// array a const reference carries, or the elements of the variable it names.
+/// Evaluate an unpacked input or local assignment in the destination shape.
 /// Partial indices and slices retain the source's flat element order.
-pub(crate) fn array_arg_values(
+pub(crate) fn array_assignment_values(
     context: &mut Context,
     expr: &Expression,
-    len: usize,
+    dst: &crate::ir::Type,
 ) -> Option<Vec<Value>> {
+    let len = dst.total_array()?;
+    if matches!(expr, Expression::ArrayLiteral(..) | Expression::Ternary(..)) {
+        if len > context.config.evaluate_array_limit {
+            return None;
+        }
+        let values = eval_array_literal_values(context, dst, &mut expr.clone()).ok()??;
+        if values.len() != len {
+            return None;
+        }
+        return Some(fit_array_elements(values, dst));
+    }
     let Expression::Term(factor) = expr else {
         return None;
     };
@@ -309,22 +319,8 @@ impl FunctionCall {
                 // way the simulator's inliner does for the same shape.  Having
                 // no `Value`, it cannot key a cache entry either, so a call
                 // taking one is evaluated every time.
-                let total = formal.total_array()?;
-                let values =
-                    if matches!(expr, Expression::ArrayLiteral(..) | Expression::Ternary(..)) {
-                        if total > context.config.evaluate_array_limit {
-                            return None;
-                        }
-                        let formal = formal.clone();
-                        let values = eval_array_literal_values(context, &formal, &mut expr.clone())
-                            .ok()??;
-                        if values.len() != total {
-                            return None;
-                        }
-                        fit_array_elements(values, &formal)
-                    } else {
-                        array_arg_values(context, expr, total)?
-                    };
+                let formal = formal.clone();
+                let values = array_assignment_values(context, expr, &formal)?;
                 cacheable = false;
                 evaluated_arrays.push((id, values));
                 continue;

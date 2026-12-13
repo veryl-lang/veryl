@@ -621,15 +621,16 @@ impl Expression {
         context: &mut Context,
         context_width: Option<usize>,
     ) -> &Comptime {
-        self.eval_comptime_with(context, context_width, |_, _| {})
+        self.eval_comptime_with(context, context_width, |_, _| true)
     }
 
-    /// Inspect typed operands while both conditional arms are still available.
+    /// Inspect typed operands before folding. Return false to defer evaluation
+    /// when the destination requires an aggregate instead of a scalar value.
     pub(crate) fn eval_comptime_with(
         &mut self,
         context: &mut Context,
         context_width: Option<usize>,
-        before_fold: impl FnOnce(&mut Context, &mut Self),
+        before_fold: impl FnOnce(&mut Context, &mut Self) -> bool,
     ) -> &Comptime {
         // Record source legality before replacing the tree with a literal.
         // This is monotonic: later evaluation must not promote a runtime
@@ -641,8 +642,7 @@ impl Expression {
             expr_context.width = expr_context.width.max(context_width.unwrap_or(0));
             self.apply_context(context, expr_context);
         }
-        before_fold(context, self);
-        if evaluate {
+        if before_fold(context, self) && evaluate {
             let value = self.eval_value(context);
             let comptime = self.comptime_mut();
             if comptime.value.is_unknown()

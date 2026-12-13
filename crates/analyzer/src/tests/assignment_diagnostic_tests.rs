@@ -1088,3 +1088,52 @@ fn array_pattern_element_width_determines_constant_dimension() {
     assert!(errors.is_empty(), "{errors:#?}");
     assert_incompatible(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
 }
+
+#[test]
+fn array_pattern_constant_dimensions_follow_element_order() {
+    for (decl, first) in [
+        ("const x: logic<8>[2] = {8'h3c, 8'h96};", "x[0]"),
+        (
+            "const x: logic<8>[2] = if 1'b1 ? {8'h3c, 8'h96} : '{default: '0};",
+            "x[0]",
+        ),
+        (
+            "function f(c: input logic) -> logic<8> {
+            var x: logic<8>[2];
+            x = if c ? '{8'h3c, 8'h96} : '{default: '0};
+            return x[0];
+        }",
+            "f(1'b1)",
+        ),
+        (
+            "function f(x: input logic<4>[2,2]) -> logic<8> {
+            return {x[0][0], x[0][1]};
+        }",
+            "f('{if 1'b1 ? '{4'h3,4'hc} : '{default:'0}, '{4'h9,4'h6}})",
+        ),
+    ] {
+        let code = format!(
+            "module Top(y: output logic<8>) {{
+            {decl}
+            const N: u32 = if {first} == 8'h3c ? 2 : 3;
+            var a: logic<8>[N];
+            let b: logic<8>[2] = '{{default:'0}};
+            assign a = b;
+            assign y = a[0];
+        }}"
+        );
+        if decl.starts_with("const") {
+            assert_conversion_warning(&code);
+        } else {
+            let errors = analyze(&code);
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        }
+        let errors = analyze(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, AnalyzerError::IncompatibleAssignment { .. })),
+            "{code}\n{errors:#?}"
+        );
+    }
+}

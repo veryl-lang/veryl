@@ -10635,6 +10635,72 @@ fn array_pattern_conditional_assignment_with_rows() {
 }
 
 #[test]
+fn array_pattern_unpacked_concatenation_keeps_item_order() {
+    let code = r#"
+    module Top(c: input logic, y: output logic<16>, z: output logic<16>) {
+        function pair(x: input logic<8>[2]) -> logic<16> { return {x[0], x[1]}; }
+        const X: logic<8>[2] = {8'h3c, 8'h96};
+        assign y = {X[0], X[1]};
+        assign z = pair(if c ? {4'hf + 4'h1, 4'h8 << 2} : {4'h3 repeat 2, 4'hc repeat 2});
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        for (c, expected) in [(1, 0x1020), (0, 0x33cc)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
+fn array_pattern_local_conditional_in_constant_function() {
+    let code = r#"
+    module Top(y: output logic<32>) {
+        function f(c: input logic) -> logic<16> {
+            var x: logic<8>[2];
+            x = if c ? '{8'h3c, 8'h96} : '{4'hf + 4'h1, 4'h8 << 2};
+            return {x[0], x[1]};
+        }
+        const V: logic<32> = {f(1'b1), f(1'b0)};
+        assign y = V;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c961020, 32, false));
+    }
+}
+
+#[test]
+fn array_pattern_conditional_row_in_function_argument() {
+    let code = r#"
+    module Top(c: input logic, y: output logic<16>, z: output logic<16>) {
+        function matrix(x: input logic<4>[2, 2]) -> logic<16> {
+            return {x[0][0], x[0][1], x[1][0], x[1][1]};
+        }
+        const OTHER: logic<4>[2] = '{4'h9, 4'h6};
+        const V: logic<16> = matrix('{if 1'b1 ? '{4'h3, 4'hc} : '{default: '0}, OTHER});
+        assign y = V;
+        assign z = matrix('{if c ? '{4'h3, 4'hc} : '{default: '0}, OTHER});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        for (c, expected) in [(1, 0x3c96), (0, 0x0096)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
 fn function_call_array_literal_arg_shapes() {
     let code = r#"
     module Top (
