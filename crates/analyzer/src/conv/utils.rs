@@ -217,12 +217,13 @@ fn eval_expr_inner(
             // array connection's width, or a conditional's untaken pattern.
             let fill = port.is_some_and(|(instances, _)| !instances.is_empty())
                 && is_fill_expression(&expr);
+            let pattern = has_pattern(&expr);
             let mut pattern_error = None;
             let mut comptime = expr
                 .eval_comptime_with(context, dst_type.total_width(), |context, expr| {
                     // A ternary can also hide an incompatible whole row in
                     // the arm discarded by folding, even without a literal.
-                    if has_pattern(expr)
+                    if pattern
                         || (dst_type.is_array() && matches!(expr, ir::Expression::Ternary(..)))
                     {
                         pattern_error = check_pattern(context, expr, &dst_type);
@@ -250,6 +251,7 @@ fn eval_expr_inner(
                 } else {
                     let width = match (fill, allow_anonymous) {
                         (true, _) => PortWidth::Fill,
+                        _ if pattern && !instances.is_empty() => PortWidth::Pattern,
                         (_, true) if has_port_destination(&expr) => PortWidth::SelfDetermined,
                         (_, false) if expr.is_self_determined() => PortWidth::SelfDetermined,
                         _ => PortWidth::Contextual,
@@ -5905,7 +5907,7 @@ fn check_pattern(
     };
 
     let mut actual = 0usize;
-    let mut default = false;
+    let mut default = None;
     for item in items {
         let (value, count) = match item {
             ir::ArrayLiteralItem::Value(value, repeat) => {
@@ -5916,27 +5918,13 @@ fn check_pattern(
                 };
                 (value, n)
             }
-            // Scalar defaults apply recursively (10.9.1). A nested pattern
-            // still has to fit the subarray it initializes.
             ir::ArrayLiteralItem::Defaul(value) => {
-                if default {
+                if default.replace(value.as_mut()).is_some() {
                     return Some(AnalyzerError::multiple_default(
                         MultipleDefaultKind::ArrayLiteral,
                         "default",
                         &literal.token,
                     ));
-                }
-                default = true;
-                // A row can initialize every matching inner subarray. Make
-                // each implicit level explicit for subsequent IR lowering.
-                if dst.is_array() && default_descends(&element, value) {
-                    **value = nested_default(value.as_ref().clone());
-                }
-                if members.is_none()
-                    && (has_pattern(value) || value.comptime().r#type.is_array())
-                    && let Some(error) = check_pattern(context, value, &element)
-                {
-                    return Some(error);
                 }
                 continue;
             }
@@ -5955,8 +5943,27 @@ fn check_pattern(
         }
         actual = end;
     }
+    if let Some(value) = default.as_deref_mut() {
+        // A row can initialize every matching inner subarray. Make each
+        // implicit level explicit for subsequent IR lowering (10.9.1).
+        if dst.is_array() && default_descends(&element, value) {
+            *value = nested_default(value.clone());
+        }
+        if has_pattern(value) || value.comptime().r#type.is_array() {
+            if let Some(members) = members {
+                // Each remaining member supplies its own context (10.9.2).
+                for member in members.iter().skip(actual) {
+                    if let Some(error) = check_pattern(context, value, &member.r#type) {
+                        return Some(error);
+                    }
+                }
+            } else if let Some(error) = check_pattern(context, value, &element) {
+                return Some(error);
+            }
+        }
+    }
     let mut expected = size?;
-    if default {
+    if default.is_some() {
         // A wider vector arm can supply additional positions for a default.
         // Positional patterns still have to cover the declared destination.
         if !dst.is_array() && dst.width().dims() == 1 && !dst.is_struct() {
@@ -6116,6 +6123,7 @@ enum PortWidth {
     SelfDetermined,
     Contextual,
     Fill,
+    Pattern,
 }
 
 // Explicit and shorthand connections use the same direction and instance
@@ -6129,14 +6137,7 @@ fn check_port_assignment(
     syntax: Option<&Expression>,
     width: PortWidth,
 ) {
-    if invalid_instance_width(
-        context,
-        port,
-        &actual.r#type,
-        instances,
-        &token,
-        matches!(width, PortWidth::Fill),
-    ) {
+    if invalid_instance_width(context, port, &actual.r#type, instances, &token, &width) {
         return;
     }
     let element = actual.for_instance_port(port, instances);
@@ -6190,7 +6191,7 @@ fn invalid_instance_width(
     actual: &ir::Type,
     instances: &ShapeRef,
     token: &TokenRange,
-    fill: bool,
+    sizing: &PortWidth,
 ) -> bool {
     if instances.is_empty()
         || context.in_generic
@@ -6204,12 +6205,14 @@ fn invalid_instance_width(
     let (Some(width), Some(connection)) = (port.total_width(), actual.total_width()) else {
         return false;
     };
-    // An unsized fill is one bit in a self-determined context (5.7.1).
-    // Other width-zero expressions can result from an invalid declaration.
-    let connection = match connection {
-        0 if fill => 1,
-        0 => return false,
-        n => n,
+    let connection = match (sizing, connection) {
+        // An assignment pattern takes the port type even in a conditional
+        // arm (10.8). A wider opposite arm still widens the result.
+        (PortWidth::Pattern, n) => n.max(width),
+        // An unsized fill is one bit in a self-determined context (5.7.1).
+        (PortWidth::Fill, 0) => 1,
+        (_, 0) => return false,
+        (_, n) => n,
     };
     if width == 0 || width == connection {
         return false;

@@ -785,6 +785,63 @@ fn packed_patterns_in_mixed_conditionals_use_the_assignment_context() {
 }
 
 #[test]
+fn instance_array_conditional_patterns_contribute_the_port_width() {
+    for expr in [
+        "if c ? '{default:1'b1} : a",
+        "if c ? a : '{1'b1 repeat 4}",
+        "if 1'b1 ? a : '{1'b0,1'b1,1'b0,1'b1}",
+    ] {
+        for width in [2, 4, 5, 8, 9] {
+            let code = format!(
+                "module Leaf(p: input logic<4>) {{}}
+                 module Top(a: input logic<{width}>, c: input logic) {{
+                    inst u: Leaf [2] (p: {expr});
+                 }}"
+            );
+            if matches!(width, 5 | 9) {
+                assert_incompatible(&code);
+            } else {
+                let errors = analyze(&code);
+                assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn struct_default_patterns_must_fit_each_member() {
+    for (width, expr, valid) in [
+        (2, "'{a,b}", true),
+        (2, "'{a}", false),
+        (2, "'{a,b,b}", false),
+        (3, "'{a,b}", false),
+        (2, "if 1'b1 ? '{a,b} : '{a}", false),
+        (2, "row", false),
+    ] {
+        let code = format!(
+            "module Top(a: input logic, b: input logic, row: input logic[2]) {{
+                struct S {{ x: logic<2>, y: logic<{width}>, }}
+                var v: S;
+                assign v = '{{default: {expr}}};
+             }}"
+        );
+        let errors = analyze(&code);
+        if valid {
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        } else {
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::MismatchType { .. }
+                        | AnalyzerError::IncompatibleAssignment { .. }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn patterns_check_subarrays_and_struct_members() {
     for (ty, expr, valid) in [
         ("logic<2>", "'{'{a,b},'{a,b}}", false),

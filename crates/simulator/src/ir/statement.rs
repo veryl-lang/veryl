@@ -5225,8 +5225,8 @@ fn conv_assign_statements_inner(
                 Some(dst_type.width()),
                 &mut expr_clone,
             )
-            .unwrap()
-            .unwrap();
+            .map_err(|_| SimulatorError::unsupported_description(&src.token))?
+            .ok_or_else(|| SimulatorError::unsupported_description(&src.token))?;
 
             let mut result = Vec::new();
             for array_expr in array_exprs {
