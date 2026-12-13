@@ -1732,6 +1732,15 @@ impl Conv<&InstDeclaration> for ir::Declaration {
         context.pop_modport_signatures();
 
         let component_arc = component?;
+        let mut array = Shape::default();
+        if let Some(x) = &value.component_instantiation_opt0 {
+            let exprs: Vec<_> = x.array.as_ref().into();
+            for expr in exprs {
+                let (_, value) = eval_size(context, expr, false)?;
+                array.push(value)
+            }
+        }
+
         match component_arc.as_ref() {
             ir::Component::Module(component) => {
                 let inst = value.identifier.text();
@@ -1761,7 +1770,8 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                                 .get(&path)
                                 .and_then(|id| component.variables.get(id))
                                 .map(|v| v.kind);
-                            let connects = get_port_connects(context, port, &path, dst_type, token);
+                            let connects =
+                                get_port_connects(context, port, &path, dst_type, &array, token);
                             context.inst_port_kind = None;
                             let Ok(connects) = connects else {
                                 continue;
@@ -1848,15 +1858,6 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             }
             ir::Component::Interface(component) => {
                 context.insert_inst_signature(value.identifier.as_ref(), &sig);
-
-                let mut array = Shape::default();
-                if let Some(x) = &value.component_instantiation_opt0 {
-                    let exprs: Vec<_> = x.array.as_ref().into();
-                    for expr in exprs {
-                        let (_, value) = eval_size(context, expr, false)?;
-                        array.push(value)
-                    }
-                }
 
                 let base = value.identifier.text();
                 context.extract_interface_member(

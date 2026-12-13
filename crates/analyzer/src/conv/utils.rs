@@ -196,6 +196,22 @@ pub fn eval_expr(
     syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
+    eval_expr_inner(
+        context,
+        dst_type,
+        syntax,
+        allow_anonymous,
+        Default::default(),
+    )
+}
+
+fn eval_expr_inner(
+    context: &mut Context,
+    dst_type: Option<ir::Type>,
+    syntax: &Expression,
+    allow_anonymous: bool,
+    instances: &ShapeRef,
+) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = syntax.into();
     let expr: IrResult<ir::Expression> = Conv::conv(context, syntax);
 
@@ -205,7 +221,8 @@ pub fn eval_expr(
         let mut comptime = if let Some(dst_type) = dst_type {
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
-            check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
+            let actual = comptime.for_instance_port(&dst_type, instances);
+            check_compatibility_inner(context, &dst_type, &actual, &token, Some(syntax));
             check_strict_array_literal(context, &dst_type, &expr);
 
             comptime.r#type = dst_type;
@@ -4776,6 +4793,7 @@ pub fn get_port_connects(
     port: &InstPortItem,
     port_path: &VarPath,
     port_type: &ir::Type,
+    instances: &ShapeRef,
     token: TokenRange,
 ) -> IrResult<PortConnects> {
     let mut ret = vec![];
@@ -4863,11 +4881,12 @@ pub fn get_port_connects(
         }
     } else if let Some(x) = &port.inst_port_item_opt {
         let allow_anonymous = context.inst_port_kind != Some(VarKind::Input);
-        let (_, expr) = eval_expr(
+        let (_, expr) = eval_expr_inner(
             context,
             (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
+            instances,
         )?;
 
         // An anonymous or unassignable output has no destination to check.
@@ -4878,11 +4897,12 @@ pub fn get_port_connects(
             expr.is_self_determined()
         };
         if checked {
+            let actual = expr.comptime().for_instance_port(port_type, instances);
             if is_output {
-                check_output(context, expr.comptime());
+                check_output(context, &actual);
             } else {
                 // eval_expr has already checked the input type.
-                check_port_width(context, port_type, expr.comptime(), &token);
+                check_port_width(context, port_type, &actual, &token);
             }
         }
 
@@ -4890,11 +4910,12 @@ pub fn get_port_connects(
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
+        let actual = comptime.for_instance_port(port_type, instances);
         if is_output {
-            check_output(context, &comptime);
+            check_output(context, &actual);
         } else {
-            check_compatibility(context, port_type, &comptime, &token);
-            check_port_width(context, port_type, &comptime, &token);
+            check_compatibility(context, port_type, &actual, &token);
+            check_port_width(context, port_type, &actual, &token);
         }
 
         comptime.token = token;
@@ -5466,7 +5487,7 @@ pub fn check_compatibility(
 // Folding can hide both a concatenation and the difference between a string
 // literal and a string object. Inspect the original result expressions only,
 // excluding conditions, case labels and replication counts.
-fn all_results(expr: &Expression, matches: &impl Fn(&Factor) -> bool) -> bool {
+fn all_results(expr: &Expression, matches: &mut impl FnMut(&Factor) -> bool) -> bool {
     let conditional = &expr.if_expression;
     let last = &conditional.expression01;
     let operand = &last.expression02;
@@ -5505,7 +5526,7 @@ fn all_results(expr: &Expression, matches: &impl Fn(&Factor) -> bool) -> bool {
 // IEEE 1800-2023 6.16 and 11.4.12.2 allow a concatenation of literals
 // to act as an integral value, even when the analyzer gives it type string.
 fn is_literal_string(expr: &Expression) -> bool {
-    all_results(expr, &|factor| match factor {
+    all_results(expr, &mut |factor| match factor {
         Factor::StringLiteral(_) => true,
         Factor::LBraceConcatenationListRBrace(x) => {
             let items: Vec<_> = x.concatenation_list.as_ref().into();
@@ -5515,19 +5536,61 @@ fn is_literal_string(expr: &Expression) -> bool {
     })
 }
 
-// In a one-dimensional unpacked array context each scalar item supplies one
-// element (IEEE 1800-2023 10.10). The packed width inferred for the braces
-// alone cannot establish a shape mismatch.
-fn is_unpacked_concat(dst: &ir::Type, expr: &Expression) -> bool {
+// Each conditional result has its own assignment context (IEEE 1800-2023
+// 10.8). A concatenation and an assignment pattern can therefore supply the
+// same unpacked array even when the inferred expression type is packed.
+fn is_unpacked_array_expression(context: &mut Context, dst: &ir::Type, expr: &Expression) -> bool {
     let [size] = dst.array.as_slice() else {
         return false;
     };
-    all_results(expr, &|factor| {
-        let Factor::LBraceConcatenationListRBrace(x) = factor else {
+    all_results(expr, &mut |factor| match factor {
+        // The concatenation evaluator accepts only scalar operands here, so
+        // each item supplies one element (10.10).
+        Factor::LBraceConcatenationListRBrace(x) => {
+            size.is_none_or(|n| n == x.concatenation_list.concatenation_list_list.len() + 1)
+        }
+        Factor::QuoteLBraceArrayLiteralListRBrace(x) => {
+            size.is_none_or(|n| pattern_matches_size(context, &x.array_literal_list, n))
+        }
+        _ => false,
+    })
+}
+
+// Count elements without materializing repetitions or expanding a default.
+fn pattern_matches_size(
+    context: &mut Context,
+    list: &ArrayLiteralList,
+    mut remaining: usize,
+) -> bool {
+    let items: Vec<_> = list.into();
+    let mut default = false;
+    for item in items {
+        let ArrayLiteralItemGroup::ExpressionArrayLiteralItemOpt(x) =
+            item.array_literal_item_group.as_ref()
+        else {
+            default = true;
+            continue;
+        };
+        let count = if let Some(repeat) = &x.array_literal_item_opt {
+            let Ok(mut expr) = Conv::conv(context, repeat.expression.as_ref()) else {
+                return false;
+            };
+            let Some(count) =
+                eval_repeat(context, &mut expr).and_then(|value| value.to_usize_saturating())
+            else {
+                // An unresolved repeat count cannot prove a shape mismatch.
+                return true;
+            };
+            count
+        } else {
+            1
+        };
+        let Some(next) = remaining.checked_sub(count) else {
             return false;
         };
-        size.is_none_or(|n| n == x.concatenation_list.concatenation_list_list.len() + 1)
-    })
+        remaining = next;
+    }
+    default || remaining == 0
 }
 
 fn check_compatibility_inner(
@@ -5566,7 +5629,7 @@ fn check_compatibility_inner(
 
     let from = &src.r#type;
     let warning = if shape_mismatch {
-        syntax.is_some_and(|expr| is_unpacked_concat(dst, expr))
+        syntax.is_some_and(|expr| is_unpacked_array_expression(context, dst, expr))
     } else if dst.is_array() || from.is_array() {
         // The clock annotation is specific to Veryl. The packed elements
         // can still be equivalent under IEEE 1800-2023 6.22.2 and 7.6.

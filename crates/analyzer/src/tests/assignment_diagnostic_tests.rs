@@ -43,6 +43,62 @@ fn incompatible_array_ports_are_errors() {
 }
 
 #[test]
+fn instance_arrays_distribute_matching_unpacked_dimensions() {
+    // IEEE 1800-2023 23.3.3.5. The leading dimensions select an instance.
+    for direction in ["input", "output"] {
+        for connection in ["p", "p: p"] {
+            let drive = if direction == "output" {
+                "assign p = '0;"
+            } else {
+                ""
+            };
+            for (instances, actual, valid) in [
+                ("[2]", "[2]", true),
+                ("[2, 3]", "[2, 3]", true),
+                ("[2]", "[3]", false),
+                ("[2, 3]", "[3, 2]", false),
+                ("[2]", "[2, 1]", false),
+                ("", "[2]", false),
+            ] {
+                let code = format!(
+                    "module Leaf(p: {direction} logic<8>) {{ {drive} }}
+                     module Top(p: {direction} logic<8>{actual}) {{
+                         inst u: Leaf {instances} ({connection});
+                     }}"
+                );
+                if valid {
+                    let errors = analyze(&code);
+                    assert!(errors.is_empty(), "{code}\n{errors:#?}");
+                } else {
+                    assert_incompatible(&code);
+                }
+            }
+        }
+    }
+
+    // A scalar conversion applies to each instance independently.
+    assert_conversion_warning(
+        "module Leaf(p: input bit<8>) {}
+         module Top(p: input logic<8>[2]) { inst u: Leaf [2] (p: p); }",
+    );
+
+    // The port's own dimensions remain after selecting an instance. An
+    // actual matching the port alone is broadcast to all instances.
+    for actual in ["[3]", "[2, 3]", "[2, 4]"] {
+        let code = format!(
+            "module Leaf(p: input logic<8>[3]) {{}}
+             module Top(p: input logic<8>{actual}) {{ inst u: Leaf [2] (p); }}"
+        );
+        if actual == "[2, 4]" {
+            assert_incompatible(&code);
+        } else {
+            let errors = analyze(&code);
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        }
+    }
+}
+
+#[test]
 fn output_connections_check_the_actual_destination_type() {
     for connection in ["y: y", "y"] {
         for (source_type, drive) in [("p::E", "p::E::A"), ("bit<8>", "'0")] {
@@ -218,6 +274,12 @@ fn unpacked_concatenation_uses_the_destination_shape() {
         "({a, b})",
         "{8'd1, 8'd2}",
         "if c ? {a, b} : {b, a}",
+        "if c ? {a, b} : '{b, a}",
+        "if c ? '{a, b} : {b, a}",
+        "if c ? {a, b} : '{default: a}",
+        "if c ? {a, b} : '{a repeat 2}",
+        "case c { 1'b0: {a, b}, default: '{b, a}, }",
+        "switch { c: {a, b}, default: '{b, a}, }",
     ] {
         for body in [
             format!("assign y = {expr};"),
@@ -236,6 +298,13 @@ fn unpacked_concatenation_uses_the_destination_shape() {
         "module Top(a: input logic<8>, y: output logic<8>[3]) { assign y = {a, a}; }",
     );
     assert_incompatible("module Top(a: input logic<16>, y: output logic<8>[2]) { assign y = a; }");
+    for other in ["'{a}", "'{a, b, a}", "'{a repeat 3}", "{a, b, a}", "a"] {
+        assert_incompatible(&format!(
+            "module Top(c: input logic, a: input logic<8>, b: input logic<8>, y: output logic<8>[2]) {{
+                assign y = if c ? {{a, b}} : {other};
+            }}"
+        ));
+    }
 }
 
 #[test]
