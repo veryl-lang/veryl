@@ -2250,9 +2250,8 @@ fn tb_inherit_sliced_array_param() {
 
 #[test]
 fn tb_inherit_signed_array_param_sign_extends() {
-    // A sliced/inherited array parameter copies source-width element values, so
-    // a narrower signed source must be sign-extended to the destination width:
-    // `M[1] = {-3, -4}` (i8) into i32 must read -3 (0xFFFFFFFD), not 0x000000FD.
+    // Convert each signed element in the assignment pattern. A whole-array
+    // override requires equivalent elements, so i8[2] cannot directly drive i32[2].
     let code = r#"
     module Top #(
         param M: i8 [2, 2] = '{'{1, 2}, '{-3, -4}},
@@ -2260,7 +2259,7 @@ fn tb_inherit_signed_array_param_sign_extends() {
         o: output logic<32>,
     ) {
         inst u_sub: Sub #(
-            YS: M[1],
+            YS: '{M[1][0], M[1][1]},
         ) (
             o,
         );

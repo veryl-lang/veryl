@@ -607,3 +607,138 @@ fn invalid_port_width_does_not_trigger_a_fill_literal_error() {
         );
     }
 }
+
+#[test]
+fn clock_reset_array_connections_check_the_elements() {
+    for kind in ["clock", "reset", "pkg::C"] {
+        for expr in [
+            "{a[0], a[1]}",
+            "'{a[0], a[1]}",
+            "if c ? {a[0], a[1]} : '{default: a[0]}",
+        ] {
+            let code = format!(
+                "package pkg {{ struct C {{ clk: clock, }} }}
+                 module Leaf(p: input {kind}[2]) {{}}
+                 module Top(a: input logic[2], c: input logic) {{ inst u: Leaf(p: {expr}); }}"
+            );
+            let errors = analyze(&code);
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::ImplicitClockConversion { .. }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+            let typed = code.replace("a: input logic[2]", &format!("a: input {kind}[2]"));
+            let errors = analyze(&typed);
+            assert!(errors.is_empty(), "{typed}\n{errors:#?}");
+        }
+    }
+}
+
+#[test]
+fn array_parameter_overrides_require_equivalent_elements() {
+    for (src, dst) in [
+        ("i8", "i32"),
+        ("logic<8>", "logic<16>"),
+        ("bit<8>", "bit<4>"),
+    ] {
+        for (dim, init, param) in [
+            ("[2]", "'{1,2}", "P"),
+            ("[2]", "'{1,2}", "P: P"),
+            ("[2,2]", "'{'{1,2},'{3,4}}", "P: P[1]"),
+        ] {
+            assert_incompatible(&format!(
+                "module Leaf #(param P: {dst}[2] = '{{0,0}},) {{}}
+                 module Top #(param P: {src}{dim} = {init},) {{ inst u: Leaf #({param},) (); }}"
+            ));
+        }
+    }
+}
+
+#[test]
+fn instance_array_checks_width_of_operations_on_fills() {
+    for expr in [
+        "~'0",
+        "-'1",
+        "+'0",
+        "'0 | '1",
+        "'1 << 2",
+        "'0 + '1",
+        "if c ? ~'0 : '1",
+    ] {
+        assert_incompatible(&format!(
+            "module Leaf(p: input logic<8>) {{}}
+             module Top(c: input logic) {{ inst u: Leaf [2] (p: {expr}); }}"
+        ));
+    }
+    for expr in ["~8'b0", "'1 as u8", "if c ? '0 : 8'd0", "'0 | 16'h1234"] {
+        let code = format!(
+            "module Leaf(p: input logic<8>) {{}}
+             module Top(c: input logic) {{ inst u: Leaf [2] (p: {expr}); }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+    }
+}
+
+#[test]
+fn array_pattern_sizes_are_checked_before_folding() {
+    for expr in [
+        "if c ? '{a,b} : '{a}",
+        "if c ? '{a,b,b} : '{a,b}",
+        "if 1'b1 ? '{a,b} : '{a repeat 3}",
+        "case c {1'b0: '{a,b}, default: '{a},}",
+        "switch {c: '{a}, default: '{a,b},}",
+    ] {
+        for body in [
+            format!("assign y = {expr};"),
+            format!("inst u: Leaf(p: {expr},y);"),
+        ] {
+            let code = format!(
+                "module Leaf(p: input logic<8>[2], y: output logic<8>[2]) {{assign y = p;}}
+                 module Top(a: input logic<8>, b: input logic<8>, c: input logic, y: output logic<8>[2]) {{ {body} }}"
+            );
+            let errors = analyze(&code);
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::MismatchType {
+                        kind: crate::analyzer_error::MismatchTypeKind::ArrayDimension {
+                            expected: 2,
+                            ..
+                        },
+                        ..
+                    }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
+    let errors = analyze(
+        "module Top(c: input logic, a: input logic<8>, y: output logic<8>[2]) {
+            assign y = if c ? '{a repeat 2} : '{default: a};
+         }",
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    for dim in ["", "[2]"] {
+        let code = format!(
+            "module Leaf(p: input logic<8>) {{}}
+             module Top {{inst u: Leaf {dim} (p: '{{1'b0, 1'b1}});}}"
+        );
+        let errors = analyze(&code);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::ArrayDimension {
+                        expected: 8,
+                        actual: 2
+                    },
+                    ..
+                }]
+            ),
+            "{code}\n{errors:#?}"
+        );
+    }
+}

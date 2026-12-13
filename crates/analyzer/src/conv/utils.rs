@@ -190,25 +190,13 @@ fn format_positive_type_name(r#type: &ir::Type) -> Option<String> {
     Some(r#type.to_string())
 }
 
-enum EvalTarget<'a> {
-    Assignment,
-    ParameterOverride,
-    Port(&'a ShapeRef, TokenRange),
-}
-
 pub fn eval_expr(
     context: &mut Context,
     dst_type: Option<ir::Type>,
     syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
-    eval_expr_inner(
-        context,
-        dst_type,
-        syntax,
-        allow_anonymous,
-        EvalTarget::Assignment,
-    )
+    eval_expr_inner(context, dst_type, syntax, allow_anonymous, None)
 }
 
 fn eval_expr_inner(
@@ -216,7 +204,7 @@ fn eval_expr_inner(
     dst_type: Option<ir::Type>,
     syntax: &Expression,
     allow_anonymous: bool,
-    target: EvalTarget,
+    port: Option<(&ShapeRef, TokenRange)>,
 ) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = syntax.into();
     let expr: IrResult<ir::Expression> = Conv::conv(context, syntax);
@@ -225,32 +213,55 @@ fn eval_expr_inner(
         check_anonymous(context, &expr, allow_anonymous, token);
 
         let mut comptime = if let Some(dst_type) = dst_type {
+            // Folding can discard the operands that determine an instance
+            // array connection's width, or a conditional's untaken pattern.
+            let fill = port.is_some_and(|(instances, _)| !instances.is_empty())
+                && is_fill_expression(&expr);
+            let pattern_error =
+                check_pattern_before_folding(context, &mut expr, syntax, &dst_type, port.is_some());
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
-            if let EvalTarget::Port(instances, port_token) = target {
-                let check_width = if allow_anonymous {
-                    has_port_destination(&expr)
+            if let Some((expected, actual, location)) = pattern_error {
+                // A mixed concatenation/pattern with the wrong shape cannot
+                // use the contextual unpacked concatenation exception.
+                if dst_type.array_shape_mismatch(&comptime) {
+                    check_compatibility_inner(context, &dst_type, &comptime, &token, None);
                 } else {
-                    expr.is_self_determined()
-                };
-                check_port_assignment(
-                    context,
-                    &dst_type,
-                    &comptime,
-                    instances,
-                    port_token,
-                    Some(syntax),
-                    check_width,
-                );
+                    context.insert_error(AnalyzerError::mismatch_type(
+                        MismatchTypeKind::ArrayDimension { expected, actual },
+                        &location,
+                    ));
+                }
+                comptime.r#type = dst_type;
+                return Ok((comptime, expr));
+            }
+            if let Some((instances, port_token)) = port {
+                if context.inst_port_kind == Some(VarKind::Input)
+                    && dst_type.include_clock_reset()
+                    && is_unpacked_array_expression(&dst_type, syntax)
+                {
+                    let mut element = dst_type.clone();
+                    element.array.clear();
+                    check_clock_array_elements(context, &element, &expr);
+                } else {
+                    let width = match (fill, allow_anonymous) {
+                        (true, _) => PortWidth::Fill,
+                        (_, true) if has_port_destination(&expr) => PortWidth::SelfDetermined,
+                        (_, false) if expr.is_self_determined() => PortWidth::SelfDetermined,
+                        _ => PortWidth::Contextual,
+                    };
+                    check_port_assignment(
+                        context,
+                        &dst_type,
+                        &comptime,
+                        instances,
+                        port_token,
+                        Some(syntax),
+                        width,
+                    );
+                }
             } else {
-                check_compatibility_inner(
-                    context,
-                    &dst_type,
-                    &comptime,
-                    &token,
-                    Some(syntax),
-                    matches!(target, EvalTarget::ParameterOverride),
-                );
+                check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
             }
             check_strict_array_literal(context, &dst_type, &expr);
 
@@ -4738,20 +4749,12 @@ pub fn get_overridden_params(
                 .get_type()
                 .and_then(|x| size_in_component_scope(context, x).ok());
 
-            let shorthand;
-            let expression = if let Some(x) = &param.inst_parameter_item_opt {
-                x.expression.as_ref()
+            let mut expr = if let Some(x) = &param.inst_parameter_item_opt {
+                eval_expr(context, target_type.clone(), &x.expression, false)?
             } else {
-                shorthand = Expression::from(param.identifier.as_ref());
-                &shorthand
+                let src: Expression = param.identifier.as_ref().into();
+                eval_expr(context, target_type.clone(), &src, false)?
             };
-            let mut expr = eval_expr_inner(
-                context,
-                target_type.clone(),
-                expression,
-                false,
-                EvalTarget::ParameterOverride,
-            )?;
 
             // Carry an array override's element values as a NumericArray so the
             // signature distinguishes them and eval_const_assign can materialize it.
@@ -4854,7 +4857,7 @@ pub fn get_port_connects(
             Some(port_type.clone()),
             expression,
             false,
-            EvalTarget::Port(instances, token),
+            Some((instances, token)),
         )?;
 
         let (dst_path, dst_select) = if let Some(x) = &port.inst_port_item_opt {
@@ -4928,7 +4931,7 @@ pub fn get_port_connects(
             (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
-            EvalTarget::Port(instances, token),
+            Some((instances, token)),
         )?;
 
         // An output has no destination type until the connection is evaluated.
@@ -4940,7 +4943,7 @@ pub fn get_port_connects(
                 instances,
                 token,
                 None,
-                true,
+                PortWidth::SelfDetermined,
             );
         }
 
@@ -4948,7 +4951,15 @@ pub fn get_port_connects(
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
-        check_port_assignment(context, port_type, &comptime, instances, token, None, true);
+        check_port_assignment(
+            context,
+            port_type,
+            &comptime,
+            instances,
+            token,
+            None,
+            PortWidth::SelfDetermined,
+        );
 
         comptime.token = token;
         let expr = ir::Expression::Term(Box::new(ir::Factor::Variable(
@@ -5513,7 +5524,7 @@ pub fn check_compatibility(
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
-    check_compatibility_inner(context, dst, src, token, None, false);
+    check_compatibility_inner(context, dst, src, token, None);
 }
 
 // Folding can hide both a concatenation and the difference between a string
@@ -5571,7 +5582,7 @@ fn is_literal_string(expr: &Expression) -> bool {
 // Each conditional result has its own assignment context (IEEE 1800-2023
 // 10.8). A concatenation and an assignment pattern can therefore supply the
 // same unpacked array even when the inferred expression type is packed.
-fn is_unpacked_array_expression(context: &mut Context, dst: &ir::Type, expr: &Expression) -> bool {
+fn is_unpacked_array_expression(dst: &ir::Type, expr: &Expression) -> bool {
     let [size] = dst.array.as_slice() else {
         return false;
     };
@@ -5581,53 +5592,95 @@ fn is_unpacked_array_expression(context: &mut Context, dst: &ir::Type, expr: &Ex
         Factor::LBraceConcatenationListRBrace(x) => {
             size.is_none_or(|n| n == x.concatenation_list.concatenation_list_list.len() + 1)
         }
-        Factor::QuoteLBraceArrayLiteralListRBrace(x) => {
-            size.is_none_or(|n| pattern_matches_size(context, &x.array_literal_list, n))
-        }
+        // Conditional patterns have already been sized before folding.
+        Factor::QuoteLBraceArrayLiteralListRBrace(_) => true,
         _ => false,
     })
 }
 
-// Count elements without materializing repetitions or expanding a default.
-fn pattern_matches_size(
+// Ordinary array literals are sized when expanded. A packed input port
+// or an unselected conditional arm can bypass that expansion.
+fn check_pattern_before_folding(
     context: &mut Context,
-    list: &ArrayLiteralList,
-    mut remaining: usize,
-) -> bool {
-    let items: Vec<_> = list.into();
-    let mut default = false;
-    for item in items {
-        let ArrayLiteralItemGroup::ExpressionArrayLiteralItemOpt(x) =
-            item.array_literal_item_group.as_ref()
-        else {
-            default = true;
-            continue;
-        };
-        let count = if let Some(repeat) = &x.array_literal_item_opt {
-            let Ok(mut expr) = Conv::conv(context, repeat.expression.as_ref()) else {
-                return false;
-            };
-            let Some(count) =
-                eval_repeat(context, &mut expr).and_then(|value| value.to_usize_saturating())
-            else {
-                // An unresolved repeat count cannot prove a shape mismatch.
-                return true;
-            };
-            count
-        } else {
-            1
-        };
-        let Some(next) = remaining.checked_sub(count) else {
-            return false;
-        };
-        remaining = next;
+    expr: &mut ir::Expression,
+    syntax: &Expression,
+    dst: &ir::Type,
+    port: bool,
+) -> Option<(usize, usize, TokenRange)> {
+    match expr {
+        ir::Expression::ArrayLiteral(..) if port && !dst.is_array() => {}
+        ir::Expression::Ternary(..) => {
+            // A packed vector arm can widen the other arm beyond the
+            // destination width. Only pure packed patterns inherit it.
+            if !dst.is_array()
+                && !all_results(syntax, &mut |x| {
+                    matches!(x, Factor::QuoteLBraceArrayLiteralListRBrace(_))
+                })
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
-    default || remaining == 0
+    pattern_dimension_error(context, expr, dst.array.as_slice(), dst.width().as_slice())
+}
+
+// Check both arms, including ones that eval_array_literal_values will
+// never evaluate. Count repetitions without expanding the array (10.9.1).
+fn pattern_dimension_error(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    array: &[Option<usize>],
+    width: &[Option<usize>],
+) -> Option<(usize, usize, TokenRange)> {
+    match expr {
+        ir::Expression::Ternary(_, yes, no, _) => {
+            pattern_dimension_error(context, yes, array, width)
+                .or_else(|| pattern_dimension_error(context, no, array, width))
+        }
+        ir::Expression::ArrayLiteral(items, literal) => {
+            let (size, array, width) = if let Some((size, rest)) = array.split_first() {
+                (*size, rest, width)
+            } else {
+                let (size, rest) = width.split_first()?;
+                (*size, array, rest)
+            };
+            let mut actual = 0usize;
+            let mut default = false;
+            for item in items {
+                let value = match item {
+                    ir::ArrayLiteralItem::Value(value, repeat) => {
+                        let n = if let Some(repeat) = repeat {
+                            eval_repeat(context, repeat)?.to_usize_saturating()?
+                        } else {
+                            1
+                        };
+                        actual = actual.saturating_add(n);
+                        value
+                    }
+                    ir::ArrayLiteralItem::Defaul(value) => {
+                        default = true;
+                        value
+                    }
+                };
+                if let Some(error) = pattern_dimension_error(context, value, array, width) {
+                    return Some(error);
+                }
+            }
+            let expected = size?;
+            (actual > expected || (!default && actual != expected)).then_some((
+                expected,
+                actual,
+                literal.token,
+            ))
+        }
+        _ => None,
+    }
 }
 
 // Unpacked array assignments require equivalent element types (IEEE
 // 1800-2023 7.6, 6.22.2). Enum destinations are checked separately.
-fn array_elements_mismatch(dst: &ir::Type, src: &ir::Type, parameter_override: bool) -> bool {
+fn array_elements_mismatch(dst: &ir::Type, src: &ir::Type) -> bool {
     if !dst.is_array() || !src.is_array() || dst.is_scalar_enum() {
         return false;
     }
@@ -5641,12 +5694,10 @@ fn array_elements_mismatch(dst: &ir::Type, src: &ir::Type, parameter_override: b
     if !dst.kind.is_bit_sized() || !src.kind.is_bit_sized() {
         return false;
     }
-    // An inherited parameter is materialized at the declared element width.
-    let width_mismatch = !parameter_override
-        && dst
-            .total_width()
-            .zip(src.total_width())
-            .is_some_and(|(a, b)| a != b);
+    let width_mismatch = dst
+        .total_width()
+        .zip(src.total_width())
+        .is_some_and(|(a, b)| a != b);
     width_mismatch
         || dst.is_4state() != src.is_4state()
         || dst.signed != src.signed
@@ -5659,7 +5710,6 @@ fn check_compatibility_inner(
     src: &ir::Comptime,
     token: &TokenRange,
     syntax: Option<&Expression>,
-    parameter_override: bool,
 ) {
     if check_strict_type_assignment(context, dst, &src.r#type, token)
         || (context.inst_port_kind == Some(VarKind::Inout)
@@ -5682,7 +5732,7 @@ fn check_compatibility_inner(
     let from = &src.r#type;
     let shape_mismatch = dst.array_shape_mismatch(src);
     if !shape_mismatch {
-        if array_elements_mismatch(dst, from, parameter_override) {
+        if array_elements_mismatch(dst, from) {
             context.insert_error(AnalyzerError::incompatible_assignment(
                 &from.to_string(),
                 &dst.to_string(),
@@ -5702,7 +5752,7 @@ fn check_compatibility_inner(
     }
 
     let warning = if shape_mismatch {
-        syntax.is_some_and(|expr| is_unpacked_array_expression(context, dst, expr))
+        syntax.is_some_and(|expr| is_unpacked_array_expression(dst, expr))
     } else if dst.is_array() || from.is_array() {
         // Equivalent packed elements can still differ in Veryl clock annotations.
         dst.has_clock_reset_member() && from.is_4state()
@@ -5740,6 +5790,12 @@ fn has_port_destination(expr: &ir::Expression) -> bool {
         && !matches!(expr, ir::Expression::Term(x) if matches!(x.as_ref(), ir::Factor::Anonymous(_)))
 }
 
+enum PortWidth {
+    SelfDetermined,
+    Contextual,
+    Fill,
+}
+
 // Explicit and shorthand connections use the same direction and instance
 // selection. For explicit inputs, retain the syntax before constant folding.
 fn check_port_assignment(
@@ -5749,9 +5805,16 @@ fn check_port_assignment(
     instances: &ShapeRef,
     token: TokenRange,
     syntax: Option<&Expression>,
-    check_width: bool,
+    width: PortWidth,
 ) {
-    if invalid_instance_width(context, port, &actual.r#type, instances, &token, syntax) {
+    if invalid_instance_width(
+        context,
+        port,
+        &actual.r#type,
+        instances,
+        &token,
+        matches!(width, PortWidth::Fill),
+    ) {
         return;
     }
     let element = actual.for_instance_port(port, instances);
@@ -5771,22 +5834,30 @@ fn check_port_assignment(
         return;
     }
     let location = syntax.map(TokenRange::from).unwrap_or(token);
-    check_compatibility_inner(context, dst, src, &location, syntax, false);
-    if check_width && (instances.is_empty() || actual.r#type.is_array()) {
+    check_compatibility_inner(context, dst, src, &location, syntax);
+    if matches!(width, PortWidth::SelfDetermined)
+        && (instances.is_empty() || actual.r#type.is_array())
+    {
         check_port_width(context, dst, src, &token);
     }
 }
 
-fn is_fill_expression(expr: &Expression) -> bool {
-    all_results(expr, &mut |factor| {
-        let Factor::Number(number) = factor else {
-            return false;
-        };
-        let Number::IntegralNumber(n) = number.number.as_ref() else {
-            return false;
-        };
-        matches!(n.integral_number.as_ref(), IntegralNumber::AllBit(_))
-    })
+// Determine which operands supply the width before folding (IEEE 1800-2023
+// Table 11-21). A shift count, exponent or condition has its own width.
+fn is_fill_expression(expr: &ir::Expression) -> bool {
+    match expr {
+        ir::Expression::Term(_) => expr.unbased_unsized_literal_token().is_some(),
+        ir::Expression::Unary(op, x, _) => !op.unary_x_self_determined() && is_fill_expression(x),
+        ir::Expression::Binary(x, op, y, _) => {
+            *op != Op::As
+                && !op.binary_op_self_determined()
+                && !op.binary_x_self_determined()
+                && is_fill_expression(x)
+                && (op.binary_y_self_determined() || is_fill_expression(y))
+        }
+        ir::Expression::Ternary(_, yes, no, _) => is_fill_expression(yes) && is_fill_expression(no),
+        _ => false,
+    }
 }
 
 // A packed connection to an array of instances either broadcasts a single
@@ -5797,7 +5868,7 @@ fn invalid_instance_width(
     actual: &ir::Type,
     instances: &ShapeRef,
     token: &TokenRange,
-    syntax: Option<&Expression>,
+    fill: bool,
 ) -> bool {
     if instances.is_empty()
         || context.in_generic
@@ -5814,7 +5885,7 @@ fn invalid_instance_width(
     // An unsized fill is one bit in a self-determined context (5.7.1).
     // Other width-zero expressions can result from an invalid declaration.
     let connection = match connection {
-        0 if syntax.is_some_and(is_fill_expression) => 1,
+        0 if fill => 1,
         0 => return false,
         n => n,
     };
@@ -5914,21 +5985,46 @@ pub fn check_function_arg_aggregate(
     }
 }
 
+// The packed type inferred for a concatenation loses the annotations
+// of its individual elements. Check the original elements at the binding.
+fn check_clock_array_elements(
+    context: &mut Context,
+    dst: &ir::Type,
+    expr: &ir::Expression,
+) -> bool {
+    match expr {
+        ir::Expression::Ternary(_, yes, no, _) => {
+            check_clock_array_elements(context, dst, yes)
+                || check_clock_array_elements(context, dst, no)
+        }
+        ir::Expression::Concatenation(items, _) => items.iter().any(|(x, _)| {
+            check_implicit_clock_conversion(context, dst, x.comptime(), &x.token_range())
+        }),
+        ir::Expression::ArrayLiteral(items, _) => items.iter().any(|item| match item {
+            ir::ArrayLiteralItem::Value(x, _) | ir::ArrayLiteralItem::Defaul(x) => {
+                check_implicit_clock_conversion(context, dst, x.comptime(), &x.token_range())
+            }
+        }),
+        _ => check_implicit_clock_conversion(context, dst, expr.comptime(), &expr.token_range()),
+    }
+}
+
 /// Reject implicit conversion to a clock/reset-typed input port or
 /// function argument, or to a struct one having clock/reset members.
 /// `$sv` ports are SystemVerilog-typed and never reach this check, which
-/// keeps the SystemVerilog boundary unchecked by design.
+/// keeps the SystemVerilog boundary unchecked by design. Returns true
+/// after reporting a conversion so an array connection can stop at one.
 pub fn check_implicit_clock_conversion(
     context: &mut Context,
     dst: &ir::Type,
     src: &Comptime,
     token: &TokenRange,
-) {
+) -> bool {
     if !dst.include_clock_reset() {
-        return;
+        return false;
     }
     if src.r#type.is_unknown() || src.r#type.is_systemverilog() || src.is_const {
-        return;
+        return false;
     }
     let ok = if dst.is_clock() {
         src.r#type.is_clock()
@@ -5945,6 +6041,7 @@ pub fn check_implicit_clock_conversion(
             &[],
         ));
     }
+    !ok
 }
 
 pub fn check_module_with_unevaluable_generic_parameters(ident: &Identifier) -> bool {
