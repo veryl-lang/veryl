@@ -3,8 +3,8 @@ use crate::conv::checker::portability::check_initial_assign_system_function_args
 use crate::conv::utils::{
     CaseOperand, TbMethodCallPosition, TypePosition, argument_list, assign_rhs_context_type,
     build_for_range, build_for_statement, case_patterns, check_assign_clock_domain,
-    eval_array_range_assign, eval_assign_statement, eval_case_target, eval_expr, eval_variable,
-    expand_connect, expand_connect_const, function_call, get_return_str,
+    eval_array_range_assign, eval_assign_statement, eval_assignment, eval_case_target, eval_expr,
+    eval_variable, expand_connect, expand_connect_const, function_call, get_return_str,
     hoist_component_method_call, single_function_call_factor, switch_condition, tb_method_call,
     to_hier_assign_destination, try_infer_decl_type, try_infer_var_assign,
 };
@@ -377,16 +377,13 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             return Ok(ir::StatementBlock(vec![statement]));
                         }
 
-                        if let Some(mut dst) = dst.to_assign_destination(context, false) {
-                            let mut expr = if let Some(inferred) = inferred {
-                                inferred
-                            } else {
-                                let ctx_type = assign_rhs_context_type(context, &dst);
-                                eval_expr(context, Some(ctx_type), &x.assignment.expression, false)?
-                            };
-
-                            let statements =
-                                eval_assign_statement(context, &mut dst, &mut expr, token)?;
+                        if let Some(statements) = eval_assignment(
+                            context,
+                            dst,
+                            &x.assignment.expression,
+                            inferred,
+                            token,
+                        )? {
                             Ok(ir::StatementBlock(statements))
                         } else {
                             // check expression even if dst can't be determined

@@ -1602,3 +1602,22 @@ fn multidimensional_union_array_member_write() {
         &[("o", "96'h4444000000000000")],
     );
 }
+
+#[test]
+fn packed_assignment_patterns_preserve_selected_bits() {
+    check_struct_array(
+        r#"
+        var a: s_t<2, 3>;
+        always_comb {
+            a = '0;
+            a[0][i] = '{8'h12, 8'h34};
+            a[1][2].hdr = if i[0] ? '{1'b1, 1'b0, 1'b1, 1'b0, 1'b0, 1'b1, 1'b0, 1'b1} : 8'h00;
+            a[1][2].body = '{1'b1 repeat 8};
+        }
+        assign o = a;
+        assign p = a[1][2];
+        "#,
+        &[],
+        &[("o", "96'ha5ff00000000000012340000"), ("p", "16'ha5ff")],
+    );
+}

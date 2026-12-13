@@ -18,8 +18,8 @@ use crate::conv::checker::port::{check_direction, check_port_default_value, chec
 use crate::conv::checker::portability::check_statement_after_if_reset;
 use crate::conv::context::{FunctionOutputBinding, RuntimeFunctionEffect};
 use crate::conv::utils::{
-    TypePosition, assign_rhs_context_type, check_assign_clock_domain, eval_array_range_assign,
-    eval_assign_statement, eval_clock, eval_const_assign, eval_expr, eval_factor_symbol,
+    TypePosition, check_assign_clock_domain, eval_array_range_assign, eval_assign_statement,
+    eval_assignment, eval_clock, eval_const_assign, eval_expr, eval_factor_symbol,
     eval_factor_symbol_external, eval_generate_for_range, eval_reset, eval_size, eval_type,
     eval_variable, expand_connect, expand_connect_const, get_component, get_instantiated_component,
     get_overridden_params, get_port_connects, get_return_str, insert_port_connect,
@@ -1014,20 +1014,9 @@ impl Conv<&AssignDeclaration> for ir::Declaration {
                     return Ok(ir::Declaration::new_comb(statements));
                 }
 
-                if let Some(mut dst) = dst.to_assign_destination(context, false) {
-                    let mut expr = if let Some(inferred) = inferred {
-                        inferred
-                    } else {
-                        let ctx_type = assign_rhs_context_type(context, &dst);
-                        eval_expr(context, Some(ctx_type), &value.expression, false)?
-                    };
-
-                    let statements = eval_assign_statement(context, &mut dst, &mut expr, token)?;
-
-                    Ok(ir::Declaration::new_comb(statements))
-                } else {
-                    Err(ir_error!(token))
-                }
+                let statements = eval_assignment(context, dst, &value.expression, inferred, token)?
+                    .ok_or_else(|| ir_error!(token))?;
+                Ok(ir::Declaration::new_comb(statements))
             }
             AssignDestination::LBraceAssignConcatenationListRBrace(x) => {
                 let items: Vec<_> = x.assign_concatenation_list.as_ref().into();

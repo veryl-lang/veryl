@@ -196,12 +196,12 @@ pub fn eval_expr(
     syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
-    eval_expr_inner(context, dst_type, syntax, allow_anonymous, None)
+    eval_expr_inner(context, |_, _| dst_type, syntax, allow_anonymous, None)
 }
 
 fn eval_expr_inner(
     context: &mut Context,
-    dst_type: Option<ir::Type>,
+    dst_type: impl FnOnce(&mut Context, &ir::Expression) -> Option<ir::Type>,
     syntax: &Expression,
     allow_anonymous: bool,
     port: Option<(&ShapeRef, TokenRange)>,
@@ -212,7 +212,7 @@ fn eval_expr_inner(
     if let Ok(mut expr) = expr {
         check_anonymous(context, &expr, allow_anonymous, token);
 
-        let mut comptime = if let Some(dst_type) = dst_type {
+        let mut comptime = if let Some(dst_type) = dst_type(context, &expr) {
             // Folding can discard the operands that determine an instance
             // array connection's width, or a conditional's untaken pattern.
             let fill = port.is_some_and(|(instances, _)| !instances.is_empty())
@@ -220,8 +220,13 @@ fn eval_expr_inner(
             let mut pattern_error = None;
             let mut comptime = expr
                 .eval_comptime_with(context, dst_type.total_width(), |context, expr| {
-                    pattern_error =
-                        check_pattern_before_folding(context, expr, &dst_type, port.is_some());
+                    // A ternary can also hide an incompatible whole row in
+                    // the arm discarded by folding, even without a literal.
+                    if has_pattern(expr)
+                        || (dst_type.is_array() && matches!(expr, ir::Expression::Ternary(..)))
+                    {
+                        pattern_error = check_pattern(context, expr, &dst_type);
+                    }
                 })
                 .clone();
 
@@ -779,6 +784,154 @@ pub fn check_assign_clock_domain(
     }
 }
 
+pub fn eval_assignment(
+    context: &mut Context,
+    lhs: VarPathSelect,
+    rhs: &Expression,
+    inferred: Option<(Comptime, ir::Expression)>,
+    token: TokenRange,
+) -> IrResult<Option<Vec<ir::Statement>>> {
+    // Lowering maps member and struct array writes to a flat bit range.
+    // Keep the original coordinates for the pattern's assignment context.
+    let dims = lhs.1.dimension();
+    let range = lhs.1.is_range();
+    let Some(mut dst) = lhs.to_assign_destination(context, false) else {
+        return Ok(None);
+    };
+    let mut expr = if let Some(inferred) = inferred {
+        inferred
+    } else {
+        eval_expr_inner(
+            context,
+            |context, expr| {
+                if !dst.select.is_empty()
+                    && has_pattern(expr)
+                    && let Some(ty) = selected_pattern_type(context, &dst, dims, range)
+                {
+                    return Some(ty);
+                }
+                Some(assign_rhs_context_type(context, &dst))
+            },
+            rhs,
+            false,
+            None,
+        )?
+    };
+    eval_assign_statement(context, &mut dst, &mut expr, token).map(Some)
+}
+
+fn has_pattern(expr: &ir::Expression) -> bool {
+    match expr {
+        ir::Expression::ArrayLiteral(..) => true,
+        ir::Expression::Ternary(_, yes, no, _) => has_pattern(yes) || has_pattern(no),
+        _ => false,
+    }
+}
+
+fn selected_pattern_type(
+    context: &mut Context,
+    dst: &ir::AssignDestination,
+    dims: usize,
+    range: bool,
+) -> Option<ir::Type> {
+    let mut packed = dims.checked_sub(dst.index.dimension())?;
+    let mut ty = if let Some(path) = &dst.comptime.part_select {
+        let (member, prefix) = path.part_select.split_last()?;
+        packed = packed.checked_sub(path.base.width().dims())?;
+        for part in prefix {
+            packed = packed.checked_sub(part.r#type.width().dims())?;
+        }
+        member.r#type.clone()
+    } else {
+        dst.comptime.r#type.clone()
+    };
+    ty.array = dst.comptime.r#type.array.clone();
+    if packed != 0 {
+        let rest = ty.width().as_slice().get(packed..)?.to_vec();
+        ty.set_concrete_width(Shape::new(rest));
+        // Even a one-element slice keeps its outer dimension (7.4.5).
+        if range {
+            let len = dst.total_width(context)?.checked_div(ty.total_width()?)?;
+            let mut shape = vec![Some(len)];
+            shape.extend_from_slice(ty.width().as_slice());
+            ty.set_concrete_width(Shape::new(shape));
+        }
+    }
+    Some(ty)
+}
+
+// Positional packed patterns run from the most significant element down.
+// Size each item before concatenating so its neighbors cannot affect its width.
+fn pack_pattern(expr: &mut ir::Expression, ty: &ir::Type) -> Option<()> {
+    if let ir::Expression::Ternary(_, yes, no, comptime) = expr {
+        pack_pattern(yes, ty)?;
+        pack_pattern(no, ty)?;
+        comptime.evaluated = false;
+        return Some(());
+    }
+    let ir::Expression::ArrayLiteral(items, literal) = expr else {
+        return Some(());
+    };
+    let token = literal.token;
+    let PatternLayout {
+        element,
+        size,
+        members,
+    } = pattern_layout(ty)?;
+    let size = size?;
+    let mut parts = vec![];
+    let mut pos = 0usize;
+    let mut default = None;
+    let number = |n: usize| ir::Expression::create_value(Value::new(n as u64, 32, false), token);
+    let mut append = |value: &ir::Expression, item: &ir::Type, count: usize| -> Option<()> {
+        if value.comptime().r#type.is_array() {
+            return None;
+        }
+        let mut value = value.clone();
+        pack_pattern(&mut value, item)?;
+        let cast = ir::Expression::Binary(
+            Box::new(value),
+            Op::As,
+            Box::new(number(item.total_width()?)),
+            Box::new(Comptime::create_unknown(token)),
+        );
+        parts.push((cast, (count > 1).then(|| number(count))));
+        Some(())
+    };
+    let mut emit = |value: &ir::Expression, start: usize, end: usize| -> Option<()> {
+        if let Some(members) = members {
+            for member in members.get(start..end)? {
+                append(value, &member.r#type, 1)?;
+            }
+        } else if end > start {
+            append(value, &element, end - start)?;
+        }
+        Some(())
+    };
+    for item in items {
+        match item {
+            ir::ArrayLiteralItem::Value(value, repeat) => {
+                let count = match repeat {
+                    Some(n) => n.comptime().get_value().ok()?.to_usize_saturating()?,
+                    None => 1,
+                };
+                let end = pos.checked_add(count)?;
+                if end > size {
+                    return None;
+                }
+                emit(value, pos, end)?;
+                pos = end;
+            }
+            ir::ArrayLiteralItem::Defaul(value) => default = Some(value),
+        }
+    }
+    if pos < size {
+        emit(default?, pos, size)?;
+    }
+    *expr = ir::Expression::Concatenation(parts, Box::new(Comptime::create_unknown(token)));
+    Some(())
+}
+
 pub fn eval_assign_statement(
     context: &mut Context,
     dst: &mut ir::AssignDestination,
@@ -792,12 +945,22 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
-    let array_exprs = eval_array_literal(
-        context,
-        Some(&dst.comptime.r#type.array),
-        Some(dst.comptime.r#type.width()),
-        expr,
-    )?;
+    let array_exprs = if !dst.select.is_empty() && !comptime.r#type.is_array() && has_pattern(expr)
+    {
+        // Keep the original (possibly dynamic) bit select on a single write.
+        // Expanding at the base variable would overwrite adjacent members.
+        if pack_pattern(expr, &comptime.r#type).is_some() {
+            expr.eval_comptime(context, width);
+        }
+        None
+    } else {
+        eval_array_literal(
+            context,
+            Some(&dst.comptime.r#type.array),
+            Some(dst.comptime.r#type.width()),
+            expr,
+        )?
+    };
     if let Some(exprs) = array_exprs {
         for mut expr in exprs {
             check_reset_non_elaborative(context, &mut expr.expr);
@@ -4861,7 +5024,7 @@ pub fn get_port_connects(
         };
         eval_expr_inner(
             context,
-            Some(port_type.clone()),
+            |_, _| Some(port_type.clone()),
             expression,
             false,
             Some((instances, token)),
@@ -4935,7 +5098,7 @@ pub fn get_port_connects(
         let allow_anonymous = context.inst_port_kind != Some(VarKind::Input);
         let (_, expr) = eval_expr_inner(
             context,
-            (!is_output).then(|| port_type.clone()),
+            |_, _| (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
             Some((instances, token)),
@@ -5608,36 +5771,14 @@ fn matches_unpacked_concatenation(dst: &ir::Type, len: usize) -> bool {
     matches!(dst.array.as_slice(), [size] if size.is_none_or(|n| n == len))
 }
 
-// Ordinary flat array assignments are sized when expanded. Ports and
-// unselected conditional arms can bypass that expansion (10.8, 10.9).
-fn check_pattern_before_folding(
-    context: &mut Context,
-    expr: &mut ir::Expression,
-    dst: &ir::Type,
-    port: bool,
-) -> Option<AnalyzerError> {
-    match expr {
-        ir::Expression::ArrayLiteral(..) if port || dst.array.dims() > 1 || dst.is_struct() => {}
-        ir::Expression::Ternary(..) => {}
-        _ => return None,
-    }
-    pattern_error(context, expr, dst)
+// Validation and lowering must consume the same dimension at each brace.
+struct PatternLayout<'a> {
+    element: ir::Type,
+    size: Option<usize>,
+    members: Option<&'a [ir::TypeKindMember]>,
 }
 
-// Match positional items against the next dimension or structure member.
-// Count repetitions without materializing them, even in an untaken arm.
-fn pattern_error(
-    context: &mut Context,
-    expr: &mut ir::Expression,
-    dst: &ir::Type,
-) -> Option<AnalyzerError> {
-    if let ir::Expression::Ternary(_, yes, no, _) = expr {
-        return pattern_error(context, yes, dst).or_else(|| pattern_error(context, no, dst));
-    }
-    let ir::Expression::ArrayLiteral(items, literal) = expr else {
-        return subarray_error(dst, expr);
-    };
-
+fn pattern_layout(dst: &ir::Type) -> Option<PatternLayout<'_>> {
     let mut element = dst.clone();
     let (size, members) = if let Some(size) = dst.array.first() {
         element.array.drain(..1);
@@ -5646,8 +5787,40 @@ fn pattern_error(
         element.width_mut().drain(..1);
         (*size, None)
     } else if let ir::TypeKind::Struct(s) = &dst.kind {
-        (Some(s.members.len()), Some(&s.members))
-    } else if matches!(dst.kind, ir::TypeKind::Bit | ir::TypeKind::Logic) {
+        (Some(s.members.len()), Some(s.members.as_slice()))
+    } else {
+        return None;
+    };
+    Some(PatternLayout {
+        element,
+        size,
+        members,
+    })
+}
+
+// Match positional items against the next dimension or structure member.
+// Count repetitions without materializing them, even in an untaken arm.
+fn check_pattern(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    dst: &ir::Type,
+) -> Option<AnalyzerError> {
+    if let ir::Expression::Ternary(_, yes, no, _) = expr {
+        return check_pattern(context, yes, dst).or_else(|| check_pattern(context, no, dst));
+    }
+    let ir::Expression::ArrayLiteral(items, literal) = expr else {
+        return subarray_error(dst, expr);
+    };
+
+    let Some(PatternLayout {
+        element,
+        size,
+        members,
+    }) = pattern_layout(dst)
+    else {
+        if !matches!(dst.kind, ir::TypeKind::Bit | ir::TypeKind::Logic) {
+            return None;
+        }
         // All packed dimensions have already been consumed.
         return Some(AnalyzerError::mismatch_type(
             MismatchTypeKind::Assignment {
@@ -5657,8 +5830,6 @@ fn pattern_error(
             },
             &literal.token,
         ));
-    } else {
-        return None;
     };
 
     let mut actual = 0usize;
@@ -5676,10 +5847,17 @@ fn pattern_error(
             // Scalar defaults apply recursively (10.9.1). A nested pattern
             // still has to fit the subarray it initializes.
             ir::ArrayLiteralItem::Defaul(value) => {
+                if default {
+                    return Some(AnalyzerError::multiple_default(
+                        MultipleDefaultKind::ArrayLiteral,
+                        "default",
+                        &literal.token,
+                    ));
+                }
                 default = true;
                 if members.is_none()
-                    && matches!(value.as_ref(), ir::Expression::ArrayLiteral(..))
-                    && let Some(error) = pattern_error(context, value, &element)
+                    && (has_pattern(value) || value.comptime().r#type.is_array())
+                    && let Some(error) = check_pattern(context, value, &element)
                 {
                     return Some(error);
                 }
@@ -5689,12 +5867,12 @@ fn pattern_error(
         let end = actual.saturating_add(count);
         if let Some(members) = members {
             for member in members.iter().take(end).skip(actual) {
-                if let Some(error) = pattern_error(context, value, &member.r#type) {
+                if let Some(error) = check_pattern(context, value, &member.r#type) {
                     return Some(error);
                 }
             }
         } else if count != 0
-            && let Some(error) = pattern_error(context, value, &element)
+            && let Some(error) = check_pattern(context, value, &element)
         {
             return Some(error);
         }
@@ -5723,9 +5901,6 @@ fn pattern_error(
 
 // A positional item representing a whole row needs a compatible subarray.
 fn subarray_error(dst: &ir::Type, expr: &ir::Expression) -> Option<AnalyzerError> {
-    if !dst.is_array() {
-        return None;
-    }
     if let ir::Expression::Concatenation(items, _) = expr
         && matches_unpacked_concatenation(dst, items.len())
     {

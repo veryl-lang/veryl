@@ -882,3 +882,75 @@ fn multidimensional_clock_patterns_check_each_binding() {
         }
     }
 }
+
+#[test]
+fn selected_patterns_use_the_member_or_element_type() {
+    for (ty, target, pattern, valid) in [
+        ("pkg::S", "y.data", "'{a,b,c,d}", true),
+        ("pkg::S", "y.data", "'{a,b}", false),
+        ("pkg::S<2>", "y[0].data", "'{a,b,c,d}", true),
+        ("pkg::S<2>", "y[0].data", "'{a,b}", false),
+        ("pkg::T<2>", "y[0]", "'{a,b,c}", true),
+        ("pkg::T<2>", "y[0]", "'{a,b}", false),
+        ("logic<8,2>", "y[1]", "'{a,b}", true),
+        ("logic<8,2>", "y[1]", "'{'{a,b}}", false),
+        ("logic<8,2>", "y[1:1]", "'{'{a,b}}", true),
+        ("logic<8,2>", "y[1:1]", "'{a,b}", false),
+        ("logic<8,2>", "y[1+:1]", "'{'{a,b}}", true),
+        ("logic<8,2>", "y[1-:1]", "'{a,b}", false),
+    ] {
+        for rhs in [pattern.to_owned(), format!("if c ? {pattern} : '0")] {
+            let code = format!(
+                "package pkg {{
+                    struct S {{ data: logic<4>, flag: logic, }}
+                    struct T {{ x: logic, y: logic, z: logic, }}
+                 }}
+                 module Top(a: input logic, b: input logic, c: input logic, d: input logic, y: output {ty}) {{
+                     always_comb {{ y = '0; {target} = {rhs}; }}
+                 }}"
+            );
+            let errors = analyze(&code);
+            if valid {
+                assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            } else {
+                assert!(
+                    matches!(errors.as_slice(), [AnalyzerError::MismatchType { .. }]),
+                    "{code}\n{errors:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn continuous_member_pattern_preserves_the_neighboring_field() {
+    for rhs in ["'{a,b,c,d}", "if c ? '{a,b,c,d} : v"] {
+        let code = format!(
+            "package pkg {{ struct S {{ data: logic<4>, flag: logic, }} }}
+             module Top(a: input logic, b: input logic, c: input logic, d: input logic,
+                        v: input logic<4>, y: output pkg::S) {{
+                assign y.data = {rhs};
+                assign y.flag = a;
+             }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+    }
+}
+
+#[test]
+fn unpacked_rows_cannot_initialize_scalar_pattern_items() {
+    for ty in ["logic[2]", "logic<2>", "logic<2>[2]"] {
+        for pattern in ["'{row,row}", "'{row repeat 2}", "'{default:row}"] {
+            for body in [
+                format!("assign y = {pattern};"),
+                format!("inst u: Leaf(p: {pattern}, y);"),
+            ] {
+                assert_incompatible(&format!(
+                    "module Leaf(p: input {ty}, y: output {ty}) {{ assign y = p; }}
+                     module Top(row: input logic[2], y: output {ty}) {{ {body} }}"
+                ));
+            }
+        }
+    }
+}
