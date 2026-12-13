@@ -1,0 +1,6 @@
+module incompatible_assignment_array_element (
+    src: input  logic<8> [2],
+    dst: output bit  <8> [2],
+) {
+    assign dst = src;
+}

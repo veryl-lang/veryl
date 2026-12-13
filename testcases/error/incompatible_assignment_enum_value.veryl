@@ -1,0 +1,5 @@
+module incompatible_assignment_enum_value {
+    enum State: bit<1> {
+        Unknown = 1'bx,
+    }
+}

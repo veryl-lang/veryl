@@ -1,0 +1,15 @@
+---
+source: crates/tests/src/lib.rs
+expression: out
+---
+incompatible_assignment (https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#incompatible_assignment)
+
+  × "logic<8>[3]" can't be assigned to "logic<8>[2]"
+   ╭─[../../testcases/error/incompatible_assignment.veryl:8:21]
+ 7 │ ) {
+ 8 │     inst u: Child ( data );
+   ·                     ──┬─
+   ·                       ╰── Error location
+ 9 │ }
+   ╰────
+  help: the unpacked dimensions disagree; give both sides the same ones
