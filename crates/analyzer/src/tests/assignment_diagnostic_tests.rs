@@ -1070,3 +1070,21 @@ fn array_default_matches_an_inner_row() {
         }
     }
 }
+
+#[test]
+fn array_pattern_element_width_determines_constant_dimension() {
+    // IEEE 1800-2023 10.9.1: the addition is evaluated at the element width.
+    let code = r#"
+        module Top(y: output logic<8>) {
+            function first(x: input logic<8>[2]) -> logic<8> { return x[0]; }
+            const N: u32 = if first('{4'hf + 4'h1, 8'h0}) == 8'h10 ? 2 : 3;
+            var a: logic<8>[N];
+            let b: logic<8>[2] = '{default:'0};
+            assign a = b;
+            assign y = a[0];
+        }
+    "#;
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert_incompatible(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
+}

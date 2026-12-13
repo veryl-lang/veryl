@@ -120,8 +120,22 @@ pub(crate) fn array_literal_element_exprs(
     expr: &air::Expression,
     target: &VariableMeta,
 ) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
-    let r#type = &target.r#type;
-    let elements = target.elements.len();
+    array_pattern_elements(
+        context,
+        expr,
+        &target.r#type,
+        target.width,
+        target.elements.len(),
+    )
+}
+
+fn array_pattern_elements(
+    context: &mut Context,
+    expr: &air::Expression,
+    r#type: &air::Type,
+    width: usize,
+    elements: usize,
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
     if !r#type.is_array() {
         return Ok(None);
     }
@@ -131,7 +145,7 @@ pub(crate) fn array_literal_element_exprs(
         let cond = Conv::conv(context, cond.as_ref())?;
         let mut arm = |expr: &air::Expression| {
             let outer = std::mem::take(&mut context.pending_statements);
-            let values = array_literal_element_exprs(context, expr, target);
+            let values = array_pattern_elements(context, expr, r#type, width, elements);
             let pending = std::mem::replace(&mut context.pending_statements, outer);
             let values = values?
                 .ok_or_else(|| SimulatorError::unsupported_description(&expr.token_range()))?;
@@ -141,7 +155,6 @@ pub(crate) fn array_literal_element_exprs(
         let (no, no_stmts) = arm(no)?;
         let cond =
             super::expression::guard_deferred(context, cond, Clone::clone, yes_stmts, no_stmts);
-        let width = target.width;
         let values = yes
             .into_iter()
             .zip(no)
@@ -185,10 +198,12 @@ pub(crate) fn array_literal_element_exprs(
 
     let mut out = Vec::with_capacity(elements);
     for array_expr in &array_exprs {
-        if let Some(values) =
-            super::expression::array_slice_elements(context, &array_expr.expr, Some(r#type))?
-        {
-            out.extend(values);
+        if let Some(factor) = array_expr.array_reference() {
+            out.extend(super::expression::array_reference_elements(
+                context,
+                factor,
+                Some(r#type),
+            )?);
         } else {
             out.push(ProtoExpression::conv_for(
                 context,
@@ -5049,9 +5064,17 @@ fn conv_assign_statements_inner(
             let dst0 = &src.dst[0];
             if let Some(dst_shape) = remaining_array_shape(context, &dst0.id, &dst0.index) {
                 let total: usize = dst_shape.iter().map(|d| d.unwrap_or(1)).product();
-                if let Some(elements) =
-                    super::expression::array_slice_elements(context, &src.expr, None)?
-                {
+                let elements =
+                    if matches!(src.expr, air::Expression::Ternary(..)) && dst0.select.is_empty() {
+                        let meta = &context.scope().variable_meta[&dst0.id];
+                        let width = meta.width;
+                        let mut ty = meta.r#type.clone();
+                        ty.array = dst_shape.clone();
+                        array_pattern_elements(context, &src.expr, &ty, width, total)?
+                    } else {
+                        super::expression::array_slice_elements(context, &src.expr, None)?
+                    };
+                if let Some(elements) = elements {
                     if elements.len() != total {
                         return Err(SimulatorError::unsupported_description(&src.token));
                     }

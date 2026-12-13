@@ -428,6 +428,18 @@ pub struct ArrayLiteralExpression {
 }
 
 impl ArrayLiteralExpression {
+    /// An item can supply several elements through a whole row or a slice.
+    pub fn array_reference(&self) -> Option<&ir::Factor> {
+        if let ir::Expression::Term(factor) = &self.expr
+            && factor.comptime().r#type.is_array()
+            && factor.array_index().is_some()
+        {
+            Some(factor)
+        } else {
+            None
+        }
+    }
+
     pub fn to_var_index(&self) -> VarIndex {
         let mut ret = vec![];
         for i in &self.index {
@@ -920,7 +932,19 @@ pub(crate) fn lower_assignment_pattern(
                         value
                     }
                 };
-                lower_assignment_pattern(context, value, &element);
+                if !element.is_array() && !has_pattern(value) {
+                    // Apply the element width before arithmetic can discard
+                    // a carry or shift out a bit (IEEE 1800-2023 10.9.1).
+                    let mut item = value.comptime().expr_context;
+                    if let Some(width) = element.total_width()
+                        && width > item.width
+                    {
+                        item.width = width;
+                        value.apply_context(context, item);
+                    }
+                } else {
+                    lower_assignment_pattern(context, value, &element);
+                }
             }
         }
         _ => {}
@@ -1240,9 +1264,7 @@ fn eval_array_literal_expressions(
     let mut value: Option<Value> = None;
     let mut prev = None;
     for expr in exprs {
-        if let ir::Expression::Term(factor) = &expr.expr
-            && factor.array_index().is_some_and(VarIndex::is_range)
-        {
+        if let Some(factor) = expr.array_reference() {
             let Some(values) = factor.array_values(context) else {
                 return Ok(None);
             };
@@ -1304,7 +1326,9 @@ pub(crate) fn eval_array_literal_values(
     expr: &mut ir::Expression,
 ) -> IrResult<Option<Vec<Value>>> {
     if let ir::Expression::Ternary(condition, yes, no, _) = expr {
-        if !condition.comptime().is_const {
+        // During evaluation of a function body the caller has already
+        // supplied values for its formals, even though they aren't constants.
+        if !condition.comptime().is_const && context.function_ret_var.is_none() {
             return Ok(None);
         }
         let Some(condition) = condition.eval_value(context) else {
