@@ -10530,6 +10530,30 @@ fn function_struct_patterns_use_the_declared_members() {
 }
 
 #[test]
+fn function_array_patterns_in_constants_and_conditionals() {
+    let code = r#"
+    module Top (c: input logic, a: input logic<4>, y: output logic<16>, z: output logic<16>) {
+        function rows(x: input logic<2, 4> [2]) -> logic<16> {
+            return {x[0], x[1]};
+        }
+        const V: logic<16> = rows('{'{4'h3, 4'hc}, '{4'h9, 4'h6}});
+        assign y = V;
+        assign z = rows(if c ? '{'{a, 4'hc}, '{4'h9, 4'h6}} : '{default: '1});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        for (c, expected) in [(1, 0x3c96), (0, 0xffff)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
 fn function_call_array_literal_arg_shapes() {
     let code = r#"
     module Top (

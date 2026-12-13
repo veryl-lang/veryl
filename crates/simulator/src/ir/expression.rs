@@ -3672,7 +3672,7 @@ fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) 
 /// sampling `guard` first: those statements may write what `guard` reads,
 /// and both the branch and the returned expression must see the value from
 /// before them.
-fn guard_deferred(
+pub(crate) fn guard_deferred(
     context: &mut Context,
     guard: ProtoExpression,
     cond: impl FnOnce(&ProtoExpression) -> ProtoExpression,

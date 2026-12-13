@@ -2459,7 +2459,7 @@ fn input_port_array_elements(
         elements
     } else if let Some(elements) = const_array_element_exprs(context, input, Some(target), count)? {
         return Ok(Some(elements));
-    } else if let Some(elements) = array_literal_element_exprs(context, input, target, count)? {
+    } else if let Some(elements) = array_literal_element_exprs(context, input, port)? {
         elements
     } else {
         return input_port_array_variable(context, input, port);

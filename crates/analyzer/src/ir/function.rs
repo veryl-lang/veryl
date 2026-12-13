@@ -1,7 +1,7 @@
 use crate::conv::Context;
 use crate::conv::utils::{
     check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
-    eval_assignment_rhs, lower_assignment_pattern,
+    eval_array_literal_values, eval_assignment_rhs, fit_array_elements, lower_assignment_pattern,
 };
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
@@ -301,20 +301,30 @@ impl FunctionCall {
         let mut evaluated_arrays = Vec::new();
         for (path, expr) in &self.inputs {
             let id = *func.arg_map.get(path)?;
-            let total = context
-                .variables
-                .get(&id)?
-                .r#type
-                .total_array()
-                .unwrap_or(1);
-            if context.variables.get(&id)?.r#type.is_array() {
+            let formal = &context.variables.get(&id)?.r#type;
+            if formal.is_array() {
                 // An unpacked array has no single value to evaluate --
                 // `get_value(&[])` wants one index per dimension -- so the
                 // whole-array actual has to be copied element by element, the
                 // way the simulator's inliner does for the same shape.  Having
                 // no `Value`, it cannot key a cache entry either, so a call
                 // taking one is evaluated every time.
-                let values = array_arg_values(context, expr, total)?;
+                let total = formal.total_array()?;
+                let values =
+                    if matches!(expr, Expression::ArrayLiteral(..) | Expression::Ternary(..)) {
+                        if total > context.config.evaluate_array_limit {
+                            return None;
+                        }
+                        let formal = formal.clone();
+                        let values = eval_array_literal_values(context, &formal, &mut expr.clone())
+                            .ok()??;
+                        if values.len() != total {
+                            return None;
+                        }
+                        fit_array_elements(values, &formal)
+                    } else {
+                        array_arg_values(context, expr, total)?
+                    };
                 cacheable = false;
                 evaluated_arrays.push((id, values));
                 continue;

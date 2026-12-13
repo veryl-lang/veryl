@@ -1298,7 +1298,7 @@ fn eval_array_literal_expressions(
 
 /// Fold an array-literal expression into its per-element values, or `None`
 /// when it isn't a resolvable array literal.
-fn eval_array_literal_values(
+pub(crate) fn eval_array_literal_values(
     context: &mut Context,
     r#type: &ir::Type,
     expr: &mut ir::Expression,
@@ -1391,7 +1391,7 @@ fn insert_const_variable(
 /// hit this because it evaluates each element in the destination type context.
 /// A width that isn't a real one is left untouched: `None`, and `string`, whose
 /// `total_width()` answers 1 while the text lives in the element itself.
-fn fit_array_elements(mut values: Vec<Value>, r#type: &ir::Type) -> Vec<Value> {
+pub(crate) fn fit_array_elements(mut values: Vec<Value>, r#type: &ir::Type) -> Vec<Value> {
     if r#type.is_string() {
         return values;
     }
