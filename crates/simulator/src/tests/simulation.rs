@@ -3880,20 +3880,25 @@ fn inst_multi_dim_array_port_default_value() {
     module Sub (
         i_m: input  logic<8>  [2, 3] = '{'{8'h1, 8'h2, 8'h3}, '{8'h4, 8'h5, 8'h6}},
         i_s: input  Pkg::Pair [2]    = '{default: 8'hc3}                         ,
+        i_t: input  Pkg::Pair [2]    = '{default: 8'hc3 as Pkg::Pair}            ,
         o_m: output logic<8>                                                     ,
         o_s: output logic<8>                                                     ,
+        o_t: output logic<8>                                                     ,
     ) {
         assign o_m = {i_m[0][2], 4'h0} | i_m[1][0];
         assign o_s = {i_s[1].lo, i_s[0].hi};
+        assign o_t = {i_t[1].lo, i_t[0].hi};
     }
 
     module Top (
         o_m: output logic<8>,
         o_s: output logic<8>,
+        o_t: output logic<8>,
     ) {
         inst s: Sub (
             o_m,
             o_s,
+            o_t,
         );
     }
     "#;
@@ -3907,7 +3912,10 @@ fn inst_multi_dim_array_port_default_value() {
         sim.step(&Event::clock(VarId::SYNTHETIC));
 
         assert_eq!(sim.get("o_m").unwrap(), Value::new(0x34, 8, false));
-        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x3c, 8, false));
+        // The integral default descends to each four-bit member. A
+        // matching Pair default initializes each struct as a whole.
+        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x33, 8, false));
+        assert_eq!(sim.get("o_t").unwrap(), Value::new(0x3c, 8, false));
     }
 }
 
