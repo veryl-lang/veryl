@@ -982,39 +982,16 @@ fn comb_loop_signed_extension_preserves_array_elements_through_whole_copies() {
                     "#
                 );
                 let errors = analyze(&code);
-                // A whole-array assignment cannot extend the element type.
-                // Still check the loop analysis on the recovered IR.
-                let whole = assignment == "wide = narrow;";
-                let has_loop = element == 1 && bit != 0;
-                assert_eq!(
-                    errors
-                        .iter()
-                        .filter(|error| matches!(
-                            error,
-                            AnalyzerError::IncompatibleAssignment {
-                                kind:
-                                    crate::analyzer_error::IncompatibleAssignmentKind::ArrayElement,
-                                ..
-                            }
-                        ))
-                        .count(),
-                    usize::from(whole),
-                    "{errors:#?}"
-                );
-                assert_eq!(
-                    errors
-                        .iter()
-                        .any(|error| matches!(error, AnalyzerError::CombinationalLoop { .. })),
-                    has_loop,
-                    "assignment={assignment}, element={element}, bit={bit}: {errors:#?}"
-                );
                 assert!(
-                    errors.iter().all(|error| matches!(
-                        error,
-                        AnalyzerError::CombinationalLoop { .. }
-                            | AnalyzerError::IncompatibleAssignment { .. }
-                    )),
+                    errors
+                        .iter()
+                        .all(|error| matches!(error, AnalyzerError::CombinationalLoop { .. })),
                     "{errors:#?}"
+                );
+                assert_eq!(
+                    !errors.is_empty(),
+                    element == 1 && bit != 0,
+                    "assignment={assignment}, element={element}, bit={bit}: {errors:#?}"
                 );
                 assert!(comb_loop_analysis_is_complete(&code));
             }

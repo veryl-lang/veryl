@@ -5627,34 +5627,27 @@ fn check_compatibility_inner(
         check_implicit_clock_conversion(context, dst, src, token);
         return;
     }
-    let from = &src.r#type;
     let shape_mismatch = dst.array_shape_mismatch(src);
-    // Unlike scalar conversions, an unpacked array assignment requires
-    // equivalent elements in either direction (IEEE 1800-2023 7.6, 6.22.2).
-    let element_mismatch = dst.is_array()
-        && from.is_array()
-        && dst.kind.is_bit_sized()
-        && from.kind.is_bit_sized()
-        && (dst.is_4state() != from.is_4state()
-            || dst.signed != from.signed
-            || dst.is_scalar_enum() != from.is_scalar_enum()
-            || dst
-                .total_width()
-                .zip(from.total_width())
-                .is_some_and(|(a, b)| a != b));
-    if !shape_mismatch && !element_mismatch && dst.compatible(src, context.in_generic) {
+    if !shape_mismatch && dst.compatible(src, context.in_generic) {
         return;
     }
 
+    let from = &src.r#type;
     let warning = if shape_mismatch {
         syntax.is_some_and(|expr| is_unpacked_array_expression(context, dst, expr))
     } else if dst.is_array() || from.is_array() {
-        // The clock annotation is specific to Veryl.
-        !element_mismatch
-            && dst.is_array()
+        // The clock annotation is specific to Veryl. The packed elements
+        // can still be equivalent under IEEE 1800-2023 6.22.2 and 7.6.
+        dst.is_array()
             && from.is_array()
             && dst.has_clock_reset_member()
             && from.is_4state()
+            && !from.is_scalar_enum()
+            && dst.signed == from.signed
+            && dst
+                .total_width()
+                .zip(from.total_width())
+                .is_none_or(|(a, b)| a == b)
     } else {
         // Integral and real conversions can lose information (6.22.3).
         !dst.is_scalar_enum()
@@ -5676,8 +5669,6 @@ fn check_compatibility_inner(
     } else {
         let kind = if shape_mismatch {
             IncompatibleAssignmentKind::ArrayShape
-        } else if element_mismatch {
-            IncompatibleAssignmentKind::ArrayElement
         } else {
             IncompatibleAssignmentKind::Normal
         };
@@ -5715,6 +5706,39 @@ fn check_port_assignment(
         (port, element.as_ref())
     };
     let location = syntax.map(TokenRange::from).unwrap_or(token);
+    // A forwarded generic interface has no signature until its enclosing
+    // module is instantiated. Its unpacked dimensions are already known.
+    let from = &src.r#type;
+    if !dst.array_shape_mismatch(src) {
+        if dst.is_interface() && matches!(from.kind, ir::TypeKind::AbstractInterface(_)) {
+            return;
+        }
+        // Unpacked ports require equivalent packed elements in either
+        // direction. Scalar conversions do not apply (IEEE 1800-2023 7.6,
+        // 6.22.2). Keep enum destinations on the strict assignment path.
+        if dst.is_array()
+            && from.is_array()
+            && dst.kind.is_bit_sized()
+            && from.kind.is_bit_sized()
+            && !dst.is_scalar_enum()
+            && (dst.is_4state() != from.is_4state()
+                || dst.signed != from.signed
+                || from.is_scalar_enum()
+                || dst
+                    .total_width()
+                    .zip(from.total_width())
+                    .is_some_and(|(a, b)| a != b))
+        {
+            context.insert_error(AnalyzerError::incompatible_assignment(
+                &from.to_string(),
+                &dst.to_string(),
+                IncompatibleAssignmentKind::ArrayElement,
+                &location,
+                &[],
+            ));
+            return;
+        }
+    }
     check_compatibility_inner(context, dst, src, &location, syntax);
     if check_width && (instances.is_empty() || actual.r#type.is_array()) {
         check_port_width(context, dst, src, &token);

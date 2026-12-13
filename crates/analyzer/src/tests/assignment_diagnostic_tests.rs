@@ -394,6 +394,18 @@ fn interface_connections_check_instance_dimensions_and_interface_type() {
         }
     }
     for connection in ["p", "p: p"] {
+        // An unspecialized interface can be forwarded to a typed port.
+        let code = format!(
+            "{interfaces}
+            module Forward(p: interface) {{ inst u: Leaf({connection}); }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        // Once instantiated, the concrete interface must match Leaf.
+        assert_incompatible(&format!(
+            "{code}
+            module Top {{ inst p: B; assign p.d = 1'b1; inst u: Forward(p); }}"
+        ));
         assert_incompatible(&format!(
             "{interfaces}
             module Top {{ inst p: B; assign p.d = 1'b1; inst u: Leaf({connection}); }}"
