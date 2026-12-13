@@ -954,3 +954,30 @@ fn unpacked_rows_cannot_initialize_scalar_pattern_items() {
         }
     }
 }
+
+#[test]
+fn array_default_matches_an_inner_row() {
+    for (ty, valid) in [
+        ("logic[2,2,2]", true),
+        ("logic[3,4,2]", true),
+        ("logic[3,2,4]", false),
+        ("logic<2>[3,4,2]", false),
+        ("logic[2]", false),
+    ] {
+        for body in [
+            "assign y = '{default:row};",
+            "inst u: Leaf(p: '{default:row}, y);",
+        ] {
+            let code = format!(
+                "module Leaf(p: input {ty}, y: output {ty}) {{ assign y = p; }}
+                 module Top(row: input logic[2], y: output {ty}) {{ {body} }}"
+            );
+            if valid {
+                let errors = analyze(&code);
+                assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            } else {
+                assert_incompatible(&code);
+            }
+        }
+    }
+}

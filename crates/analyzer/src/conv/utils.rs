@@ -268,6 +268,9 @@ fn eval_expr_inner(
                 check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
             }
             check_strict_array_literal(context, &dst_type, &expr);
+            if dst_type.is_array() {
+                pack_array_elements(context, &mut expr, &dst_type);
+            }
 
             comptime.r#type = dst_type;
             comptime
@@ -860,6 +863,56 @@ fn selected_pattern_type(
     Some(ty)
 }
 
+// A default stops at a matching subaggregate or a simple bit vector.
+// Otherwise it applies recursively (IEEE 1800-2023 6.11.1, 10.9.1–2).
+fn nested_default(value: ir::Expression) -> ir::Expression {
+    let token = value.token_range();
+    ir::Expression::ArrayLiteral(
+        vec![ir::ArrayLiteralItem::Defaul(Box::new(value))],
+        Box::new(Comptime::create_unknown(token)),
+    )
+}
+
+fn default_descends(ty: &ir::Type, value: &ir::Expression) -> bool {
+    if has_pattern(value) {
+        return false;
+    }
+    let src = &value.comptime().r#type;
+    if ty.is_array() || src.is_array() {
+        return ty.array.dims() > src.array.dims();
+    }
+    (ty.is_struct() || ty.width().dims() > 1)
+        && (ty.kind != src.kind || ty.width() != src.width() || ty.signed != src.signed)
+}
+
+// Keep unpacked indices in ascending order. At the packed boundary use
+// the same item sizing and bit order as a standalone packed assignment.
+fn pack_array_elements(context: &mut Context, expr: &mut ir::Expression, ty: &ir::Type) {
+    match expr {
+        ir::Expression::Ternary(_, yes, no, _) => {
+            pack_array_elements(context, yes, ty);
+            pack_array_elements(context, no, ty);
+        }
+        ir::Expression::ArrayLiteral(items, _) => {
+            let mut element = ty.clone();
+            element.array.drain(..1);
+            for item in items {
+                let value = match item {
+                    ir::ArrayLiteralItem::Value(value, _) | ir::ArrayLiteralItem::Defaul(value) => {
+                        value
+                    }
+                };
+                if element.is_array() {
+                    pack_array_elements(context, value, &element);
+                } else if has_pattern(value) && pack_pattern(value, &element).is_some() {
+                    value.eval_comptime(context, element.total_width());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // Positional packed patterns run from the most significant element down.
 // Size each item before concatenating so its neighbors cannot affect its width.
 fn pack_pattern(expr: &mut ir::Expression, ty: &ir::Type) -> Option<()> {
@@ -883,31 +936,37 @@ fn pack_pattern(expr: &mut ir::Expression, ty: &ir::Type) -> Option<()> {
     let mut pos = 0usize;
     let mut default = None;
     let number = |n: usize| ir::Expression::create_value(Value::new(n as u64, 32, false), token);
-    let mut append = |value: &ir::Expression, item: &ir::Type, count: usize| -> Option<()> {
-        if value.comptime().r#type.is_array() {
-            return None;
-        }
-        let mut value = value.clone();
-        pack_pattern(&mut value, item)?;
-        let cast = ir::Expression::Binary(
-            Box::new(value),
-            Op::As,
-            Box::new(number(item.total_width()?)),
-            Box::new(Comptime::create_unknown(token)),
-        );
-        parts.push((cast, (count > 1).then(|| number(count))));
-        Some(())
-    };
-    let mut emit = |value: &ir::Expression, start: usize, end: usize| -> Option<()> {
-        if let Some(members) = members {
-            for member in members.get(start..end)? {
-                append(value, &member.r#type, 1)?;
+    let mut append =
+        |value: &ir::Expression, item: &ir::Type, count: usize, default: bool| -> Option<()> {
+            if value.comptime().r#type.is_array() {
+                return None;
             }
-        } else if end > start {
-            append(value, &element, end - start)?;
-        }
-        Some(())
-    };
+            let mut value = if default && default_descends(item, value) {
+                nested_default(value.clone())
+            } else {
+                value.clone()
+            };
+            pack_pattern(&mut value, item)?;
+            let cast = ir::Expression::Binary(
+                Box::new(value),
+                Op::As,
+                Box::new(number(item.total_width()?)),
+                Box::new(Comptime::create_unknown(token)),
+            );
+            parts.push((cast, (count > 1).then(|| number(count))));
+            Some(())
+        };
+    let mut emit =
+        |value: &ir::Expression, start: usize, end: usize, default: bool| -> Option<()> {
+            if let Some(members) = members {
+                for member in members.get(start..end)? {
+                    append(value, &member.r#type, 1, default)?;
+                }
+            } else if end > start {
+                append(value, &element, end - start, default)?;
+            }
+            Some(())
+        };
     for item in items {
         match item {
             ir::ArrayLiteralItem::Value(value, repeat) => {
@@ -919,14 +978,14 @@ fn pack_pattern(expr: &mut ir::Expression, ty: &ir::Type) -> Option<()> {
                 if end > size {
                     return None;
                 }
-                emit(value, pos, end)?;
+                emit(value, pos, end, false)?;
                 pos = end;
             }
             ir::ArrayLiteralItem::Defaul(value) => default = Some(value),
         }
     }
     if pos < size {
-        emit(default?, pos, size)?;
+        emit(default?, pos, size, true)?;
     }
     *expr = ir::Expression::Concatenation(parts, Box::new(Comptime::create_unknown(token)));
     Some(())
@@ -945,10 +1004,9 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
-    let array_exprs = if !dst.select.is_empty() && !comptime.r#type.is_array() && has_pattern(expr)
-    {
-        // Keep the original (possibly dynamic) bit select on a single write.
-        // Expanding at the base variable would overwrite adjacent members.
+    // Use the same MSB-first order for a whole packed value and a slice.
+    // Keeping one write also preserves dynamic selects and member offsets.
+    let array_exprs = if !comptime.r#type.is_array() && has_pattern(expr) {
         if pack_pattern(expr, &comptime.r#type).is_some() {
             expr.eval_comptime(context, width);
         }
@@ -5855,6 +5913,11 @@ fn check_pattern(
                     ));
                 }
                 default = true;
+                // A row can initialize every matching inner subarray. Make
+                // each implicit level explicit for subsequent IR lowering.
+                if dst.is_array() && default_descends(&element, value) {
+                    **value = nested_default(value.as_ref().clone());
+                }
                 if members.is_none()
                     && (has_pattern(value) || value.comptime().r#type.is_array())
                     && let Some(error) = check_pattern(context, value, &element)
