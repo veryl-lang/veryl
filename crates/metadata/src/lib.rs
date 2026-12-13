@@ -50,7 +50,9 @@ pub use pubfile::{Pubfile, Release};
 pub use publish::Publish;
 pub use semver;
 pub use synth::{Library, Synth};
-pub use test::{ComponentBackendKind, SimType, Test, WaveFormFormat, WaveFormTarget};
+pub use test::{
+    ComponentBackendKind, SimType, Test, WaveFormFormat, WaveFormTarget, WaveFormTimescale,
+};
 pub use wasm_section::{append_wasm_custom_section, wasm_custom_section};
 
 include!(concat!(env!("OUT_DIR"), "/veryl_version.rs"));

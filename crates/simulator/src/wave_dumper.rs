@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use vcd::{self, SimulationCommand, TimescaleUnit};
+use veryl_metadata::WaveFormTimescale;
 
 /// Write adapter backed by a shared `Vec<u8>`, used in tests to capture VCD output.
 pub struct SharedVec(pub Arc<Mutex<Vec<u8>>>);
@@ -65,6 +66,10 @@ pub struct WaveDumper {
     marks: Vec<u32>,
     /// `DIRECT_WRITES` as of the last step.
     direct_writes: u64,
+    /// Waveform time units per simulator time step.
+    time_multiplier: u64,
+    /// Power of ten of the waveform time unit, e.g. -9 for 1ns.
+    timescale_exponent: i8,
 }
 
 /// A stretch of storage holding the variables of one arena.  A step decides
@@ -244,7 +249,14 @@ enum FstState {
 
 impl WaveDumper {
     pub fn new_vcd(io: Box<dyn Write + Send>) -> Self {
+        Self::new_vcd_with_timescale(io, WaveFormTimescale::default())
+    }
+
+    pub fn new_vcd_with_timescale(io: Box<dyn Write + Send>, timescale: WaveFormTimescale) -> Self {
+        let (time_multiplier, timescale_exponent) = timescale.normalized();
         WaveDumper {
+            time_multiplier,
+            timescale_exponent,
             kind: WaveDumperKind::Vcd(VcdDumper {
                 writer: vcd::Writer::new(io),
                 line: Vec::with_capacity(LINE_BUF_CAPACITY),
@@ -260,15 +272,22 @@ impl WaveDumper {
     }
 
     pub fn new_fst(path: &str) -> Self {
+        Self::new_fst_with_timescale(path, WaveFormTimescale::default())
+    }
+
+    pub fn new_fst_with_timescale(path: &str, timescale: WaveFormTimescale) -> Self {
+        let (time_multiplier, timescale_exponent) = timescale.normalized();
         let info = fst_writer::FstInfo {
             start_time: 0,
-            timescale_exponent: -6, // 1us
+            timescale_exponent,
             version: "Veryl Simulator".to_string(),
             date: String::new(),
             file_type: fst_writer::FstFileType::Verilog,
         };
         let header = fst_writer::open_fst(path, &info).expect("failed to create FST file");
         WaveDumper {
+            time_multiplier,
+            timescale_exponent,
             shadow: Vec::new(),
             regions: Vec::new(),
             order: Vec::new(),
@@ -312,7 +331,20 @@ impl WaveDumper {
     pub fn timescale(&mut self) {
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
-                v.writer.timescale(1, TimescaleUnit::US).unwrap();
+                // VCD spells a timescale as 1, 10 or 100 of a unit, the units
+                // being a thousand apart.
+                let exp = self.timescale_exponent;
+                let unit_exp = exp - exp.rem_euclid(3);
+                let magnitude = 10u32.pow(exp.rem_euclid(3) as u32);
+                let unit = match unit_exp {
+                    0 => TimescaleUnit::S,
+                    -3 => TimescaleUnit::MS,
+                    -6 => TimescaleUnit::US,
+                    -9 => TimescaleUnit::NS,
+                    -12 => TimescaleUnit::PS,
+                    _ => TimescaleUnit::FS,
+                };
+                v.writer.timescale(magnitude, unit).unwrap();
             }
             WaveDumperKind::Fst(_) => {
                 // Already set in FstInfo during construction
@@ -436,6 +468,7 @@ impl WaveDumper {
     }
 
     pub fn timestamp(&mut self, time: u64) {
+        let time = time.saturating_mul(self.time_multiplier);
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
                 v.writer.timestamp(time).unwrap();
