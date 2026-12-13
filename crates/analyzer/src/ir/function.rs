@@ -1,7 +1,7 @@
 use crate::conv::Context;
 use crate::conv::utils::{
     check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
-    eval_array_literal, lower_packed_pattern,
+    eval_assignment_rhs, lower_assignment_pattern,
 };
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
@@ -744,23 +744,12 @@ impl Arguments {
                 match direction {
                     Direction::Input => {
                         let arg_type = &arg.comptime.r#type;
-                        // Argument expressions are initially converted without a
-                        // destination type. Apply the resolved formal shape here,
-                        // where the actual-to-formal binding is first available.
-                        if matches!(expr, Expression::ArrayLiteral(..)) {
-                            eval_array_literal(
-                                context,
-                                Some(&arg_type.array),
-                                Some(arg_type.width()),
-                                &mut expr,
-                            )?;
+                        // The formal type is first available at argument binding.
+                        if let Some(error) = eval_assignment_rhs(context, &mut expr, arg_type) {
+                            context.insert_error(error);
+                            return Err(ir_error!(token));
                         }
-                        // A function input is assignment-like. Propagate the
-                        // formal's packed width through the actual expression
-                        // before it can be folded, just as an assignment does.
-                        // Otherwise `f(2'b11 + 2'b01)` evaluates the addition
-                        // at 2 bits even when `f` takes a wider argument.
-                        let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
+                        let expr_comptime = expr.comptime();
                         let expr_token = expr_comptime.token;
                         let expr_type = expr_comptime.r#type.clone();
                         if !crate::conv::utils::check_strict_type_assignment(
@@ -789,7 +778,7 @@ impl Arguments {
                                 &expr_token,
                             );
                         }
-                        lower_packed_pattern(context, &mut expr, arg_type);
+                        lower_assignment_pattern(context, &mut expr, arg_type);
                         inputs.push((path.clone(), expr));
                     }
                     Direction::Output => {

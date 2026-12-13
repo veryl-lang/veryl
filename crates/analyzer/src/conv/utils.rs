@@ -199,6 +199,22 @@ pub fn eval_expr(
     eval_expr_inner(context, |_, _| dst_type, syntax, allow_anonymous, None)
 }
 
+// Assignment-like contexts (10.8) supply both a packed width and the type
+// of each pattern. Check both conditional arms before folding discards one.
+pub(crate) fn eval_assignment_rhs(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    dst: &ir::Type,
+) -> Option<AnalyzerError> {
+    let mut error = None;
+    expr.eval_comptime_with(context, dst.total_width(), |context, expr| {
+        if has_pattern(expr) || (dst.is_array() && matches!(expr, ir::Expression::Ternary(..))) {
+            error = check_pattern(context, expr, dst);
+        }
+    });
+    error
+}
+
 fn eval_expr_inner(
     context: &mut Context,
     dst_type: impl FnOnce(&mut Context, &ir::Expression) -> Option<ir::Type>,
@@ -215,21 +231,11 @@ fn eval_expr_inner(
         let mut comptime = if let Some(dst_type) = dst_type(context, &expr) {
             // Folding can discard the operands that determine an instance
             // array connection's width, or a conditional's untaken pattern.
-            let fill = port.is_some_and(|(instances, _)| !instances.is_empty())
-                && is_fill_expression(&expr);
-            let pattern = has_pattern(&expr);
-            let mut pattern_error = None;
-            let mut comptime = expr
-                .eval_comptime_with(context, dst_type.total_width(), |context, expr| {
-                    // A ternary can also hide an incompatible whole row in
-                    // the arm discarded by folding, even without a literal.
-                    if pattern
-                        || (dst_type.is_array() && matches!(expr, ir::Expression::Ternary(..)))
-                    {
-                        pattern_error = check_pattern(context, expr, &dst_type);
-                    }
-                })
-                .clone();
+            let instance_array = port.is_some_and(|(instances, _)| !instances.is_empty());
+            let fill = instance_array && is_fill_expression(&expr);
+            let pattern = instance_array && has_pattern(&expr);
+            let pattern_error = eval_assignment_rhs(context, &mut expr, &dst_type);
+            let mut comptime = expr.comptime().clone();
 
             if let Some(error) = pattern_error {
                 // A mixed concatenation/pattern with the wrong shape cannot
@@ -251,7 +257,7 @@ fn eval_expr_inner(
                 } else {
                     let width = match (fill, allow_anonymous) {
                         (true, _) => PortWidth::Fill,
-                        _ if pattern && !instances.is_empty() => PortWidth::Pattern,
+                        _ if pattern => PortWidth::Pattern,
                         (_, true) if has_port_destination(&expr) => PortWidth::SelfDetermined,
                         (_, false) if expr.is_self_determined() => PortWidth::SelfDetermined,
                         _ => PortWidth::Contextual,
@@ -270,10 +276,8 @@ fn eval_expr_inner(
                 check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
             }
             check_strict_array_literal(context, &dst_type, &expr);
-            if dst_type.is_array() {
-                pack_array_elements(context, &mut expr, &dst_type);
-            } else if port.is_some() {
-                lower_packed_pattern(context, &mut expr, &dst_type);
+            if dst_type.is_array() || port.is_some() {
+                lower_assignment_pattern(context, &mut expr, &dst_type);
             }
 
             comptime.r#type = dst_type;
@@ -891,11 +895,21 @@ fn default_descends(ty: &ir::Type, value: &ir::Expression) -> bool {
 
 // Keep unpacked indices in ascending order. At the packed boundary use
 // the same item sizing and bit order as a standalone packed assignment.
-fn pack_array_elements(context: &mut Context, expr: &mut ir::Expression, ty: &ir::Type) {
+pub(crate) fn lower_assignment_pattern(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    ty: &ir::Type,
+) {
+    if !ty.is_array() {
+        if has_pattern(expr) && pack_pattern(expr, ty).is_some() {
+            expr.eval_comptime(context, ty.total_width());
+        }
+        return;
+    }
     match expr {
         ir::Expression::Ternary(_, yes, no, _) => {
-            pack_array_elements(context, yes, ty);
-            pack_array_elements(context, no, ty);
+            lower_assignment_pattern(context, yes, ty);
+            lower_assignment_pattern(context, no, ty);
         }
         ir::Expression::ArrayLiteral(items, _) => {
             let mut element = ty.clone();
@@ -906,26 +920,10 @@ fn pack_array_elements(context: &mut Context, expr: &mut ir::Expression, ty: &ir
                         value
                     }
                 };
-                if element.is_array() {
-                    pack_array_elements(context, value, &element);
-                } else {
-                    lower_packed_pattern(context, value, &element);
-                }
+                lower_assignment_pattern(context, value, &element);
             }
         }
         _ => {}
-    }
-}
-
-// Ports, function arguments and returns bypass eval_assign_statement.
-// Lower their packed patterns after checking the original operands (10.8).
-pub(crate) fn lower_packed_pattern(
-    context: &mut Context,
-    expr: &mut ir::Expression,
-    ty: &ir::Type,
-) {
-    if !ty.is_array() && has_pattern(expr) && pack_pattern(expr, ty).is_some() {
-        expr.eval_comptime(context, ty.total_width());
     }
 }
 

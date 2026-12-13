@@ -1190,15 +1190,8 @@ fn conv_function(
     };
 
     let ret_type = if let Some(ret_type) = proeprty.ret.as_ref() {
-        let mut r#type = ret_type.to_ir_type(context, TypePosition::Variable)?;
-        if r#type.is_struct() {
-            r#type.set_concrete_width(Shape::new(vec![r#type.total_width()]));
-            r#type.kind = if r#type.is_2state() {
-                TypeKind::Bit
-            } else {
-                TypeKind::Logic
-            };
-        }
+        // Return patterns need the declared members, including their individual widths.
+        let r#type = ret_type.to_ir_type(context, TypePosition::Variable)?;
         Comptime::from_type(r#type, ClockDomain::None, token)
     } else {
         let r#type = ir::Type::new(TypeKind::Void);

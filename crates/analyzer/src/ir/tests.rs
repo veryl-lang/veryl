@@ -1332,7 +1332,7 @@ fn function() {
   var var4(FuncA.c): logic = 1'hx;
   input var6(FuncB.a): logic = 1'hx;
   output var7(FuncB.b): logic = 1'hx;
-  var var9(FuncC.return): logic<2> = 2'hx;
+  var var9(FuncC.return): struct {x: logic<1>, y: logic<1>} = 2'hx;
   input var10(FuncC.a): struct {x: logic<1>, y: logic<1>} = 2'hx;
   var var11(a): logic = 1'hx;
   var var12(b): logic = 1'hx;

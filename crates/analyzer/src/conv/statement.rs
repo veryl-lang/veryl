@@ -5,7 +5,7 @@ use crate::conv::utils::{
     build_for_range, build_for_statement, case_patterns, check_assign_clock_domain,
     eval_array_range_assign, eval_assign_statement, eval_assignment, eval_case_target, eval_expr,
     eval_variable, expand_connect, expand_connect_const, function_call, get_return_str,
-    hoist_component_method_call, lower_packed_pattern, single_function_call_factor,
+    hoist_component_method_call, lower_assignment_pattern, single_function_call_factor,
     switch_condition, tb_method_call, to_hier_assign_destination, try_infer_decl_type,
     try_infer_var_assign,
 };
@@ -871,7 +871,7 @@ impl Conv<&ReturnStatement> for ir::Statement {
                 &value.expression,
                 false,
             )?;
-            lower_packed_pattern(context, &mut expr, &dst.comptime.r#type);
+            lower_assignment_pattern(context, &mut expr, &dst.comptime.r#type);
             Ok(ir::Statement::Assign(ir::AssignStatement {
                 hier_dst: None,
                 dst: vec![dst],

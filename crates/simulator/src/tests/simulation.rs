@@ -10504,6 +10504,32 @@ fn packed_patterns_in_function_arguments_and_returns() {
 }
 
 #[test]
+fn function_struct_patterns_use_the_declared_members() {
+    let code = r#"
+    module Top (a: input logic<4>, b: input logic<4>, y: output logic<24>) {
+        struct Pair { hi: logic<4>, lo: logic<4>, }
+        function pair(x: input logic<4>, z: input logic<4>) -> Pair {
+            return '{x, z};
+        }
+        function fill() -> Pair {
+            return '{default: 1'b1};
+        }
+        function pass(p: input Pair) -> Pair {
+            return p;
+        }
+        assign y = {pair(a, b), fill(), pass('{b, a})};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        sim.set("b", Value::new(12, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c11c3, 24, false));
+    }
+}
+
+#[test]
 fn function_call_array_literal_arg_shapes() {
     let code = r#"
     module Top (
@@ -10519,6 +10545,7 @@ fn function_call_array_literal_arg_shapes() {
         indexed: output logic<4>,
         packed_out: output logic,
         packed_value: output logic<4>,
+        packed_rows: output logic<16>,
     ) {
         function identity (
             x: input logic<4>,
@@ -10564,6 +10591,10 @@ fn function_call_array_literal_arg_shapes() {
             return x;
         }
 
+        function rows(x: input logic<2, 4> [2]) -> logic<16> {
+            return {x[0], x[1]};
+        }
+
         assign single = pick1('{a});
         assign repeated = pack3('{identity(a) repeat 2, default: identity(b)});
         assign matrix = pack2x2('{'{a, b}, '{c, d}});
@@ -10574,6 +10605,7 @@ fn function_call_array_literal_arg_shapes() {
         );
         assign packed_out = packed_bit('{'{'{0, 0}, '{0, 0}}, '{'{0, 0}, '{0, 1}}});
         assign packed_value = packed_pattern('{1, 0, 0, 1});
+        assign packed_rows = rows('{'{a, b}, '{c, d}});
     }
     "#;
 
@@ -10602,7 +10634,12 @@ fn function_call_array_literal_arg_shapes() {
         assert_eq!(sim.get("single").unwrap(), Value::new(0xa, 4, false));
         assert_eq!(sim.get("repeated").unwrap(), Value::new(0xaab, 12, false));
         assert_eq!(sim.get("matrix").unwrap(), Value::new(0xabcd, 16, false));
-        assert_eq!(sim.get("packed_out").unwrap(), Value::new(1, 1, false));
+        // Unpacked indices ascend, packed indices descend from the MSB.
+        assert_eq!(sim.get("packed_out").unwrap(), Value::new(0, 1, false));
+        assert_eq!(
+            sim.get("packed_rows").unwrap(),
+            Value::new(0xabcd, 16, false)
+        );
         assert_eq!(sim.get("packed_value").unwrap(), Value::new(9, 4, false));
     }
 }

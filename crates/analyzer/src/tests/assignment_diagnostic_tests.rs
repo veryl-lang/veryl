@@ -785,6 +785,38 @@ fn packed_patterns_in_mixed_conditionals_use_the_assignment_context() {
 }
 
 #[test]
+fn function_arguments_check_patterns_before_folding() {
+    for expr in [
+        "if c ? '{a,b} : '{a}",
+        "if c ? '{a,b,b} : '{a,b}",
+        "if 1'b1 ? 2'b11 : '{a}",
+        "if 1'b0 ? '{a repeat 3} : 2'b00",
+        "case c {1'b0: '{a}, default: '{a,b},}",
+    ] {
+        let code = format!(
+            "module Top(a: input logic, b: input logic, c: input logic, y: output logic<2>) {{
+                function pass(x: input logic<2>) -> logic<2> {{ return x; }}
+                assign y = pass({expr});
+            }}"
+        );
+        let errors = analyze(&code);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [AnalyzerError::MismatchType {
+                    kind: crate::analyzer_error::MismatchTypeKind::ArrayDimension {
+                        expected: 2,
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "{code}\n{errors:#?}"
+        );
+    }
+}
+
+#[test]
 fn instance_array_conditional_patterns_contribute_the_port_width() {
     for expr in [
         "if c ? '{default:1'b1} : a",
