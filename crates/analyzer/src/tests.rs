@@ -9004,9 +9004,17 @@ fn mismatch_port_width() {
     let errors = analyze(code);
     assert_eq!(
         port_width(&errors),
-        vec![(8, 12, true), (8, 4, true), (8, 4, true)],
+        vec![(8, 12, true), (8, 4, true)],
         "{errors:?}"
     );
+    // o_c has incompatible unpacked element widths, not a scalar truncation.
+    assert!(errors.iter().any(|error| matches!(
+        error,
+        AnalyzerError::IncompatibleAssignment {
+            kind: crate::analyzer_error::IncompatibleAssignmentKind::ArrayElement,
+            ..
+        }
+    )));
 
     // An operation is evaluated at the port's width and a constant is sized
     // by it, so neither is a mismatch; nor is a value of the port's width.

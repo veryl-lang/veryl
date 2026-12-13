@@ -1,4 +1,4 @@
-use crate::analyzer_error::AnalyzerError;
+use crate::analyzer_error::{AnalyzerError, MultipleDefaultKind};
 use crate::conv::utils::{
     TypePosition, case_condition, eval_case_target, eval_expr, eval_factor_path,
     eval_function_call, eval_size, eval_struct_constructor, eval_type, range_list,
@@ -584,6 +584,7 @@ impl Conv<&Factor> for ir::Expression {
             Factor::QuoteLBraceArrayLiteralListRBrace(x) => {
                 let items: Vec<_> = x.array_literal_list.as_ref().into();
                 let mut ret = vec![];
+                let mut has_default = false;
 
                 for item in items {
                     let item = match item.array_literal_item_group.as_ref() {
@@ -600,6 +601,17 @@ impl Conv<&Factor> for ir::Expression {
                             ir::ArrayLiteralItem::Value(exp, rep)
                         }
                         ArrayLiteralItemGroup::DefaulColonExpression(x) => {
+                            // Conditional arms are not necessarily expanded by eval_array_literal.
+                            if has_default {
+                                let token = x.defaul.as_ref().into();
+                                context.insert_error(AnalyzerError::multiple_default(
+                                    MultipleDefaultKind::ArrayLiteral,
+                                    "default",
+                                    &token,
+                                ));
+                                return Err(ir_error!(token));
+                            }
+                            has_default = true;
                             let exp: ir::Expression = Conv::conv(context, x.expression.as_ref())?;
                             ir::ArrayLiteralItem::Defaul(Box::new(exp))
                         }

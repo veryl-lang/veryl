@@ -368,3 +368,114 @@ fn packed_and_real_conversions_do_not_block_builds() {
         }
     }
 }
+
+#[test]
+fn interface_connections_check_instance_dimensions_and_interface_type() {
+    let interfaces = "interface A {var d: logic; modport mp {d: input,}}
+                      interface B {var d: logic; modport mp {d: input,}}
+                      module Leaf(p: modport A::mp) {}";
+    for connection in ["p", "p: p", "p: p.mp"] {
+        for (shape, valid) in [("[2]", true), ("[3]", false), ("", false)] {
+            let code = format!(
+                "{interfaces}
+                module Top {{
+                    inst p: A [2];
+                    assign p[0].d = 1'b0;
+                    assign p[1].d = 1'b1;
+                    inst u: Leaf {shape} ({connection});
+                }}"
+            );
+            if valid {
+                let errors = analyze(&code);
+                assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            } else {
+                assert_incompatible(&code);
+            }
+        }
+    }
+    for connection in ["p", "p: p"] {
+        assert_incompatible(&format!(
+            "{interfaces}
+            module Top {{ inst p: B; assign p.d = 1'b1; inst u: Leaf({connection}); }}"
+        ));
+        let code = format!(
+            "{interfaces}
+            module Top(p: modport A::mp [2]) {{ inst u: Leaf [2] ({connection}); }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+    }
+}
+
+#[test]
+fn unpacked_port_elements_require_equivalence_in_both_directions() {
+    for direction in ["input", "output"] {
+        let drive = if direction == "output" {
+            "assign p = '{default: '0};"
+        } else {
+            ""
+        };
+        for connection in ["p", "p: p"] {
+            for (formal, actual) in [
+                ("bit", "logic"),
+                ("logic", "bit"),
+                ("logic<4>", "logic<8>"),
+                ("signed logic<4>", "logic<4>"),
+            ] {
+                assert_incompatible(&format!(
+                    "module Leaf(p: {direction} {formal}[2]) {{ {drive} }}
+                     module Top(p: {direction} {actual}[2]) {{ inst u: Leaf({connection}); }}"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_instance_connections_broadcast_or_split_exactly() {
+    for direction in ["input", "output"] {
+        let drive = if direction == "output" {
+            "assign p = '0;"
+        } else {
+            ""
+        };
+        for connection in ["p", "p: p"] {
+            for (instances, width, valid) in [
+                ("[2]", 8, true),
+                ("[2]", 16, true),
+                ("[2, 3]", 48, true),
+                ("[2]", 4, false),
+                ("[2]", 12, false),
+                ("[2]", 20, false),
+                ("[2, 3]", 16, false),
+            ] {
+                let code = format!(
+                    "module Leaf(p: {direction} logic<8>) {{ {drive} }}
+                     module Top(p: {direction} logic<{width}>) {{
+                         inst u: Leaf {instances} ({connection});
+                     }}"
+                );
+                if valid {
+                    let errors = analyze(&code);
+                    assert!(errors.is_empty(), "{code}\n{errors:#?}");
+                } else {
+                    assert_incompatible(&code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_array_pattern_rejects_duplicate_defaults() {
+    let errors = analyze(
+        "module Top(c: input logic, a: input logic<8>, b: input logic<8>, y: output logic<8>[2]) {
+        assign y = if c ? {a, b} : '{default: a, default: b};
+    }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        matches!(errors[0], AnalyzerError::MultipleDefault { .. }),
+        "{errors:#?}"
+    );
+}

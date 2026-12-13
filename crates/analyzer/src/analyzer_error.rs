@@ -5676,6 +5676,8 @@ impl fmt::Display for MismatchAssignmentKind {
 pub enum IncompatibleAssignmentKind {
     Normal,
     ArrayShape,
+    ArrayElement,
+    InstanceWidth { width: usize, total: usize },
     EnumValue,
 }
 
@@ -5686,6 +5688,11 @@ impl fmt::Display for IncompatibleAssignmentKind {
             Self::ArrayShape => {
                 "the unpacked dimensions disagree; give both sides the same ones".fmt(f)
             }
+            Self::ArrayElement => "unpacked arrays require equivalent element types".fmt(f),
+            Self::InstanceWidth { width, total } => write!(
+                f,
+                "connect {width} bits to broadcast to each instance or {total} bits to supply separate values"
+            ),
             Self::EnumValue => {
                 "X/Z enumeration values require an explicit 4-state base type".fmt(f)
             }
