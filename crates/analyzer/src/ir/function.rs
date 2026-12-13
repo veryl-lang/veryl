@@ -1,7 +1,7 @@
 use crate::conv::Context;
 use crate::conv::utils::{
     check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
-    eval_array_literal,
+    eval_array_literal, lower_packed_pattern,
 };
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
@@ -789,6 +789,7 @@ impl Arguments {
                                 &expr_token,
                             );
                         }
+                        lower_packed_pattern(context, &mut expr, arg_type);
                         inputs.push((path.clone(), expr));
                     }
                     Direction::Output => {

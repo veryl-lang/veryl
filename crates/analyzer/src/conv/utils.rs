@@ -270,6 +270,8 @@ fn eval_expr_inner(
             check_strict_array_literal(context, &dst_type, &expr);
             if dst_type.is_array() {
                 pack_array_elements(context, &mut expr, &dst_type);
+            } else if port.is_some() {
+                lower_packed_pattern(context, &mut expr, &dst_type);
             }
 
             comptime.r#type = dst_type;
@@ -904,12 +906,24 @@ fn pack_array_elements(context: &mut Context, expr: &mut ir::Expression, ty: &ir
                 };
                 if element.is_array() {
                     pack_array_elements(context, value, &element);
-                } else if has_pattern(value) && pack_pattern(value, &element).is_some() {
-                    value.eval_comptime(context, element.total_width());
+                } else {
+                    lower_packed_pattern(context, value, &element);
                 }
             }
         }
         _ => {}
+    }
+}
+
+// Ports, function arguments and returns bypass eval_assign_statement.
+// Lower their packed patterns after checking the original operands (10.8).
+pub(crate) fn lower_packed_pattern(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    ty: &ir::Type,
+) {
+    if !ty.is_array() && has_pattern(expr) && pack_pattern(expr, ty).is_some() {
+        expr.eval_comptime(context, ty.total_width());
     }
 }
 

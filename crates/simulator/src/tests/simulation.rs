@@ -3866,6 +3866,31 @@ fn inst_array_port_default_value() {
 }
 
 #[test]
+fn packed_patterns_on_input_ports() {
+    let code = r#"
+    module Sub (p: input logic<4>, q: input logic<2,4>, y: output logic<12>) {
+        assign y = {p, q};
+    }
+    module Top (c: input logic, a: input logic<2>, y: output logic<12>) {
+        inst u: Sub (
+            p: if c ? '{default: 1'b1} : a,
+            q: '{4'h3, 4'hc},
+            y,
+        );
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(2, 2, false));
+        for (c, expected) in [(1, 0xf3c), (0, 0x23c)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(expected, 12, false));
+        }
+    }
+}
+
+#[test]
 fn inst_multi_dim_array_port_default_value() {
     // A multi-dimensional array port and an array of structs take their
     // defaults element by element in the same row-major order.
@@ -10453,6 +10478,28 @@ fn function_call_array_literal_arg_in_ff() {
         sim.step(&clk);
 
         assert_eq!(sim.get("out_q").unwrap(), Value::new(0x3, 4, false));
+    }
+}
+
+#[test]
+fn packed_patterns_in_function_arguments_and_returns() {
+    let code = r#"
+    module Top (a: input logic<4>, b: input logic<4>, y: output logic<16>) {
+        function pass(p: input logic<2,4>) -> logic<2,4> {
+            return p;
+        }
+        function pair(x: input logic<4>, z: input logic<4>) -> logic<2,4> {
+            return '{x, z};
+        }
+        assign y = {pass('{a, b}), pair(a, b)};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        sim.set("b", Value::new(12, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c3c, 16, false));
     }
 }
 

@@ -5143,7 +5143,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                     expr_context,
                 })
             }
-            _ => panic!("unhandled Expression variant"),
+            air::Expression::ArrayLiteral(_, comptime) => {
+                Err(SimulatorError::unsupported_description(&comptime.token))
+            }
         }
     }
 }
