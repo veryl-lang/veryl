@@ -1175,15 +1175,6 @@ impl Type {
         {
             return false;
         }
-        // Unsized fills (`'0` / `'1`) use a width-0 sentinel. Leave them to the
-        // element-kind compatibility check rather than inferring an unpacked
-        // shape from that sentinel.
-        if src.r#type.array.is_empty()
-            && let ValueVariant::Numeric(x) = &src.value
-            && x.width() == 0
-        {
-            return false;
-        }
         (self.is_array() || src.r#type.is_array())
             && !array_compatible(&self.array, &src.r#type.array)
     }

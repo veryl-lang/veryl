@@ -491,3 +491,94 @@ fn conditional_array_pattern_rejects_duplicate_defaults() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn real_array_ports_require_equivalent_elements() {
+    for direction in ["input", "output"] {
+        let drive = if direction == "output" {
+            "assign p = '{default: 0.0};"
+        } else {
+            ""
+        };
+        for connection in ["p", "p: p"] {
+            for actual in ["logic<64>", "bit<64>", "f32", "f64"] {
+                let code = format!(
+                    "module Leaf(p: {direction} f64[2]) {{ {drive} }}
+                     module Top(p: {direction} {actual}[2]) {{ inst u: Leaf({connection}); }}"
+                );
+                if actual == "f64" {
+                    let errors = analyze(&code);
+                    assert!(errors.is_empty(), "{code}\n{errors:#?}");
+                } else {
+                    assert_incompatible(&code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_array_assignments_require_equivalent_elements() {
+    for (src, dst) in [
+        ("bit<8>", "logic<8>"),
+        ("logic<4>", "logic<8>"),
+        ("signed logic<8>", "logic<8>"),
+        ("f64", "f32"),
+        ("f64", "bit<64>"),
+    ] {
+        for body in ["assign y = a;", "always_comb { y = a; }"] {
+            assert_incompatible(&format!(
+                "module Top(a: input {src}[2], y: output {dst}[2]) {{ {body} }}"
+            ));
+        }
+    }
+    let errors =
+        analyze("module Top(a: input logic<2, 4>[2], y: output logic<8>[2]) { assign y = a; }");
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn clock_reset_inputs_check_unpacked_dimensions() {
+    for kind in ["clock", "reset"] {
+        for connection in ["p", "p: p"] {
+            for (formal, actual) in [("", "[2]"), ("[2]", ""), ("[3]", "[2]")] {
+                assert_incompatible(&format!(
+                    "module Leaf(p: input {kind}{formal}) {{}}
+                     module Top(p: input {kind}{actual}) {{ inst u: Leaf({connection}); }}"
+                ));
+            }
+            let code = format!(
+                "module Leaf(p: input {kind}) {{}}
+                 module Top(p: input {kind}[2]) {{ inst u: Leaf [2]({connection}); }}"
+            );
+            let errors = analyze(&code);
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        }
+    }
+}
+
+#[test]
+fn instance_array_checks_unbased_unsized_literals_at_one_bit() {
+    for expr in ["'0", "'1", "'x", "'z", "('0)", "if c ? '0 : '1"] {
+        assert_incompatible(&format!(
+            "module Leaf(p: input logic<8>) {{}}
+             module Top(c: input logic) {{ inst u: Leaf [2] (p: {expr}); }}"
+        ));
+    }
+    for (port, instances, expr) in [
+        ("logic<8>", "", "'0"),
+        ("logic", "[2]", "'1"),
+        ("logic<8>", "[2]", "8'b0"),
+        ("logic<8>", "[2]", "16'b0"),
+        ("logic<8>", "[2]", "'{default: '0}"),
+        ("bit<8>[2]", "", "'{default: '0}"),
+    ] {
+        let code = format!(
+            "module Leaf(p: input {port}) {{}}
+             module Top {{ inst u: Leaf {instances} (p: {expr}); }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+    }
+    assert_incompatible("module Leaf(p: input bit<8>[2]) {} module Top { inst u: Leaf(p: '0); }");
+}

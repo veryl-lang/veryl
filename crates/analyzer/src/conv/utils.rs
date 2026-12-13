@@ -190,13 +190,25 @@ fn format_positive_type_name(r#type: &ir::Type) -> Option<String> {
     Some(r#type.to_string())
 }
 
+enum EvalTarget<'a> {
+    Assignment,
+    ParameterOverride,
+    Port(&'a ShapeRef, TokenRange),
+}
+
 pub fn eval_expr(
     context: &mut Context,
     dst_type: Option<ir::Type>,
     syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
-    eval_expr_inner(context, dst_type, syntax, allow_anonymous, None)
+    eval_expr_inner(
+        context,
+        dst_type,
+        syntax,
+        allow_anonymous,
+        EvalTarget::Assignment,
+    )
 }
 
 fn eval_expr_inner(
@@ -204,7 +216,7 @@ fn eval_expr_inner(
     dst_type: Option<ir::Type>,
     syntax: &Expression,
     allow_anonymous: bool,
-    port: Option<(&ShapeRef, TokenRange)>,
+    target: EvalTarget,
 ) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = syntax.into();
     let expr: IrResult<ir::Expression> = Conv::conv(context, syntax);
@@ -215,7 +227,7 @@ fn eval_expr_inner(
         let mut comptime = if let Some(dst_type) = dst_type {
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
-            if let Some((instances, port_token)) = port {
+            if let EvalTarget::Port(instances, port_token) = target {
                 let check_width = if allow_anonymous {
                     has_port_destination(&expr)
                 } else {
@@ -231,7 +243,14 @@ fn eval_expr_inner(
                     check_width,
                 );
             } else {
-                check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
+                check_compatibility_inner(
+                    context,
+                    &dst_type,
+                    &comptime,
+                    &token,
+                    Some(syntax),
+                    matches!(target, EvalTarget::ParameterOverride),
+                );
             }
             check_strict_array_literal(context, &dst_type, &expr);
 
@@ -4719,12 +4738,20 @@ pub fn get_overridden_params(
                 .get_type()
                 .and_then(|x| size_in_component_scope(context, x).ok());
 
-            let mut expr = if let Some(x) = &param.inst_parameter_item_opt {
-                eval_expr(context, target_type.clone(), &x.expression, false)?
+            let shorthand;
+            let expression = if let Some(x) = &param.inst_parameter_item_opt {
+                x.expression.as_ref()
             } else {
-                let src: Expression = param.identifier.as_ref().into();
-                eval_expr(context, target_type.clone(), &src, false)?
+                shorthand = Expression::from(param.identifier.as_ref());
+                &shorthand
             };
+            let mut expr = eval_expr_inner(
+                context,
+                target_type.clone(),
+                expression,
+                false,
+                EvalTarget::ParameterOverride,
+            )?;
 
             // Carry an array override's element values as a NumericArray so the
             // signature distinguishes them and eval_const_assign can materialize it.
@@ -4827,7 +4854,7 @@ pub fn get_port_connects(
             Some(port_type.clone()),
             expression,
             false,
-            Some((instances, token)),
+            EvalTarget::Port(instances, token),
         )?;
 
         let (dst_path, dst_select) = if let Some(x) = &port.inst_port_item_opt {
@@ -4901,7 +4928,7 @@ pub fn get_port_connects(
             (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
-            Some((instances, token)),
+            EvalTarget::Port(instances, token),
         )?;
 
         // An output has no destination type until the connection is evaluated.
@@ -5409,8 +5436,8 @@ pub fn check_strict_type_assignment(
     if mismatch {
         context.insert_error(AnalyzerError::mismatch_type(
             MismatchTypeKind::Assignment {
-                src: strict_assignment_type_name(src),
-                dst: strict_assignment_type_name(dst),
+                src: assignment_type_name(src),
+                dst: assignment_type_name(dst),
                 to_enum: dst.is_enum(),
             },
             token,
@@ -5423,7 +5450,7 @@ pub fn check_strict_type_assignment(
 /// An enum reads as its base type in `Type`'s own text, which leaves two
 /// different enums indistinguishable, so it is named here. A bare `'0`/`'x`
 /// is typed with an internal width of zero, which is not shown either.
-fn strict_assignment_type_name(r#type: &ir::Type) -> String {
+fn assignment_type_name(r#type: &ir::Type) -> String {
     let name = match &r#type.kind {
         ir::TypeKind::Enum(x) => {
             symbol_table::get(x.id).map(|symbol| format!("enum {}", symbol.token))
@@ -5486,7 +5513,7 @@ pub fn check_compatibility(
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
-    check_compatibility_inner(context, dst, src, token, None);
+    check_compatibility_inner(context, dst, src, token, None, false);
 }
 
 // Folding can hide both a concatenation and the difference between a string
@@ -5598,12 +5625,41 @@ fn pattern_matches_size(
     default || remaining == 0
 }
 
+// Unpacked array assignments require equivalent element types (IEEE
+// 1800-2023 7.6, 6.22.2). Enum destinations are checked separately.
+fn array_elements_mismatch(dst: &ir::Type, src: &ir::Type, parameter_override: bool) -> bool {
+    if !dst.is_array() || !src.is_array() || dst.is_scalar_enum() {
+        return false;
+    }
+    if dst.kind.is_float() || src.kind.is_float() {
+        return !dst.is_unknown()
+            && !src.is_unknown()
+            && !dst.is_systemverilog()
+            && !src.is_systemverilog()
+            && dst.kind != src.kind;
+    }
+    if !dst.kind.is_bit_sized() || !src.kind.is_bit_sized() {
+        return false;
+    }
+    // An inherited parameter is materialized at the declared element width.
+    let width_mismatch = !parameter_override
+        && dst
+            .total_width()
+            .zip(src.total_width())
+            .is_some_and(|(a, b)| a != b);
+    width_mismatch
+        || dst.is_4state() != src.is_4state()
+        || dst.signed != src.signed
+        || src.is_scalar_enum()
+}
+
 fn check_compatibility_inner(
     context: &mut Context,
     dst: &ir::Type,
     src: &ir::Comptime,
     token: &TokenRange,
     syntax: Option<&Expression>,
+    parameter_override: bool,
 ) {
     if check_strict_type_assignment(context, dst, &src.r#type, token)
         || (context.inst_port_kind == Some(VarKind::Inout)
@@ -5623,31 +5679,33 @@ fn check_compatibility_inner(
             token,
         ));
     }
-    if context.inst_port_kind == Some(VarKind::Input) && dst.include_clock_reset() {
-        check_implicit_clock_conversion(context, dst, src, token);
-        return;
-    }
+    let from = &src.r#type;
     let shape_mismatch = dst.array_shape_mismatch(src);
-    if !shape_mismatch && dst.compatible(src, context.in_generic) {
-        return;
+    if !shape_mismatch {
+        if array_elements_mismatch(dst, from, parameter_override) {
+            context.insert_error(AnalyzerError::incompatible_assignment(
+                &from.to_string(),
+                &dst.to_string(),
+                IncompatibleAssignmentKind::ArrayElement,
+                token,
+                &[],
+            ));
+            return;
+        }
+        if context.inst_port_kind == Some(VarKind::Input) && dst.include_clock_reset() {
+            check_implicit_clock_conversion(context, dst, src, token);
+            return;
+        }
+        if dst.compatible(src, context.in_generic) {
+            return;
+        }
     }
 
-    let from = &src.r#type;
     let warning = if shape_mismatch {
         syntax.is_some_and(|expr| is_unpacked_array_expression(context, dst, expr))
     } else if dst.is_array() || from.is_array() {
-        // The clock annotation is specific to Veryl. The packed elements
-        // can still be equivalent under IEEE 1800-2023 6.22.2 and 7.6.
-        dst.is_array()
-            && from.is_array()
-            && dst.has_clock_reset_member()
-            && from.is_4state()
-            && !from.is_scalar_enum()
-            && dst.signed == from.signed
-            && dst
-                .total_width()
-                .zip(from.total_width())
-                .is_none_or(|(a, b)| a == b)
+        // Equivalent packed elements can still differ in Veryl clock annotations.
+        dst.has_clock_reset_member() && from.is_4state()
     } else {
         // Integral and real conversions can lose information (6.22.3).
         !dst.is_scalar_enum()
@@ -5656,7 +5714,7 @@ fn check_compatibility_inner(
                 || from.kind.is_float()
                 || (from.is_string() && syntax.is_some_and(is_literal_string)))
     };
-    let src_type = from.to_string();
+    let src_type = assignment_type_name(from);
     let dst_type = dst.to_string();
     let error = if warning {
         AnalyzerError::mismatch_assignment(
@@ -5693,7 +5751,7 @@ fn check_port_assignment(
     syntax: Option<&Expression>,
     check_width: bool,
 ) {
-    if invalid_instance_width(context, port, &actual.r#type, instances, &token) {
+    if invalid_instance_width(context, port, &actual.r#type, instances, &token, syntax) {
         return;
     }
     let element = actual.for_instance_port(port, instances);
@@ -5705,44 +5763,30 @@ fn check_port_assignment(
     } else {
         (port, element.as_ref())
     };
-    let location = syntax.map(TokenRange::from).unwrap_or(token);
-    // A forwarded generic interface has no signature until its enclosing
-    // module is instantiated. Its unpacked dimensions are already known.
-    let from = &src.r#type;
-    if !dst.array_shape_mismatch(src) {
-        if dst.is_interface() && matches!(from.kind, ir::TypeKind::AbstractInterface(_)) {
-            return;
-        }
-        // Unpacked ports require equivalent packed elements in either
-        // direction. Scalar conversions do not apply (IEEE 1800-2023 7.6,
-        // 6.22.2). Keep enum destinations on the strict assignment path.
-        if dst.is_array()
-            && from.is_array()
-            && dst.kind.is_bit_sized()
-            && from.kind.is_bit_sized()
-            && !dst.is_scalar_enum()
-            && (dst.is_4state() != from.is_4state()
-                || dst.signed != from.signed
-                || from.is_scalar_enum()
-                || dst
-                    .total_width()
-                    .zip(from.total_width())
-                    .is_some_and(|(a, b)| a != b))
-        {
-            context.insert_error(AnalyzerError::incompatible_assignment(
-                &from.to_string(),
-                &dst.to_string(),
-                IncompatibleAssignmentKind::ArrayElement,
-                &location,
-                &[],
-            ));
-            return;
-        }
+    // Forwarded generic interfaces have no signature before specialization.
+    if dst.is_interface()
+        && matches!(src.r#type.kind, ir::TypeKind::AbstractInterface(_))
+        && !dst.array_shape_mismatch(src)
+    {
+        return;
     }
-    check_compatibility_inner(context, dst, src, &location, syntax);
+    let location = syntax.map(TokenRange::from).unwrap_or(token);
+    check_compatibility_inner(context, dst, src, &location, syntax, false);
     if check_width && (instances.is_empty() || actual.r#type.is_array()) {
         check_port_width(context, dst, src, &token);
     }
+}
+
+fn is_fill_expression(expr: &Expression) -> bool {
+    all_results(expr, &mut |factor| {
+        let Factor::Number(number) = factor else {
+            return false;
+        };
+        let Number::IntegralNumber(n) = number.number.as_ref() else {
+            return false;
+        };
+        matches!(n.integral_number.as_ref(), IntegralNumber::AllBit(_))
+    })
 }
 
 // A packed connection to an array of instances either broadcasts a single
@@ -5753,6 +5797,7 @@ fn invalid_instance_width(
     actual: &ir::Type,
     instances: &ShapeRef,
     token: &TokenRange,
+    syntax: Option<&Expression>,
 ) -> bool {
     if instances.is_empty()
         || context.in_generic
@@ -5766,7 +5811,14 @@ fn invalid_instance_width(
     let (Some(width), Some(connection)) = (port.total_width(), actual.total_width()) else {
         return false;
     };
-    if width == 0 || connection == 0 || width == connection {
+    // An unsized fill is one bit in a self-determined context (5.7.1).
+    // Other width-zero expressions can result from an invalid declaration.
+    let connection = match connection {
+        0 if syntax.is_some_and(is_fill_expression) => 1,
+        0 => return false,
+        n => n,
+    };
+    if width == 0 || width == connection {
         return false;
     }
     let Some(total) = instances.total().and_then(|n| n.checked_mul(width)) else {
@@ -5781,7 +5833,7 @@ fn invalid_instance_width(
         (actual, port)
     };
     context.insert_error(AnalyzerError::incompatible_assignment(
-        &src.to_string(),
+        &assignment_type_name(src),
         &dst.to_string(),
         IncompatibleAssignmentKind::InstanceWidth { width, total },
         token,

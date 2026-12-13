@@ -982,14 +982,30 @@ fn comb_loop_signed_extension_preserves_array_elements_through_whole_copies() {
                     "#
                 );
                 let errors = analyze(&code);
+                // The whole-array copy has incompatible element widths. Keep
+                // checking loop detection on the recovered IR as well.
+                let (mismatches, loops): (Vec<_>, Vec<_>) = errors.iter().partition(|error| {
+                    matches!(
+                        error,
+                        AnalyzerError::IncompatibleAssignment {
+                            kind: crate::analyzer_error::IncompatibleAssignmentKind::ArrayElement,
+                            ..
+                        }
+                    )
+                });
+                assert_eq!(
+                    mismatches.len(),
+                    usize::from(assignment == "wide = narrow;"),
+                    "{errors:#?}"
+                );
                 assert!(
-                    errors
+                    loops
                         .iter()
                         .all(|error| matches!(error, AnalyzerError::CombinationalLoop { .. })),
                     "{errors:#?}"
                 );
                 assert_eq!(
-                    !errors.is_empty(),
+                    !loops.is_empty(),
                     element == 1 && bit != 0,
                     "assignment={assignment}, element={element}, bit={bit}: {errors:#?}"
                 );
