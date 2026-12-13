@@ -1589,7 +1589,7 @@ fn array_literal() {
             c = '{'{1, 2, 3}, 10};
         }
 
-        const X: u32[3, 4] = '{10, 11, 12};
+        const X: u32[3, 4] = '{'{10 repeat 4}, '{11 repeat 4}, '{12 repeat 4}};
         const Y: bit<3, 4> = '{10, 11, 12};
     }
     "#;
@@ -1605,8 +1605,17 @@ fn array_literal() {
   var var1[5](b): logic = 1'hx;
   var var2(c): logic<2, 3, 4> = 24'hxxxxxx;
   const var3[0](X): bit<32> = 32'h0000000a;
-  const var3[1](X): bit<32> = 32'h0000000b;
-  const var3[2](X): bit<32> = 32'h0000000c;
+  const var3[1](X): bit<32> = 32'h0000000a;
+  const var3[2](X): bit<32> = 32'h0000000a;
+  const var3[3](X): bit<32> = 32'h0000000a;
+  const var3[4](X): bit<32> = 32'h0000000b;
+  const var3[5](X): bit<32> = 32'h0000000b;
+  const var3[6](X): bit<32> = 32'h0000000b;
+  const var3[7](X): bit<32> = 32'h0000000b;
+  const var3[8](X): bit<32> = 32'h0000000c;
+  const var3[9](X): bit<32> = 32'h0000000c;
+  const var3[10](X): bit<32> = 32'h0000000c;
+  const var3[11](X): bit<32> = 32'h0000000c;
   const var4(Y): bit<3, 4> = 12'habc;
 
   comb {

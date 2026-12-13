@@ -742,3 +742,143 @@ fn array_pattern_sizes_are_checked_before_folding() {
         );
     }
 }
+
+#[test]
+fn packed_patterns_in_mixed_conditionals_use_the_assignment_context() {
+    for expr in [
+        "if c ? '{a,b} : v",
+        "if c ? v : '{a,b}",
+        "if 1'b1 ? 8'd0 : '{1'b0,1'b1}",
+        "if c ? '{a repeat 9} : v",
+    ] {
+        for body in [
+            format!("assign y = {expr};"),
+            format!("inst u: Leaf(p: {expr}, y);"),
+        ] {
+            let code = format!(
+                "module Leaf(p: input logic<8>, y: output logic<8>) {{ assign y = p; }}
+                 module Top(a: input logic,b: input logic,c: input logic,v: input logic<8>,y: output logic<8>) {{ {body} }}"
+            );
+            let errors = analyze(&code);
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::MismatchType {
+                        kind: crate::analyzer_error::MismatchTypeKind::ArrayDimension {
+                            expected: 8,
+                            ..
+                        },
+                        ..
+                    }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
+    for expr in ["if c ? '{a repeat 8} : v", "if c ? v : '{default:a}"] {
+        let code = format!(
+            "module Top(c: input logic, a: input logic, v: input logic<16>, y: output logic<8>) {{ assign y = {expr}; }}"
+        );
+        let errors = analyze(&code);
+        assert!(errors.is_empty(), "{code}\n{errors:#?}");
+    }
+}
+
+#[test]
+fn patterns_check_subarrays_and_struct_members() {
+    for (ty, expr, valid) in [
+        ("logic<2>", "'{'{a,b},'{a,b}}", false),
+        ("logic[2,2]", "if a ? '{default:'{a}} : '{default:b}", false),
+        ("logic[2,2]", "'{a,b}", false),
+        ("logic[2,2]", "'{row,a}", false),
+        ("logic[2,2]", "'{a & b,row}", false),
+        ("logic[2,2]", "'{if a ? b : a,row}", false),
+        ("logic[2,2]", "'{{a,b},row}", true),
+        ("logic[2,2]", "'{row,short}", false),
+        ("logic[2,2]", "'{a repeat 2}", false),
+        ("logic[2,2]", "'{row,row}", true),
+        ("logic[2,2]", "'{'{a,b},row}", true),
+        ("logic[2,2]", "'{default:a}", true),
+        ("pkg::S", "'{a}", false),
+        ("pkg::S", "'{a,b,b}", false),
+        ("pkg::S", "'{a,b}", true),
+        ("pkg::S", "'{default:a}", true),
+        ("pkg::S[2]", "'{'{a,b},'{a}}", false),
+        ("pkg::S[2]", "'{'{a,b},'{b,a}}", true),
+    ] {
+        let code = format!(
+            "package pkg {{ struct S {{ x: logic, y: logic, }} }}
+             module Leaf(p: input {ty}) {{}}
+             module Top(a: input logic, b: input logic, row: input logic[2], short: input logic[1]) {{ inst u: Leaf(p: {expr}); }}"
+        );
+        let errors = analyze(&code);
+        if valid {
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        } else {
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::MismatchType { .. }
+                        | AnalyzerError::IncompatibleAssignment { .. }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_patterns_preserve_packed_slice_dimensions() {
+    for (row, valid) in [("'{a,b}", true), ("'{a}", false)] {
+        let code = format!(
+            "module Top(a: input logic, b: input logic, c: input logic, y: output logic<8,2>) {{
+                always_comb {{
+                    y = '0;
+                    y[1:0] = if c ? '{{{row}, {row}}} : '{{default: '0}};
+                }}
+            }}"
+        );
+        let errors = analyze(&code);
+        if valid {
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+        } else {
+            assert!(
+                matches!(errors.as_slice(), [AnalyzerError::MismatchType { .. }]),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multidimensional_clock_patterns_check_each_binding() {
+    for kind in ["clock", "reset"] {
+        for expr in [
+            "'{'{a,a},'{a,b}}",
+            "'{default:b}",
+            "'{row,other}",
+            "if c ? '{default:a} : '{default:b}",
+        ] {
+            let code = format!(
+                "module Leaf(p: input '_d {kind}[2,2]) {{}}
+                 module Top(a: input '_d {kind}, b: input '_d logic, row: input '_d {kind}[2], other: input '_d logic[2], c: input '_d logic) {{ inst u: Leaf(p: {expr}); }}"
+            );
+            let errors = analyze(&code);
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::ImplicitClockConversion { .. }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+            let typed = code
+                .replace("b: input '_d logic", &format!("b: input '_d {kind}"))
+                .replace(
+                    "other: input '_d logic",
+                    &format!("other: input '_d {kind}"),
+                );
+            let errors = analyze(&typed);
+            assert!(errors.is_empty(), "{typed}\n{errors:#?}");
+        }
+    }
+}

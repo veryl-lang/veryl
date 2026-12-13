@@ -5433,6 +5433,10 @@ pub enum MismatchTypeKind {
         expected: usize,
         actual: usize,
     },
+    StructMemberCount {
+        expected: usize,
+        actual: usize,
+    },
     ConnectMultipleExpression,
     NonStructType {
         actual: String,
@@ -5486,6 +5490,9 @@ impl fmt::Display for MismatchTypeKind {
                     f,
                     "array literal is expected to {expected} elements, but it has {actual} elements"
                 )
+            }
+            MismatchTypeKind::StructMemberCount { expected, actual } => {
+                write!(f, "struct pattern requires {expected} members, but has {actual}")
             }
             MismatchTypeKind::ConnectMultipleExpression => {
                 "connect requires a single expression, but multiple expressions are provided".fmt(f)
