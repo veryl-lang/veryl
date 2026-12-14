@@ -5074,16 +5074,19 @@ fn conv_assign_statements_inner(
             let dst0 = &src.dst[0];
             if let Some(dst_shape) = remaining_array_shape(context, &dst0.id, &dst0.index) {
                 let total: usize = dst_shape.iter().map(|d| d.unwrap_or(1)).product();
-                let elements =
-                    if matches!(src.expr, air::Expression::Ternary(..)) && dst0.select.is_empty() {
-                        let meta = &context.scope().variable_meta[&dst0.id];
-                        let width = meta.width;
-                        let mut ty = meta.r#type.clone();
-                        ty.array = dst_shape.clone();
-                        array_pattern_elements(context, &src.expr, &ty, width, total)?
-                    } else {
-                        super::expression::array_slice_elements(context, &src.expr, None)?
-                    };
+                let elements = if matches!(
+                    src.expr,
+                    air::Expression::Ternary(..) | air::Expression::ArrayLiteral(..)
+                ) && dst0.select.is_empty()
+                {
+                    let meta = &context.scope().variable_meta[&dst0.id];
+                    let width = meta.width;
+                    let mut ty = meta.r#type.clone();
+                    ty.array = dst_shape.clone();
+                    array_pattern_elements(context, &src.expr, &ty, width, total)?
+                } else {
+                    super::expression::array_slice_elements(context, &src.expr, None)?
+                };
                 if let Some(elements) = elements {
                     if elements.len() != total {
                         return Err(SimulatorError::unsupported_description(&src.token));

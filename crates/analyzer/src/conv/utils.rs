@@ -211,6 +211,15 @@ pub(crate) fn eval_assignment_rhs(
         if has_pattern(expr) || (dst.is_array() && matches!(expr, ir::Expression::Ternary(..))) {
             error = check_pattern(context, expr, dst);
         }
+        if error.is_none()
+            && dst.is_array()
+            && (dst.is_scalar_enum() || dst.is_string())
+            && check_strict_array_literal(context, dst, expr)
+        {
+            // The initializer takes its array type from the destination. The
+            // packed type inferred for a concatenation loses enum identity.
+            expr.comptime_mut().r#type = dst.clone();
+        }
         // A packed fold would discard the item boundaries of an unpacked
         // concatenation, including one selected by a constant condition.
         !(dst.is_array()
@@ -282,7 +291,6 @@ fn eval_expr_inner(
             } else {
                 check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
             }
-            check_strict_array_literal(context, &dst_type, &expr);
             if dst_type.is_array() || port.is_some() {
                 lower_assignment_pattern(context, &mut expr, &dst_type);
             }
@@ -1086,6 +1094,11 @@ pub fn eval_assign_statement(
         if pack_pattern(expr, &comptime.r#type).is_some() {
             expr.eval_comptime(context, width);
         }
+        None
+    } else if matches!(expr, ir::Expression::ArrayLiteral(..))
+        && ir::peel::reads_variable(expr, dst.id)
+    {
+        // Keep one assignment so all RHS elements see the pre-write value.
         None
     } else {
         eval_array_literal(
@@ -5788,39 +5801,57 @@ fn assignment_type_name(r#type: &ir::Type) -> String {
     name
 }
 
-/// Check each element of an array literal stored into an array of `string`
-/// or enum, which the whole-array check can't see through.
-pub fn check_strict_array_literal(context: &mut Context, dst: &ir::Type, expr: &ir::Expression) {
-    if dst.array.is_empty() || !(dst.is_string() || dst.is_scalar_enum()) {
-        return;
-    }
-    if let ir::Expression::ArrayLiteral(items, _) = expr {
-        let mut element_type = dst.clone();
-        element_type.array.clear();
-        check_strict_array_items(context, &element_type, items);
-    }
-}
-
-fn check_strict_array_items(
+/// Check a contextual initializer before folding can remove a conditional arm.
+/// Ordinary array references are checked by the caller as a whole.
+fn check_strict_array_literal(
     context: &mut Context,
-    element_type: &ir::Type,
-    items: &[ir::ArrayLiteralItem],
-) {
-    for item in items {
-        let expr = match item {
-            ir::ArrayLiteralItem::Value(expr, _) | ir::ArrayLiteralItem::Defaul(expr) => expr,
-        };
-        if let ir::Expression::ArrayLiteral(items, _) = expr.as_ref() {
-            check_strict_array_items(context, element_type, items);
-        } else {
+    dst: &ir::Type,
+    expr: &ir::Expression,
+) -> bool {
+    let check = |context: &mut Context, ty: &ir::Type, value: &ir::Expression| {
+        if !check_strict_array_literal(context, ty, value) {
             check_strict_type_assignment(
                 context,
-                element_type,
-                &expr.comptime().r#type,
-                &expr.token_range(),
+                ty,
+                &value.comptime().r#type,
+                &value.token_range(),
             );
         }
+    };
+    if let ir::Expression::Ternary(_, yes, no, _) = expr {
+        check(context, dst, yes);
+        check(context, dst, no);
+        return true;
     }
+    if !dst.is_array() {
+        return false;
+    }
+    let mut element = dst.clone();
+    element.array.drain(..1);
+    match expr {
+        ir::Expression::ArrayLiteral(items, _) => {
+            for item in items {
+                let value = match item {
+                    ir::ArrayLiteralItem::Value(x, _) | ir::ArrayLiteralItem::Defaul(x) => x,
+                };
+                check(context, &element, value);
+            }
+        }
+        ir::Expression::Concatenation(items, _)
+            if matches_unpacked_concatenation(dst, items.len()) =>
+        {
+            for (value, repeat) in items {
+                // A replication is itself a packed concatenation.
+                check(
+                    context,
+                    &element,
+                    if repeat.is_some() { expr } else { value },
+                );
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 pub fn check_compatibility(
@@ -6042,6 +6073,22 @@ fn check_pattern(
         };
         AnalyzerError::mismatch_type(kind, &literal.token)
     })
+}
+
+// Patterns and conditional arms were checked before folding. A direct
+// argument must match the formal shape before per-element copy-in.
+pub(crate) fn check_input_array(dst: &ir::Type, expr: &ir::Expression) -> Option<AnalyzerError> {
+    if dst.is_array()
+        && dst.array_shape_mismatch(expr.comptime())
+        && !matches!(
+            expr,
+            ir::Expression::ArrayLiteral(..) | ir::Expression::Ternary(..)
+        )
+    {
+        subarray_error(dst, expr)
+    } else {
+        None
+    }
 }
 
 // A positional item representing a whole row needs a compatible subarray.

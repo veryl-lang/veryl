@@ -5417,6 +5417,34 @@ fn nested_struct_literal_matches_member_wise_writes() {
     }
 }
 
+#[test]
+fn array_pattern_samples_before_writing_and_expands_default() {
+    let code = r#"
+        module Top(i: input logic<4>, o: output logic<4>) {
+            var x: logic<2>[2];
+            always_comb {
+                x = '{i[3:2], i[1:0]};
+                x = '{x[1], x[0]};
+                x = '{default: x[1]};
+                o = {x[0], x[1]} ^ {i[3:2], i[3:2]};
+            }
+        }
+    "#;
+    let (ir, top) = analyze(code, "Top");
+    let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+    let o = gate
+        .ports
+        .iter()
+        .find(|p| p.name.to_string() == "o")
+        .unwrap();
+    for &net in &o.nets {
+        assert!(matches!(
+            gate.nets[net as usize].driver,
+            NetDriver::Const(false)
+        ));
+    }
+}
+
 /// Kept packed (a ternary arm, say) an array literal must lay out to the same
 /// bits as writing the elements individually.
 #[test]

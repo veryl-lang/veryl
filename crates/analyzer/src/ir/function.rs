@@ -1,7 +1,8 @@
 use crate::conv::Context;
 use crate::conv::utils::{
     check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
-    eval_array_literal_values, eval_assignment_rhs, fit_array_elements, lower_assignment_pattern,
+    check_input_array, eval_array_literal_values, eval_assignment_rhs, fit_array_elements,
+    lower_assignment_pattern,
 };
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
@@ -431,7 +432,11 @@ impl FunctionCall {
         // of `AssignTable.refernced` (e.g. the combinational-loop detector)
         // see input-variable references at the call site.
         for expr in self.inputs.values() {
-            expr.eval_assign(context, assign_table, assign_context);
+            // A call can consume only part of an array. The loop detector
+            // follows the formal's individual reads through a literal.
+            if !matches!(expr, Expression::ArrayLiteral(..)) {
+                expr.eval_assign(context, assign_table, assign_context);
+            }
         }
         for output in self.outputs.values() {
             for dst in output {
@@ -751,7 +756,9 @@ impl Arguments {
                     Direction::Input => {
                         let arg_type = &arg.comptime.r#type;
                         // The formal type is first available at argument binding.
-                        if let Some(error) = eval_assignment_rhs(context, &mut expr, arg_type) {
+                        if let Some(error) = eval_assignment_rhs(context, &mut expr, arg_type)
+                            .or_else(|| check_input_array(arg_type, &expr))
+                        {
                             context.insert_error(error);
                             return Err(ir_error!(token));
                         }
@@ -764,9 +771,6 @@ impl Arguments {
                             &expr_type,
                             &expr_token,
                         ) {
-                            crate::conv::utils::check_strict_array_literal(
-                                context, arg_type, &expr,
-                            );
                             check_function_arg_aggregate(
                                 context,
                                 arg_type,

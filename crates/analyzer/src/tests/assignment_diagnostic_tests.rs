@@ -1137,3 +1137,86 @@ fn array_pattern_constant_dimensions_follow_element_order() {
         );
     }
 }
+
+#[test]
+fn array_pattern_self_assignment_samples_before_writing() {
+    let code = r#"
+        module Top(y: output logic<8>) {
+            function next_len() -> logic<8> {
+                var x: logic<8>[2];
+                x = '{8'd1, 8'd2};
+                x = {x[1], x[0] + 8'd1};
+                return x[1];
+            }
+            const N: logic<8> = next_len();
+            var a: logic<8>[N];
+            let b: logic<8>[2] = '{default: '0};
+            assign a = b;
+            assign y = a[0];
+        }
+    "#;
+    assert_conversion_warning(code);
+    let errors = analyze(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::IncompatibleAssignment { .. })),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn unpacked_function_argument_requires_the_formal_shape() {
+    for expr in [
+        "{8'h3c}",
+        "{8'h3c,8'h96,8'h7f}",
+        "16'h3c96",
+        "{8'h3c repeat 2}",
+        "other",
+    ] {
+        assert_incompatible(&format!(
+            "module Top(other: input logic<8>[3], y: output logic<16>) {{
+                function f(x: input logic<8>[2]) -> logic<16> {{ return {{x[0], x[1]}}; }}
+                assign y = f({expr});
+            }}"
+        ));
+    }
+}
+
+#[test]
+fn enum_array_expressions_check_each_branch_and_element() {
+    for (expr, valid) in [
+        ("{E::A,E::B}", true),
+        ("if c ? {E::A,E::B} : '{E::B,E::A}", true),
+        ("if c ? '{E::A,E::B} : '{2'b00,2'b01}", false),
+        ("if 1'b1 ? '{E::A,E::B} : '{default:2'b00}", false),
+        ("{E::A,2'b01}", false),
+        ("{E::A repeat 2,E::B}", false),
+        ("'{if c ? E::A : E::B,E::A}", true),
+    ] {
+        for body in [
+            format!("let x:E[2] = {expr}; assign y = {{x[0],x[1]}};"),
+            format!(
+                "function f(x:input E[2])->logic<4>{{return {{x[0],x[1]}};}} assign y=f({expr});"
+            ),
+        ] {
+            let code = format!(
+                "module Top(c: input logic, y: output logic<4>) {{
+                enum E: bit<2> {{ A = 2'd0, B = 2'd1, }}
+                {body}
+            }}"
+            );
+            let errors = analyze(&code);
+            if valid {
+                assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            } else {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, AnalyzerError::MismatchType { .. })),
+                    "{code}\n{errors:#?}"
+                );
+            }
+        }
+    }
+}

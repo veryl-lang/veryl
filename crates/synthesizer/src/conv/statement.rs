@@ -63,6 +63,34 @@ fn process_statement(
                 return Ok(());
             }
             let dst = &a.dst[0];
+            let ty = &dst.comptime.r#type;
+            if ty.is_array() && matches!(a.expr, air::Expression::ArrayLiteral(..)) {
+                // Self-referential patterns stay intact in the analyzer. Expand
+                // defaults with the declared shape and sample every input net
+                // before changing any element of the destination.
+                let items = veryl_analyzer::conv::utils::eval_array_literal(
+                    &mut ctx.eval_ctx,
+                    Some(&ty.array),
+                    Some(ty.width()),
+                    &mut a.expr.clone(),
+                )
+                .ok()
+                .flatten()
+                .ok_or_else(|| SynthesizerError::unknown_width("array assignment", &a.token))?;
+                let mut writes = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut element = dst.clone();
+                    element.index.append(&item.to_var_index());
+                    element.comptime.r#type.array.drain(..item.index.len());
+                    let width = dst_slice_width(ctx, &element)?;
+                    let bits = synthesize_expr(ctx, &item.expr, current, width)?;
+                    writes.push((element, bits));
+                }
+                for (element, bits) in writes {
+                    write_to_dst(ctx, &element, &bits, current)?;
+                }
+                return Ok(());
+            }
             let slice_width = dst_slice_width(ctx, dst)?;
             if slice_width == 0 {
                 return Ok(());

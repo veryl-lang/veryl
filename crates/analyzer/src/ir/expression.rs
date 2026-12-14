@@ -598,7 +598,7 @@ impl Expression {
                 }
                 Some(ret)
             }
-            // ArrayLiteral doesn't require evaluation because it is expanded in conv phase
+            // Unpacked literals are evaluated with their destination shape.
             Expression::ArrayLiteral(_, _) => None,
         }
     }
@@ -709,8 +709,11 @@ impl Expression {
                     expr.eval_assign(context, assign_table, assign_context);
                 }
             }
-            // ArrayLiteral doesn't require evaluation because it is expanded in conv phase
-            Expression::ArrayLiteral(_, _) => (),
+            Expression::ArrayLiteral(items, _) => {
+                for expr in items.iter().flat_map(ArrayLiteralItem::expressions) {
+                    expr.eval_assign(context, assign_table, assign_context);
+                }
+            }
         }
     }
 
@@ -747,8 +750,11 @@ impl Expression {
                     expr.gather_ff(context, table, decl, assign_target, from_ff);
                 }
             }
-            // ArrayLiteral doesn't require evaluation because it is expanded in conv phase
-            Expression::ArrayLiteral(_, _) => (),
+            Expression::ArrayLiteral(items, _) => {
+                for expr in items.iter().flat_map(ArrayLiteralItem::expressions) {
+                    expr.gather_ff(context, table, decl, assign_target, from_ff);
+                }
+            }
         }
     }
 
@@ -778,8 +784,11 @@ impl Expression {
                     expr.set_instance(instance);
                 }
             }
-            // ArrayLiteral doesn't require evaluation because it is expanded in conv phase
-            Expression::ArrayLiteral(_, _) => (),
+            Expression::ArrayLiteral(items, _) => {
+                for expr in items.iter_mut().flat_map(ArrayLiteralItem::expressions_mut) {
+                    expr.set_instance(instance);
+                }
+            }
         }
     }
 
@@ -1552,6 +1561,22 @@ pub enum ArrayLiteralItem {
 }
 
 impl ArrayLiteralItem {
+    pub(super) fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        let (value, repeat) = match self {
+            Self::Value(value, repeat) => (value, repeat.as_deref()),
+            Self::Defaul(value) => (value, None),
+        };
+        std::iter::once(value.as_ref()).chain(repeat)
+    }
+
+    fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expression> {
+        let (value, repeat) = match self {
+            Self::Value(value, repeat) => (value, repeat.as_deref_mut()),
+            Self::Defaul(value) => (value, None),
+        };
+        std::iter::once(value.as_mut()).chain(repeat)
+    }
+
     pub fn token_range(&self) -> TokenRange {
         match self {
             ArrayLiteralItem::Value(x, y) => {
