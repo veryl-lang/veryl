@@ -3876,6 +3876,7 @@ pub(crate) fn snapshot_selectors(
                     initial_values: vec![],
                     uniform_buffer: true,
                     string_width: None,
+                    nodump: false,
                 }),
                 elements: vec![super::variable::VariableElement {
                     native_bytes,

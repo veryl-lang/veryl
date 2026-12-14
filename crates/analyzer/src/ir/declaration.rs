@@ -428,6 +428,9 @@ pub struct InstDeclaration {
     /// module each deep-clone the `Component`, blowing pass2 memory.
     pub component: Arc<Component>,
     pub token: TokenRange,
+    /// Leaves the instance and everything below it out of the native
+    /// simulator's waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 impl InstDeclaration {

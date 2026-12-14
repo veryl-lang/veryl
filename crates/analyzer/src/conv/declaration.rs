@@ -1845,6 +1845,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings,
                     component: component_arc,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
             ir::Component::Interface(component) => {
@@ -1965,6 +1966,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings: vec![],
                     component,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
         }

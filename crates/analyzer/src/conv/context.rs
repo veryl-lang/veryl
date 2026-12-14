@@ -1,4 +1,6 @@
 use crate::analyzer_error::{AnalyzerError, ExceedLimitKind, InstanceNote};
+use crate::attribute::Attribute;
+use crate::attribute_table;
 use crate::conv::checker::modport::is_function_defined_in_interface;
 use crate::conv::conv_profiler::{ConvProfile, ConvProfileGuard};
 use crate::conv::instance::{InstanceHistory, InstanceHistoryError, Reach};
@@ -1134,6 +1136,9 @@ impl Context {
             // override token, affiliation to interface instance
             variable.token = token;
             variable.affiliation = self.get_affiliation();
+            // `#[nodump]` on the instance covers the members, on top of any
+            // the interface itself marks.
+            variable.nodump |= attribute_table::contains(&token.beg, Attribute::NoDump);
 
             inserted.insert(variable.path.clone());
             let comptime = Comptime::from_type(variable.r#type.clone(), clock_domain, token);

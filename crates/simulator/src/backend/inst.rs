@@ -606,6 +606,7 @@ fn reloc_module_meta(
                     .collect(),
             )
         },
+        nodump: mm.nodump,
     }
 }
 

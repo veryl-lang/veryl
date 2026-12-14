@@ -490,6 +490,9 @@ impl WaveDumper {
         self.add_module(&sanitize_wave_name(&module_vars.name.to_string()));
 
         for x in module_vars.variables.values() {
+            if x.nodump {
+                continue;
+            }
             let name = sanitize_wave_name(&x.path.to_string());
             let width = x.width as u32;
             // One pointer per array element (scalar = one). Dump a `name[i]`
@@ -520,6 +523,11 @@ impl WaveDumper {
         }
 
         for child in module_vars.children() {
+            // A `#[nodump]` instance takes its whole scope out, so a large
+            // simulation-only model costs neither dump time nor file size.
+            if child.nodump {
+                continue;
+            }
             self.setup_module(&child, dump_vars);
         }
 

@@ -253,6 +253,8 @@ pub struct Variable {
     /// simulation starts. Only the wave dumper reads it, to declare the
     /// variable as its text.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 impl fmt::Display for Variable {
@@ -310,6 +312,8 @@ pub struct VariableShape {
     /// that an operation on its bits sees; `None` when the length of its text
     /// is not known before the simulation starts.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -743,6 +747,7 @@ pub fn create_variable_meta(
                 initial_values,
                 uniform_buffer,
                 string_width,
+                nodump: v.nodump,
             }),
             elements,
         };
@@ -794,6 +799,9 @@ pub struct ModuleVariableMeta {
     pub variable_meta: HashMap<VarId, VariableMeta>,
     /// Shared: tests reusing a subtree share its metadata too.
     pub children: std::sync::Arc<Vec<ModuleVariableMeta>>,
+    /// The instance and everything below it are left out of a dumped
+    /// waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 /// Hierarchical variable tree with resolved pointers into the flat buffers.
@@ -804,6 +812,8 @@ pub struct ModuleVariableMeta {
 pub struct ModuleVariables {
     pub name: StrId,
     pub variables: HashMap<VarId, Variable>,
+    /// See `ModuleVariableMeta::nodump`.
+    pub nodump: bool,
     children: std::sync::Arc<Vec<ModuleVariableMeta>>,
     ff_base: *mut u8,
     comb_base: *mut u8,
@@ -841,12 +851,14 @@ impl ModuleVariables {
                     current_values,
                     next_values,
                     string_width: meta.string_width,
+                    nodump: meta.nodump,
                 },
             );
         }
         Self {
             name: meta.name,
             variables,
+            nodump: meta.nodump,
             children: std::sync::Arc::clone(&meta.children),
             ff_base,
             comb_base,

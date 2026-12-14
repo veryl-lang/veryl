@@ -5407,6 +5407,138 @@ fn dump_vcd_generic_function() {
     }
 }
 
+/// Runs one step of `code` with `a` driven and returns the VCD it dumped
+/// together with the values of `outputs`.
+fn run_dump_vcd(code: &str, config: &Config, a: u64, outputs: &[&str]) -> (String, Vec<Value>) {
+    use crate::wave_dumper::{SharedVec, WaveDumper};
+
+    let ir = analyze(code, config);
+    let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dumper = WaveDumper::new_vcd(Box::new(SharedVec(dump_buf.clone())));
+    let mut sim = Simulator::new(ir, Some(dumper));
+
+    sim.set("a", Value::new(a, 8, false));
+    sim.step(&Event::clock(VarId::SYNTHETIC));
+    sim.time += 1;
+    let values = outputs.iter().map(|x| sim.get(x).unwrap()).collect();
+
+    drop(sim);
+    let dump = String::from_utf8(
+        std::sync::Arc::try_unwrap(dump_buf)
+            .unwrap()
+            .into_inner()
+            .unwrap(),
+    )
+    .unwrap();
+    (dump, values)
+}
+
+#[test]
+fn dump_vcd_nodump_variable() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        #[nodump]
+        var hidden_var: logic<8>;
+        #[nodump]
+        let hidden_let: logic<8> = a + 1;
+        var shown: logic<8>;
+
+        assign hidden_var = a + 2;
+        assign shown      = hidden_var ^ hidden_let;
+        assign b          = shown;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 5, &["b"]);
+        assert!(!dump.contains("hidden"), "{dump}");
+        assert!(dump.contains(" shown $end"), "{dump}");
+        assert!(dump.contains(" b $end"), "{dump}");
+        // Only the waveform changes: the design computes as before.
+        assert_eq!(values[0], Value::new((5 + 2) ^ (5 + 1), 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_instance() {
+    let code = r#"
+    module Mem (
+        i: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var store: logic<8>;
+        assign store = i + 1;
+        assign o     = store;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst u_hidden: Mem (
+            i: a,
+            o: b,
+        );
+        inst u_shown: Mem (
+            i: a,
+            o: c,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 7, &["b", "c"]);
+        assert!(!dump.contains("u_hidden"), "{dump}");
+        assert!(dump.contains("$scope module u_shown $end"), "{dump}");
+        assert_eq!(dump.matches(" store $end").count(), 1, "{dump}");
+        assert_eq!(values[0], Value::new(8, 8, false));
+        assert_eq!(values[1], Value::new(8, 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_interface_instance() {
+    let code = r#"
+    interface Bus {
+        var data: logic<8>;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst hidden_bus: Bus;
+        inst shown_bus: Bus;
+
+        assign hidden_bus.data = a;
+        assign shown_bus.data  = a + 1;
+        assign b               = hidden_bus.data;
+        assign c               = shown_bus.data;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 3, &["b", "c"]);
+        assert!(!dump.contains("hidden_bus"), "{dump}");
+        assert!(dump.contains("shown_bus"), "{dump}");
+        assert_eq!(values[0], Value::new(3, 8, false));
+        assert_eq!(values[1], Value::new(4, 8, false));
+    }
+}
+
 #[track_caller]
 fn unary_test(op: &str, x: &str, dst_width: usize, dst: &str, only_4state: bool) {
     let x_signed = if x.contains('s') { "signed" } else { "" };
