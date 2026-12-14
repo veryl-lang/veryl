@@ -108,6 +108,9 @@ pub struct Simulator {
     watch_vars: Vec<WatchVar>,
     /// User-defined component instances, created by `init_components`.
     pub components: Vec<RuntimeComponent>,
+    /// `VERYL_SIM_THREADS`: the clock events an edge may run on threads.
+    #[cfg(not(target_family = "wasm"))]
+    event_threads: Option<crate::event_threads::EventThreads>,
     /// True while the IR declares components but `init_components` has not
     /// run; stepping in that state would silently skip every hook.
     components_pending: bool,
@@ -532,6 +535,8 @@ impl Simulator {
             event_diag: (env::var("VERYL_EVENT_DIAG").as_deref() == Ok("1")).then(HashMap::default),
             watch_vars: Vec::new(),
             components: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            event_threads: None,
             components_pending,
             trace_dump_vars: Vec::new(),
             dirty_events: Default::default(),
@@ -548,6 +553,12 @@ impl Simulator {
             state_digest: (env::var("VERYL_STATE_DIGEST").as_deref() == Ok("1"))
                 .then_some((0xcbf2_9ce4_8422_2325, 0)),
         };
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            ret.event_threads = crate::sim_threads::pool()
+                .and_then(|pool| crate::event_threads::EventThreads::new(&ret.ir, pool));
+        }
 
         if ret.ir.dataflow.is_some() {
             // An event's comb writes are compared per fire to mark their
@@ -1782,6 +1793,115 @@ impl Simulator {
         }
     }
 
+    /// Evaluate the master `events` and the derived clocks of `pre_fire` with
+    /// the independent ones on threads; `false`, having run nothing, when
+    /// fewer than two can.  The rest run in order on this thread meanwhile:
+    /// an independent event shares no access with any other, so where it
+    /// runs among them does not matter.
+    #[cfg(not(target_family = "wasm"))]
+    fn eval_events_on_threads(&mut self, events: &[Event], pre_fire: &[usize]) -> bool {
+        use crate::event_threads::InOrder;
+        if self.event_threads.is_none() {
+            return false;
+        }
+        let dataflow = self.ir.dataflow.is_some();
+        let unmarked = dataflow && self.ir.dataflow_unmarked.get();
+        let threads = self.event_threads.as_mut().unwrap();
+        if dataflow && !unmarked && !self.ir.dataflow_ready() {
+            threads.in_order(InOrder::SettleNotReady);
+            return false;
+        }
+        let all: SmallVec<[Event; 8]> = events
+            .iter()
+            .cloned()
+            .chain(
+                pre_fire
+                    .iter()
+                    .map(|&i| Event::clock(self.ir.derived_clock_schedule.clocks[i].var_id)),
+            )
+            .collect();
+        let why = if all.iter().any(|e| !matches!(e, Event::Clock(..))) {
+            Some(InOrder::NotAllClocks)
+        } else if all.iter().any(|e| !threads.bounded(e)) {
+            Some(InOrder::Unbounded)
+        } else if all.iter().filter(|e| threads.runs(e)).count() < 2 {
+            Some(InOrder::FewIndependent)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            threads.in_order(why);
+            return false;
+        }
+        let (parallel, serial): (SmallVec<[Event; 8]>, SmallVec<[Event; 8]>) =
+            all.into_iter().partition(|e| threads.runs(e));
+        let marking = dataflow && !unmarked;
+        let pool = threads.pool();
+        // SAFETY: until `fold`, only the serial events below touch the
+        // buffers besides the job, and they share no access with its events.
+        let job = unsafe {
+            threads.job(
+                &parallel,
+                self.ir.ff_values.as_ptr(),
+                self.ir.comb_values.as_mut_ptr(),
+                marking,
+            )
+        };
+        let job = crate::sim_threads::Shared::new(job);
+        #[cfg(feature = "profile")]
+        let (start, before) = (Instant::now(), self.profile.event_eval_ns);
+        let ran = pool.run(
+            job.get().len(),
+            // SAFETY: as above; the pool gives each running task its own thread.
+            &|i, thread| unsafe { job.get().run(i, thread) },
+            || {
+                for event in &serial {
+                    self.eval_event_stmts(event);
+                }
+            },
+        );
+        let threads = self.event_threads.as_mut().unwrap();
+        if ran.is_none() {
+            threads.in_order(InOrder::PoolBusy);
+            return false;
+        }
+        let mut dirty = self.ir.dataflow_dirty.borrow_mut();
+        let not_ready = threads.fold(&mut self.ir.write_log_buffer, &mut dirty);
+        drop(dirty);
+        self.ir.whole_event_dispatch[0]
+            .fetch_add((parallel.len() - not_ready.len()) as u64, Ordering::Relaxed);
+        if dataflow {
+            self.ir.dataflow_any.set(true);
+        }
+        // A function not compiled after all runs here, on its fallback.
+        for event in &not_ready {
+            self.eval_event_stmts(event);
+        }
+        #[cfg(feature = "profile")]
+        {
+            self.profile.event_eval_ns = before + start.elapsed().as_nanos() as u64;
+        }
+        true
+    }
+
+    /// Evaluate independent clock events on a pool of `n` threads of their
+    /// own.
+    #[cfg(test)]
+    pub(crate) fn use_event_threads(&mut self, n: usize) {
+        self.event_threads = crate::sim_threads::Pool::start(n)
+            .and_then(|pool| crate::event_threads::EventThreads::new(&self.ir, pool));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_thread_fires(&self) -> u64 {
+        self.event_threads.as_ref().map_or(0, |t| t.fires)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn eval_events_on_threads(&mut self, _: &[Event], _: &[usize]) -> bool {
+        false
+    }
+
     /// Apply the accumulated write log to FF storage and reset the buffer.
     fn commit_event_log(&mut self) {
         #[cfg(feature = "profile")]
@@ -1968,16 +2088,22 @@ impl Simulator {
             let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
             self.stage_components(&Event::clock(vid));
         }
-        for event in events {
-            self.eval_event_stmts(event);
-        }
-        for &i in &pre_fire {
-            let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
-            if watch_enabled {
-                self.dump_watch(&format!("pre_fire[{i}]"));
+        if !watch_enabled && self.eval_events_on_threads(events, &pre_fire) {
+            for &i in &pre_fire {
+                fired_mask[i] = true;
             }
-            self.eval_event_stmts(&Event::clock(vid));
-            fired_mask[i] = true;
+        } else {
+            for event in events {
+                self.eval_event_stmts(event);
+            }
+            for &i in &pre_fire {
+                let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
+                if watch_enabled {
+                    self.dump_watch(&format!("pre_fire[{i}]"));
+                }
+                self.eval_event_stmts(&Event::clock(vid));
+                fired_mask[i] = true;
+            }
         }
         // Rides the master event's commit so a domain whose clock is gated off
         // still takes its reset values.
