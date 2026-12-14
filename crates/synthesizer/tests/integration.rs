@@ -5446,6 +5446,36 @@ fn array_pattern_samples_before_writing_and_expands_default() {
 }
 
 #[test]
+fn array_pattern_swap_in_ff_uses_only_the_destination_registers() {
+    let code = r#"
+        module Top(clk: input clock, rst: input reset, o: output logic<4>) {
+            var x: logic<2>[2];
+            always_ff {
+                if_reset {
+                    x = '{2'b00, 2'b11};
+                } else {
+                    let first: logic<2> = x[0];
+                    x[0+:2] = '{x[1], first};
+                }
+            }
+            assign o = {x[0], x[1]};
+        }
+    "#;
+    for code in [
+        code.to_string(),
+        code.replace("let first: logic<2> = x[0];", "")
+            .replace("first", "x[0]"),
+    ] {
+        let (ir, top) = analyze(&code, "Top");
+        let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+        assert_eq!(gate.ffs.len(), 4);
+        for (i, ff) in gate.ffs.iter().enumerate() {
+            assert_eq!(ff.d, gate.ffs[(i + 2) % 4].q);
+        }
+    }
+}
+
+#[test]
 fn array_pattern_swap_slice_and_rows() {
     let code = r#"
         module Top(i: input logic<8>, o: output logic<8>) {

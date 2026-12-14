@@ -1301,7 +1301,15 @@ pub fn eval_array_range_assign(
     // reads, initialize a local let before writing any of the destinations.
     let mut statements = vec![];
     let mut writes = vec![];
-    let sample = if n > 1 && ir::peel::reads_variable(&rhs_expr, dsts[0].id) {
+    // A nonblocking write already samples the old state. Locals of an
+    // always_ff block still use blocking assignments.
+    let id = dsts[0].id;
+    let nonblocking = context.is_affiliated(Affiliation::AlwaysFf)
+        && context
+            .variables
+            .get(&id)
+            .is_some_and(|v| matches!(v.affiliation, Affiliation::Module | Affiliation::Interface));
+    let sample = if !nonblocking && n > 1 && ir::peel::reads_variable(&rhs_expr, id) {
         let path = VarPath::new(resource_table::insert_str(&format!(
             "$slice_{}",
             context.var_id

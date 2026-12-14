@@ -624,6 +624,9 @@ impl ConvContext {
                         continue;
                     }
                     let width = match self.variables.get(&vid) {
+                        // A let (including a sampled slice) is initialized on
+                        // every execution and read from the current block.
+                        Some(s) if s.kind == VarKind::Let => continue,
                         Some(s) => s.width,
                         None => continue,
                     };
