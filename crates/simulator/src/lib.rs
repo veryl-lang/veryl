@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod component;
+#[cfg(not(target_family = "wasm"))]
+mod event_threads;
 pub mod file_table;
 pub mod ir;
 pub mod output_buffer;
@@ -8,6 +10,7 @@ pub mod random_table;
 pub mod residency;
 pub mod runtime_arg;
 pub mod sim_status;
+mod sim_threads;
 pub mod simulator;
 pub mod simulator_error;
 pub mod string_pool;

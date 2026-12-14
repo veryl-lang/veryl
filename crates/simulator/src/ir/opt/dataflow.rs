@@ -1442,22 +1442,38 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
 
     // Topological order.  Among the ready components, one sharing the last
     // one's signature goes next, so co-active components sit together for
-    // the bundling below; otherwise the first in statement order.
+    // the bundling below; otherwise the first in statement order.  Template
+    // class calls wait until nothing else is ready: calls with nothing
+    // between them that marks one of them run as one batch.
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     type Ready = BinaryHeap<Reverse<(u32, u32)>>;
+    let mut c_call = vec![false; nc];
+    for (i, s) in stmts.iter().enumerate() {
+        if hier_instance(s).is_some() {
+            c_call[comp[i] as usize] = true;
+        }
+    }
     let mut any: Ready = BinaryHeap::new();
+    let mut calls: Ready = BinaryHeap::new();
     let mut by_sig: HashMap<u64, Ready> = HashMap::default();
     let mut done = vec![false; nc];
-    for c in 0..nc {
-        if indeg[c] == 0 {
-            sig[c] = signature(c, &sig);
-            any.push(Reverse((cfirst[c], c as u32)));
-            by_sig
-                .entry(sig[c])
-                .or_default()
-                .push(Reverse((cfirst[c], c as u32)));
+    let make_ready = |c: usize,
+                      sig: &mut [u64],
+                      any: &mut Ready,
+                      calls: &mut Ready,
+                      by_sig: &mut HashMap<u64, Ready>| {
+        sig[c] = signature(c, sig);
+        let entry = Reverse((cfirst[c], c as u32));
+        if c_call[c] {
+            calls.push(entry);
+        } else {
+            any.push(entry);
+            by_sig.entry(sig[c]).or_default().push(entry);
         }
+    };
+    for (c, _) in indeg.iter().enumerate().filter(|(_, d)| **d == 0) {
+        make_ready(c, &mut sig, &mut any, &mut calls, &mut by_sig);
     }
     let pop_live = |h: &mut Ready, done: &[bool]| -> Option<u32> {
         while let Some(Reverse((_, c))) = h.pop() {
@@ -1473,7 +1489,8 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         let next = last
             .and_then(|s| by_sig.get_mut(&s))
             .and_then(|h| pop_live(h, &done))
-            .or_else(|| pop_live(&mut any, &done));
+            .or_else(|| pop_live(&mut any, &done))
+            .or_else(|| pop_live(&mut calls, &done));
         let Some(c) = next else { break };
         done[c as usize] = true;
         topo.push(c);
@@ -1482,12 +1499,7 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             let vu = v as usize;
             indeg[vu] -= 1;
             if indeg[vu] == 0 {
-                sig[vu] = signature(vu, &sig);
-                any.push(Reverse((cfirst[vu], v)));
-                by_sig
-                    .entry(sig[vu])
-                    .or_default()
-                    .push(Reverse((cfirst[vu], v)));
+                make_ready(vu, &mut sig, &mut any, &mut calls, &mut by_sig);
             }
         }
     }

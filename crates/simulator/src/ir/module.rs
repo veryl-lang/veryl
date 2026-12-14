@@ -131,6 +131,9 @@ pub struct Module {
     /// when unboundable (`event_comb_write_offsets`).  The dataflow settle
     /// marks the comb readers of those writes on each fire.
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
+    /// Per event, what it touches that the other events of its edge could
+    /// see, or `None` when that cannot be bounded (`collect_event_access`).
+    pub event_access: HashMap<Event, Option<EventAccess>>,
     /// First byte of the gate state region at the comb buffer's tail;
     /// logic storage ends here.
     pub gate_state_base: u32,
@@ -195,6 +198,8 @@ pub struct ProtoModule {
     pub comb_touched_offsets: Arc<HashSet<VarOffset>>,
     /// See `Module::event_comb_writes`.
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
+    /// See `Module::event_access`.
+    pub event_access: HashMap<Event, Option<EventAccess>>,
     /// See `Module::gate_state_base`.
     pub gate_state_base: u32,
     /// Comb-buffer offsets of the event gates' idle flags (`event_gate`),
@@ -512,6 +517,7 @@ impl ProtoModule {
             fused_comb_offsets: self.fused_comb_offsets.clone(),
             comb_touched_offsets: Arc::clone(&self.comb_touched_offsets),
             event_comb_writes: self.event_comb_writes.clone(),
+            event_access: self.event_access.clone(),
             gate_state_base: self.gate_state_base,
             event_gate_flags: self.event_gate_flags.clone(),
             settle_info: Arc::clone(&self.settle_info),
@@ -1453,6 +1459,122 @@ fn event_comb_write_offsets(stmts: &[ProtoStatement]) -> Option<Vec<(isize, isiz
     }
     out.sort_unstable();
     out.dedup();
+    Some(out)
+}
+
+/// What one event's statements touch that another event of its edge could
+/// see: the FF bytes `(lo, hi)`, both inclusive, they push to the write log,
+/// the comb bytes they store, which the others see at once, and the comb
+/// bytes they read; and whether a statement also prints, stops the
+/// simulation or calls the testbench.
+#[derive(Clone, Debug, Default)]
+pub struct EventAccess {
+    pub ff_writes: Vec<(isize, isize)>,
+    pub comb_writes: Vec<(isize, isize)>,
+    pub comb_reads: Vec<(isize, isize)>,
+    pub effects: bool,
+}
+
+/// `None` when an access cannot be bounded (`$readmemh` stores in place).
+fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<EventAccess> {
+    fn walk(s: &ProtoStatement, out: &mut EventAccess) -> bool {
+        match s {
+            // The log names the current slot, which the destination may not
+            // be; a direct store bypasses the log.
+            ProtoStatement::Assign(a) => {
+                if !a.dst.is_ff() {
+                    return true;
+                }
+                if a.comb_direct || a.dst_ff_current_offset < 0 {
+                    return false;
+                }
+                let w = native_bytes(a.dst_width).max(1) as isize;
+                for at in [a.dst.raw(), a.dst_ff_current_offset] {
+                    out.ff_writes.push((at, at + w - 1));
+                }
+                true
+            }
+            ProtoStatement::AssignDynamic(a) => {
+                if !a.dst_base.is_ff() {
+                    // The comb store's span comes from its deps, which skip
+                    // one they cannot model.
+                    return a.dst_stride >= 0 && a.dst_num_elements > 0;
+                }
+                if a.comb_direct || a.dst_ff_current_base_offset < 0 {
+                    return false;
+                }
+                let last = a.dst_num_elements.saturating_sub(1) as isize;
+                let w = native_bytes(a.dst_width).max(1) as isize;
+                for base in [a.dst_base.raw(), a.dst_ff_current_base_offset] {
+                    let end = base + a.dst_stride * last;
+                    out.ff_writes.push((base.min(end), base.max(end) + w - 1));
+                }
+                true
+            }
+            ProtoStatement::If(x) => x
+                .true_side
+                .iter()
+                .chain(x.false_side.iter())
+                .all(|s| walk(s, out)),
+            ProtoStatement::Case(x) => x
+                .arms
+                .iter()
+                .flat_map(|a| a.body.iter())
+                .chain(x.default.iter())
+                .all(|s| walk(s, out)),
+            ProtoStatement::For(f) => !f.var_offset.is_ff() && f.body.iter().all(|s| walk(s, out)),
+            ProtoStatement::SequentialBlock(b) => b.iter().all(|s| walk(s, out)),
+            ProtoStatement::CompiledBlock(cb) => {
+                cb.has_originals() && cb.originals().iter().all(|s| walk(s, out))
+            }
+            ProtoStatement::SystemFunctionCall(c) => {
+                use crate::ir::ProtoSystemFunctionCall as F;
+                match c {
+                    F::Readmemh { .. } => false,
+                    F::Display { .. } | F::Write { .. } | F::Assert { .. } | F::Finish => {
+                        out.effects = true;
+                        true
+                    }
+                }
+            }
+            ProtoStatement::TbMethodCall { .. } => {
+                out.effects = true;
+                true
+            }
+            ProtoStatement::Break => true,
+            ProtoStatement::HierAssign(_) => {
+                unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
+        }
+    }
+    let mut out = EventAccess::default();
+    for s in stmts {
+        if !walk(s, &mut out) {
+            return None;
+        }
+        let mut deps = crate::ir::deps::StmtDeps::default();
+        crate::ir::deps::collect_stmt_deps(s, &mut deps);
+        for (list, to) in [
+            (&deps.ins, &mut out.comb_reads),
+            (&deps.outs, &mut out.comb_writes),
+        ] {
+            for d in list.iter().filter(|d| !d.off.is_ff()) {
+                let len = value_size(d.bytes? as usize, use_4state).max(1) as isize;
+                to.push((d.off.raw(), d.off.raw() + len - 1));
+            }
+        }
+    }
+    for list in [
+        &mut out.ff_writes,
+        &mut out.comb_writes,
+        &mut out.comb_reads,
+    ] {
+        list.sort_unstable();
+        list.dedup();
+    }
     Some(out)
 }
 
@@ -7169,16 +7291,19 @@ impl Conv<&air::Module> for ProtoModule {
         // identity transform.
         #[cfg(not(target_family = "wasm"))]
         let tb_private = tb_private_offsets(&variable_meta, &comb_touched_offsets);
-        let mut event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>> =
-            all_event_statements
-                .iter()
-                .map(|(e, stmts)| {
-                    (
-                        e.clone(),
-                        event_comb_write_offsets(&crate::ir::statement::flat_stmts(stmts)),
-                    )
-                })
-                .collect();
+        let mut event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>> = HashMap::default();
+        let mut event_access: HashMap<Event, Option<EventAccess>> = HashMap::default();
+        let use_4state = context.config.use_4state;
+        // Only events on threads need their access; without, none run there.
+        let track_access = crate::sim_threads::threads() >= 2 || cfg!(test);
+        let event_access_of = |flat: &[ProtoStatement]| collect_event_access(flat, use_4state);
+        for (e, stmts) in &all_event_statements {
+            let flat = crate::ir::statement::flat_stmts(stmts);
+            event_comb_writes.insert(e.clone(), event_comb_write_offsets(&flat));
+            if track_access {
+                event_access.insert(e.clone(), event_access_of(&flat));
+            }
+        }
         // Collect derived clocks + input-clock offsets BEFORE
         // `variable_meta` moves into `module_variable_meta`.  We must look
         // at both the top module's own clock vars AND any clock vars
@@ -7446,14 +7571,16 @@ impl Conv<&air::Module> for ProtoModule {
         for &(copy, source) in &derived_clock_schedule.aliases {
             if let Some(stmts) = all_event_statements.remove(&Event::clock(copy)) {
                 event_comb_writes.remove(&Event::clock(copy));
+                event_access.remove(&Event::clock(copy));
                 let merged = all_event_statements
                     .entry(Event::clock(source))
                     .or_default();
                 merged.extend(stmts);
-                event_comb_writes.insert(
-                    Event::clock(source),
-                    event_comb_write_offsets(&crate::ir::statement::flat_stmts(merged)),
-                );
+                let flat = crate::ir::statement::flat_stmts(merged);
+                event_comb_writes.insert(Event::clock(source), event_comb_write_offsets(&flat));
+                if track_access {
+                    event_access.insert(Event::clock(source), event_access_of(&flat));
+                }
             }
         }
 
@@ -7475,6 +7602,37 @@ impl Conv<&air::Module> for ProtoModule {
                     slot
                 }
             };
+            // On threads, a gate comparing what another clock event stores
+            // would see that store or not by timing, and a skip judged on a
+            // mix of the two is unsound; such a gate goes.
+            let on_threads = crate::sim_threads::threads() >= 2;
+            let mut stored: Vec<(isize, isize, &Event)> = event_access
+                .iter()
+                .filter(|(e, _)| on_threads && matches!(e, Event::Clock(..)))
+                .filter_map(|(e, a)| a.as_ref().map(|a| (e, a)))
+                .flat_map(|(e, a)| a.comb_writes.iter().map(move |&(lo, hi)| (lo, hi, e)))
+                .collect();
+            stored.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+            // Disjoint spans with their storer, `None` for several.
+            let mut spans: Vec<(isize, isize, Option<&Event>)> = Vec::new();
+            for (lo, hi, e) in stored {
+                match spans.last_mut() {
+                    Some(last) if lo <= last.1 => {
+                        last.1 = last.1.max(hi);
+                        if last.2 != Some(e) {
+                            last.2 = None;
+                        }
+                    }
+                    _ => spans.push((lo, hi, Some(e))),
+                }
+            }
+            let stored_by_other = |event: &Event, a: u32, b: u32| {
+                let (a, b) = (a as isize, b as isize - 1);
+                spans[spans.partition_point(|&(_, hi, _)| hi < a)..]
+                    .iter()
+                    .take_while(|&&(lo, _, _)| lo <= b)
+                    .any(|&(_, _, e)| e != Some(event))
+            };
             for (event, stmts) in all_event_statements.iter() {
                 if !matches!(event, Event::Clock(..)) {
                     continue;
@@ -7493,6 +7651,11 @@ impl Conv<&air::Module> for ProtoModule {
                     String::new()
                 };
                 let mut gates = crate::ir::opt::event_gate::plan(stmts, comb_context, &label);
+                gates.retain(|g| {
+                    !g.compare
+                        .iter()
+                        .any(|&(is_ff, a, b)| !is_ff && b > a && stored_by_other(event, a, b))
+                });
                 for g in &mut gates {
                     let shadow = g.shadow_bytes();
                     let len = (crate::ir::opt::event_gate::GATE_STATE_HEADER_BYTES + shadow)
@@ -7503,6 +7666,23 @@ impl Conv<&air::Module> for ProtoModule {
                 }
                 if !gates.is_empty() {
                     event_gates.insert(event.clone(), gates);
+                }
+            }
+        }
+        // A gate compares comb bytes its event may never name, and writes
+        // its own state.
+        for (event, gates) in &event_gates {
+            if let Some(Some(access)) = event_access.get_mut(event) {
+                for g in gates {
+                    for &(is_ff, a, b) in &g.compare {
+                        if !is_ff && b > a {
+                            access.comb_reads.push((a as isize, b as isize - 1));
+                        }
+                    }
+                    let len =
+                        crate::ir::opt::event_gate::GATE_STATE_HEADER_BYTES + g.shadow_bytes();
+                    let at = g.state_off as isize;
+                    access.comb_writes.push((at, at + len as isize - 1));
                 }
             }
         }
@@ -8038,6 +8218,7 @@ impl Conv<&air::Module> for ProtoModule {
             fused_comb_offsets: cached.fused_offsets.clone(),
             comb_touched_offsets,
             event_comb_writes,
+            event_access,
             gate_state_base,
             event_gate_flags,
             event_gates: event_gate_chunks,
