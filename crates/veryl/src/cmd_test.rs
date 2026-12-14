@@ -252,6 +252,7 @@ fn create_wave_dumper(
     }
     let path_str = path.to_string_lossy().to_string();
     info!("  Dumping waveform to {}", path_str);
+    let timescale = metadata.test.waveform_timescale;
     let dumper = match metadata.test.waveform_format {
         WaveFormFormat::Vcd => {
             let file = std::fs::File::create(&path).map_err(|e| SimulatorError::IoError {
@@ -259,9 +260,12 @@ fn create_wave_dumper(
             })?;
             // The `vcd` crate writes straight through, so an unbuffered file
             // turns every value into its own write syscall.
-            WaveDumper::new_vcd(Box::new(std::io::BufWriter::with_capacity(1 << 20, file)))
+            WaveDumper::new_vcd_with_timescale(
+                Box::new(std::io::BufWriter::with_capacity(1 << 20, file)),
+                timescale,
+            )
         }
-        WaveFormFormat::Fst => WaveDumper::new_fst(&path_str),
+        WaveFormFormat::Fst => WaveDumper::new_fst_with_timescale(&path_str, timescale),
     };
     Ok(dumper.with_path(path))
 }

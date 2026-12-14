@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +20,10 @@ pub struct Test {
     pub waveform_target: WaveFormTarget,
     #[serde(default)]
     pub waveform_format: WaveFormFormat,
+    /// Time one native-simulator time step stands for in a dumped waveform,
+    /// such as "1ns" or "2500ps".
+    #[serde(default)]
+    pub waveform_timescale: WaveFormTimescale,
     #[serde(default)]
     pub include_files: Vec<PathBuf>,
     #[serde(default)]
@@ -125,5 +131,101 @@ impl WaveFormFormat {
             WaveFormFormat::Vcd => "vcd",
             WaveFormFormat::Fst => "fst",
         }
+    }
+}
+
+/// The time one native-simulator time step stands for in a waveform: a
+/// positive integer followed by a unit (`s`, `ms`, `us`, `ns`, `ps` or `fs`),
+/// such as `"1us"` or `"2500ps"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WaveFormTimescale {
+    magnitude: u64,
+    /// Power of ten of the unit, e.g. -9 for `ns`.
+    unit_exponent: i8,
+}
+
+const TIMESCALE_UNITS: [(&str, i8); 6] = [
+    ("s", 0),
+    ("ms", -3),
+    ("us", -6),
+    ("ns", -9),
+    ("ps", -12),
+    ("fs", -15),
+];
+
+impl Default for WaveFormTimescale {
+    fn default() -> Self {
+        WaveFormTimescale {
+            magnitude: 1,
+            unit_exponent: -6,
+        }
+    }
+}
+
+impl WaveFormTimescale {
+    /// The step as `multiplier * 10^exponent`, with as many trailing zeros of
+    /// the multiplier moved into the exponent as keep it at most 0 (seconds).
+    /// Waveform formats only hold a power-of-ten timescale, so the rest of the
+    /// step goes into a multiplier on each timestamp.
+    pub fn normalized(self) -> (u64, i8) {
+        let mut multiplier = self.magnitude;
+        let mut exponent = self.unit_exponent;
+        while multiplier.is_multiple_of(10) && exponent < 0 {
+            multiplier /= 10;
+            exponent += 1;
+        }
+        (multiplier, exponent)
+    }
+}
+
+impl FromStr for WaveFormTimescale {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (number, unit) = s.split_at(split);
+        let invalid = |reason: &str| format!("invalid waveform timescale \"{s}\": {reason}");
+        let magnitude: u64 = number
+            .parse()
+            .map_err(|_| invalid("expected an integer and a unit, e.g. \"1ns\""))?;
+        if magnitude == 0 {
+            return Err(invalid("must be greater than zero"));
+        }
+        let unit = unit.trim();
+        let unit_exponent = TIMESCALE_UNITS
+            .iter()
+            .find(|(name, _)| *name == unit)
+            .map(|(_, exp)| *exp)
+            .ok_or_else(|| invalid("unit must be one of s, ms, us, ns, ps, fs"))?;
+        Ok(WaveFormTimescale {
+            magnitude,
+            unit_exponent,
+        })
+    }
+}
+
+impl TryFrom<String> for WaveFormTimescale {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<WaveFormTimescale> for String {
+    fn from(value: WaveFormTimescale) -> Self {
+        value.to_string()
+    }
+}
+
+impl fmt::Display for WaveFormTimescale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = TIMESCALE_UNITS
+            .iter()
+            .find(|(_, exp)| *exp == self.unit_exponent)
+            .map_or("s", |(name, _)| *name);
+        write!(f, "{}{}", self.magnitude, unit)
     }
 }

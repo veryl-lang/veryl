@@ -5090,6 +5090,53 @@ b00000000000000000000000001000110 #
 }
 
 #[test]
+fn dump_vcd_custom_timescale() {
+    // A step of 2500ps has no VCD spelling of its own, so it is written as
+    // a 100ps timescale with each timestamp scaled by 25.
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        assign b = a;
+    }
+    "#;
+
+    let timescale: veryl_metadata::WaveFormTimescale = "2500ps".parse().unwrap();
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+
+        use crate::wave_dumper::WaveDumper;
+        let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dumper = WaveDumper::new_vcd_with_timescale(
+            Box::new(crate::wave_dumper::SharedVec(dump_buf.clone())),
+            timescale,
+        );
+        let mut sim = Simulator::new(ir, Some(dumper));
+
+        for i in 0..3 {
+            sim.set("a", Value::new(i + 1, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            sim.time += 1;
+        }
+
+        drop(sim);
+        let dump = String::from_utf8(
+            std::sync::Arc::try_unwrap(dump_buf)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dump.starts_with("$timescale 100 ps $end\n"), "{dump}");
+        let times: Vec<&str> = dump.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(times, ["#0", "#25", "#50"]);
+    }
+}
+
+#[test]
 fn inlined_function_per_callsite_scratch_in_continuous_assign() {
     // Regression: a user function inlined more than once in a SINGLE
     // continuous-assign expression shared its body's combinational scratch

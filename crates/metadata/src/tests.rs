@@ -445,6 +445,55 @@ fn check_toml() {
 }
 
 #[test]
+fn waveform_timescale_defaults_and_parses() {
+    let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
+    assert_eq!(metadata.test.waveform_timescale.normalized(), (1, -6));
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[test]
+waveform_timescale = "2500ps"
+"#;
+    let metadata: Metadata = toml::from_str(toml).unwrap();
+    assert_eq!(metadata.test.waveform_timescale.to_string(), "2500ps");
+    assert_eq!(metadata.test.waveform_timescale.normalized(), (25, -10));
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[test]
+waveform_timescale = "5 furlongs"
+"#;
+    assert!(toml::from_str::<Metadata>(toml).is_err());
+}
+
+#[test]
+fn waveform_timescale_normalized() {
+    let cases = [
+        ("1us", (1, -6)),
+        ("1ns", (1, -9)),
+        ("10ns", (1, -8)),
+        ("100 ps", (1, -10)),
+        ("1000fs", (1, -12)),
+        ("5ns", (5, -9)),
+        ("1s", (1, 0)),
+        ("1000s", (1000, 0)),
+    ];
+    for (text, expected) in cases {
+        let timescale: WaveFormTimescale = text.parse().unwrap();
+        assert_eq!(timescale.normalized(), expected, "{text}");
+    }
+    for bad in ["", "ns", "0ns", "1.5ns", "1 min", "-1ns"] {
+        assert!(bad.parse::<WaveFormTimescale>().is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn four_state_defaults_off_and_parses() {
     let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
     assert!(!metadata.test.four_state);
