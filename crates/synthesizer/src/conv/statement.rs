@@ -23,6 +23,59 @@ pub(crate) fn process_statements(
     Ok(())
 }
 
+/// A pattern item may supply a complete row. Evaluate each item once at
+/// its full width, then distribute the sampled nets in row-major order.
+fn assign_array(
+    ctx: &mut ConvContext,
+    dst: &air::AssignDestination,
+    expr: &air::Expression,
+    current: &mut HashMap<air::VarId, Vec<NetId>>,
+) -> Result<(), SynthesizerError> {
+    let ty = &dst.comptime.r#type;
+    let items = veryl_analyzer::conv::utils::eval_array_literal(
+        &mut ctx.eval_ctx,
+        Some(&ty.array),
+        Some(ty.width()),
+        &mut expr.clone(),
+    )
+    .map_err(|_| SynthesizerError::unknown_width("array assignment", &dst.token))?;
+    let mut writes = Vec::new();
+    let mut sample = |element: air::AssignDestination, value: &air::Expression| {
+        let width = dst_slice_width(ctx, &element)?;
+        let row = &element.comptime.r#type.array;
+        let total = row
+            .total()
+            .and_then(|n| n.checked_mul(width))
+            .ok_or_else(|| SynthesizerError::unknown_width("array row", &dst.token))?;
+        let bits = synthesize_expr(ctx, value, current, total)?;
+        if row.is_empty() {
+            writes.push((element, bits));
+        } else if width != 0 {
+            for (i, bits) in bits.chunks_exact(width).enumerate() {
+                let mut scalar = element.clone();
+                scalar.index.append(&air::VarIndex::from_index(i, row));
+                scalar.comptime.r#type.array.clear();
+                writes.push((scalar, bits.to_vec()));
+            }
+        }
+        Ok::<_, SynthesizerError>(())
+    };
+    if let Some(items) = items {
+        for item in items {
+            let mut element = dst.clone();
+            element.index.append(&item.to_var_index());
+            element.comptime.r#type.array.drain(..item.index.len());
+            sample(element, &item.expr)?;
+        }
+    } else {
+        sample(dst.clone(), expr)?;
+    }
+    for (element, bits) in writes {
+        write_to_dst(ctx, &element, &bits, current)?;
+    }
+    Ok(())
+}
+
 fn process_statement(
     ctx: &mut ConvContext,
     stmt: &Statement,
@@ -64,32 +117,11 @@ fn process_statement(
             }
             let dst = &a.dst[0];
             let ty = &dst.comptime.r#type;
-            if ty.is_array() && matches!(a.expr, air::Expression::ArrayLiteral(..)) {
-                // Self-referential patterns stay intact in the analyzer. Expand
-                // defaults with the declared shape and sample every input net
-                // before changing any element of the destination.
-                let items = veryl_analyzer::conv::utils::eval_array_literal(
-                    &mut ctx.eval_ctx,
-                    Some(&ty.array),
-                    Some(ty.width()),
-                    &mut a.expr.clone(),
-                )
-                .ok()
-                .flatten()
-                .ok_or_else(|| SynthesizerError::unknown_width("array assignment", &a.token))?;
-                let mut writes = Vec::with_capacity(items.len());
-                for item in items {
-                    let mut element = dst.clone();
-                    element.index.append(&item.to_var_index());
-                    element.comptime.r#type.array.drain(..item.index.len());
-                    let width = dst_slice_width(ctx, &element)?;
-                    let bits = synthesize_expr(ctx, &item.expr, current, width)?;
-                    writes.push((element, bits));
-                }
-                for (element, bits) in writes {
-                    write_to_dst(ctx, &element, &bits, current)?;
-                }
-                return Ok(());
+            if ty.is_array()
+                && (matches!(a.expr, air::Expression::ArrayLiteral(..))
+                    || (!dst.index.indices.is_empty() && dst.select.is_empty()))
+            {
+                return assign_array(ctx, dst, &a.expr, current);
             }
             let slice_width = dst_slice_width(ctx, dst)?;
             if slice_width == 0 {

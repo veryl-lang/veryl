@@ -365,7 +365,8 @@ fn synth_factor(
             &x.comptime.token,
         )),
         Factor::Variable(id, index, select, ct) => {
-            if index.is_range() {
+            if index.is_range() || (!index.indices.is_empty() && ct.r#type.is_array()) {
+                // A partial index supplies a whole row, in the same order as a slice.
                 let mut reference = factor.clone();
                 // Capture selector calls once. Each projected element then reads
                 // the same coordinate, even when a call updates another variable.

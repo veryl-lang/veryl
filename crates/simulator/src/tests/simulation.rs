@@ -10702,14 +10702,19 @@ fn array_pattern_conditional_row_in_function_argument() {
 
 #[test]
 fn array_pattern_swap_reads_original_elements() {
-    for rhs in ["{x[1], x[0]}", "'{x[1], x[0]}"] {
+    for (lhs, rhs) in [
+        ("x", "{x[1], x[0]}"),
+        ("x", "'{x[1], x[0]}"),
+        ("x[0+:2]", "{x[1], x[0]}"),
+        ("x[0:1]", "'{x[1], x[0]}"),
+    ] {
         let code = format!(
             r#"
         module Top(a: input logic<8>, y: output logic<16>, z: output logic<16>) {{
             function swap(v: input logic<8>) -> logic<16> {{
                 var x: logic<8>[2];
                 x = '{{v, 8'h96}};
-                x = {rhs};
+                {lhs} = {rhs};
                 return {{x[0], x[1]}};
             }}
             const V: logic<16> = swap(8'h3c);

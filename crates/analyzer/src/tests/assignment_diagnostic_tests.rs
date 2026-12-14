@@ -1155,14 +1155,67 @@ fn array_pattern_self_assignment_samples_before_writing() {
             assign y = a[0];
         }
     "#;
-    assert_conversion_warning(code);
-    let errors = analyze(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
-    assert!(
-        errors
-            .iter()
-            .any(|e| matches!(e, AnalyzerError::IncompatibleAssignment { .. })),
-        "{errors:#?}"
-    );
+    for code in [
+        code.to_string(),
+        code.replace("x = {x[1]", "x[0+:2] = {x[1]"),
+    ] {
+        assert_conversion_warning(&code);
+        let errors = analyze(&code.replace("b: logic<8>[2]", "b: logic<8>[3]"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, AnalyzerError::IncompatibleAssignment { .. })),
+            "{errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn function_array_inputs_require_equivalent_elements() {
+    for (actual, formal) in [
+        ("logic<4>[2]", "logic<8>[2]"),
+        ("bit<8>[2]", "logic<8>[2]"),
+        ("signed logic<8>[2]", "logic<8>[2]"),
+        ("i8[2]", "i16[2]"),
+        ("logic<8>[2]", "logic<16>"),
+        ("f32[2]", "f64[2]"),
+    ] {
+        assert_incompatible(&format!(
+            "module Top(a: input {actual}, y: output logic) {{
+                function f(x: input {formal}) -> logic {{ return 1'b0; }}
+                assign y = f(a);
+            }}"
+        ));
+    }
+}
+
+#[test]
+fn clock_reset_array_function_inputs_check_elements() {
+    for kind in ["clock", "reset"] {
+        for expr in [
+            "{a[0],a[1]}",
+            "'{a[0],a[1]}",
+            "'{default:a[0]}",
+            "if c ? {a[0],a[1]} : '{default:a[1]}",
+        ] {
+            let code = format!(
+                "module Top(a:input {kind}[2], c:input logic, y:output logic) {{
+                    function f(x:input {kind}[2])->logic {{return x[1];}}
+                    assign y=f({expr});
+                }}"
+            );
+            let errors = analyze(&code);
+            assert!(errors.is_empty(), "{code}\n{errors:#?}");
+            let errors = analyze(&code.replace(&format!("a:input {kind}"), "a:input logic"));
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [AnalyzerError::ImplicitClockConversion { .. }]
+                ),
+                "{code}\n{errors:#?}"
+            );
+        }
+    }
 }
 
 #[test]

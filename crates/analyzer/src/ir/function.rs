@@ -1,6 +1,6 @@
 use crate::conv::Context;
 use crate::conv::utils::{
-    check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
+    check_clock_array_elements, check_compatibility, check_function_arg_aggregate,
     check_input_array, eval_array_literal_values, eval_assignment_rhs, fit_array_elements,
     lower_assignment_pattern,
 };
@@ -779,14 +779,7 @@ impl Arguments {
                             );
                         }
                         if arg_type.include_clock_reset() {
-                            let expr_comptime = expr.eval_comptime(context, None);
-                            let expr_token = expr_comptime.token;
-                            check_implicit_clock_conversion(
-                                context,
-                                arg_type,
-                                expr_comptime,
-                                &expr_token,
-                            );
+                            check_clock_array_elements(context, arg_type, &expr);
                         }
                         lower_assignment_pattern(context, &mut expr, arg_type);
                         inputs.push((path.clone(), expr));

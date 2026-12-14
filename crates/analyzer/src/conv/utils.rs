@@ -1297,11 +1297,60 @@ pub fn eval_array_range_assign(
         return Ok(Some(vec![]));
     }
 
+    // A slice is one assignment (IEEE 1800-2023 7.6). For overlapping
+    // reads, initialize a local let before writing any of the destinations.
     let mut statements = vec![];
-    for (mut dst, sub_expr) in dsts.into_iter().zip(outer) {
+    let mut writes = vec![];
+    let sample = if n > 1 && ir::peel::reads_variable(&rhs_expr, dsts[0].id) {
+        let path = VarPath::new(resource_table::insert_str(&format!(
+            "$slice_{}",
+            context.var_id
+        )));
+        let id = eval_variable(
+            context,
+            &path,
+            VarKind::Let,
+            &rhs_comptime.r#type,
+            rhs_comptime.clock_domain,
+            token,
+        );
+        Some((id, path))
+    } else {
+        None
+    };
+    for (i, (mut dst, sub_expr)) in dsts.into_iter().zip(outer).enumerate() {
         let mut expr = (rhs_comptime.clone(), sub_expr);
-        statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        expr.0.r#type = elem_type.clone();
+        if let Some((id, path)) = &sample {
+            let index = VarIndex::from_position(&[i]);
+            let comptime = Comptime::from_type(elem_type.clone(), rhs_comptime.clock_domain, token);
+            let mut temp = ir::AssignDestination {
+                id: *id,
+                path: path.clone(),
+                index: index.clone(),
+                select: VarSelect::default(),
+                comptime: comptime.clone(),
+                token,
+            };
+            statements.extend(eval_assign_statement(context, &mut temp, &mut expr, token)?);
+            let mut read = ir::Expression::Term(Box::new(ir::Factor::Variable(
+                *id,
+                index,
+                VarSelect::default(),
+                comptime,
+            )));
+            read.eval_comptime(context, elem_type.total_width());
+            writes.extend(eval_assign_statement(
+                context,
+                &mut dst,
+                &mut (read.comptime().clone(), read),
+                token,
+            )?);
+        } else {
+            statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        }
     }
+    statements.extend(writes);
     Ok(Some(statements))
 }
 
@@ -6078,8 +6127,7 @@ fn check_pattern(
 // Patterns and conditional arms were checked before folding. A direct
 // argument must match the formal shape before per-element copy-in.
 pub(crate) fn check_input_array(dst: &ir::Type, expr: &ir::Expression) -> Option<AnalyzerError> {
-    if dst.is_array()
-        && dst.array_shape_mismatch(expr.comptime())
+    if (dst.is_array() || expr.comptime().r#type.is_array())
         && !matches!(
             expr,
             ir::Expression::ArrayLiteral(..) | ir::Expression::Ternary(..)
@@ -6420,7 +6468,7 @@ pub fn check_function_arg_aggregate(
 
 // The packed type inferred for a concatenation loses the annotations
 // of its individual elements. Check the original elements at the binding.
-fn check_clock_array_elements(
+pub(crate) fn check_clock_array_elements(
     context: &mut Context,
     dst: &ir::Type,
     expr: &ir::Expression,
