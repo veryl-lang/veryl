@@ -4409,6 +4409,16 @@ impl Conv<&air::Expression> for ProtoExpression {
                     if index.is_range() {
                         return Err(SimulatorError::unsupported_description(&comptime.token));
                     }
+                    // A constant the analyzer could not fold has no value to
+                    // start from: its value lives in SystemVerilog (`$sv::`,
+                    // or a `$define::` not given a numeric value).
+                    if let Some(var) = context.scope().analyzer_context.variables.get(id)
+                        && matches!(var.kind, air::VarKind::Param | air::VarKind::Const)
+                        && var.value.is_empty()
+                        && !comptime.r#type.is_string()
+                    {
+                        return Err(SimulatorError::unsupported_description(&var.token));
+                    }
                     let mut width = comptime.r#type.total_width().unwrap();
                     let mut expr_context: ExpressionContext = (&comptime.expr_context).into();
 
@@ -4573,7 +4583,13 @@ impl Conv<&air::Expression> for ProtoExpression {
                 air::Factor::Value(comptime) => {
                     let value = comptime
                         .get_value()
-                        .map_err(|_| SimulatorError::unresolved_expression(&comptime.token))?
+                        .map_err(|_| {
+                            if comptime.r#type.kind == air::TypeKind::SystemVerilog {
+                                SimulatorError::unsupported_description(&comptime.token)
+                            } else {
+                                SimulatorError::unresolved_expression(&comptime.token)
+                            }
+                        })?
                         .clone();
                     let width = comptime
                         .r#type

@@ -1546,6 +1546,7 @@ impl VerylWalker for Formatter {
                 for (i, x) in x.statement_block_group_group_list.iter().enumerate() {
                     self.newline_list(i);
                     self.statement_block_group(&x.statement_block_group);
+                    self.align_note_statement_end();
                 }
                 self.newline_list_post(
                     x.statement_block_group_group_list.is_empty(),
