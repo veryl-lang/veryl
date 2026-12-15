@@ -132,14 +132,17 @@ const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
 pub struct BackgroundTask {
     metadata: Metadata,
     paths: Vec<PathSet>,
-    pre_parsed: HashMap<PathBuf, (String, Option<Parser>)>,
+    pre_read: HashMap<PathBuf, String>,
     total: usize,
     progress: bool,
     last_progress_at: Option<Instant>,
     last_progress_pcnt: Option<u32>,
 }
 
-fn preparse_sources(paths: &[PathSet], parse: bool) -> HashMap<PathBuf, (String, Option<Parser>)> {
+/// Pre-reads source files in parallel so disk I/O overlaps across worker
+/// threads. Parsing stays on the server thread because `veryl_parser`'s
+/// `resource_table` and `text_table` are `thread_local!`.
+fn preread_sources(paths: &[PathSet]) -> HashMap<PathBuf, String> {
     if paths.is_empty() {
         return HashMap::new();
     }
@@ -157,12 +160,7 @@ fn preparse_sources(paths: &[PathSet], parse: bool) -> HashMap<PathBuf, (String,
                     let mut local = Vec::with_capacity(chunk.len());
                     for p in chunk {
                         if let Ok(text) = std::fs::read_to_string(&p.src) {
-                            let parser = if parse {
-                                Parser::parse(&text, &p.src).ok()
-                            } else {
-                                None
-                            };
-                            local.push((p.src.clone(), (text, parser)));
+                            local.push((p.src.clone(), text));
                         }
                     }
                     local
@@ -339,7 +337,7 @@ impl Server {
             task.progress = true;
         }
         if let Some(path) = task.paths.pop() {
-            let pre = task.pre_parsed.remove(&path.src);
+            let pre = task.pre_read.remove(&path.src);
             self.background_analyze(&path, &task.metadata, pre);
             let pcnt = ((task.total - task.paths.len()) * 100 / task.total) as u32;
             let should_report = task.last_progress_pcnt != Some(pcnt)
@@ -484,7 +482,7 @@ impl Server {
             text,
         } in sources
         {
-            self.analyze_disk_source(&path, &metadata.project.name, &metadata, &text, None);
+            self.analyze_disk_source(&path, &metadata.project.name, &metadata, &text);
         }
         changed
     }
@@ -574,13 +572,12 @@ impl Server {
                     }
                 }
             }
-            let parse_in_parallel = self.incremental.get(&metadata).is_none();
-            let pre_parsed = preparse_sources(&paths, parse_in_parallel);
+            let pre_read = preread_sources(&paths);
             self.background_tasks.push_back(BackgroundTask {
                 total: paths.len(),
                 metadata,
                 paths,
-                pre_parsed,
+                pre_read,
                 progress: false,
                 last_progress_at: None,
                 last_progress_pcnt: None,
@@ -934,7 +931,7 @@ impl Server {
         &mut self,
         path: &PathSet,
         metadata: &Metadata,
-        pre: Option<(String, Option<Parser>)>,
+        pre_text: Option<String>,
     ) {
         let src = path.src.clone();
         // Files open in the editor are analyzed from their buffer by
@@ -942,10 +939,10 @@ impl Server {
         if self.document_map.contains_key(&src) {
             return;
         }
-        let (text, pre_parser) = match pre {
-            Some((t, p)) => (t, p),
+        let text = match pre_text {
+            Some(t) => t,
             None => match std::fs::read_to_string(&src) {
-                Ok(t) => (t, None),
+                Ok(t) => t,
                 Err(_) => return,
             },
         };
@@ -983,9 +980,7 @@ impl Server {
             .incremental
             .get(metadata)
             .map(|_| fragment_cache::watermark());
-        if let Some(cacheable) =
-            self.analyze_disk_source(&src, &path.prj, metadata, &text, pre_parser)
-        {
+        if let Some(cacheable) = self.analyze_disk_source(&src, &path.prj, metadata, &text) {
             if let (Some(inc), Some(wm)) = (self.incremental.get(metadata), watermark.as_ref()) {
                 inc.capture(path, &text, wm, cacheable);
             }
@@ -1003,12 +998,8 @@ impl Server {
         project: &str,
         metadata: &Metadata,
         text: &str,
-        pre_parser: Option<Parser>,
     ) -> Option<bool> {
-        let parser = match pre_parser {
-            Some(p) => p,
-            None => Parser::parse(text, path).ok()?,
-        };
+        let parser = Parser::parse(text, path).ok()?;
         let analyzer = Analyzer::new(metadata);
         let imports = symbol_table::pending_watermark();
         let candidates = reference_table::candidates_len();
