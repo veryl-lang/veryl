@@ -177,10 +177,7 @@ fn analyze_with_defines(code: &str, defines: &[&str]) -> Vec<AnalyzerError> {
     let parser = Parser::parse(code, &"").unwrap();
     let analyzer = Analyzer::new(&metadata);
     let mut context = Context::default();
-    context.config.defines = defines
-        .iter()
-        .map(|x| resource_table::insert_str(x))
-        .collect();
+    context.config.set_defines(defines);
     symbol_table::set_defines(&context.config.defines);
     let mut ir = Ir::default();
 
