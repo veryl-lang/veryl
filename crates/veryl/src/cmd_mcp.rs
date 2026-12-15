@@ -6,7 +6,9 @@ use miette::{IntoDiagnostic, Result};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, TextContent, Tool,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, TextContent, Tool,
     ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
@@ -29,7 +31,7 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_SAMPLE_LOCATIONS: usize = 3;
 
 /// Tool names, in the order returned by `tools/list`.
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 14] = [
     "veryl_check",
     "veryl_fmt",
     "veryl_build",
@@ -39,13 +41,21 @@ const TOOL_NAMES: [&str; 12] = [
     "veryl_context",
     "veryl_repair",
     "veryl_explain",
+    "veryl_search_docs",
+    "veryl_get_doc",
     "veryl_test",
     "veryl_search_tools",
     "veryl_server_info",
 ];
 
 /// Tools that do not need a loaded project.
-const PROJECT_FREE_TOOLS: [&str; 3] = ["veryl_explain", "veryl_search_tools", "veryl_server_info"];
+const PROJECT_FREE_TOOLS: [&str; 5] = [
+    "veryl_explain",
+    "veryl_search_docs",
+    "veryl_get_doc",
+    "veryl_search_tools",
+    "veryl_server_info",
+];
 
 /// Per-tool usage counters surfaced by `veryl_server_info`.
 #[derive(Clone, Serialize, Default)]
@@ -137,14 +147,85 @@ struct VerylMcpServer {
 
 impl ServerHandler for VerylMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("veryl-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Local stdio server; tools operate only on the given project_dir. \
-                 Read-only: veryl_check, veryl_metadata, veryl_outline, veryl_hierarchy, \
-                 veryl_context, veryl_explain, veryl_search_tools, veryl_server_info. \
-                 Mutating (write project files): veryl_fmt, veryl_build, veryl_repair, veryl_test.",
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("veryl-mcp", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "Local stdio server; project tools operate on the given project_dir while doc/explain tools work without a project. \
+             Read-only: veryl_check, veryl_metadata, veryl_outline, veryl_hierarchy, \
+             veryl_context, veryl_explain, veryl_search_docs, veryl_get_doc, veryl_search_tools, veryl_server_info. \
+             Mutating (write project files): veryl_fmt, veryl_build, veryl_repair, veryl_test.",
+        )
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, McpError> {
+        if request.as_ref().and_then(|r| r.cursor.as_ref()).is_some() {
+            return Err(McpError::invalid_params(
+                "invalid params: pagination is not supported, omit cursor",
+                None,
+            ));
+        }
+        let resources = crate::mcp_docs::list_doc_listings()
+            .into_iter()
+            .map(|item| {
+                Resource::new(item.uri, item.path)
+                    .with_title(item.title)
+                    .with_description(format!(
+                        "Veryl documentation ({}, {})",
+                        item.source, item.web_url
+                    ))
+                    .with_mime_type("text/markdown")
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, McpError> {
+        if request.as_ref().and_then(|r| r.cursor.as_ref()).is_some() {
+            return Err(McpError::invalid_params(
+                "invalid params: pagination is not supported, omit cursor",
+                None,
+            ));
+        }
+        let template = ResourceTemplate::new("veryl://doc/{path}", "veryl-doc-page")
+            .with_title("Veryl Reference Book Page")
+            .with_description(
+                "Markdown chapter from the Veryl reference book (live OS cache or release bundle).",
             )
+            .with_mime_type("text/markdown");
+        Ok(ListResourceTemplatesResult::with_all_items(vec![template]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResponse, McpError> {
+        let uri = request.uri;
+        if !uri.starts_with("veryl://doc/") {
+            return Err(McpError::invalid_params(
+                format!("unsupported resource URI: {uri}"),
+                None,
+            ));
+        }
+        let (page, _) = crate::mcp_docs::get_doc_page(&uri, false)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let contents = ResourceContents::text(page.content, uri).with_mime_type("text/markdown");
+        Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
+            contents,
+        ])))
     }
 
     async fn list_tools(
@@ -252,10 +333,11 @@ fn build_rmcp_tools() -> Vec<Tool> {
                     .idempotent(true)
                     .open_world(false)
             } else {
+                let open_world = matches!(name.as_str(), "veryl_search_docs" | "veryl_get_doc");
                 ToolAnnotations::new()
                     .read_only(true)
                     .idempotent(true)
-                    .open_world(false)
+                    .open_world(open_world)
             };
             Some(Tool::new(name, desc, Arc::new(schema_map)).with_annotations(annotations))
         })
@@ -275,14 +357,14 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
     {
         return Err("invalid params: missing required argument `project_dir` (string)".into());
     }
-    for flag in ["compact", "snippet", "check"] {
+    for flag in ["compact", "snippet", "check", "sync"] {
         if let Some(v) = args.get(flag)
             && !v.is_boolean()
         {
             return Err(format!("invalid params: `{flag}` must be a boolean"));
         }
     }
-    for num in ["max_diagnostics", "limit", "hops"] {
+    for num in ["max_diagnostics", "limit", "hops", "max_chars"] {
         if let Some(v) = args.get(num)
             && !v.is_u64()
         {
@@ -406,6 +488,31 @@ fn tool_definitions(annotated: bool) -> Value {
             }
         },
         {
+            "name": "veryl_search_docs",
+            "description": "Search the Veryl Language Reference book by keywords. Prefers the live OS doc cache (synced from veryl-lang/doc) and falls back cleanly to release-bundled offline docs when present. No project required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or phrase to search across book titles, headings, and prose." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum matching pages returned (default 5, max 20)." },
+                    "sync": { "type": "boolean", "description": "Force a live refresh from veryl-lang/doc before searching (defaults to false)." }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "veryl_get_doc",
+            "description": "Read a Veryl Language Reference Markdown chapter by path or `veryl://doc/...` URI (or SUMMARY.md when omitted). Reads from live OS cache, release bundle, or on-demand remote fetch. No project required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative book path (e.g. `05_language_reference/04_expression/05_case_switch.md`) or `veryl://doc/...` URI; defaults to `SUMMARY.md`." },
+                    "max_chars": { "type": "integer", "minimum": 0, "description": "Optional character limit on returned Markdown content." },
+                    "sync": { "type": "boolean", "description": "Force a live refresh from veryl-lang/doc before reading." }
+                }
+            }
+        },
+        {
             "name": "veryl_test",
             "description": "Run project tests via `veryl test --format json` (subprocess, so stdout stays pure JSON-RPC) and return the parsed report. Mutating: may write build products.",
             "inputSchema": {
@@ -449,6 +556,11 @@ fn tool_definitions(annotated: bool) -> Value {
                         "idempotentHint": true,
                         "openWorldHint": false,
                     }),
+                    "veryl_search_docs" | "veryl_get_doc" => json!({
+                        "readOnlyHint": true,
+                        "idempotentHint": true,
+                        "openWorldHint": true,
+                    }),
                     _ => json!({
                         "readOnlyHint": true,
                         "idempotentHint": true,
@@ -469,6 +581,10 @@ fn call_tool(
 ) -> std::result::Result<ToolOutcome, String> {
     match name {
         "veryl_explain" => return tool_explain(args),
+        "veryl_search_docs" => {
+            return crate::mcp_docs::tool_search_docs(args).map(ToolOutcome::succeeded);
+        }
+        "veryl_get_doc" => return crate::mcp_docs::tool_get_doc(args).map(ToolOutcome::succeeded),
         "veryl_server_info" => {
             return Ok(ToolOutcome::succeeded(
                 serde_json::to_string_pretty(&server_info_value(state))
@@ -1707,5 +1823,69 @@ module Top #(
         );
         assert_eq!(report["truncated_diagnostics"], 1, "{report}");
         assert_eq!(report["error_count"], 2);
+    }
+
+    #[test]
+    fn mcp_docs_cache_search_get_and_path_traversal_guard() {
+        let dir = TempDir::new().unwrap();
+        let pages_dir = dir.path().join("pages").join("05_language_reference");
+        fs::create_dir_all(&pages_dir).unwrap();
+        fs::write(
+            dir.path().join("pages").join("SUMMARY.md"),
+            "# Summary\n- [Always FF](./05_language_reference/always_ff.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            pages_dir.join("always_ff.md"),
+            "# Always FF\n\n`always_ff` infers synchronous flip-flops with explicit `if_reset`.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::to_string(&json!({
+                "synced_at_epoch_s": 4_102_444_800u64,
+                "source": "test-cache",
+                "pages": [
+                    { "path": "SUMMARY.md", "title": "Summary" },
+                    { "path": "05_language_reference/always_ff.md", "title": "Always FF" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Directly test path normalization + scoring + cache resolution via isolated temp cache.
+        assert_eq!(
+            crate::mcp_docs::normalize_doc_path("veryl://doc/05_language_reference/always_ff")
+                .unwrap(),
+            "05_language_reference/always_ff.md"
+        );
+        assert!(crate::mcp_docs::normalize_doc_path("../secrets.md").is_err());
+
+        let listings = crate::mcp_docs::list_doc_listings_in(Some(dir.path()));
+        assert_eq!(listings.len(), 2);
+
+        let search_out = crate::mcp_docs::tool_search_docs_in(
+            &json!({"query": "if_reset flip-flops"}),
+            Some(dir.path()),
+            true,
+        )
+        .unwrap();
+        let search_val: Value = serde_json::from_str(&search_out).unwrap();
+        assert_eq!(search_val["source"], "live_cache");
+        assert_eq!(
+            search_val["results"][0]["uri"],
+            "veryl://doc/05_language_reference/always_ff.md"
+        );
+
+        let doc_out = crate::mcp_docs::tool_get_doc_in(
+            &json!({"path": "veryl://doc/05_language_reference/always_ff.md", "max_chars": 24}),
+            Some(dir.path()),
+            true,
+        )
+        .unwrap();
+        let doc_val: Value = serde_json::from_str(&doc_out).unwrap();
+        assert_eq!(doc_val["truncated"], true);
+        assert_eq!(doc_val["content"], "# Always FF\n\n`always_ff`");
     }
 }

@@ -95,7 +95,7 @@ fn mcp_stdio_smoke() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
 
     let text_of = |i: usize| {
         responses[i]["result"]["content"][0]["text"]

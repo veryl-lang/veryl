@@ -27,6 +27,7 @@ mod explain;
 pub mod export_types;
 pub mod external_subcommand;
 pub mod incremental;
+pub(crate) mod mcp_docs;
 pub mod pipeline;
 pub mod runner;
 pub mod stopwatch;
