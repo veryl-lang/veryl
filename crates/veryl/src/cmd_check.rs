@@ -15,7 +15,7 @@ use veryl_parser::resource_table;
 
 /// One diagnostic in the report of `veryl check --format json`.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-struct CheckDiagnostic {
+pub(crate) struct CheckDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
     /// `error`, `warning` or `advice`.
@@ -45,7 +45,7 @@ struct CheckDiagnostic {
 
 /// Replaces `length` bytes at byte `offset` of the diagnostic's file.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-struct CheckFix {
+pub(crate) struct CheckFix {
     offset: usize,
     length: usize,
     replacement: String,
@@ -53,13 +53,13 @@ struct CheckFix {
 
 /// Emitted by `veryl check --format json`.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-struct CheckReport {
+pub(crate) struct CheckReport {
     /// Bump on any breaking change to the report shape.
-    format_version: u32,
-    success: bool,
-    error_count: usize,
-    warning_count: usize,
-    diagnostics: Vec<CheckDiagnostic>,
+    pub(crate) format_version: u32,
+    pub(crate) success: bool,
+    pub(crate) error_count: usize,
+    pub(crate) warning_count: usize,
+    pub(crate) diagnostics: Vec<CheckDiagnostic>,
 }
 
 struct Location {
@@ -68,7 +68,7 @@ struct Location {
     column: usize,
 }
 
-fn display_path(path: &Path, root: &Path) -> String {
+pub(crate) fn display_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
@@ -221,7 +221,7 @@ impl CmdCheck {
         }
     }
 
-    fn report(&self, metadata: &mut Metadata) -> CheckReport {
+    pub(crate) fn report(&self, metadata: &mut Metadata) -> CheckReport {
         let result = self.analyze(metadata, true);
         let root = metadata.project_path();
         match &result {
@@ -230,7 +230,7 @@ impl CmdCheck {
         }
     }
 
-    fn analyze(&self, metadata: &mut Metadata, fail_fast: bool) -> Result<CheckError> {
+    pub(crate) fn analyze(&self, metadata: &mut Metadata, fail_fast: bool) -> Result<CheckError> {
         let paths = metadata.paths(&self.opt.files, true, true)?;
 
         let options = AnalyzeOptions {
@@ -262,7 +262,7 @@ impl CmdCheck {
 /// Rewrites the sources with every suggested fix. Nothing is applied while an
 /// error without a fix remains: analysis past such an error can miss
 /// references, so a variable reported unused may in fact be used.
-fn apply_fixes(check_error: &CheckError, project_path: &Path) -> Result<()> {
+pub(crate) fn apply_fixes(check_error: &CheckError, project_path: &Path) -> Result<()> {
     if check_error.dropped_errors()
         || check_error
             .related
