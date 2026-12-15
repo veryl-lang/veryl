@@ -591,6 +591,7 @@ fn reloc_module_meta(
     ModuleVariableMeta {
         name: mm.name,
         hierarchy: mm.hierarchy.clone(),
+        is_test: mm.is_test,
         variable_meta: mm
             .variable_meta
             .iter()
