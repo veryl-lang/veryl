@@ -9,16 +9,22 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
-/// `VERYL_SIM_THREADS=N`: run independent simulation work on `N` threads.
-/// `VERYL_HIER_THREADS` is its older name.
+static REQUESTED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Run the independent work of each simulator on `n` threads, overriding
+/// `VERYL_SIM_THREADS`. Under two runs it serially. Takes effect only before
+/// the first simulator is built.
+pub fn set_threads(n: usize) {
+    let _ = REQUESTED.set(n);
+}
+
 pub(crate) fn threads() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        ["VERYL_SIM_THREADS", "VERYL_HIER_THREADS"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok()?.parse().ok())
+    *REQUESTED.get_or_init(|| {
+        std::env::var("VERYL_SIM_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
             .unwrap_or(0)
-    });
-    *N
+    })
 }
 
 /// The process's pool, or `None` when `threads` is under two or no worker

@@ -428,6 +428,10 @@ impl CmdTest {
             (tests, doc_tests)
         };
 
+        if let Some(n) = self.opt.sim_threads {
+            veryl_simulator::set_threads(n);
+        }
+
         let sim_type = if let Some(x) = self.opt.sim {
             x.into()
         } else {
