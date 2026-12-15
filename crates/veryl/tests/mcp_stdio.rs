@@ -67,7 +67,7 @@ fn mcp_stdio_smoke() {
 
     let proj = base.to_string_lossy().replace('\\', "\\\\");
     let requests = [
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcp-stdio-test","version":"1.0"}}}"#.to_string(),
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_string(),
         format!(
@@ -95,7 +95,7 @@ fn mcp_stdio_smoke() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
 
     let text_of = |i: usize| {
         responses[i]["result"]["content"][0]["text"]
@@ -147,7 +147,8 @@ module test_dut {
     );
     let proj = base.to_string_lossy().replace('\\', "\\\\");
     let requests = [
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcp-stdio-test","version":"1.0"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"veryl_test","arguments":{{"project_dir":"{proj}"}}}}}}"#
         ),

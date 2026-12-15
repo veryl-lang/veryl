@@ -5,8 +5,9 @@ use crate::{Format, OptBuild, OptCheck, OptFmt, OptMcp};
 use miette::{IntoDiagnostic, Result};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, TextContent, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, TextContent, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData as McpError, transport::io::stdio};
@@ -47,7 +48,7 @@ const TOOL_NAMES: [&str; 12] = [
 const PROJECT_FREE_TOOLS: [&str; 3] = ["veryl_explain", "veryl_search_tools", "veryl_server_info"];
 
 /// Per-tool usage counters surfaced by `veryl_server_info`.
-#[derive(Serialize, Default)]
+#[derive(Clone, Serialize, Default)]
 struct ToolStat {
     calls: u64,
     response_bytes: u64,
@@ -164,7 +165,7 @@ impl ServerHandler for VerylMcpServer {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> std::result::Result<CallToolResult, McpError> {
+    ) -> std::result::Result<CallToolResponse, McpError> {
         let name = request.name.as_ref();
         let args = match request.arguments {
             Some(map) => Value::Object(map),
@@ -204,11 +205,12 @@ impl ServerHandler for VerylMcpServer {
         }
 
         let block = ContentBlock::Text(TextContent::new(outcome.text));
-        if outcome.is_error {
-            Ok(CallToolResult::error(vec![block]))
+        let res = if outcome.is_error {
+            CallToolResult::error(vec![block])
         } else {
-            Ok(CallToolResult::success(vec![block]))
-        }
+            CallToolResult::success(vec![block])
+        };
+        Ok(CallToolResponse::from(res))
     }
 }
 
@@ -659,16 +661,15 @@ fn tool_context(metadata: &mut Metadata, args: &Value) -> std::result::Result<To
     let root = metadata.project_path();
     let diag_val = check_report_value(&report, &root, true, true, max_diagnostics)?;
 
-    let mut explain_hints: BTreeMap<String, String> = BTreeMap::new();
+    let mut explain_hints: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(arr) = diag_val.get("diagnostics").and_then(Value::as_array) {
         for d in arr {
             if let Some(code) = d.get("code").and_then(Value::as_str)
                 && !explain_hints.contains_key(code)
+                && let Ok((rendered, _)) = crate::explain::render(Some(code), Format::Json)
+                && let Ok(parsed) = serde_json::from_str::<Value>(&rendered)
             {
-                let hint = crate::explain::explain(code);
-                if !hint.trim().is_empty() {
-                    explain_hints.insert(code.to_string(), hint);
-                }
+                explain_hints.insert(code.to_string(), parsed);
             }
         }
     }
@@ -712,7 +713,7 @@ fn tool_context(metadata: &mut Metadata, args: &Value) -> std::result::Result<To
             }
         }
         for entry in &collector.entries {
-            if entry.kind == "module" && diag_files.contains(&entry.file) {
+            if entry.kind == "module" && diag_files.contains(&entry.path) {
                 seeds.insert(entry.name.clone());
             }
         }
