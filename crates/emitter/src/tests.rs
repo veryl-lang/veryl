@@ -5291,6 +5291,73 @@ fn width_on_named_type_as_a_value() {
 }
 
 #[test]
+fn msb_dimension_through_a_named_type() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module M #(
+    const P: type = logic<8>,
+    const Q: type = P<4>,
+    param R: type = S,
+) (
+    p: input P,
+    q: input Q,
+    r: input R [2],
+) {
+    struct S {
+        a: logic<8>,
+        b: logic<4>,
+    }
+    enum E: logic<3> {
+        X,
+        Y,
+    }
+    type T = logic<8>;
+    type U = T<4>;
+    var t: T<4>;
+    var u: U [5];
+    var s: S [2];
+    var e: E [2];
+    always_comb {
+        t = '0;
+        u = '{default: '0};
+        s = '{default: '0};
+        e = '{default: E::X};
+    }
+    let _p0: logic = p[msb];
+    let _q0: P     = q[msb];
+    let _q1: logic = q[0][msb];
+    let _r0: R     = r[msb];
+    let _r1: logic = r[0][msb];
+    let _t0: T     = t[msb];
+    let _t1: logic = t[0][msb];
+    let _u0: U     = u[msb];
+    let _u1: T     = u[0][msb];
+    let _u2: logic = u[0][0][msb];
+    let _s1: logic = s[0][msb];
+    let _e1: logic = e[0][msb];
+}
+"#;
+
+    let ret = emit(&metadata, code);
+    for expected in [
+        "p[($size(p, 1) - 1)]",
+        "q[($size(q, 1) - 1)]",
+        "q[0][($size(q, 2) - 1)]",
+        "r[($size(r, 1) - 1)]",
+        "r[0][($size(r, 2) - 1)]",
+        "t[($size(t, 1) - 1)]",
+        "t[0][($size(t, 2) - 1)]",
+        "u[($size(u, 1) - 1)]",
+        "u[0][($size(u, 2) - 1)]",
+        "u[0][0][($size(u, 3) - 1)]",
+        "s[0][($size(s, 2) - 1)]",
+        "e[0][($size(e, 2) - 1)]",
+    ] {
+        assert!(ret.contains(expected), "{expected} is missing:\n{ret}");
+    }
+}
+
+#[test]
 fn msb_after_unpacked_array_select_dimension() {
     // Regression: SV $size numbers unpacked dims first, then packed. msb after
     // an unpacked-array select must reference the packed dimension of the
