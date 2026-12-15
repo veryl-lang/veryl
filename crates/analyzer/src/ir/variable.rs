@@ -1137,7 +1137,7 @@ impl VarSelect {
                     // Even if beg is unknown, single select can be determined
                     if self.1.is_none() {
                         let mut ret = r#type.to_owned();
-                        ret.drain(0..dim);
+                        ret.drain(0..dim.min(ret.dims()));
                         let ret = if !is_array && ret.is_empty() {
                             Some(Shape::new(vec![Some(1)]))
                         } else {

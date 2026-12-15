@@ -4064,6 +4064,11 @@ impl VerylWalker for Emitter {
             self.push_resolved_identifier("[0]");
         } else {
             self.scoped_identifier(&arg.scoped_identifier);
+            // Only a type has a width here.
+            if let Some(ref x) = arg.expression_identifier_opt {
+                self.space(1);
+                self.width(&x.width);
+            }
             for x in &arg.expression_identifier_list {
                 self.select(&x.select);
             }

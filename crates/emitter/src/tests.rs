@@ -5271,6 +5271,26 @@ fn msb_on_struct_array_uses_the_unpacked_dimension() {
 }
 
 #[test]
+fn width_on_named_type_as_a_value() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module M #(
+    param W: u32  = 3       ,
+    param P: type = logic<8>,
+    const Q: type = P<4>    ,
+    const R: type = Q<W, 2> ,
+) (
+    q: input Q,
+    r: input R,
+) {}
+"#;
+
+    let ret = emit(&metadata, code);
+    assert!(ret.contains("type         Q = P [4-1:0]"), "{ret}");
+    assert!(ret.contains("type         R = Q [W-1:0][2-1:0]"), "{ret}");
+}
+
+#[test]
 fn msb_after_unpacked_array_select_dimension() {
     // Regression: SV $size numbers unpacked dims first, then packed. msb after
     // an unpacked-array select must reference the packed dimension of the
