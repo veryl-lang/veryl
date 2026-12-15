@@ -653,8 +653,8 @@ fn string_operation_the_simulator_cannot_perform() {
     // A `string` stores a handle of its text, read as bits at the width of
     // its longest text. That width is not known for a text from outside the
     // module (a port, a function argument, a hierarchical reference, a
-    // runtime argument) or from a concatenation of strings, and a
-    // concatenation destination has no window for a text.
+    // runtime argument) or from a concatenation of strings or `$sformatf`,
+    // and a concatenation destination has no window for a text.
     let cases = [
         (
             "concatenation destination",
@@ -699,6 +699,36 @@ fn string_operation_the_simulator_cannot_perform() {
                     t = "a";
                     s = {t, "b"};
                     x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a formatted text",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = $sformatf("%0d", 8'd1);
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "formatted text read as bits",
+            r#"
+            #[test(Top)]
+            module Top {
+                var x: logic<8>;
+                initial {
+                    x = $sformatf("%0d", 8'd1);
                     $display("%h", x);
                 }
             }
