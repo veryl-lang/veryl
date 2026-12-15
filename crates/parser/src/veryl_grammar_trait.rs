@@ -448,6 +448,29 @@ list_to_item!(Concatenation);
 list_to_item!(AssignConcatenation);
 list_to_item!(ArrayLiteral);
 list_to_item!(StructConstructor);
+
+impl StructConstructor {
+    pub fn items(&self) -> Vec<&StructConstructorItem> {
+        match self.struct_constructor_group.as_ref() {
+            StructConstructorGroup::StructConstructorListStructConstructorGroupOpt(x) => {
+                x.struct_constructor_list.as_ref().into()
+            }
+            StructConstructorGroup::StructConstructorDefault(_) => vec![],
+        }
+    }
+
+    pub fn default_item(&self) -> Option<&StructConstructorDefault> {
+        match self.struct_constructor_group.as_ref() {
+            StructConstructorGroup::StructConstructorListStructConstructorGroupOpt(x) => x
+                .struct_constructor_group_opt
+                .as_ref()
+                .map(|x| x.struct_constructor_default.as_ref()),
+            StructConstructorGroup::StructConstructorDefault(x) => {
+                Some(x.struct_constructor_default.as_ref())
+            }
+        }
+    }
+}
 list_to_item!(MultipleImport);
 group_to_item!(Module);
 group_to_item!(Interface);
@@ -592,12 +615,10 @@ impl Factor {
                             }
                         }
                         IdentifierFactorOptGroup::StructConstructor(x) => {
-                            for x in
-                                &Vec::from(x.struct_constructor.struct_constructor_list.as_ref())
-                            {
+                            for x in x.struct_constructor.items() {
                                 ret.append(&mut x.expression.collect_factors());
                             }
-                            if let Some(x) = &x.struct_constructor.struct_constructor_opt {
+                            if let Some(x) = x.struct_constructor.default_item() {
                                 ret.append(&mut x.expression.collect_factors());
                             }
                         }
