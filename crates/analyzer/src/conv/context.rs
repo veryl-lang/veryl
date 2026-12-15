@@ -6,8 +6,8 @@ use crate::conv::package_const::{PackageConstCache, PackageConstKey, PackageCons
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent};
 use crate::ir::{
     Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function,
-    InstanceIndex, Interface, IrResult, ShapeRef, Signature, Statement, Type, VarId, VarIndex,
-    VarKind, VarPath, VarSelect, Variable, VariableInfo,
+    InstanceIndex, Interface, IrResult, Rebind, ShapeRef, Signature, Statement, Type, VarId,
+    VarIndex, VarKind, VarPath, VarSelect, Variable, VariableInfo,
 };
 use crate::namespace::Namespace;
 use crate::scope;
@@ -1098,7 +1098,7 @@ impl Context {
         modport: Option<StrId>,
         clock_domain: ClockDomain,
         token: TokenRange,
-    ) {
+    ) -> HashMap<VarId, VarId> {
         let mut inserted = HashSet::default();
 
         let modport_members = if let Some(x) = &modport {
@@ -1160,6 +1160,107 @@ impl Context {
                 }
             }
         }
+
+        id_map
+    }
+
+    /// Copy the logic of an interface body into this module, once per
+    /// instance. `members` is what `extract_interface_member` returned for the
+    /// instance named `base`.
+    pub fn extract_interface_body(
+        &mut self,
+        base: StrId,
+        array: &ShapeRef,
+        component: &Interface,
+        members: &HashMap<VarId, VarId>,
+        token: TokenRange,
+    ) {
+        if component.declarations.is_empty() {
+            return;
+        }
+        let Some(total) = array.total() else {
+            self.insert_declaration(Declaration::Unsupported(token));
+            return;
+        };
+
+        // Functions defined in the interface have one body per instance, which
+        // a call selects by position.
+        let replicated: HashSet<VarId> = component
+            .functions
+            .iter()
+            .filter(|(_, x)| {
+                !array.is_empty() && is_function_defined_in_interface(x.path.sig.symbol)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+
+        let mut functions = HashMap::default();
+        let mut called = vec![];
+        for i in 0..total {
+            let position = if array.is_empty() {
+                vec![]
+            } else {
+                array.position(i)
+            };
+            for decl in component.declarations.iter() {
+                let mut decl = decl.clone();
+                let mut next_id = self.var_id;
+                let mut rebind = Rebind::new(
+                    members,
+                    &position,
+                    &component.local_variables,
+                    &replicated,
+                    &mut functions,
+                    &mut called,
+                    &mut next_id,
+                );
+                let rebound = rebind.declaration(&mut decl);
+                let locals = std::mem::take(&mut rebind.locals);
+                self.var_id = next_id;
+                if rebound.is_none() {
+                    self.insert_declaration(Declaration::Unsupported(token));
+                    continue;
+                }
+                for (id, mut variable) in locals {
+                    variable.path.add_prelude(&[base]);
+                    self.insert_variable(id, variable);
+                }
+                self.insert_declaration(decl);
+            }
+        }
+
+        // `extract_function` replicates the bodies, so members take no
+        // position here.
+        let mut function_context = Context::default();
+        while let Some(id) = called.pop() {
+            let mut next_id = self.var_id;
+            let function = component.functions.get(&id).cloned().and_then(|mut x| {
+                x.id = functions[&id];
+                for body in &mut x.functions {
+                    let mut rebind = Rebind::new(
+                        members,
+                        &[],
+                        &component.local_variables,
+                        &replicated,
+                        &mut functions,
+                        &mut called,
+                        &mut next_id,
+                    );
+                    rebind.function_body(body)?;
+                    function_context
+                        .variables
+                        .extend(std::mem::take(&mut rebind.locals));
+                }
+                Some(x)
+            });
+            self.var_id = next_id;
+            if let Some(function) = function {
+                function_context.functions.insert(function.id, function);
+            } else {
+                self.insert_declaration(Declaration::Unsupported(token));
+            }
+        }
+        self.extract_function(&mut function_context, &VarPath::new(base), array);
     }
 
     pub fn inc_select_dim(&mut self) {

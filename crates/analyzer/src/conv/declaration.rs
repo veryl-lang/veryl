@@ -1860,7 +1860,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                 }
 
                 let base = value.identifier.text();
-                context.extract_interface_member(
+                let members = context.extract_interface_member(
                     base,
                     &array,
                     component.clone(),
@@ -1868,6 +1868,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     clock_domain,
                     token,
                 );
+                context.extract_interface_body(base, &array, component, &members, token);
 
                 // insert path of interface instance
                 let path = VarPath::new(value.identifier.text());
