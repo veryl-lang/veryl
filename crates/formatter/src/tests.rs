@@ -951,6 +951,37 @@ fn collapses_multiple_blank_lines_to_one() {
 }
 
 #[test]
+fn format_is_idempotent_for_wrapped_let_in_block() {
+    // Regression: statements inside `block { ... }` did not report their end
+    // to the aligner, so a let wrapped by the formatter looked like a blank
+    // line before the next statement and split the group on the next run.
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata.format.max_width = 60;
+
+    let code = r#"module M (
+    i: input  logic<16>,
+) {
+    var obs_value_long: logic<16>;
+    var obs_value: logic<16>;
+    always_comb {
+        block {
+            let a: logic     = i[0];
+            let w: logic<16> = (if a ? i : ~i) >> {i[2:0], 1'd0};
+            obs_value_long = w;
+            obs_value      = w;
+        }
+    }
+}
+"#;
+    let first = format(&metadata, code);
+    let second = format(&metadata, &first);
+    assert_eq!(
+        first, second,
+        "format is not idempotent:\nfirst:\n{first}\nsecond:\n{second}"
+    );
+}
+
+#[test]
 fn format_is_idempotent_for_assign_lhs_alignment_near_max_width() {
     let mut metadata = Metadata::create_default("prj").unwrap();
     metadata.format.max_width = 80;
