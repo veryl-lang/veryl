@@ -40,6 +40,7 @@ once_cell           = {workspace = true}
 pulldown-cmark      = {workspace = true}
 regex               = {workspace = true}
 reqwest             = {version = "0.13", default-features = false, features = ["blocking", "json", "rustls"]}
+rmcp                = {version = "3.14", default-features = false, features = ["server", "transport-io"]}
 serde               = {workspace = true}
 serde_json          = {workspace = true}
 similar             = {workspace = true}

@@ -3,13 +3,20 @@ use crate::cmd_check::{CheckReport, CmdCheck, apply_fixes, display_path};
 use crate::cmd_fmt::CmdFmt;
 use crate::{Format, OptBuild, OptCheck, OptFmt, OptMcp};
 use miette::{IntoDiagnostic, Result};
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, TextContent, Tool, ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer, ServiceExt};
+use rmcp::{ErrorData as McpError, transport::io::stdio};
 use serde::Serialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
 use veryl_parser::resource_table;
@@ -18,17 +25,17 @@ use veryl_parser::veryl_grammar_trait::*;
 use veryl_parser::veryl_walker::VerylWalker;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_SAMPLE_LOCATIONS: usize = 3;
 
 /// Tool names, in the order returned by `tools/list`.
-const TOOL_NAMES: [&str; 11] = [
+const TOOL_NAMES: [&str; 12] = [
     "veryl_check",
     "veryl_fmt",
     "veryl_build",
     "veryl_metadata",
     "veryl_outline",
     "veryl_hierarchy",
+    "veryl_context",
     "veryl_repair",
     "veryl_explain",
     "veryl_test",
@@ -88,7 +95,7 @@ impl ToolOutcome {
     }
 }
 
-/// Native Model Context Protocol (MCP) server over stdio.
+/// Native Model Context Protocol (MCP) server over stdio powered by `rmcp`.
 pub struct CmdMcp {
     _opt: OptMcp,
 }
@@ -98,149 +105,159 @@ impl CmdMcp {
         Self { _opt: opt }
     }
 
-    /// Runs the JSON-RPC 2.0 MCP server loop on stdin/stdout until EOF.
+    /// Runs the `rmcp` stdio MCP server until EOF.
     ///
     /// # Errors
-    /// Returns an error if reading from stdin or writing to stdout fails.
+    /// Returns an error if the Tokio runtime or `rmcp` stdio transport fails.
     pub fn exec(&self) -> Result<bool> {
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let mut writer = BufWriter::new(stdout.lock());
-        let mut state = McpState::default();
-
-        for line in stdin.lock().lines() {
-            let line = line.into_diagnostic()?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(response) = handle_line_state(trimmed, &mut state) {
-                let encoded = serde_json::to_string(&response).into_diagnostic()?;
-                writeln!(writer, "{encoded}").into_diagnostic()?;
-                writer.flush().into_diagnostic()?;
-            }
-        }
-        Ok(true)
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .into_diagnostic()?;
+        rt.block_on(async {
+            let server = VerylMcpServer::default();
+            let running = server
+                .serve(stdio())
+                .await
+                .map_err(|e| miette::miette!("{e}"))?;
+            running
+                .waiting()
+                .await
+                .map_err(|e| miette::miette!("{e}"))?;
+            Ok(true)
+        })
     }
 }
 
-#[cfg(test)]
-fn handle_line(line: &str) -> Option<Value> {
-    handle_line_state(line, &mut McpState::default())
+#[derive(Clone, Default)]
+struct VerylMcpServer {
+    state: Arc<Mutex<McpState>>,
 }
 
-fn handle_line_state(line: &str, state: &mut McpState) -> Option<Value> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(json_error(
-                Value::Null,
-                -32700,
-                &format!("parse error: {err}"),
+impl ServerHandler for VerylMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("veryl-mcp", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Local stdio server; tools operate only on the given project_dir. \
+                 Read-only: veryl_check, veryl_metadata, veryl_outline, veryl_hierarchy, \
+                 veryl_context, veryl_explain, veryl_search_tools, veryl_server_info. \
+                 Mutating (write project files): veryl_fmt, veryl_build, veryl_repair, veryl_test.",
+            )
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, McpError> {
+        if request.as_ref().and_then(|r| r.cursor.as_ref()).is_some() {
+            return Err(McpError::invalid_params(
+                "invalid params: pagination is not supported, omit cursor",
+                None,
             ));
         }
-    };
-
-    if !req.is_object() {
-        return Some(json_error(
-            Value::Null,
-            -32600,
-            "invalid request: expected a JSON object",
-        ));
+        Ok(ListToolsResult::with_all_items(build_rmcp_tools()))
     }
 
-    // Notifications (objects without `id`) do not receive a response.
-    let id = req.get("id")?.clone();
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let name = request.name.as_ref();
+        let args = match request.arguments {
+            Some(map) => Value::Object(map),
+            None => Value::Null,
+        };
+        if !TOOL_NAMES.contains(&name) {
+            return Err(McpError::invalid_params(
+                format!("unknown tool: {name}"),
+                None,
+            ));
+        }
+        if let Err(err) = validate_call(name, &args) {
+            return Err(McpError::invalid_params(err, None));
+        }
 
-    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(json_error(
-            id,
-            -32600,
-            "invalid request: jsonrpc must be \"2.0\"",
-        ));
+        let state_snapshot = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| McpError::internal_error("MCP state mutex poisoned", None))?;
+            if guard.protocol_version.is_empty() {
+                guard.protocol_version = MCP_PROTOCOL_VERSION.to_string();
+            }
+            guard.clone_for_read()
+        };
+
+        let outcome = match call_tool(name, &args, &state_snapshot) {
+            Ok(outcome) => outcome,
+            Err(err) => ToolOutcome {
+                text: err,
+                is_error: true,
+            },
+        };
+
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record(name, outcome.text.len(), outcome.is_error);
+        }
+
+        let block = ContentBlock::Text(TextContent::new(outcome.text));
+        if outcome.is_error {
+            Ok(CallToolResult::error(vec![block]))
+        } else {
+            Ok(CallToolResult::success(vec![block]))
+        }
     }
-    let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return Some(json_error(
-            id,
-            -32600,
-            "invalid request: method must be a string",
-        ));
-    };
-    let method = method.to_string();
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+}
 
-    let response = match method.as_str() {
-        "initialize" => {
-            let requested = params.get("protocolVersion").and_then(Value::as_str);
-            let negotiated = match requested {
-                Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v.to_string(),
-                _ => MCP_PROTOCOL_VERSION.to_string(),
+impl McpState {
+    fn clone_for_read(&self) -> Self {
+        Self {
+            protocol_version: self.protocol_version.clone(),
+            stats: self.stats.clone(),
+        }
+    }
+}
+
+fn build_rmcp_tools() -> Vec<Tool> {
+    let defs = tool_definitions(true);
+    let Some(arr) = defs.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_string();
+            let desc = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let schema_map: Map<String, Value> = item
+                .get("inputSchema")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let is_mutating = matches!(
+                name.as_str(),
+                "veryl_fmt" | "veryl_build" | "veryl_repair" | "veryl_test"
+            );
+            let annotations = if is_mutating {
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(true)
+                    .idempotent(true)
+                    .open_world(false)
+            } else {
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .idempotent(true)
+                    .open_world(false)
             };
-            state.protocol_version = negotiated.clone();
-            json_ok(
-                id,
-                json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "veryl-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "instructions": "Local stdio server; tools operate only on the given project_dir. Read-only: veryl_check, veryl_metadata, veryl_outline, veryl_hierarchy, veryl_explain, veryl_search_tools, veryl_server_info. Mutating (write project files): veryl_fmt, veryl_build, veryl_repair, veryl_test.",
-                }),
-            )
-        }
-        "ping" => json_ok(id, json!({})),
-        "tools/list" => {
-            if params.get("cursor").is_some() {
-                json_error(
-                    id,
-                    -32602,
-                    "invalid params: pagination is not supported, omit cursor",
-                )
-            } else {
-                json_ok(
-                    id,
-                    json!({ "tools": tool_definitions(state.negotiated() != MCP_PROTOCOL_VERSION) }),
-                )
-            }
-        }
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            if !TOOL_NAMES.contains(&name) {
-                json_error(id, -32602, &format!("unknown tool: {name}"))
-            } else if let Err(err) = validate_call(name, &args) {
-                json_error(id, -32602, &err)
-            } else {
-                match call_tool(name, &args, state) {
-                    Ok(outcome) => {
-                        state.record(name, outcome.text.len(), outcome.is_error);
-                        json_ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": outcome.text }],
-                                "isError": outcome.is_error,
-                            }),
-                        )
-                    }
-                    Err(err) => {
-                        state.record(name, err.len(), true);
-                        json_ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": err }],
-                                "isError": true,
-                            }),
-                        )
-                    }
-                }
-            }
-        }
-        _ => json_error(id, -32601, &format!("method not found: {method}")),
-    };
-
-    Some(response)
+            Some(Tool::new(name, desc, Arc::new(schema_map)).with_annotations(annotations))
+        })
+        .collect()
 }
 
 /// Validates tool arguments that must be rejected as JSON-RPC `-32602`
@@ -263,7 +280,7 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
             return Err(format!("invalid params: `{flag}` must be a boolean"));
         }
     }
-    for num in ["max_diagnostics", "limit"] {
+    for num in ["max_diagnostics", "limit", "hops"] {
         if let Some(v) = args.get(num)
             && !v.is_u64()
         {
@@ -273,18 +290,6 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn json_ok(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn json_error(id: Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message },
-    })
 }
 
 fn tool_definitions(annotated: bool) -> Value {
@@ -356,6 +361,20 @@ fn tool_definitions(annotated: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." }
+                },
+                "required": ["project_dir"]
+            }
+        },
+        {
+            "name": "veryl_context",
+            "description": "Error-localized, k-hop dependency-graph context slicer (AutoChip/VeriPilot closed-loop repair): combines compact diagnostics with source snippets, inline diagnostic rule explanations, and 1-hop module outlines around failing or target modules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." },
+                    "module": { "type": "string", "description": "Optional target module name; when omitted, seeds from modules with check errors." },
+                    "hops": { "type": "integer", "minimum": 0, "description": "Dependency graph BFS radius around seed modules (default 1, max 3)." },
+                    "max_diagnostics": { "type": "integer", "minimum": 0, "description": "Maximum grouped diagnostics to return (default 20)." }
                 },
                 "required": ["project_dir"]
             }
@@ -610,9 +629,152 @@ fn call_tool(
                 .map(ToolOutcome::succeeded)
                 .map_err(|e| e.to_string())
         }
+        "veryl_context" => tool_context(&mut metadata, args),
         "veryl_test" => tool_test(&metadata, args),
         _ => Err(format!("unknown tool: {name}")),
     }
+}
+
+fn tool_context(metadata: &mut Metadata, args: &Value) -> std::result::Result<ToolOutcome, String> {
+    let target_module = args
+        .get("module")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hops = args.get("hops").and_then(Value::as_u64).unwrap_or(1).min(3) as usize;
+    let max_diagnostics = args
+        .get("max_diagnostics")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or(Some(20));
+
+    let cmd = CmdCheck::new(OptCheck {
+        files: Vec::new(),
+        fix: false,
+        format: Format::Json,
+        format_version: Some(1),
+        explain: None,
+    });
+    let report = cmd.report(metadata);
+    let root = metadata.project_path();
+    let diag_val = check_report_value(&report, &root, true, true, max_diagnostics)?;
+
+    let mut explain_hints: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arr) = diag_val.get("diagnostics").and_then(Value::as_array) {
+        for d in arr {
+            if let Some(code) = d.get("code").and_then(Value::as_str)
+                && !explain_hints.contains_key(code)
+            {
+                let hint = crate::explain::explain(code);
+                if !hint.trim().is_empty() {
+                    explain_hints.insert(code.to_string(), hint);
+                }
+            }
+        }
+    }
+
+    let collector = collect_project(metadata)?;
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rev_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in &collector.entries {
+        if entry.kind == "module" {
+            adj.entry(entry.name.clone()).or_default();
+            rev_adj.entry(entry.name.clone()).or_default();
+        }
+    }
+    for (parent, children) in &collector.hierarchy {
+        adj.entry(parent.clone())
+            .or_default()
+            .extend(children.iter().cloned());
+        for child in children {
+            rev_adj
+                .entry(child.clone())
+                .or_default()
+                .insert(parent.clone());
+        }
+    }
+
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    if let Some(m) = target_module {
+        seeds.insert(m.to_string());
+    } else if let Some(arr) = diag_val.get("diagnostics").and_then(Value::as_array) {
+        let mut diag_files: BTreeSet<String> = BTreeSet::new();
+        for d in arr {
+            if let Some(locs) = d.get("locations").and_then(Value::as_array) {
+                for loc in locs {
+                    if let Some(f) = loc.get("file").and_then(Value::as_str) {
+                        diag_files.insert(f.to_string());
+                    }
+                }
+            }
+            if let Some(f) = d.get("file").and_then(Value::as_str) {
+                diag_files.insert(f.to_string());
+            }
+        }
+        for entry in &collector.entries {
+            if entry.kind == "module" && diag_files.contains(&entry.file) {
+                seeds.insert(entry.name.clone());
+            }
+        }
+    }
+    if seeds.is_empty() {
+        for entry in &collector.entries {
+            if entry.kind == "module" {
+                seeds.insert(entry.name.clone());
+                break;
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<String> = seeds.clone();
+    let mut queue: VecDeque<(String, usize)> = seeds.iter().cloned().map(|s| (s, 0)).collect();
+    while let Some((node, depth)) = queue.pop_front() {
+        if depth >= hops {
+            continue;
+        }
+        if let Some(children) = adj.get(&node) {
+            for c in children {
+                if visited.insert(c.clone()) {
+                    queue.push_back((c.clone(), depth + 1));
+                }
+            }
+        }
+        if let Some(parents) = rev_adj.get(&node) {
+            for p in parents {
+                if visited.insert(p.clone()) {
+                    queue.push_back((p.clone(), depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut subgraph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in &visited {
+        let children = adj
+            .get(m)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        subgraph.insert(m.clone(), children);
+    }
+
+    let module_outlines: Vec<Value> = collector
+        .entries
+        .iter()
+        .filter(|e| visited.contains(&e.name))
+        .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+        .collect();
+
+    let payload = json!({
+        "diagnostics": diag_val,
+        "explain_hints": explain_hints,
+        "seed_modules": seeds,
+        "hops": hops,
+        "dependency_subgraph": subgraph,
+        "module_outlines": module_outlines,
+    });
+    serde_json::to_string_pretty(&payload)
+        .map(ToolOutcome::succeeded)
+        .map_err(|e| e.to_string())
 }
 
 fn load_metadata(dir: &Path) -> std::result::Result<Metadata, String> {
@@ -1184,43 +1346,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn mcp_initialize_and_tools_list() {
-        let init = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-            .expect("initialize returns response");
-        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(init["result"]["serverInfo"]["name"], "veryl-mcp");
+    fn mcp_server_info_and_rmcp_tools_list() {
+        let server = VerylMcpServer::default();
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+        assert_eq!(info.server_info.name, "veryl-mcp");
 
-        let list = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
-            .expect("tools/list returns response");
-        let tools = list["result"]["tools"].as_array().unwrap();
+        let tools = build_rmcp_tools();
         assert_eq!(tools.len(), TOOL_NAMES.len());
-        let names: Vec<&str> = tools.iter().map(|x| x["name"].as_str().unwrap()).collect();
-        for expected in [
-            "veryl_check",
-            "veryl_fmt",
-            "veryl_build",
-            "veryl_metadata",
-            "veryl_outline",
-            "veryl_hierarchy",
-            "veryl_repair",
-            "veryl_explain",
-            "veryl_test",
-            "veryl_search_tools",
-            "veryl_server_info",
-        ] {
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        for expected in TOOL_NAMES {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
-        let check = tools.iter().find(|x| x["name"] == "veryl_check").unwrap();
-        let properties = &check["inputSchema"]["properties"];
+        let check = tools.iter().find(|t| t.name == "veryl_check").unwrap();
+        let properties = &check.input_schema["properties"];
         assert!(properties.get("compact").is_some());
         assert!(properties.get("snippet").is_some());
-    }
-
-    #[test]
-    fn mcp_notification_returns_none_and_unknown_method_errors() {
-        assert!(handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
-        let err = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"unknown/method"}"#).unwrap();
-        assert_eq!(err["error"]["code"], -32601);
+        assert_eq!(
+            check.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
     }
 
     #[test]
@@ -1234,23 +1379,45 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("src").join("top.veryl"), "module Top {}\n").unwrap();
 
-        let proj = dir.path().to_string_lossy().replace('\\', "\\\\");
-        let meta_req = format!(
-            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"veryl_metadata","arguments":{{"project_dir":"{proj}"}}}}}}"#
-        );
-        let meta_resp = handle_line(&meta_req).unwrap();
-        assert_eq!(meta_resp["result"]["isError"], false);
-        let meta_text = meta_resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(meta_text.contains("mcp_test"), "{meta_text}");
+        let proj = dir.path().to_string_lossy().to_string();
+        let state = McpState::default();
+        let meta = call_tool("veryl_metadata", &json!({"project_dir": proj}), &state).unwrap();
+        assert!(!meta.is_error);
+        assert!(meta.text.contains("mcp_test"), "{}", meta.text);
 
-        let chk_req = format!(
-            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"veryl_check","arguments":{{"project_dir":"{proj}"}}}}}}"#
-        );
-        let chk_resp = handle_line(&chk_req).unwrap();
-        assert_eq!(chk_resp["result"]["isError"], false);
-        let chk_text = chk_resp["result"]["content"][0]["text"].as_str().unwrap();
-        let report: Value = serde_json::from_str(chk_text).unwrap();
+        let chk = call_tool("veryl_check", &json!({"project_dir": proj}), &state).unwrap();
+        assert!(!chk.is_error);
+        let report: Value = serde_json::from_str(&chk.text).unwrap();
         assert_eq!(report["success"], true);
+    }
+
+    #[test]
+    fn mcp_context_slices_dependency_subgraph_and_explains() {
+        let dir = make_project(&[
+            (
+                "leaf.veryl",
+                "module Leaf (o: output logic) { assign o = 1'b0; }\n",
+            ),
+            (
+                "mid.veryl",
+                "module Mid (o: output logic) { inst u: Leaf (o); }\n",
+            ),
+            (
+                "top.veryl",
+                "module Top (o: output logic) { inst u: Mid (o); }\n",
+            ),
+        ]);
+        let ctx = call_tool_json("veryl_context", &dir, json!({"module": "Leaf", "hops": 1}));
+        let seeds = ctx["seed_modules"].as_array().unwrap();
+        assert!(seeds.iter().any(|s| s == "Leaf"));
+        let outlines = ctx["module_outlines"].as_array().unwrap();
+        let outline_names: Vec<&str> = outlines
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert!(outline_names.contains(&"Leaf"));
+        assert!(outline_names.contains(&"Mid"));
+        assert!(!outline_names.contains(&"Top"));
     }
 
     fn make_project(files: &[(&str, &str)]) -> TempDir {
@@ -1442,57 +1609,19 @@ module Top #(
     }
 
     #[test]
-    fn negotiation_echoes_2025_and_gates_annotations() {
-        let mut state = McpState::default();
-        let init = handle_line_state(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
-            &mut state,
-        )
-        .unwrap();
-        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        let list = handle_line_state(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-            &mut state,
-        )
-        .unwrap();
-        let check = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["name"] == "veryl_check")
-            .unwrap();
-        assert_eq!(check["annotations"]["readOnlyHint"], true);
-        assert_eq!(check["inputSchema"]["additionalProperties"], false);
-
-        let list24 = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-        let check24 = list24["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["name"] == "veryl_check")
-            .unwrap();
-        assert!(check24.get("annotations").is_none());
-    }
-
-    #[test]
     fn unknown_tool_and_bad_args_are_invalid_params() {
-        let err = handle_line(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"veryl_nope","arguments":{}}}"#,
-        )
-        .unwrap();
-        assert_eq!(err["error"]["code"], -32602);
-
-        let missing = handle_line(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"veryl_check","arguments":{}}}"#,
-        )
-        .unwrap();
-        assert_eq!(missing["error"]["code"], -32602, "{missing}");
-
-        let bad_type = handle_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"veryl_check","arguments":{"project_dir":".","compact":"yes"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(bad_type["error"]["code"], -32602, "{bad_type}");
+        assert!(validate_call("veryl_check", &json!({})).is_err());
+        assert!(
+            validate_call(
+                "veryl_check",
+                &json!({"project_dir": ".", "compact": "yes"})
+            )
+            .is_err()
+        );
+        assert!(validate_call("veryl_context", &json!({"project_dir": ".", "hops": 1})).is_ok());
+        assert!(
+            validate_call("veryl_context", &json!({"project_dir": ".", "hops": "one"})).is_err()
+        );
     }
 
     #[test]
@@ -1542,18 +1671,18 @@ module Top #(
     #[test]
     fn server_info_counts_calls() {
         let dir = make_project(&[("a.veryl", "module ModuleA {}\n")]);
-        let proj = dir.path().to_string_lossy().replace('\\', "\\\\");
         let mut state = McpState::default();
-        let chk = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"veryl_check","arguments":{{"project_dir":"{proj}"}}}}}}"#
-        );
-        let resp = handle_line_state(&chk, &mut state).unwrap();
-        assert_eq!(resp["result"]["isError"], false);
+        let out = call_tool(
+            "veryl_check",
+            &json!({"project_dir": dir.path().to_string_lossy()}),
+            &state,
+        )
+        .unwrap();
+        assert!(!out.is_error);
+        state.record("veryl_check", out.text.len(), out.is_error);
 
-        let info_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"veryl_server_info","arguments":{}}}"#;
-        let resp = handle_line_state(info_req, &mut state).unwrap();
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        let info: Value = serde_json::from_str(text).unwrap();
+        let info_out = call_tool("veryl_server_info", &json!({}), &state).unwrap();
+        let info: Value = serde_json::from_str(&info_out.text).unwrap();
         assert_eq!(info["stats"]["veryl_check"]["calls"], 1, "{info}");
         assert!(
             info["stats"]["veryl_check"]["response_bytes"]
