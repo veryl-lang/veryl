@@ -271,6 +271,12 @@ pub struct OptTest {
     #[arg(long, num_args = 0..=1, default_missing_value = "64", value_name = "STRIDE")]
     pub backend_validate: Option<u64>,
 
+    /// Native simulator only: evaluate the independent clock events of an
+    /// edge, and the instances of `[test].shared_modules`, on N threads.
+    /// 0 or 1 runs serially. Overrides `VERYL_SIM_THREADS`.
+    #[arg(long, value_name = "N")]
+    pub sim_threads: Option<usize>,
+
     /// Disable FF classification optimization (force all always_ff variables to FF)
     #[arg(long)]
     pub disable_ff_opt: bool,

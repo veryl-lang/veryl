@@ -21,6 +21,7 @@ pub mod wavedrom;
 pub mod wide_ops;
 
 pub use ir::Config;
+pub use sim_threads::set_threads;
 pub use simulator::Simulator;
 pub use simulator_error::SimulatorError;
 
