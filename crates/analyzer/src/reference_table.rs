@@ -635,7 +635,9 @@ impl ReferenceTable {
                     let mut args: Vec<_> = std::mem::take(&mut path.paths[i].arguments);
                     for param in params.iter().skip(n_args) {
                         //  apply default value
-                        args.push(param.1.default_value.as_ref().unwrap().clone());
+                        let mut arg = param.1.default_value.as_ref().unwrap().clone();
+                        arg.qualify_default_argument(&target_symbol, &namespace);
+                        args.push(arg);
                     }
 
                     for arg in args.iter_mut() {

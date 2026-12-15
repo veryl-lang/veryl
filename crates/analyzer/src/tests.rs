@@ -29787,3 +29787,103 @@ fn tb_component_in_inactive_ifdef_of_test_module() {
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[track_caller]
+fn analyze_projects(inputs: &[(&str, &str)]) -> Vec<AnalyzerError> {
+    symbol_table::clear();
+    attribute_table::clear();
+    doc_comment_table::clear();
+
+    let mut errors = vec![];
+    let mut parsed = vec![];
+    for (i, (prj, code)) in inputs.iter().enumerate() {
+        let metadata = Metadata::create_default(prj).unwrap();
+        let parser = Parser::parse(code, &format!("test_{i}.veryl")).unwrap();
+        let analyzer = Analyzer::new(&metadata);
+        errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));
+        parsed.push((parser, analyzer));
+    }
+    errors.append(&mut Analyzer::analyze_post_pass1());
+
+    let mut context = Context::default();
+    let mut ir = Ir::default();
+    for (parser, analyzer) in &parsed {
+        errors.append(&mut analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
+    }
+    errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+
+    errors
+}
+
+#[test]
+fn other_project_generic_default_argument() {
+    let dependency = r#"
+    pub package lib_pkg {
+        const WIDTH: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub package gen_pkg::<V: u32 = 8> {
+        const W: u32 = V;
+    }
+    pub module gen_module::<
+        W: u32 = lib_pkg::WIDTH,
+        T: type = lib_pkg::data_t,
+        Y: u32 = gen_pkg::<lib_pkg::WIDTH>::W,
+    > (
+        i_a: input  T       ,
+        o_y: output logic<W>,
+        o_z: output logic<Y>,
+    ) {
+        assign o_y = i_a as W;
+        assign o_z = i_a as Y;
+    }
+    "#;
+    let module = r#"
+    module top (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+        o_z: output logic<8>,
+    ) {
+        inst u: libx::gen_module::<> (i_a, o_y, o_z);
+    }
+    "#;
+
+    let errors = analyze_projects(&[("libx", dependency), ("prj", module)]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // A package of the same name in the referring project is not what the
+    // default value names.
+    let shadow = format!(
+        "{module}
+    package lib_pkg {{
+        const WIDTH: u32 = 4;
+        type data_t = logic<4>;
+    }}
+    "
+    );
+    let errors = analyze_projects(&[("libx", dependency), ("prj", &shadow)]);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn package_local_generic_default_argument() {
+    let code = r#"
+    package PackageA {
+        const W: u32 = 8;
+        struct StructA::<N: u32 = W> {
+            a: logic<N>,
+        }
+    }
+    module ModuleA (
+        i: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var s: PackageA::StructA::<>;
+        assign s.a = i;
+        assign o   = s.a;
+    }
+    "#;
+
+    let errors = analyze_with_ir(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
