@@ -5056,8 +5056,10 @@ pub fn expand_connect(
                 } else if rhs_direction.is_output() && lhs_direction.is_input() {
                     (rhs, lhs)
                 } else {
-                    // TODO direction error
-                    return Ok(ret);
+                    // Leave out only this member, as the emitted SystemVerilog does
+                    // (e.g. a clock which is input in both modports).
+                    // TODO inout pairs are emitted as `tran`, but are not connected here.
+                    continue;
                 };
 
                 if let Some((_, mut dst_comptime)) = context.find_path(&dst.0)
