@@ -985,7 +985,7 @@ pub(crate) fn format_conv_takes_arg(conv: char) -> bool {
     )
 }
 
-fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
+pub(crate) fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
     let chars: Vec<char> = format_str.chars().collect();
     let mut result = String::new();
     let mut arg_idx = 0;
@@ -4430,6 +4430,34 @@ fn extract_display_args(
             .join(" ");
     }
 
+    conv_format_args(context, format_str, args)
+}
+
+/// `$sformatf`/`$sformat`'s arguments as `(format string, argument
+/// expressions)`: unlike `$display`, the first argument is always the
+/// format string, which must be a constant.
+pub(crate) fn extract_format_args(
+    context: &mut Context,
+    inputs: &[SystemFunctionInput],
+    token: &TokenRange,
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
+    let Some(first) = inputs.first() else {
+        return Err(SimulatorError::unsupported_description(token));
+    };
+    let format_str = if is_string_literal(&first.0) {
+        extract_string_value(&first.0)
+    } else {
+        None
+    }
+    .ok_or_else(|| SimulatorError::unsupported_description(&first.0.token_range()))?;
+    conv_format_args(context, format_str, &inputs[1..])
+}
+
+fn conv_format_args(
+    context: &mut Context,
+    mut format_str: String,
+    args: &[SystemFunctionInput],
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
     let specs = string_type_utils::format_arg_specs(&format_str, args.len());
     let mut exprs = Vec::new();
     // Whether each argument is a handle (printed by its text).
@@ -4650,6 +4678,29 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     vec![ProtoStatement::SystemFunctionCall(
                         ProtoSystemFunctionCall::Finish,
                     )]
+                }
+                // `$sformat(dst, ...)` is `dst = $sformatf(...)`.
+                SystemFunctionKind::Sformat(air::SystemFunctionOutput::Local(dst), inputs)
+                    if dst.len() == 1 =>
+                {
+                    let dst = dst[0].clone();
+                    let mut comptime = x.comptime.clone();
+                    comptime.r#type = air::Type::new(TypeKind::String);
+                    let call = air::SystemFunctionCall {
+                        kind: SystemFunctionKind::Sformatf(inputs.clone()),
+                        comptime,
+                    };
+                    let width = dst.total_width(&mut context.scope().analyzer_context);
+                    let assign = air::AssignStatement {
+                        dst: vec![dst],
+                        hier_dst: None,
+                        width,
+                        expr: air::Expression::Term(Box::new(air::Factor::SystemFunctionCall(
+                            call,
+                        ))),
+                        token: x.comptime.token,
+                    };
+                    Conv::conv(context, &assign)?
                 }
                 _ => {
                     return Err(SimulatorError::unsupported_description(&x.comptime.token));

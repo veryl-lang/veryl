@@ -2208,6 +2208,8 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
                     | SystemFunctionKind::Clog2(_)
                     | SystemFunctionKind::Display(_)
                     | SystemFunctionKind::Write(_)
+                    | SystemFunctionKind::Sformatf(_)
+                    | SystemFunctionKind::Sformat(..)
                     | SystemFunctionKind::Assert { .. }
                     | SystemFunctionKind::Finish => {}
                 },

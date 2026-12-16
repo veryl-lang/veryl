@@ -6255,6 +6255,13 @@ fn mismatch_type() {
         ),
         ("concatenation of strings", "s = {t, \"a\"};", false),
         ("concatenation with bits", "s = {t, x};", true),
+        ("formatted text", "s = $sformatf(\"%0d\", x);", false),
+        ("formatted text output", "$sformat(s, \"%0d\", x);", false),
+        (
+            "formatted text read as bits",
+            "x = $sformatf(\"%0d\", x);",
+            false,
+        ),
         ("read as bits", "x = s;", false),
         ("string output port", "inst u: SubStr (o: x);", false),
         ("string function output", "f_str(x);", false),
