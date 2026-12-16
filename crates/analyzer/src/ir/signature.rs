@@ -199,7 +199,9 @@ impl Signature {
                 let n_args = path.paths[i].arguments.len();
                 for (_, default_value) in params.iter().skip(n_args) {
                     if let Some(default_value) = &default_value.default_value {
-                        path.paths[i].arguments.push(default_value.clone())
+                        let mut arg = default_value.clone();
+                        arg.qualify_default_argument(&path_symbol, &namespace);
+                        path.paths[i].arguments.push(arg)
                     }
                 }
 

@@ -237,8 +237,8 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
                 census_expr(&d.index_expr, c, poison);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 census_expr(x, c, poison);
             }
         }
@@ -628,8 +628,8 @@ impl Rewriter<'_> {
                     self.expr(&mut d.index_expr);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children_mut() {
                     self.expr(x);
                 }
             }

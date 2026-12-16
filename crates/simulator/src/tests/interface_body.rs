@@ -1,4 +1,5 @@
 use super::*;
+use crate::output_buffer;
 
 // Logic written in an interface body runs once per interface instance.
 
@@ -309,5 +310,40 @@ fn initial_block() {
                 "{expect} config={config:?}: {result:?}"
             );
         }
+    }
+}
+
+#[test]
+fn formatted_text() {
+    let code = r#"
+    interface Bus {
+        var data: logic<8>;
+        #[allow(initial_assign)]
+        var s   : string;
+        let t   : string = $sformatf("t%0d", data);
+        initial {
+            $sformat(s, "s%0d", data + 1);
+        }
+    }
+    #[test(t)]
+    module Top {
+        inst bus: Bus [2];
+        assign bus[0].data = 1;
+        assign bus[1].data = 5;
+        inst clk: $tb::clock_gen;
+        initial {
+            clk.next(1);
+            $display("%s %s %s %s", bus[0].s, bus[1].s, bus[0].t, bus[1].t);
+            $finish();
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        output_buffer::enable();
+        let result = run_native_testbench(ir, None, "Top".to_string()).unwrap();
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(output, "s2 s6 t1 t5\n", "config={config:?}");
     }
 }

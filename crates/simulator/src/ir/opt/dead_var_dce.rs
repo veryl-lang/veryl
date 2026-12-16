@@ -152,8 +152,8 @@ fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
                 walk_expr_reads(&d.index_expr, c);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 walk_expr_reads(x, c);
             }
         }

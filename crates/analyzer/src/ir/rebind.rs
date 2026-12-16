@@ -154,7 +154,20 @@ impl<'a> Rebind<'a> {
                     self.destination(x)?;
                 }
             }
-            SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+            SystemFunctionKind::Display(args)
+            | SystemFunctionKind::Write(args)
+            | SystemFunctionKind::Sformatf(args) => {
+                for x in args {
+                    self.expression(&mut x.0)?;
+                }
+            }
+            SystemFunctionKind::Sformat(output, args) => {
+                let SystemFunctionOutput::Local(output) = output else {
+                    return None;
+                };
+                for x in output {
+                    self.destination(x)?;
+                }
                 for x in args {
                     self.expression(&mut x.0)?;
                 }

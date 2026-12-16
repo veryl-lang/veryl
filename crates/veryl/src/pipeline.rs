@@ -28,7 +28,7 @@ use veryl_analyzer::post_pass1_scope::PostPass1Scope;
 use veryl_analyzer::symbol::TestType;
 use veryl_analyzer::symbol_table;
 use veryl_analyzer::{Analyzer, AnalyzerError, CachedDiagnostic, SuggestedFix};
-use veryl_metadata::Metadata;
+use veryl_metadata::{Metadata, split_define};
 use veryl_parser::resource_table::PathId;
 use veryl_parser::{Parser, ParserError, resource_table};
 use veryl_path::PathSet;
@@ -336,7 +336,7 @@ fn pass1_phase(
         &opts
             .defines
             .iter()
-            .map(|x| resource_table::insert_str(x))
+            .map(|x| resource_table::insert_str(split_define(x).0))
             .collect(),
     );
 
@@ -580,12 +580,7 @@ pub fn analyze(
         if unit_cache::is_active() {
             analyzer_context.instance_history.track_keys();
         }
-        for name in opts.defines {
-            analyzer_context
-                .config
-                .defines
-                .insert(resource_table::insert_str(name));
-        }
+        analyzer_context.config.set_defines(opts.defines);
         analyzer_context.enable_conv_profiler();
 
         let mut pass2_errors = Vec::new();

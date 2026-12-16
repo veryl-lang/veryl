@@ -3307,12 +3307,7 @@ fn build_ir_with_defines(code: &str, defines: &[&str]) -> String {
     let parser = Parser::parse(code, &"").unwrap();
     let analyzer = Analyzer::new(&metadata);
     let mut context = Context::default();
-    for name in defines {
-        context
-            .config
-            .defines
-            .insert(resource_table::insert_str(name));
-    }
+    context.config.set_defines(defines);
     let mut ir = Ir::default();
     analyzer.analyze_pass1("prj", &parser.veryl);
     Analyzer::analyze_post_pass1();
@@ -3350,6 +3345,35 @@ fn defines_select_ifdef_branch() {
     assert!(
         !ir.contains("00000002"),
         "did not expect ifndef(DEBUG) branch (=2) in IR:\n{ir}"
+    );
+}
+
+#[test]
+fn define_value_folds_define_namespace() {
+    let code = r#"
+    module ModuleA {
+        #[ifdef(WIDTH)]
+        const A: u32 = $define::WIDTH + 1;
+        #[ifdef(WIDTH)]
+        const B: u32 = 7;
+    }
+    "#;
+
+    let ir = build_ir_with_defines(code, &["WIDTH=8'h2a"]);
+    assert!(
+        ir.contains("0000002b"),
+        "expected the define value in IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("00000007"),
+        "expected ifdef(WIDTH) active:\n{ir}"
+    );
+
+    let ir = build_ir_with_defines(code, &["WIDTH=FOO"]);
+    assert!(!ir.contains("0000002b"), "expected no folded value:\n{ir}");
+    assert!(
+        ir.contains("00000007"),
+        "expected ifdef(WIDTH) active:\n{ir}"
     );
 }
 

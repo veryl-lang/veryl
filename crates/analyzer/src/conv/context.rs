@@ -20,7 +20,7 @@ use crate::value::MaskCache;
 use crate::{HashMap, HashSet};
 use miette::Result;
 use std::sync::{Arc, Mutex};
-use veryl_parser::resource_table::StrId;
+use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::{ComponentInstantiation, Identifier};
 use veryl_parser::veryl_token::Token;
@@ -38,6 +38,24 @@ pub struct Config {
     pub evaluate_size_limit: usize,
     pub evaluate_array_limit: usize,
     pub defines: HashSet<StrId>,
+    pub define_values: HashMap<StrId, StrId>,
+}
+
+impl Config {
+    /// Takes defines written as `NAME` or `NAME=VALUE`.
+    pub fn set_defines<T: AsRef<str>>(&mut self, defines: &[T]) {
+        self.defines.clear();
+        self.define_values.clear();
+        for define in defines {
+            let (name, value) = veryl_metadata::split_define(define.as_ref());
+            let name = resource_table::insert_str(name);
+            self.defines.insert(name);
+            if let Some(value) = value {
+                self.define_values
+                    .insert(name, resource_table::insert_str(value));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -134,6 +152,7 @@ impl Default for Config {
             evaluate_size_limit: 1024 * 1024,
             evaluate_array_limit: 128,
             defines: HashSet::default(),
+            define_values: HashMap::default(),
         }
     }
 }
