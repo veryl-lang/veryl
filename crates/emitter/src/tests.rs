@@ -7856,3 +7856,36 @@ module ModuleTb (
     assert!(!ret.contains("module prj_ModuleTb"));
     assert!(!ret.contains("clock_gen"));
 }
+
+#[test]
+fn other_project_generic_default_argument() {
+    let dependency = r#"pub package lib_pkg {
+    const WIDTH: u32 = 8;
+}
+pub module gen_module::<W: u32 = lib_pkg::WIDTH> (
+    o: output logic<W>,
+) {
+    assign o = 0;
+}
+"#;
+    // `lib_pkg` of the referring project is not what the default value names.
+    let root = r#"package lib_pkg {
+    const WIDTH: u32 = 4;
+}
+module Top (
+    a: output logic<8>,
+    b: output logic<8>,
+) {
+    inst u0: dep::gen_module::<> (o: a);
+    inst u1: dep::gen_module::<dep::lib_pkg::WIDTH> (o: b);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    let name = |inst: &str| {
+        let line = ret.lines().find(|x| x.contains(inst)).unwrap();
+        line.split_whitespace().next().unwrap().to_string()
+    };
+    assert_eq!(name(" u0 "), name(" u1 "), "{ret}");
+}

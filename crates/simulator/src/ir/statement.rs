@@ -434,8 +434,9 @@ pub enum ProtoComponentRef {
 #[derive(Clone, Debug, Hash)]
 pub struct ProtoComponentRefMember {
     pub expr: ProtoExpression,
-    /// The clock or reset variable whose events fire the component.
-    pub event_var: Option<VarId>,
+    /// The clock or reset variable, and its element, whose events fire the
+    /// component.
+    pub event_var: Option<(VarId, u32)>,
     pub desc: veryl_component_sys::PortDesc,
 }
 
@@ -7000,8 +7001,12 @@ fn conv_component_ref(
         let (dir, event_var) = match &m.role {
             air::ComponentRefRole::Input => (PortDescDir::Input, None),
             air::ComponentRefRole::Output(_) => (PortDescDir::Output, None),
-            air::ComponentRefRole::Clock(id) => (PortDescDir::Clock, Some(*id)),
-            air::ComponentRefRole::Reset(id) => (PortDescDir::Reset, Some(*id)),
+            air::ComponentRefRole::Clock(id, element) => {
+                (PortDescDir::Clock, Some((*id, *element)))
+            }
+            air::ComponentRefRole::Reset(id, element) => {
+                (PortDescDir::Reset, Some((*id, *element)))
+            }
         };
         // The component writes an output back into the storage `expr` reads.
         if dir == PortDescDir::Output

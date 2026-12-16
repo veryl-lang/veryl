@@ -691,6 +691,10 @@ incremental = true
     "#;
 
     fn run_native_test(metadata: &mut Metadata) -> bool {
+        run_native_test_with_defines(metadata, Vec::new())
+    }
+
+    fn run_native_test_with_defines(metadata: &mut Metadata, define: Vec<String>) -> bool {
         Analyzer::new(metadata).clear();
         let test = crate::cmd_test::CmdTest::new(crate::OptTest {
             files: Vec::new(),
@@ -699,11 +703,12 @@ incremental = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
             include_ignored: false,
-            define: Vec::new(),
+            define,
             no_capture: false,
             seed: None,
             runtime_arg: vec![],
@@ -727,6 +732,7 @@ incremental = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
@@ -1956,6 +1962,7 @@ exclude_std = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
@@ -2001,6 +2008,36 @@ exclude_std = true
         let filelist = fs::read_to_string(project_path.join("example_test.f")).unwrap();
         assert!(filelist.contains("dut.sv"), "{filelist}");
         assert!(!filelist.contains("tb.sv"), "{filelist}");
+    }
+
+    const DEFINE_TEST: &str = r#"
+    #[test(test_define)]
+    module test_define {
+        const W: u32 = $define::WIDTH;
+        initial {
+            $assert(W == 16, "W must be 16");
+            $finish();
+        }
+    }
+    "#;
+
+    #[test]
+    fn cli_define_overrides_toml_define_value() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _project_path) = write_incremental_project(
+            tempdir.path(),
+            "define_override",
+            &[("tb.veryl", DEFINE_TEST)],
+        );
+        metadata.test.defines = vec!["WIDTH=8".into()];
+
+        assert!(!run_native_test_with_defines(&mut metadata, Vec::new()));
+        assert!(run_native_test_with_defines(
+            &mut metadata,
+            vec!["WIDTH=16".into()]
+        ));
+        assert_eq!(metadata.test.defines, ["WIDTH=16"]);
     }
 
     /// Emitting nothing records no generated files, and `output_is_stale` reads a

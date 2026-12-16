@@ -40197,6 +40197,60 @@ fn ifdef_package_items_follow_defines() {
 }
 
 #[test]
+fn define_value_read_by_define_namespace() {
+    let code = r#"
+    module Sub #(
+        param P: u32 = 1,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = P;
+    }
+    module GenericSub::<N: u32> (
+        o: output logic<8>,
+    ) {
+        assign o = N;
+    }
+    module Top (
+        a: output logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+        d: output logic<8>,
+    ) {
+        const W: u32 = $define::WIDTH;
+        var x: logic<$define::WIDTH>;
+        assign x = '1;
+        assign a = W;
+        #[ifdef(WIDTH)]
+        assign b = x;
+        inst u_param: Sub #(
+            P: $define::WIDTH,
+        ) (
+            o: c,
+        );
+        inst u_generic: GenericSub::<$define::WIDTH> (
+            o: d,
+        );
+    }
+    "#;
+
+    for (define, exp) in [("WIDTH=4", [4, 15, 4, 4]), ("WIDTH=8'h05", [5, 31, 5, 5])] {
+        for config in Config::all() {
+            let ir = analyze_with_defines(code, &config, &[define]);
+            let mut sim = Simulator::new(ir, None);
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (name, exp) in ["a", "b", "c", "d"].iter().zip(exp) {
+                assert_eq!(
+                    sim.get(name).unwrap(),
+                    Value::new(exp, 8, false),
+                    "{name} define={define} config={config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn system_function_with_runtime_argument_in_function() {
     let code = r#"
     package Pkg {

@@ -88,8 +88,8 @@ pub fn conv_component_ref(
     };
     let role = match factor.as_ref() {
         ir::Factor::Variable(var_id, index, select, _) if plain(index, select) => match kind {
-            ManifestRefKind::Clock => ComponentRefRole::Clock(*var_id),
-            ManifestRefKind::Reset => ComponentRefRole::Reset(*var_id),
+            ManifestRefKind::Clock => ComponentRefRole::Clock(*var_id, 0),
+            ManifestRefKind::Reset => ComponentRefRole::Reset(*var_id, 0),
             ManifestRefKind::Output => {
                 let Some(dst) = var_path_to_assign_destination(context, dst.clone(), true)
                     .into_iter()
@@ -162,18 +162,32 @@ fn conv_modport_ref(
     let [dst] = dst else {
         return reject(context, "pass a modport of an interface instance");
     };
-    if !dst.1.0.is_empty() || dst.1.1.is_some() {
-        return reject(
-            context,
-            "pass a modport of an interface instance, without a select",
-        );
-    }
-    // The reference is written `<instance>.<modport>`; members live under
-    // the instance.
+    // The reference is written `<instance>.<modport>` or, for an element of
+    // an interface array, `<instance>[<index>].<modport>`; members live
+    // under the instance.
     let mut path = dst.0.clone();
     if path.0.last() == Some(modport) {
         path.0.pop();
     }
+    let instance_dims = context
+        .find_path(&path)
+        .map(|(_, x)| x.r#type.array.dims())
+        .unwrap_or(0);
+    let mut select = dst.1.clone();
+    if select.1.is_some() || select.0.len() != instance_dims {
+        return reject(
+            context,
+            "pass a modport of an interface instance or of an element of an interface array",
+        );
+    }
+    // An index not evaluable at elaboration is reported as
+    // `non_constant_interface_instance_select` already.
+    if !select.eval_elaboration_const(context) {
+        return None;
+    }
+    let index = select.to_index();
+    let index_values = index.eval_value(context).unwrap_or_default();
+    let index_text: String = index_values.iter().map(|x| format!("[{x}]")).collect();
     let mut members = vec![];
     for (member_path, direction) in comptime.r#type.expand_modport(context, &path, token).ok()? {
         if !direction.is_input() && !direction.is_output() {
@@ -186,6 +200,15 @@ fn conv_modport_ref(
             ));
             continue;
         };
+        // Each member of an interface array is an array over the instance's
+        // dimensions; the element selects one of it, whose clock or reset
+        // fires on its own event.
+        let element = member_comptime
+            .r#type
+            .array
+            .calc_index(&index_values)
+            .unwrap_or(0) as u32;
+        member_comptime.r#type.array.drain(0..instance_dims);
         if member_comptime.r#type.is_array() {
             return reject(context, "unpacked arrays cannot be referenced yet");
         }
@@ -200,7 +223,7 @@ fn conv_modport_ref(
         let role = if direction.is_output() {
             let dst = vec![VarPathSelect(
                 member_path.clone(),
-                VarSelect::default(),
+                index.clone().to_select(),
                 token,
             )];
             match var_path_to_assign_destination(context, dst, true)
@@ -211,9 +234,9 @@ fn conv_modport_ref(
                 None => ComponentRefRole::Input,
             }
         } else if member_comptime.r#type.is_clock() {
-            ComponentRefRole::Clock(var_id)
+            ComponentRefRole::Clock(var_id, element)
         } else if member_comptime.r#type.is_reset() {
-            ComponentRefRole::Reset(var_id)
+            ComponentRefRole::Reset(var_id, element)
         } else {
             ComponentRefRole::Input
         };
@@ -222,14 +245,18 @@ fn conv_modport_ref(
             member: Some(resource_table::insert_str(&member.join("."))),
             expr: ir::Expression::Term(Box::new(ir::Factor::Variable(
                 var_id,
-                VarIndex::default(),
+                index.clone(),
                 VarSelect::default(),
                 member_comptime,
             ))),
             role,
             width,
             dims,
-            path: member_path.to_string(),
+            path: if index_text.is_empty() {
+                member_path.to_string()
+            } else {
+                format!("{path}{index_text}.{}", member.join("."))
+            },
             token,
         });
     }

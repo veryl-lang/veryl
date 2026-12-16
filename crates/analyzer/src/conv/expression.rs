@@ -13,7 +13,7 @@ use crate::symbol::{SymbolKind, TypeKind as SymTypeKind};
 use crate::symbol_path::GenericSymbolPath;
 use crate::symbol_table;
 use crate::utils::{resolve_op, split_index};
-use crate::value::{Value, string_to_byte_value};
+use crate::value::{IntegralLiteral, Value, string_to_byte_value};
 use crate::{ir_error, msb_table};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
@@ -883,76 +883,78 @@ impl Conv<&Number> for Comptime {
 
 impl Conv<&Based> for Comptime {
     fn conv(context: &mut Context, value: &Based) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
-
-        let kind = if value.is_xz() {
-            TypeKind::Logic
-        } else {
-            TypeKind::Bit
-        };
-
-        let width = context.check_size(value.width(), token);
-
-        let mut r#type = Type::new(kind);
-        r#type.signed = value.signed();
-        r#type.set_concrete_width(Shape::new(vec![width]));
-
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::Based(value.into()),
+            value.into(),
+        ))
     }
 }
 
 impl Conv<&BaseLess> for Comptime {
-    fn conv(_context: &mut Context, value: &BaseLess) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
-        let mut r#type = Type::new(TypeKind::Bit);
-        r#type.signed = true;
-        r#type.set_concrete_width(Shape::new(vec![Some(32)]));
-
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+    fn conv(context: &mut Context, value: &BaseLess) -> IrResult<Self> {
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::BaseLess(value.into()),
+            value.into(),
+        ))
     }
 }
 
 impl Conv<&AllBit> for Comptime {
-    fn conv(_context: &mut Context, value: &AllBit) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
+    fn conv(context: &mut Context, value: &AllBit) -> IrResult<Self> {
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::AllBit(value.into()),
+            value.into(),
+        ))
+    }
+}
 
-        let kind = if value.is_xz() {
-            TypeKind::Logic
-        } else {
-            TypeKind::Bit
-        };
+pub fn integral_comptime(
+    context: &mut Context,
+    literal: IntegralLiteral,
+    token: TokenRange,
+) -> Comptime {
+    let (value, r#type) = match literal {
+        IntegralLiteral::Based(value) => {
+            let mut r#type = Type::new(bit_or_logic(&value));
+            r#type.signed = value.signed();
+            let width = context.check_size(value.width(), token);
+            r#type.set_concrete_width(Shape::new(vec![width]));
+            (value, r#type)
+        }
+        IntegralLiteral::BaseLess(value) => {
+            let mut r#type = Type::new(TypeKind::Bit);
+            r#type.signed = true;
+            r#type.set_concrete_width(Shape::new(vec![Some(32)]));
+            (value, r#type)
+        }
+        IntegralLiteral::AllBit(value) => {
+            let mut r#type = Type::new(bit_or_logic(&value));
+            r#type.signed = true;
+            // A width-prefixed all-bit literal (10'1) has a concrete width; only
+            // the bare '0/'1/'x/'z sentinel keeps the width-0 fill marker.
+            r#type.set_concrete_width(Shape::new(vec![Some(value.width())]));
+            (value, r#type)
+        }
+    };
 
-        let mut r#type = Type::new(kind);
-        r#type.signed = true;
-        // A width-prefixed all-bit literal (10'1) has a concrete width; only
-        // the bare '0/'1/'x/'z sentinel keeps the width-0 fill marker.
-        r#type.set_concrete_width(Shape::new(vec![Some(value.width())]));
+    Comptime {
+        value: ValueVariant::Numeric(value),
+        r#type,
+        is_const: true,
+        is_global: true,
+        token,
+        ..Default::default()
+    }
+}
 
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+fn bit_or_logic(value: &Value) -> TypeKind {
+    if value.is_xz() {
+        TypeKind::Logic
+    } else {
+        TypeKind::Bit
     }
 }
 

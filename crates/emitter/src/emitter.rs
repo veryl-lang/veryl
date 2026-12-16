@@ -7872,12 +7872,17 @@ pub fn resolve_generic_path(
             let params = symbol.generic_parameters();
             let n_args = path.paths[*i].arguments.len();
 
+            // The argument namespace expansion below needs the query namespace;
+            // build it only on this generic branch rather than on every call.
+            let namespace = scope::namespace(scope, define_context);
+
             // Apply default value
             for param in params.iter().skip(n_args) {
                 let Some(default) = param.1.default_value.as_ref() else {
                     break;
                 };
                 let mut arg = default.clone();
+                arg.qualify_default_argument(symbol, &namespace);
                 arg.unalias(None);
                 if let Some(maps) = generic_maps {
                     arg.apply_map(maps);
@@ -7885,9 +7890,6 @@ pub fn resolve_generic_path(
                 path.paths[*i].arguments.push(arg);
             }
 
-            // The argument namespace expansion below needs the query namespace;
-            // build it only on this generic branch rather than on every call.
-            let namespace = scope::namespace(scope, define_context);
             for arg in path.paths[*i].arguments.iter_mut() {
                 arg.unalias(None);
                 if !symbol.is_global_function() {

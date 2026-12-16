@@ -451,6 +451,67 @@ fn unsupported_sv_module_instance() {
 }
 
 #[test]
+fn unsupported_constant_without_value() {
+    // The value lives in SystemVerilog, so the simulator has none to read.
+    let reads = [
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $define::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $sv::pkg::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Sub #(
+            param P: u32 = 1,
+        ) (
+            o: output logic<32>,
+        ) {
+            assign o = P;
+        }
+        module Top (
+            c: output logic<32>,
+        ) {
+            inst u: Sub #(
+                P: $define::WIDTH,
+            ) (
+                o: c,
+            );
+        }
+        "#,
+    ];
+    for read in reads {
+        for defines in [&[][..], &["WIDTH"][..], &["WIDTH=FOO"][..]] {
+            let result =
+                analyze_top_inner(read, &Config::default(), "Top", Allowed::Nothing, defines);
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedDescription { .. })),
+                "defines={defines:?} code={read}"
+            );
+        }
+    }
+
+    let unread = r#"
+    module Top (
+        c: output logic<32>,
+    ) {
+        const A: u32 = $define::WIDTH;
+        assign c = 1;
+    }
+    "#;
+    assert!(analyze_top(unread, &Config::default(), "Top").is_ok());
+}
+
+#[test]
 fn dynamic_index_leaving_a_sub_array() {
     // These used to hit a `build_linear_index_expr` assertion instead of
     // reporting.
