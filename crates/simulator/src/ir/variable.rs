@@ -803,6 +803,8 @@ pub struct ModuleVariableMeta {
 #[derive(Clone, Debug)]
 pub struct ModuleVariables {
     pub name: StrId,
+    /// See `ModuleVariableMeta::hierarchy`.
+    pub hierarchy: Vec<StrId>,
     pub variables: HashMap<VarId, Variable>,
     children: std::sync::Arc<Vec<ModuleVariableMeta>>,
     ff_base: *mut u8,
@@ -846,6 +848,7 @@ impl ModuleVariables {
         }
         Self {
             name: meta.name,
+            hierarchy: meta.hierarchy.clone(),
             variables,
             children: std::sync::Arc::clone(&meta.children),
             ff_base,
