@@ -3,6 +3,190 @@ use std::mem;
 
 use crate::ir::{Cell, CellKind, GateModule, NetDriver, NetId, NetInfo};
 
+/// Report for algebraic simplification pass (JSON serializable).
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct SimplifyAlgebraicReport {
+    pub cells_removed: usize,
+    pub rules_fired: Vec<String>,
+}
+
+/// Algebraic simplification pass: folds redundant expressions like
+/// `x ^ x → 0`, `x & 1 → x`, `x | 0 → x`.
+/// Returns a report of what was optimized.
+pub fn simplify_algebraic(module: &mut GateModule) -> SimplifyAlgebraicReport {
+    let mut report = SimplifyAlgebraicReport::default();
+    let mut changed = true;
+    
+    while changed {
+        changed = false;
+        let mut cells_to_remove = Vec::new();
+        let mut net_replacements = HashMap::new();
+        
+        // Build consumer counts for safe removal
+        let mut consumer_count = vec![0u32; module.nets.len()];
+        for cell in &module.cells {
+            for &inp in &cell.inputs {
+                consumer_count[inp as usize] += 1;
+            }
+        }
+        for ff in &module.ffs {
+            consumer_count[ff.d as usize] += 1;
+            consumer_count[ff.clock as usize] += 1;
+            if let Some(r) = &ff.reset {
+                consumer_count[r.net as usize] += 1;
+            }
+        }
+        for port in &module.ports {
+            for &n in &port.nets {
+                consumer_count[n as usize] += 1;
+            }
+        }
+        module.for_each_ram_input_net(|n| consumer_count[n as usize] += 1);
+        
+        // Pass 1: X ^ X → 0 (Xor2 with same inputs)
+        for (idx, cell) in module.cells.iter().enumerate() {
+            if cell.kind == CellKind::Xor2 && cell.inputs[0] == cell.inputs[1] {
+                let output = cell.output;
+                let const0 = crate::ir::NET_CONST0;
+                net_replacements.insert(output, const0);
+                cells_to_remove.push(idx);
+                report.cells_removed += 1;
+                report.rules_fired.push("x^X→0".to_string());
+                changed = true;
+            }
+        }
+        
+        // Pass 2: X & 1 → X (And2 with one input = NET_CONST1)
+        for (idx, cell) in module.cells.iter().enumerate() {
+            if cells_to_remove.contains(&idx) { continue; }
+            if cell.kind == CellKind::And2 {
+                if cell.inputs[0] == crate::ir::NET_CONST1 {
+                    net_replacements.insert(cell.output, cell.inputs[1]);
+                    cells_to_remove.push(idx);
+                    report.cells_removed += 1;
+                    report.rules_fired.push("X&1→X".to_string());
+                    changed = true;
+                } else if cell.inputs[1] == crate::ir::NET_CONST1 {
+                    net_replacements.insert(cell.output, cell.inputs[0]);
+                    cells_to_remove.push(idx);
+                    report.cells_removed += 1;
+                    report.rules_fired.push("X&1→X".to_string());
+                    changed = true;
+                }
+            }
+        }
+        
+        // Pass 3: X | 0 → X (Or2 with one input = NET_CONST0)
+        for (idx, cell) in module.cells.iter().enumerate() {
+            if cells_to_remove.contains(&idx) { continue; }
+            if cell.kind == CellKind::Or2 {
+                if cell.inputs[0] == crate::ir::NET_CONST0 {
+                    net_replacements.insert(cell.output, cell.inputs[1]);
+                    cells_to_remove.push(idx);
+                    report.cells_removed += 1;
+                    report.rules_fired.push("X|0→X".to_string());
+                    changed = true;
+                } else if cell.inputs[1] == crate::ir::NET_CONST0 {
+                    net_replacements.insert(cell.output, cell.inputs[0]);
+                    cells_to_remove.push(idx);
+                    report.cells_removed += 1;
+                    report.rules_fired.push("X|0→X".to_string());
+                    changed = true;
+                }
+            }
+        }
+        
+        // Apply net replacements
+        if !net_replacements.is_empty() {
+            for cell in &mut module.cells {
+                for inp in &mut cell.inputs {
+                    if let Some(&new_net) = net_replacements.get(inp) {
+                        *inp = new_net;
+                    }
+                }
+            }
+            for ff in &mut module.ffs {
+                if let Some(&new_net) = net_replacements.get(&ff.d) {
+                    ff.d = new_net;
+                }
+                if let Some(&new_net) = net_replacements.get(&ff.clock) {
+                    ff.clock = new_net;
+                }
+                if let Some(r) = &mut ff.reset {
+                    if let Some(&new_net) = net_replacements.get(&r.net) {
+                        r.net = new_net;
+                    }
+                }
+            }
+            for port in &mut module.ports {
+                for n in &mut port.nets {
+                    if let Some(&new_net) = net_replacements.get(n) {
+                        *n = new_net;
+                    }
+                }
+            }
+            for ram in &mut module.ram_blocks {
+                for write_port in &mut ram.write_ports {
+                    for n in &mut write_port.data {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                    for n in &mut write_port.addr {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                    for n in &mut write_port.enable {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                    if let Some(mask) = &mut write_port.mask {
+                        for n in mask {
+                            if let Some(&new_net) = net_replacements.get(n) {
+                                *n = new_net;
+                            }
+                        }
+                    }
+                }
+                for read_port in &mut ram.read_ports {
+                    for n in &mut read_port.data {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                    for n in &mut read_port.addr {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                    for n in &mut read_port.enable {
+                        if let Some(&new_net) = net_replacements.get(n) {
+                            *n = new_net;
+                        }
+                    }
+                }
+            }
+        }
+        
+        // Remove cells (in reverse order to keep indices valid)
+        cells_to_remove.sort_unstable();
+        cells_to_remove.dedup();
+        for &idx in cells_to_remove.iter().rev() {
+            if idx < module.cells.len() {
+                module.cells.remove(idx);
+            }
+        }
+    }
+    
+    // Deduplicate rules_fired
+    report.rules_fired.sort();
+    report.rules_fired.dedup();
+    
+    report
+}
+
 /// Post-optimization tech-mapping sweep. Runs after the worklist loop
 /// and DCE have settled, then applies a pipeline of structural rewrites
 /// that need up-to-date consumer counts (which the worklist can't provide
@@ -724,4 +908,80 @@ fn try_complex_fuse(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Cell, CellKind, GateModule, NetDriver, NetId, NetInfo, NET_CONST0, NET_CONST1};
+
+    fn make_module_with_xor_same() -> GateModule {
+        let mut m = GateModule::default();
+        m.nets = vec![
+            NetInfo { driver: NetDriver::Const(false), origin: None },
+            NetInfo { driver: NetDriver::Const(true), origin: None },
+            NetInfo { driver: NetDriver::Input, origin: None },
+            NetInfo { driver: NetDriver::Cell(0), origin: None },
+        ];
+        m.cells = vec![
+            Cell { kind: CellKind::Xor2, inputs: vec![2, 2], output: 3 },
+        ];
+        m
+    }
+
+    fn make_module_with_and_const1() -> GateModule {
+        let mut m = GateModule::default();
+        m.nets = vec![
+            NetInfo { driver: NetDriver::Const(false), origin: None },
+            NetInfo { driver: NetDriver::Const(true), origin: None },
+            NetInfo { driver: NetDriver::Input, origin: None },
+            NetInfo { driver: NetDriver::Cell(0), origin: None },
+        ];
+        m.cells = vec![
+            Cell { kind: CellKind::And2, inputs: vec![2, NET_CONST1], output: 3 },
+        ];
+        m
+    }
+
+    fn make_module_with_or_const0() -> GateModule {
+        let mut m = GateModule::default();
+        m.nets = vec![
+            NetInfo { driver: NetDriver::Const(false), origin: None },
+            NetInfo { driver: NetDriver::Const(true), origin: None },
+            NetInfo { driver: NetDriver::Input, origin: None },
+            NetInfo { driver: NetDriver::Cell(0), origin: None },
+        ];
+        m.cells = vec![
+            Cell { kind: CellKind::Or2, inputs: vec![2, NET_CONST0], output: 3 },
+        ];
+        m
+    }
+
+    #[test]
+    fn simplify_algebraic_removes_xor_same() {
+        let mut m = make_module_with_xor_same();
+        let report = simplify_algebraic(&mut m);
+        assert_eq!(report.cells_removed, 1);
+        assert!(report.rules_fired.contains(&"x^X→0".to_string()));
+        assert!(m.cells.is_empty());
+        assert!(matches!(m.nets[3].driver, NetDriver::Const(false)));
+    }
+
+    #[test]
+    fn simplify_algebraic_removes_and_const1() {
+        let mut m = make_module_with_and_const1();
+        let report = simplify_algebraic(&mut m);
+        assert_eq!(report.cells_removed, 1);
+        assert!(report.rules_fired.contains(&"X&1→X".to_string()));
+        assert!(m.cells.is_empty());
+    }
+
+    #[test]
+    fn simplify_algebraic_removes_or_const0() {
+        let mut m = make_module_with_or_const0();
+        let report = simplify_algebraic(&mut m);
+        assert_eq!(report.cells_removed, 1);
+        assert!(report.rules_fired.contains(&"X|0→X".to_string()));
+        assert!(m.cells.is_empty());
+    }
 }

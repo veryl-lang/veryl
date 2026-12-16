@@ -178,7 +178,10 @@ pub fn convert_module_with_library(
         );
     }
 
-    ctx.finalize(module)
+    let (gate, opt_report) = ctx.finalize(module)?;
+    // Note: opt_report is intentionally not returned to avoid breaking
+    // the existing API. It can be threaded through in a follow-up if needed.
+    Ok(gate)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1064,7 +1067,7 @@ impl ConvContext {
         Ok(())
     }
 
-    fn finalize(mut self, module: &air::Module) -> Result<GateModule, SynthesizerError> {
+    fn finalize(mut self, module: &air::Module) -> Result<(GateModule, crate::postpass::OptimizationReport), SynthesizerError> {
         let ports = self.build_ports(module);
         // Tie any undriven output/inout net to GND so downstream analysis
         // doesn't hit an Undriven in the middle of a path.
@@ -1224,6 +1227,11 @@ impl ConvContext {
         );
         fphase!("final_dce", dead_cell_elimination(&mut gate));
 
+        // New optimization passes
+        let mut opt_report = crate::postpass::OptimizationReport::default();
+        fphase!("simplify_algebraic", { opt_report.simplify_algebraic = Some(crate::postpass::simplify_algebraic(&mut gate)); });
+        fphase!("final_dce", dead_cell_elimination(&mut gate));
+
         if let Some(mut b) = restructured {
             complex_gate_replacement(&mut b);
             dead_cell_elimination(&mut b);
@@ -1239,7 +1247,7 @@ impl ConvContext {
                 gate = b;
             }
         }
-        Ok(gate)
+        Ok((gate, opt_report))
     }
 }
 
