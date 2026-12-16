@@ -569,6 +569,14 @@ impl Ctx {
                     #krate::Packed::to_value(&x, #width)
                 }
             }
+
+            impl ::core::convert::TryFrom<&#krate::Value> for #ident {
+                type Error = #krate::Error;
+
+                fn try_from(value: &#krate::Value) -> #krate::Result<Self> {
+                    #krate::__try_from_value(value, false)
+                }
+            }
         })
     }
 
@@ -645,6 +653,14 @@ impl Ctx {
             impl ::core::convert::From<#ident> for #krate::Value {
                 fn from(x: #ident) -> Self {
                     #krate::Packed::to_value(&x, <#ident as #krate::FixedWidth>::WIDTH)
+                }
+            }
+
+            impl ::core::convert::TryFrom<&#krate::Value> for #ident {
+                type Error = #krate::Error;
+
+                fn try_from(value: &#krate::Value) -> #krate::Result<Self> {
+                    #krate::__try_from_value(value, false)
                 }
             }
         })
