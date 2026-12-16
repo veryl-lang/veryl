@@ -41,6 +41,7 @@ pulldown-cmark      = {workspace = true}
 regex               = {workspace = true}
 reqwest             = {version = "0.13", default-features = false, features = ["blocking", "json", "rustls"]}
 rmcp                = {version = "3.14", default-features = false, features = ["server", "transport-io"]}
+rust-embed          = {version = "8.11", features = ["debug-embed", "compression", "include-exclude"]}
 serde               = {workspace = true}
 serde_json          = {workspace = true}
 similar             = {workspace = true}
@@ -70,7 +71,3 @@ git-gitoxide = ["veryl-metadata/git-gitoxide"]
 # Forwards to the simulator's profile feature and enables the per-test
 # build-vs-run split report in `cmd_test` (PROFILE_SPLIT line).
 profile = ["veryl-simulator/profile"]
-# Opt-in: embeds the Veryl reference book (`doc/book/src/*.md`) into `veryl mcp`
-# when built from a checkout with the `doc` submodule initialized. Off by
-# default so user binaries avoid extra embedded data and fetch/cache on demand.
-mcp-bundled-docs = []

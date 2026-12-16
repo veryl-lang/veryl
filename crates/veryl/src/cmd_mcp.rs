@@ -6,10 +6,10 @@ use miette::{IntoDiagnostic, Result};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, TextContent, Tool,
-    ToolAnnotations,
+    InitializeRequestParams, InitializeResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerConfig, TextContent, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData as McpError, transport::io::stdio};
@@ -27,7 +27,6 @@ use veryl_parser::token_range::{TokenExt, TokenRange};
 use veryl_parser::veryl_grammar_trait::*;
 use veryl_parser::veryl_walker::VerylWalker;
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_SAMPLE_LOCATIONS: usize = 3;
 
 /// Tool names, in the order returned by `tools/list`.
@@ -75,7 +74,7 @@ struct McpState {
 impl McpState {
     fn negotiated(&self) -> &str {
         if self.protocol_version.is_empty() {
-            MCP_PROTOCOL_VERSION
+            ProtocolVersion::LATEST_WITH_INITIALIZE.as_str()
         } else {
             &self.protocol_version
         }
@@ -143,9 +142,23 @@ impl CmdMcp {
 #[derive(Clone, Default)]
 struct VerylMcpServer {
     state: Arc<Mutex<McpState>>,
+    tool_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ServerHandler for VerylMcpServer {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let result = self.negotiate_initialize(&request)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.protocol_version = result.protocol_version.as_str().to_string();
+        }
+        Ok(result)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
@@ -178,10 +191,7 @@ impl ServerHandler for VerylMcpServer {
             .map(|item| {
                 Resource::new(item.uri, item.path)
                     .with_title(item.title)
-                    .with_description(format!(
-                        "Veryl documentation ({}, {})",
-                        item.source, item.web_url
-                    ))
+                    .with_description(format!("Veryl documentation ({})", item.web_url))
                     .with_mime_type("text/markdown")
             })
             .collect();
@@ -201,9 +211,7 @@ impl ServerHandler for VerylMcpServer {
         }
         let template = ResourceTemplate::new("veryl://doc/{path}", "veryl-doc-page")
             .with_title("Veryl Reference Book Page")
-            .with_description(
-                "Markdown chapter from the Veryl reference book (live OS cache or release bundle).",
-            )
+            .with_description("Markdown chapter from the bundled Veryl reference book.")
             .with_mime_type("text/markdown");
         Ok(ListResourceTemplatesResult::with_all_items(vec![template]))
     }
@@ -220,7 +228,10 @@ impl ServerHandler for VerylMcpServer {
                 None,
             ));
         }
-        let (page, _) = crate::mcp_docs::get_doc_page(&uri, false)
+        let uri_clone = uri.clone();
+        let page = tokio::task::spawn_blocking(move || crate::mcp_docs::get_doc_page(&uri_clone))
+            .await
+            .map_err(|e| McpError::internal_error(format!("doc worker failed: {e}"), None))?
             .map_err(|e| McpError::invalid_params(e, None))?;
         let contents = ResourceContents::text(page.content, uri).with_mime_type("text/markdown");
         Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
@@ -247,42 +258,47 @@ impl ServerHandler for VerylMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, McpError> {
-        let name = request.name.as_ref();
+        let name = request.name.to_string();
         let args = match request.arguments {
             Some(map) => Value::Object(map),
             None => Value::Null,
         };
-        if !TOOL_NAMES.contains(&name) {
+        if !TOOL_NAMES.contains(&name.as_str()) {
             return Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),
                 None,
             ));
         }
-        if let Err(err) = validate_call(name, &args) {
+        if let Err(err) = validate_call(&name, &args) {
             return Err(McpError::invalid_params(err, None));
         }
 
+        // Serialize blocking tool execution so shared analyzer tables stay isolated per call
+        // and response order stays deterministic while keeping the async loop free for pings.
+        let _tool_guard = self.tool_lock.lock().await;
         let state_snapshot = {
-            let mut guard = self
+            let guard = self
                 .state
                 .lock()
                 .map_err(|_| McpError::internal_error("MCP state mutex poisoned", None))?;
-            if guard.protocol_version.is_empty() {
-                guard.protocol_version = MCP_PROTOCOL_VERSION.to_string();
-            }
             guard.clone_for_read()
         };
 
-        let outcome = match call_tool(name, &args, &state_snapshot) {
-            Ok(outcome) => outcome,
-            Err(err) => ToolOutcome {
-                text: err,
-                is_error: true,
-            },
-        };
+        let tool_name = name.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            match call_tool(&tool_name, &args, &state_snapshot) {
+                Ok(outcome) => outcome,
+                Err(err) => ToolOutcome {
+                    text: err,
+                    is_error: true,
+                },
+            }
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("tool worker failed: {e}"), None))?;
 
         if let Ok(mut guard) = self.state.lock() {
-            guard.record(name, outcome.text.len(), outcome.is_error);
+            guard.record(&name, outcome.text.len(), outcome.is_error);
         }
 
         let block = ContentBlock::Text(TextContent::new(outcome.text));
@@ -305,7 +321,7 @@ impl McpState {
 }
 
 fn build_rmcp_tools() -> Vec<Tool> {
-    let defs = tool_definitions(true);
+    let defs = tool_definitions();
     let Some(arr) = defs.as_array() else {
         return Vec::new();
     };
@@ -333,11 +349,10 @@ fn build_rmcp_tools() -> Vec<Tool> {
                     .idempotent(true)
                     .open_world(false)
             } else {
-                let open_world = matches!(name.as_str(), "veryl_search_docs" | "veryl_get_doc");
                 ToolAnnotations::new()
                     .read_only(true)
                     .idempotent(true)
-                    .open_world(open_world)
+                    .open_world(false)
             };
             Some(Tool::new(name, desc, Arc::new(schema_map)).with_annotations(annotations))
         })
@@ -357,7 +372,7 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
     {
         return Err("invalid params: missing required argument `project_dir` (string)".into());
     }
-    for flag in ["compact", "snippet", "check", "sync"] {
+    for flag in ["compact", "snippet", "check"] {
         if let Some(v) = args.get(flag)
             && !v.is_boolean()
         {
@@ -376,7 +391,7 @@ fn validate_call(name: &str, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn tool_definitions(annotated: bool) -> Value {
+fn tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "veryl_check",
@@ -433,7 +448,8 @@ fn tool_definitions(annotated: bool) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." }
+                    "project_dir": { "type": "string", "description": "Directory inside the Veryl project (containing Veryl.toml)." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Optional maximum declarations returned." }
                 },
                 "required": ["project_dir"]
             }
@@ -451,7 +467,7 @@ fn tool_definitions(annotated: bool) -> Value {
         },
         {
             "name": "veryl_context",
-            "description": "Error-localized, k-hop dependency-graph context slicer (AutoChip/VeriPilot closed-loop repair): combines compact diagnostics with source snippets, inline diagnostic rule explanations, and 1-hop module outlines around failing or target modules.",
+            "description": "Diagnose and slice project context: combines compact diagnostics with source snippets, inline diagnostic rule explanations, and k-hop module outlines around failing or target modules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -489,26 +505,24 @@ fn tool_definitions(annotated: bool) -> Value {
         },
         {
             "name": "veryl_search_docs",
-            "description": "Search the Veryl Language Reference book by keywords. Prefers the live OS doc cache (synced from veryl-lang/doc) and falls back cleanly to release-bundled offline docs when present. No project required.",
+            "description": "Search the bundled Veryl Language Reference book by keywords (points to https://doc.veryl-lang.org if docs are not bundled). No project required.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Keywords or phrase to search across book titles, headings, and prose." },
-                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum matching pages returned (default 5, max 20)." },
-                    "sync": { "type": "boolean", "description": "Force a live refresh from veryl-lang/doc before searching (defaults to false)." }
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum matching pages returned (default 5, max 20)." }
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "veryl_get_doc",
-            "description": "Read a Veryl Language Reference Markdown chapter by path or `veryl://doc/...` URI (or SUMMARY.md when omitted). Reads from live OS cache, release bundle, or on-demand remote fetch. No project required.",
+            "description": "Read a bundled Veryl Language Reference Markdown chapter by path or `veryl://doc/...` URI (or SUMMARY.md when omitted), or return the doc URL if not bundled. No project required.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Relative book path (e.g. `05_language_reference/04_expression/05_case_switch.md`) or `veryl://doc/...` URI; defaults to `SUMMARY.md`." },
-                    "max_chars": { "type": "integer", "minimum": 0, "description": "Optional character limit on returned Markdown content." },
-                    "sync": { "type": "boolean", "description": "Force a live refresh from veryl-lang/doc before reading." }
+                    "max_chars": { "type": "integer", "minimum": 0, "description": "Optional character limit on returned Markdown content." }
                 }
             }
         },
@@ -548,27 +562,6 @@ fn tool_definitions(annotated: bool) -> Value {
             if let Some(schema) = tool.get_mut("inputSchema") {
                 schema["additionalProperties"] = json!(false);
             }
-            if annotated && let Some(name) = tool.get("name").and_then(Value::as_str) {
-                let annotations = match name {
-                    "veryl_fmt" | "veryl_build" | "veryl_repair" | "veryl_test" => json!({
-                        "readOnlyHint": false,
-                        "destructiveHint": true,
-                        "idempotentHint": true,
-                        "openWorldHint": false,
-                    }),
-                    "veryl_search_docs" | "veryl_get_doc" => json!({
-                        "readOnlyHint": true,
-                        "idempotentHint": true,
-                        "openWorldHint": true,
-                    }),
-                    _ => json!({
-                        "readOnlyHint": true,
-                        "idempotentHint": true,
-                        "openWorldHint": false,
-                    }),
-                };
-                tool["annotations"] = annotations;
-            }
         }
     }
     tools
@@ -599,7 +592,21 @@ fn call_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required argument `project_dir`".to_string())?;
     let mut metadata = load_metadata(Path::new(dir))?;
+    // Serialize and isolate analyzer global/thread-local tables across every project
+    // tool call so back-to-back calls (including fmt -> build -> check) stay clean.
+    static PROJECT_TOOL_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PROJECT_TOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    veryl_analyzer::Analyzer::new(&metadata).clear();
+    let result = call_project_tool(name, args, &mut metadata);
+    veryl_analyzer::Analyzer::new(&metadata).clear();
+    result
+}
 
+fn call_project_tool(
+    name: &str,
+    args: &Value,
+    metadata: &mut Metadata,
+) -> std::result::Result<ToolOutcome, String> {
     match name {
         "veryl_check" => {
             let compact = args
@@ -617,7 +624,7 @@ fn call_tool(
                 format_version: Some(1),
                 explain: None,
             });
-            let report = cmd.report(&mut metadata);
+            let report = cmd.report(metadata);
             let root = metadata.project_path();
             let max_diagnostics = args
                 .get("max_diagnostics")
@@ -634,7 +641,7 @@ fn call_tool(
                 files: Vec::new(),
                 check,
             });
-            let ok = cmd.exec(&mut metadata, true).map_err(|e| e.to_string())?;
+            let ok = cmd.exec(metadata, true).map_err(|e| e.to_string())?;
             Ok(ToolOutcome {
                 text: json!({ "ok": ok, "check": check }).to_string(),
                 is_error: check && !ok,
@@ -649,15 +656,7 @@ fn call_tool(
             })
             .with_component_build(crate::cmd_test::build_component_manifests);
             let ok = cmd
-                .exec(
-                    &mut metadata,
-                    false,
-                    true,
-                    None,
-                    None,
-                    &[],
-                    EmitPolicy::Always,
-                )
+                .exec(metadata, false, true, None, None, &[], EmitPolicy::Always)
                 .map_err(|e| e.to_string())?;
             metadata.save_build_info().map_err(|e| e.to_string())?;
             Ok(ToolOutcome {
@@ -684,7 +683,7 @@ fn call_tool(
                 .map_err(|e| e.to_string())
         }
         "veryl_outline" => {
-            let collector = collect_project(&mut metadata)?;
+            let collector = collect_project(metadata)?;
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -702,7 +701,7 @@ fn call_tool(
                 .map_err(|e| e.to_string())
         }
         "veryl_hierarchy" => {
-            let collector = collect_project(&mut metadata)?;
+            let collector = collect_project(metadata)?;
             let value = hierarchy_value(&collector);
             serde_json::to_string_pretty(&value)
                 .map(ToolOutcome::succeeded)
@@ -721,10 +720,10 @@ fn call_tool(
                 files: Vec::new(),
                 check: false,
             });
-            fmt.exec(&mut metadata, true).map_err(|e| e.to_string())?;
+            fmt.exec(metadata, true).map_err(|e| e.to_string())?;
             // CmdFmt ran a pass1 analysis; reset the shared symbol table so
             // the check below starts from the same state as `check --fix`.
-            veryl_analyzer::Analyzer::new(&metadata).clear();
+            veryl_analyzer::Analyzer::new(metadata).clear();
             let cmd = CmdCheck::new(OptCheck {
                 files: Vec::new(),
                 fix: false,
@@ -732,11 +731,11 @@ fn call_tool(
                 format_version: Some(1),
                 explain: None,
             });
-            if let Ok(check_error) = cmd.analyze(&mut metadata, false) {
+            if let Ok(check_error) = cmd.analyze(metadata, false) {
                 apply_fixes(&check_error, &metadata.project_path()).map_err(|e| e.to_string())?;
-                veryl_analyzer::Analyzer::new(&metadata).clear();
+                veryl_analyzer::Analyzer::new(metadata).clear();
             }
-            let report = cmd.report(&mut metadata);
+            let report = cmd.report(metadata);
             let root = metadata.project_path();
             let max_diagnostics = args
                 .get("max_diagnostics")
@@ -747,8 +746,8 @@ fn call_tool(
                 .map(ToolOutcome::succeeded)
                 .map_err(|e| e.to_string())
         }
-        "veryl_context" => tool_context(&mut metadata, args),
-        "veryl_test" => tool_test(&metadata, args),
+        "veryl_context" => tool_context(metadata, args),
+        "veryl_test" => tool_test(metadata, args),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -819,12 +818,12 @@ fn tool_context(metadata: &mut Metadata, args: &Value) -> std::result::Result<To
         for d in arr {
             if let Some(locs) = d.get("locations").and_then(Value::as_array) {
                 for loc in locs {
-                    if let Some(f) = loc.get("file").and_then(Value::as_str) {
+                    if let Some(f) = loc.get("path").and_then(Value::as_str) {
                         diag_files.insert(f.to_string());
                     }
                 }
             }
-            if let Some(f) = d.get("file").and_then(Value::as_str) {
+            if let Some(f) = d.get("path").and_then(Value::as_str) {
                 diag_files.insert(f.to_string());
             }
         }
@@ -984,7 +983,7 @@ fn tool_search_tools(args: &Value) -> std::result::Result<ToolOutcome, String> {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let definitions = tool_definitions(false);
+    let definitions = tool_definitions();
     let mut matches = Vec::new();
     if let Some(tools) = definitions.as_array() {
         for tool in tools {
@@ -1537,6 +1536,52 @@ mod tests {
         assert!(!outline_names.contains(&"Top"));
     }
 
+    #[test]
+    fn mcp_context_seeds_from_failing_file_even_when_second() {
+        let dir = make_project(&[
+            ("a_ok.veryl", "module OkMod {}\n"),
+            (
+                "b_bad.veryl",
+                "module BadMod {\n    let _x: logic = undefined_sym;\n}\n",
+            ),
+        ]);
+        let ctx = call_tool_json("veryl_context", &dir, json!({"hops": 0}));
+        let seeds: Vec<&str> = ctx["seed_modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(seeds, vec!["BadMod"], "{ctx}");
+    }
+
+    #[test]
+    fn mcp_multi_call_session_isolates_analyzer_globals() {
+        let dir_a = make_project(&[(
+            "top.veryl",
+            "module SharedTop (clk: input clock, rst: input reset, d: input logic, q: output logic) {\n    always_ff {\n        if_reset {\n            q = 1'b0;\n        } else {\n            q = d;\n        }\n    }\n}\n",
+        )]);
+        let dir_b = make_project(&[(
+            "other.veryl",
+            "module OtherTop {\n    let _a: logic = 1'b0;\n    let _b: logic = _a;\n}\n",
+        )]);
+        let state = McpState::default();
+        let proj_a = dir_a.path().to_string_lossy().to_string();
+        let proj_b = dir_b.path().to_string_lossy().to_string();
+
+        for (tool, args) in [
+            ("veryl_check", json!({"project_dir": proj_a})),
+            ("veryl_fmt", json!({"project_dir": proj_a})),
+            ("veryl_build", json!({"project_dir": proj_a})),
+            ("veryl_outline", json!({"project_dir": proj_a, "limit": 1})),
+            ("veryl_check", json!({"project_dir": proj_b})),
+            ("veryl_check", json!({"project_dir": proj_a})),
+        ] {
+            let out = call_tool(tool, &args, &state).unwrap();
+            assert!(!out.is_error, "{tool} failed: {}", out.text);
+        }
+    }
+
     fn make_project(files: &[(&str, &str)]) -> TempDir {
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -1826,35 +1871,7 @@ module Top #(
     }
 
     #[test]
-    fn mcp_docs_cache_search_get_and_path_traversal_guard() {
-        let dir = TempDir::new().unwrap();
-        let pages_dir = dir.path().join("pages").join("05_language_reference");
-        fs::create_dir_all(&pages_dir).unwrap();
-        fs::write(
-            dir.path().join("pages").join("SUMMARY.md"),
-            "# Summary\n- [Always FF](./05_language_reference/always_ff.md)\n",
-        )
-        .unwrap();
-        fs::write(
-            pages_dir.join("always_ff.md"),
-            "# Always FF\n\n`always_ff` infers synchronous flip-flops with explicit `if_reset`.\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("manifest.json"),
-            serde_json::to_string(&json!({
-                "synced_at_epoch_s": 4_102_444_800u64,
-                "source": "test-cache",
-                "pages": [
-                    { "path": "SUMMARY.md", "title": "Summary" },
-                    { "path": "05_language_reference/always_ff.md", "title": "Always FF" }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Directly test path normalization + scoring + cache resolution via isolated temp cache.
+    fn mcp_docs_embedded_search_get_and_path_traversal_guard() {
         assert_eq!(
             crate::mcp_docs::normalize_doc_path("veryl://doc/05_language_reference/always_ff")
                 .unwrap(),
@@ -1862,30 +1879,37 @@ module Top #(
         );
         assert!(crate::mcp_docs::normalize_doc_path("../secrets.md").is_err());
 
-        let listings = crate::mcp_docs::list_doc_listings_in(Some(dir.path()));
-        assert_eq!(listings.len(), 2);
-
-        let search_out = crate::mcp_docs::tool_search_docs_in(
-            &json!({"query": "if_reset flip-flops"}),
-            Some(dir.path()),
-            true,
-        )
-        .unwrap();
-        let search_val: Value = serde_json::from_str(&search_out).unwrap();
-        assert_eq!(search_val["source"], "live_cache");
+        let pages = vec![
+            crate::mcp_docs::DocPage {
+                path: "SUMMARY.md".to_string(),
+                title: "Summary".to_string(),
+                content: "# Summary\n- [Always FF](./05_language_reference/always_ff.md)\n"
+                    .to_string(),
+            },
+            crate::mcp_docs::DocPage {
+                path: "05_language_reference/always_ff.md".to_string(),
+                title: "Always FF".to_string(),
+                content: "# Always FF\n\n`always_ff` infers synchronous flip-flops with explicit `if_reset`.\n"
+                    .to_string(),
+            },
+        ];
+        let results = crate::mcp_docs::search_pages(&pages, "if_reset flip-flops", 5);
         assert_eq!(
-            search_val["results"][0]["uri"],
+            results[0]["uri"],
             "veryl://doc/05_language_reference/always_ff.md"
         );
 
-        let doc_out = crate::mcp_docs::tool_get_doc_in(
-            &json!({"path": "veryl://doc/05_language_reference/always_ff.md", "max_chars": 24}),
-            Some(dir.path()),
-            true,
-        )
-        .unwrap();
+        let search_out = crate::mcp_docs::tool_search_docs(&json!({"query": "always_ff"})).unwrap();
+        let search_val: Value = serde_json::from_str(&search_out).unwrap();
+        assert_eq!(search_val["doc_url"], "https://doc.veryl-lang.org");
+
+        let doc_out =
+            crate::mcp_docs::tool_get_doc(&json!({"path": "SUMMARY.md", "max_chars": 24})).unwrap();
         let doc_val: Value = serde_json::from_str(&doc_out).unwrap();
-        assert_eq!(doc_val["truncated"], true);
-        assert_eq!(doc_val["content"], "# Always FF\n\n`always_ff`");
+        assert_eq!(doc_val["doc_url"], "https://doc.veryl-lang.org");
+        if doc_val["bundled"] == json!(true) {
+            assert_eq!(doc_val["path"], "SUMMARY.md");
+            assert!(doc_val["content"].as_str().unwrap().chars().count() <= 24);
+        }
     }
 }

@@ -1,11 +1,13 @@
 //! End-to-end smoke test for `veryl mcp`: spawn the real binary, speak
 //! line-delimited JSON-RPC over stdio, and assert framed responses.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-/// Spawns `veryl mcp`, sends each request line, closes stdin, and returns
-/// every stdout line parsed as one JSON-RPC response.
+/// Spawns `veryl mcp`, sends each request line while keeping `stdin` open
+/// until every non-notification response arrives (matching a real MCP client so
+/// `rmcp`'s 5s stdin-EOF drain window does not cut off slower debug calls),
+/// then closes `stdin` and parses every stdout line as JSON-RPC.
 fn run_mcp(requests: &[String]) -> Vec<serde_json::Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_veryl"))
         .arg("mcp")
@@ -14,25 +16,41 @@ fn run_mcp(requests: &[String]) -> Vec<serde_json::Value> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    {
-        // Take ownership so dropping it closes the pipe and the server sees EOF.
-        let mut stdin = child.stdin.take().unwrap();
-        for req in requests {
-            writeln!(stdin, "{req}").unwrap();
+    let expected = requests.iter().filter(|r| r.contains("\"id\":")).count();
+    let mut stdin = child.stdin.take().unwrap();
+    for req in requests {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    stdin.flush().unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
         }
     }
-    let mut stdout = String::new();
-    child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
+    drop(stdin);
+
+    let mut tail = String::new();
+    loop {
+        tail.clear();
+        if reader.read_line(&mut tail).unwrap() == 0 {
+            break;
+        }
+        if !tail.trim().is_empty() {
+            lines.push(std::mem::take(&mut tail));
+        }
+    }
+
     let status = child.wait().unwrap();
     assert!(status.success(), "veryl mcp exited with {status}");
-    stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
+    lines
+        .iter()
         .map(|l| serde_json::from_str(l).expect("each stdout line is one JSON-RPC response"))
         .collect()
 }
@@ -96,6 +114,11 @@ fn mcp_stdio_smoke() {
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 14);
+    let outline = tools
+        .iter()
+        .find(|t| t["name"] == "veryl_outline")
+        .expect("veryl_outline schema");
+    assert!(outline["inputSchema"]["properties"].get("limit").is_some());
 
     let text_of = |i: usize| {
         responses[i]["result"]["content"][0]["text"]
@@ -112,6 +135,10 @@ fn mcp_stdio_smoke() {
     assert_eq!(hierarchy["Top"], serde_json::json!(["Sub"]), "{hierarchy}");
 
     let info: serde_json::Value = serde_json::from_str(&text_of(5)).unwrap();
+    assert_eq!(
+        info["protocolVersion"], responses[0]["result"]["protocolVersion"],
+        "{info}"
+    );
     assert_eq!(info["stats"]["veryl_check"]["calls"], 1, "{info}");
     assert!(
         info["stats"]["veryl_check"]["response_bytes"]
@@ -119,6 +146,61 @@ fn mcp_stdio_smoke() {
             .unwrap()
             > 0
     );
+}
+
+#[test]
+fn mcp_stdio_multi_call_session() {
+    let base = make_project(
+        "multicall",
+        "[project]\nname = \"mcp_multicall\"\nversion = \"0.1.0\"\n\
+         [build]\nclock_type = \"posedge\"\nreset_type = \"async_low\"\nsources = [\"src\"]\n",
+        &[(
+            "top.veryl",
+            "module Top (clk: input clock, rst: input reset, d: input logic, q: output logic) {\n    always_ff {\n        if_reset {\n            q = 1'b0;\n        } else {\n            q = d;\n        }\n    }\n}\n",
+        )],
+    );
+    let proj = base.to_string_lossy().replace('\\', "\\\\");
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-stdio-test","version":"1.0"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"veryl_check","arguments":{{"project_dir":"{proj}"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"veryl_fmt","arguments":{{"project_dir":"{proj}"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"veryl_build","arguments":{{"project_dir":"{proj}"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"veryl_outline","arguments":{{"project_dir":"{proj}","limit":1}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"veryl_check","arguments":{{"project_dir":"{proj}"}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"veryl_server_info","arguments":{}}}"#.to_string(),
+    ];
+
+    let responses = run_mcp(&requests);
+    let _ = std::fs::remove_dir_all(&base);
+    let ids: Vec<i64> = responses
+        .iter()
+        .map(|r| r["id"].as_i64().expect("response id"))
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
+    for (idx, resp) in responses.iter().enumerate().skip(1) {
+        assert_eq!(resp["result"]["isError"], false, "response {idx}: {resp}");
+    }
+    let info: serde_json::Value = serde_json::from_str(
+        responses[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["protocolVersion"], "2025-06-18", "{info}");
+    assert_eq!(info["stats"]["veryl_check"]["calls"], 2, "{info}");
+    assert_eq!(info["stats"]["veryl_build"]["calls"], 1, "{info}");
 }
 
 #[test]

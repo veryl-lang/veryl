@@ -6301,6 +6301,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "rust-embed",
  "serde",
  "serde_json",
  "similar 3.3.0",
