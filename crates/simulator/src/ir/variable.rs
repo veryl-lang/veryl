@@ -812,8 +812,6 @@ pub struct ModuleVariableMeta {
 pub struct ModuleVariables {
     pub name: StrId,
     pub variables: HashMap<VarId, Variable>,
-    /// See `ModuleVariableMeta::nodump`.
-    pub nodump: bool,
     children: std::sync::Arc<Vec<ModuleVariableMeta>>,
     ff_base: *mut u8,
     comb_base: *mut u8,
@@ -858,7 +856,6 @@ impl ModuleVariables {
         Self {
             name: meta.name,
             variables,
-            nodump: meta.nodump,
             children: std::sync::Arc::clone(&meta.children),
             ff_base,
             comb_base,
@@ -966,6 +963,17 @@ impl ModuleVariables {
     pub fn children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
         self.children
             .iter()
+            .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
+    }
+
+    /// The children that belong in a dumped waveform. `#[nodump]` instances
+    /// are skipped on the metadata, before their variables are resolved: a
+    /// large simulation-only memory would otherwise be built just to be
+    /// thrown away.
+    pub(crate) fn dumped_children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
+        self.children
+            .iter()
+            .filter(|m| !m.nodump)
             .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
     }
 

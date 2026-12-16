@@ -522,12 +522,9 @@ impl WaveDumper {
             }
         }
 
-        for child in module_vars.children() {
-            // A `#[nodump]` instance takes its whole scope out, so a large
-            // simulation-only model costs neither dump time nor file size.
-            if child.nodump {
-                continue;
-            }
+        // A `#[nodump]` instance takes its whole scope out, so a large
+        // simulation-only model costs neither dump time nor file size.
+        for child in module_vars.dumped_children() {
             self.setup_module(&child, dump_vars);
         }
 
