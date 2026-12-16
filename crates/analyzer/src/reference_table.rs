@@ -1210,6 +1210,11 @@ pub fn add(cand: ReferenceCandidate) {
     REFERENCE_TABLE.with(|f| f.borrow_mut().add(cand))
 }
 
+pub fn clear() {
+    EXPANDED.with(|e| e.borrow_mut().clear());
+    REFERENCE_TABLE.with(|f| *f.borrow_mut() = ReferenceTable::new());
+}
+
 /// Returns the current number of pending candidates. Used as a watermark
 /// to delimit one file's pass1 additions for fragment caching.
 pub fn candidates_len() -> usize {
