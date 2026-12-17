@@ -642,9 +642,11 @@ impl Simulator {
                     }
                 }
                 for child in module.children() {
-                    if let Some(n) =
-                        find_var_by_ptr(&child, ptr, &format!("{prefix}{}.", child.name))
-                    {
+                    if let Some(n) = find_var_by_ptr(
+                        &child,
+                        ptr,
+                        &format!("{prefix}{}.", child.qualified_name()),
+                    ) {
                         return Some(n);
                     }
                 }
@@ -680,7 +682,7 @@ impl Simulator {
                     eprintln!("[step_watch_list] {prefix}{}", var.path);
                 }
                 for child in module.children() {
-                    dump_tree(&child, &format!("{prefix}{}.", child.name));
+                    dump_tree(&child, &format!("{prefix}{}.", child.qualified_name()));
                 }
             }
             dump_tree(&ret.ir.module_variables, "");
@@ -698,10 +700,18 @@ impl Simulator {
                     }
                     _ => (path, None),
                 };
-                // Collect ALL matches: one path can resolve to several
-                // storages (see collect_var_meta_in_module).
-                let mut found = Vec::new();
-                Self::collect_var_meta_in_module(&ret.ir.module_variables, base, elem, &mut found);
+                // ALL matches: one path can resolve to several storages (see
+                // `find_variables`).
+                let found: Vec<(*const u8, usize, u32)> = ret
+                    .ir
+                    .module_variables
+                    .find_variables(&VarPath::from_str(base).unwrap())
+                    .iter()
+                    .filter_map(|x| {
+                        let ptr = *x.current_values.get(elem.unwrap_or(0))?;
+                        Some((ptr as *const u8, x.native_bytes, x.width as u32))
+                    })
+                    .collect();
                 if found.is_empty() {
                     eprintln!("[step_watch] UNRESOLVED: {path}");
                 }
@@ -1077,69 +1087,18 @@ impl Simulator {
     pub fn get_var(&mut self, path: &str) -> Option<Value> {
         self.ensure_comb_updated();
 
-        let target = VarPath::from_str(path).unwrap();
-        Self::find_var_in_module(&self.ir.module_variables, &target, self.ir.use_4state)
-    }
-
-    fn find_var_in_module(
-        module: &ModuleVariables,
-        target: &VarPath,
-        use_4state: bool,
-    ) -> Option<Value> {
-        // If target has multiple segments, try matching child module by name first
-        if target.0.len() > 1 {
-            for child in module.children() {
-                if child.name == target.0[0] {
-                    let sub = VarPath::from_slice(&target.0[1..]);
-                    if let Some(v) = Self::find_var_in_module(&child, &sub, use_4state) {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-
-        // Look for a variable whose path matches exactly
-        for var in module.variables.values() {
-            if var.path == *target {
-                let value = unsafe {
-                    read_native_value(
-                        var.current_values[0],
-                        var.native_bytes,
-                        use_4state,
-                        var.width as u32,
-                        false,
-                    )
-                };
-                return Some(value);
-            }
-        }
-        None
-    }
-
-    /// Watch-path resolver that collects EVERY match (generate
-    /// instances share hierarchical names) and supports an unpacked-array
-    /// element index (`elem` selects `current_values[elem]`).
-    fn collect_var_meta_in_module(
-        module: &ModuleVariables,
-        target: &str,
-        elem: Option<usize>,
-        out: &mut Vec<(*const u8, usize, u32)>,
-    ) {
-        if let Some((head, rest)) = target.split_once('.') {
-            for child in module.children() {
-                if child.name.to_string() == head {
-                    Self::collect_var_meta_in_module(&child, rest, elem, out);
-                }
-            }
-        }
-        for var in module.variables.values() {
-            if var.path.to_string() == target {
-                let idx = elem.unwrap_or(0);
-                if let Some(&ptr) = var.current_values.get(idx) {
-                    out.push((ptr, var.native_bytes, var.width as u32));
-                }
-            }
-        }
+        let path = VarPath::from_str(path).unwrap();
+        let found = self.ir.module_variables.find_variables(&path);
+        let var = found.first()?;
+        Some(unsafe {
+            read_native_value(
+                var.current_values[0],
+                var.native_bytes,
+                self.ir.use_4state,
+                var.width as u32,
+                false,
+            )
+        })
     }
 
     fn dump_watch(&self, tag: &str) {

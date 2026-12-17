@@ -506,7 +506,7 @@ impl Ir {
             let here = if prefix.is_empty() {
                 m.name.to_string()
             } else {
-                format!("{prefix}.{}", m.name)
+                format!("{prefix}.{}", m.qualified_name())
             };
             for var in m.variables.values() {
                 for (i, &p) in var.current_values.iter().enumerate() {
@@ -1482,7 +1482,11 @@ impl Ir {
                 }
             }
             for child in module.children() {
-                if let Some(n) = find(&child, addr, &format!("{prefix}{}.", child.name)) {
+                if let Some(n) = find(
+                    &child,
+                    addr,
+                    &format!("{prefix}{}.", child.qualified_name()),
+                ) {
                     return Some(n);
                 }
             }
