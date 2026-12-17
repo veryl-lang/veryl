@@ -935,8 +935,15 @@ impl GenericSymbolPath {
                 && let Ok(path_symbol) =
                     symbol_table::resolve((&self.slice(i).generic_path(), namespace))
             {
+                // A global function is emitted into the caller namespace, so its
+                // arguments are seen from there.
+                let arg_target = if path_symbol.found.is_global_function() {
+                    target_namespace
+                } else {
+                    &path_symbol.found.namespace
+                };
                 for arg in &mut self.paths[i].arguments {
-                    arg.append_namespace_path(namespace, &path_symbol.found.namespace);
+                    arg.append_namespace_path(namespace, arg_target);
                 }
             }
         }

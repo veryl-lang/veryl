@@ -5153,6 +5153,152 @@ module M {
 }
 
 #[test]
+fn copied_global_function_qualifies_arguments_invisible_from_caller() {
+    // Both projects have `cfg_pkg`. The one named in a function of `dep` is
+    // not visible from `M`, which the function is copied into.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+    type data_t = logic<8>;
+}
+pub function inner::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+    var t: T;
+    t = x as T;
+    return t + W;
+}
+pub function relay::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+    return inner::<W, T>(x);
+}
+pub function plain (x: input logic<32>) -> logic<32> {
+    return inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+}
+pub function plain_relay (x: input logic<32>) -> logic<32> {
+    return relay::<cfg_pkg::W, cfg_pkg::data_t>(x);
+}
+"#;
+    let root = |a: &str, b: &str| {
+        format!(
+            r#"
+package cfg_pkg {{
+    const W: u32 = 4;
+    type data_t = logic<4>;
+}}
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {{
+    assign a = dep::{a}::<cfg_pkg::W, cfg_pkg::data_t>(x);
+    assign b = dep::{b}(x);
+}}
+"#
+        )
+    };
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let local = "cfg_pkg_W__cfg_pkg_data_t";
+    let foreign = "dep_cfg_pkg_W__dep_cfg_pkg_data_t";
+
+    for (a, b) in [("inner", "plain"), ("relay", "plain_relay")] {
+        let ret = emit_projects(&metadata, &[("dep", dependency), ("root", &root(a, b))]);
+        assert!(
+            ret.contains(&format!("always_comb a = dep___{a}__{local}(x);")),
+            "{ret}"
+        );
+        assert!(
+            ret.contains(&format!("return dep___{a}__{foreign}(x);")),
+            "{ret}"
+        );
+        for (args, package) in [(local, "root_cfg_pkg"), (foreign, "dep_cfg_pkg")] {
+            let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+            assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+            let body = ret.split(&head).nth(1).unwrap();
+            let body = body.split("endfunction").next().unwrap();
+            assert!(body.contains(&format!("{package}::data_t t;")), "{ret}");
+            assert!(body.contains(&format!("return t + {package}::W;")), "{ret}");
+            if a == "relay" {
+                let head = format!("function automatic logic [32-1:0] dep___relay__{args}(");
+                assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+                let body = ret.split(&head).nth(1).unwrap();
+                let body = body.split("endfunction").next().unwrap();
+                assert!(
+                    body.contains(&format!("return dep___inner__{args}(x);")),
+                    "{ret}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn copied_global_function_keeps_arguments_visible_from_caller() {
+    // https://github.com/veryl-lang/veryl/issues/3885
+    let dependency = r#"
+pub function inner::<N: p32, T: type> (sel: input logic<N>, data: input T) -> T {
+    return if sel[0] ? data : 0 as T;
+}
+pub function outer::<N: p32, T: type> (sel: input logic<N>, data: input T) -> T {
+    return inner::<N, T>(sel, data);
+}
+"#;
+    let root = r#"
+package repro_pkg {
+    type data_t = logic<8>;
+}
+module M (
+    sel : input  logic<4>         ,
+    data: input  repro_pkg::data_t,
+    o   : output repro_pkg::data_t,
+) {
+    assign o = dep::outer::<4, repro_pkg::data_t>(sel, data);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    for expect in [
+        "always_comb o = dep___outer__4__repro_pkg_data_t(sel, data);",
+        "return dep___inner__4__repro_pkg_data_t(sel, data);",
+        "dep___outer__4__repro_pkg_data_t(\n",
+        "dep___inner__4__repro_pkg_data_t(\n",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+
+    // The functions are copied into the package declaring `W`.
+    let code = r#"
+function inner::<W: u32> (x: input logic<W>) -> logic<W> {
+    return x;
+}
+function outer::<W: u32> (x: input logic<W>) -> logic<W> {
+    return inner::<W>(x);
+}
+package Pkg::<N: u32> {
+    const W: u32 = N;
+    function func (x: input logic<W>) -> logic<W> {
+        return outer::<W>(x);
+    }
+}
+module M (
+    x: input  logic<4>,
+    o: output logic<4>,
+) {
+    assign o = Pkg::<4>::func(x);
+}
+"#;
+
+    let ret = emit_with_default(code);
+    for expect in [
+        "return __outer__W(x);",
+        "return __inner__W(x);",
+        "function automatic logic [W-1:0] __outer__W(",
+        "function automatic logic [W-1:0] __inner__W(",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+}
+
+#[test]
 fn regression_cast_to_positive_type_balanced_parens() {
     // `as p8/p16/p32/p64` must emit balanced parentheses (previously the
     // closing `))` was missing, producing invalid SystemVerilog).

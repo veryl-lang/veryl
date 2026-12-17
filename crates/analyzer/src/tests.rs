@@ -29914,6 +29914,122 @@ fn analyze_projects(inputs: &[(&str, &str)]) -> Vec<AnalyzerError> {
     errors
 }
 
+/// Names of the instances registered for the generic components in `bases`.
+fn generic_instance_names(bases: &[&str]) -> Vec<String> {
+    let mut ret: Vec<_> = symbol_table::get_all()
+        .into_iter()
+        .filter(|x| match &x.kind {
+            crate::symbol::SymbolKind::GenericInstance(inst) => {
+                let base = symbol_table::get(inst.base).unwrap();
+                bases.contains(&base.token.text.to_string().as_str())
+            }
+            _ => false,
+        })
+        .map(|x| x.token.text.to_string())
+        .collect();
+    ret.sort();
+    ret
+}
+
+#[test]
+fn global_function_instance_argument_is_seen_from_caller() {
+    // `cfg_pkg` named in a function of `libx` is not the one seen from the
+    // module which the function is copied into.
+    let dependency = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+    }
+    pub function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+        return x + W;
+    }
+    pub function relay::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    pub function plain (x: input logic<32>) -> logic<32> {
+        return relay::<cfg_pkg::W>(x);
+    }
+    "#;
+    let root = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+    }
+    module ModuleA (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+    ) {
+        assign a = libx::relay::<cfg_pkg::W>(x);
+        assign b = libx::plain(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("libx", dependency), ("prj", root)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "relay"]),
+        [
+            "__inner__cfg_pkg_W",
+            "__inner__libx_cfg_pkg_W",
+            "__relay__cfg_pkg_W",
+            "__relay__libx_cfg_pkg_W",
+        ]
+    );
+
+    // https://github.com/veryl-lang/veryl/issues/3885
+    let dependency = r#"
+    pub function inner::<T: type> (x: input T) -> T {
+        return x;
+    }
+    pub function outer::<T: type> (x: input T) -> T {
+        return inner::<T>(x);
+    }
+    "#;
+    let root = r#"
+    package repro_pkg {
+        type data_t = logic<8>;
+    }
+    module ModuleA (
+        x: input  repro_pkg::data_t,
+        a: output repro_pkg::data_t,
+    ) {
+        assign a = libx::outer::<repro_pkg::data_t>(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("libx", dependency), ("prj", root)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "outer"]),
+        ["__inner__repro_pkg_data_t", "__outer__repro_pkg_data_t"]
+    );
+
+    // The functions are copied into the package declaring `W`.
+    let code = r#"
+    function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+        return x + W;
+    }
+    function outer::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    package Pkg::<N: u32> {
+        const W: u32 = N;
+        function func (x: input logic<32>) -> logic<32> {
+            return outer::<W>(x);
+        }
+    }
+    module ModuleA (
+        x: input  logic<32>,
+        a: output logic<32>,
+    ) {
+        assign a = Pkg::<4>::func(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("prj", code)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "outer"]),
+        ["__inner__W", "__outer__W"]
+    );
+}
+
 #[test]
 fn other_project_generic_default_argument() {
     let dependency = r#"

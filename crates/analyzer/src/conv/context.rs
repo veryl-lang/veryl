@@ -1568,6 +1568,11 @@ impl Context {
         self.namespaces.last().cloned()
     }
 
+    /// The namespace of the root caller.
+    pub fn root_namespace(&self) -> Option<Namespace> {
+        self.namespaces.first().cloned()
+    }
+
     pub fn canonical_generic_argument(&mut self, arg: &GenericSymbolPath) -> GenericSymbolPath {
         match GenericArgumentKey::new(arg) {
             Some(key) => self
