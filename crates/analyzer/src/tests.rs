@@ -29842,6 +29842,51 @@ fn tb_component_in_inactive_ifdef_of_test_module() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn interface_body_is_checked_in_the_instantiating_module() {
+    let code = |body: &str| {
+        format!(
+            r#"
+    interface InterfaceA {{
+        var a: logic<8>;
+        var b: logic<8>;
+        assign b = a + 1;
+    }}
+    module ModuleA (
+        x: input  logic<8>,
+        o: output logic<8>,
+    ) {{
+        inst u: InterfaceA;
+        {body}
+        assign o = u.b;
+    }}
+    "#
+        )
+    };
+
+    // `u.b` is driven, by the interface.
+    let errors = analyze(&code("assign u.a = x;"));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Driven there and here.
+    let errors = analyze(&code("assign u.a = x; assign u.b = x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::MultipleAssignment { .. })),
+        "{errors:?}"
+    );
+
+    // Closed into a loop here.
+    let errors = analyze(&code("assign u.a = u.b ^ x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::CombinationalLoop { .. })),
+        "{errors:?}"
+    );
+}
+
 #[track_caller]
 fn analyze_projects(inputs: &[(&str, &str)]) -> Vec<AnalyzerError> {
     symbol_table::clear();
