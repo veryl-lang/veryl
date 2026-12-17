@@ -150,8 +150,8 @@ module Module49 {
         a = $rtoi();
         a = $sampled();
         a = $set_coverage_db_name();
-        a = $sformat();
-        a = $sformatf();
+        $sformat(a, "a");
+        a = $sformatf("a");
         a = $shortrealtobits();
         a = $signed();
         a = $sin();

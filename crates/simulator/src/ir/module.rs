@@ -4643,8 +4643,8 @@ fn gather_bit_aware_expr_reads(expr: &ProtoExpression, out: &mut Vec<(VarOffset,
                 gather_bit_aware_expr_reads(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 gather_bit_aware_expr_reads(x, out);
             }
         }
@@ -8915,8 +8915,8 @@ fn collect_dynamic_bases(stmt: &ProtoStatement, out: &mut HashSet<VarOffset>) {
                     expr(&d.index_expr, out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     expr(x, out);
                 }
             }

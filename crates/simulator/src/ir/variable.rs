@@ -501,6 +501,12 @@ fn collect_string_assigns<'a>(
                 unknown.insert(dst.id);
             }
         }
+        // A formatted text is known only once the call runs.
+        air::Statement::SystemFunctionCall(x) => {
+            if let air::SystemFunctionKind::Sformat(output, _) = &x.kind {
+                unknown.extend(output.local().iter().map(|x| x.id));
+            }
+        }
         air::Statement::Assign(x) => {
             for dst in &x.dst {
                 if variables.get(&dst.id).is_some_and(|v| v.r#type.is_string()) {
@@ -548,6 +554,12 @@ fn string_expr_width(
                 *widths.get(id).unwrap()
             }
             air::Factor::HierVariable(x) if x.comptime.r#type.is_string() => None,
+            // A formatted text is known only once the call runs.
+            air::Factor::SystemFunctionCall(x)
+                if matches!(x.kind, air::SystemFunctionKind::Sformatf(_)) =>
+            {
+                None
+            }
             air::Factor::FunctionCall(call)
                 if let Some(body) = functions
                     .get(&call.id)

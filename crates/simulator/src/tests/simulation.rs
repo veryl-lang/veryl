@@ -35991,6 +35991,57 @@ fn string_let_and_var_hold_their_text() {
 }
 
 #[test]
+fn sformatf_and_sformat_format_into_a_string() {
+    // `$sformatf` returns the text `$display` would print for its arguments,
+    // and `$sformat` writes it to its first argument. The text is a string
+    // anywhere one goes: stored, printed by `%s`, joined, compared, chosen,
+    // returned from a function and fed back into itself.
+    let code = r#"
+    #[test(Top)]
+    module Top {
+        var a: string;
+        var b: string;
+        var c: string;
+        var x: logic<8>;
+        var y: logic<4>;
+        function label(n: input logic<8>) -> string {
+            return $sformatf("L%0d", n);
+        }
+        initial {
+            x = 8'h2a;
+            y = 4'h5;
+            a = $sformatf("x=%0d y=%b", x, y);
+            $write("[%s]", a);
+            $sformat(b, "%h-%s", x, a);
+            $write("[%s]", b);
+            $write("[%s]", $sformatf("<%s>", "lit"));
+            c = {$sformatf("%0d", y), "/", label(x)};
+            $write("[%s]", c);
+            c = if x == 8'h2a ? $sformatf("%0d%%", x) : "no";
+            $write("[%s][%b]", c, $sformatf("%0d", y) == "5");
+            a = "";
+            for i in 0..3 {
+                a = $sformatf("%s%0d", a, i);
+            }
+            $write("[%s]", a);
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::Initial);
+        let output = output_buffer::take();
+        assert_eq!(
+            output, "[x=42 y=0101][2a-x=42 y=0101][<lit>][5/L42][42%][1][012]",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
 fn string_bits_read_and_write_as_its_bytes() {
     // A `string` variable stores a handle of its text. Read as bits it is the
     // bytes of its text, as wide as its longest text, so a select (also at a
@@ -36133,8 +36184,9 @@ fn string_crosses_ports_functions_and_hierarchy() {
     // A `string` stores a fixed-width handle, so its text moves through an
     // input or output port, a function's argument and return value, and a
     // hierarchical read or write, where storage sized by the text could not
-    // follow it. A non-string connected to a `string` output reads it as the
-    // bytes of its text, as wide as the longest text the other side sets.
+    // follow it, as does a text formatted by `$sformatf` in an `assign`. A
+    // non-string connected to a `string` output reads it as the bytes of its
+    // text, as wide as the longest text the other side sets.
     let code = r#"
     function greet (name: input string, out: output string) -> string {
         out = name;
@@ -36145,6 +36197,9 @@ fn string_crosses_ports_functions_and_hierarchy() {
     }
     module Word (o: output string) {
         assign o = "CD";
+    }
+    module Fmt (i: input logic<8>, o: output string) {
+        assign o = $sformatf("v%0d", i);
     }
     module Sub (i: input string, o: output string) {
         #[allow(initial_assign)]
@@ -36161,13 +36216,15 @@ fn string_crosses_ports_functions_and_hierarchy() {
         var n: string;
         var w: logic<16>;
         var b: logic<16>;
+        var q: string;
         inst u: Sub (i: "ping", o: r);
         inst v: Word (o: w);
+        inst f: Fmt (i: 8'd7, o: q);
         initial {
             g = greet("bob", n);
             name_bits(b);
             $display("[%s][%s][%s][%s] %h %h", r, g, n, u.m, w, b);
-            $display("[%s]", {r, "/", n, "/", u.m});
+            $display("[%s]", {r, "/", n, "/", u.m, "/", q});
             u.m = "changed";
             $display("[%s][%b]", u.m, u.i == "ping");
         }
@@ -36181,7 +36238,7 @@ fn string_crosses_ports_functions_and_hierarchy() {
         let output = output_buffer::take();
         assert_eq!(result, TestResult::Pass, "config={config:?}");
         assert_eq!(
-            output, "[pong][hi bob][bob][inner] 4344 4142\n[pong/bob/inner]\n[changed][1]\n",
+            output, "[pong][hi bob][bob][inner] 4344 4142\n[pong/bob/inner/v7]\n[changed][1]\n",
             "config={config:?}"
         );
     }
@@ -40265,6 +40322,60 @@ fn ifdef_package_items_follow_defines() {
                     sim.get(name).unwrap(),
                     Value::new(exp, 8, false),
                     "{name} defines={defines:?} config={config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn define_value_read_by_define_namespace() {
+    let code = r#"
+    module Sub #(
+        param P: u32 = 1,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = P;
+    }
+    module GenericSub::<N: u32> (
+        o: output logic<8>,
+    ) {
+        assign o = N;
+    }
+    module Top (
+        a: output logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+        d: output logic<8>,
+    ) {
+        const W: u32 = $define::WIDTH;
+        var x: logic<$define::WIDTH>;
+        assign x = '1;
+        assign a = W;
+        #[ifdef(WIDTH)]
+        assign b = x;
+        inst u_param: Sub #(
+            P: $define::WIDTH,
+        ) (
+            o: c,
+        );
+        inst u_generic: GenericSub::<$define::WIDTH> (
+            o: d,
+        );
+    }
+    "#;
+
+    for (define, exp) in [("WIDTH=4", [4, 15, 4, 4]), ("WIDTH=8'h05", [5, 31, 5, 5])] {
+        for config in Config::all() {
+            let ir = analyze_with_defines(code, &config, &[define]);
+            let mut sim = Simulator::new(ir, None);
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (name, exp) in ["a", "b", "c", "d"].iter().zip(exp) {
+                assert_eq!(
+                    sim.get(name).unwrap(),
+                    Value::new(exp, 8, false),
+                    "{name} define={define} config={config:?}"
                 );
             }
         }
