@@ -855,6 +855,7 @@ mod tests {
         ModuleVariableMeta {
             name: Default::default(),
             hierarchy: vec![],
+            is_test: false,
             variable_meta: Default::default(),
             children: std::sync::Arc::new(children),
             nodump: false,

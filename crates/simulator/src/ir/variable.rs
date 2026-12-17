@@ -808,12 +808,44 @@ pub struct ModuleVariableMeta {
     /// Generate-block prefix addressing this node (e.g. `["g_leaf[0]"]`), from
     /// `air::InstDeclaration::hierarchy`; empty for a plain instance or the top.
     pub hierarchy: Vec<StrId>,
+    /// A `#[test]` / `#[testbench]` module, whose variables no pass may leave
+    /// stale (see `test_module_storage`).
+    pub is_test: bool,
     pub variable_meta: HashMap<VarId, VariableMeta>,
     /// Shared: tests reusing a subtree share its metadata too.
     pub children: std::sync::Arc<Vec<ModuleVariableMeta>>,
     /// The instance and everything below it are left out of a dumped
     /// waveform (`#[nodump]`).
     pub nodump: bool,
+}
+
+/// The storage of every variable of the `#[test]` / `#[testbench]` modules at
+/// or below a module, itself described by `is_test` and `variable_meta`.  A
+/// testbench component reads it by path at any time of the run, which no
+/// statement shows, so every pass that could leave it stale must keep it.  The
+/// other modules' variables are not covered.
+pub fn test_module_storage(
+    is_test: bool,
+    variable_meta: &HashMap<VarId, VariableMeta>,
+    children: &[ModuleVariableMeta],
+) -> HashSet<VarOffset> {
+    let mut ret = HashSet::default();
+    let mut add = |meta: &HashMap<VarId, VariableMeta>| {
+        for meta in meta.values() {
+            ret.extend(meta.elements.iter().map(|x| x.current));
+        }
+    };
+    if is_test {
+        add(variable_meta);
+    }
+    let mut stack: Vec<_> = children.iter().collect();
+    while let Some(x) = stack.pop() {
+        if x.is_test {
+            add(&x.variable_meta);
+        }
+        stack.extend(x.children.iter());
+    }
+    ret
 }
 
 /// Hierarchical variable tree with resolved pointers into the flat buffers.

@@ -28,6 +28,7 @@ use crate::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
+use veryl_analyzer::ir::peel::is_test_module;
 use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 
@@ -3762,6 +3763,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let child_module_meta = ModuleVariableMeta {
             name: src.name,
             hierarchy: src.hierarchy.clone(),
+            is_test: is_test_module(child_module),
             variable_meta: child_variable_meta,
             children: Arc::new(all_child_modules),
             nodump: src.nodump,
