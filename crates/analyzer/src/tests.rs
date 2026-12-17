@@ -29986,3 +29986,28 @@ fn package_local_generic_default_argument() {
     let errors = analyze_with_ir(code);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn invalid_select_wider_than_64_bits() {
+    // A select past a narrow value's width can be wider than 64 bits; it is
+    // reported, not an internal error in the evaluation of the condition.
+    let code = r#"
+    module ModuleA (
+        i_sel: input  logic     ,
+        i_n  : input  logic<32> ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        assign o_d = if i_sel ? i_n[127:0] : i_q;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[..],
+        [AnalyzerError::InvalidSelect {
+            kind: crate::analyzer_error::InvalidSelectKind::OutOfRange { .. },
+            ..
+        }]
+    ));
+}
