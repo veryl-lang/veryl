@@ -451,6 +451,67 @@ fn unsupported_sv_module_instance() {
 }
 
 #[test]
+fn unsupported_constant_without_value() {
+    // The value lives in SystemVerilog, so the simulator has none to read.
+    let reads = [
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $define::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $sv::pkg::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Sub #(
+            param P: u32 = 1,
+        ) (
+            o: output logic<32>,
+        ) {
+            assign o = P;
+        }
+        module Top (
+            c: output logic<32>,
+        ) {
+            inst u: Sub #(
+                P: $define::WIDTH,
+            ) (
+                o: c,
+            );
+        }
+        "#,
+    ];
+    for read in reads {
+        for defines in [&[][..], &["WIDTH"][..], &["WIDTH=FOO"][..]] {
+            let result =
+                analyze_top_inner(read, &Config::default(), "Top", Allowed::Nothing, defines);
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedDescription { .. })),
+                "defines={defines:?} code={read}"
+            );
+        }
+    }
+
+    let unread = r#"
+    module Top (
+        c: output logic<32>,
+    ) {
+        const A: u32 = $define::WIDTH;
+        assign c = 1;
+    }
+    "#;
+    assert!(analyze_top(unread, &Config::default(), "Top").is_ok());
+}
+
+#[test]
 fn dynamic_index_leaving_a_sub_array() {
     // These used to hit a `build_linear_index_expr` assertion instead of
     // reporting.
@@ -653,8 +714,8 @@ fn string_operation_the_simulator_cannot_perform() {
     // A `string` stores a handle of its text, read as bits at the width of
     // its longest text. That width is not known for a text from outside the
     // module (a port, a function argument, a hierarchical reference, a
-    // runtime argument) or from a concatenation of strings, and a
-    // concatenation destination has no window for a text.
+    // runtime argument) or from a concatenation of strings or `$sformatf`,
+    // and a concatenation destination has no window for a text.
     let cases = [
         (
             "concatenation destination",
@@ -699,6 +760,36 @@ fn string_operation_the_simulator_cannot_perform() {
                     t = "a";
                     s = {t, "b"};
                     x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a formatted text",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = $sformatf("%0d", 8'd1);
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "formatted text read as bits",
+            r#"
+            #[test(Top)]
+            module Top {
+                var x: logic<8>;
+                initial {
+                    x = $sformatf("%0d", 8'd1);
                     $display("%h", x);
                 }
             }

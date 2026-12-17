@@ -3766,6 +3766,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             is_test: is_test_module(child_module),
             variable_meta: child_variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: src.nodump,
         };
 
         Ok(ProtoDeclaration {

@@ -189,8 +189,8 @@ fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
                 expr_reads(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 expr_reads(x, out);
             }
         }

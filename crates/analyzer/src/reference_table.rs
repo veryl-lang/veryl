@@ -635,7 +635,9 @@ impl ReferenceTable {
                     let mut args: Vec<_> = std::mem::take(&mut path.paths[i].arguments);
                     for param in params.iter().skip(n_args) {
                         //  apply default value
-                        args.push(param.1.default_value.as_ref().unwrap().clone());
+                        let mut arg = param.1.default_value.as_ref().unwrap().clone();
+                        arg.qualify_default_argument(&target_symbol, &namespace);
+                        args.push(arg);
                     }
 
                     for arg in args.iter_mut() {
@@ -1206,6 +1208,11 @@ thread_local!(static REFERENCE_TABLE: RefCell<ReferenceTable> = RefCell::new(Ref
 
 pub fn add(cand: ReferenceCandidate) {
     REFERENCE_TABLE.with(|f| f.borrow_mut().add(cand))
+}
+
+pub fn clear() {
+    EXPANDED.with(|e| e.borrow_mut().clear());
+    REFERENCE_TABLE.with(|f| *f.borrow_mut() = ReferenceTable::new());
 }
 
 /// Returns the current number of pending candidates. Used as a watermark

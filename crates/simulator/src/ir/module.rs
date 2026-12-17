@@ -509,6 +509,7 @@ impl ProtoModule {
                     is_test: false,
                     variable_meta: self.tb_variables.clone(),
                     children: Default::default(),
+                    nodump: false,
                 },
                 ff_base,
                 comb_base,
@@ -4644,8 +4645,8 @@ fn gather_bit_aware_expr_reads(expr: &ProtoExpression, out: &mut Vec<(VarOffset,
                 gather_bit_aware_expr_reads(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 gather_bit_aware_expr_reads(x, out);
             }
         }
@@ -6710,6 +6711,7 @@ impl Conv<&air::Module> for ProtoModule {
                             is_test,
                             variable_meta: variable_meta.clone(),
                             children: Arc::new(all_child_modules.clone()),
+                            nodump: false,
                         })
                     });
                 crate::ir::hier::inject(
@@ -7491,6 +7493,7 @@ impl Conv<&air::Module> for ProtoModule {
             is_test,
             variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: false,
         };
 
         let inst_layout = InstLayout::build_from_top(&module_variable_meta);
@@ -8937,8 +8940,8 @@ fn collect_dynamic_bases(stmt: &ProtoStatement, out: &mut HashSet<VarOffset>) {
                     expr(&d.index_expr, out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     expr(x, out);
                 }
             }

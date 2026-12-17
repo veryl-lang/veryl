@@ -1460,6 +1460,10 @@ pub struct Variable {
     pub assigned: Vec<BigUint>,
     pub affiliation: Affiliation,
     pub token: TokenRange,
+    /// Left out of the native simulator's waveform (`#[nodump]`). Resolved
+    /// here, while the attribute table is at hand, rather than by the
+    /// simulator.
+    pub nodump: bool,
 }
 
 impl Variable {
@@ -1507,6 +1511,7 @@ impl Variable {
             assigned,
             affiliation,
             token: *token,
+            nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
         }
     }
 
