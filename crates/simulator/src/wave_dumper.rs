@@ -501,11 +501,16 @@ impl WaveDumper {
 
         let mut scope = WaveScope::default();
         for x in module_vars.variables.values() {
+            if x.nodump {
+                continue;
+            }
             if let Some((name, path)) = x.path.0.split_last() {
                 scope.descend(path).variables.push((*name, x));
             }
         }
-        for x in module_vars.children() {
+        // A `#[nodump]` instance takes its whole scope out, so a large
+        // simulation-only model costs neither dump time nor file size.
+        for x in module_vars.dumped_children() {
             let path = x.hierarchy.clone();
             scope.descend(&path).instances.push(x);
         }

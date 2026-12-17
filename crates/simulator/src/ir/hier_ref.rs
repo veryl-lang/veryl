@@ -545,8 +545,8 @@ pub(crate) fn resolve_expr(
                 resolve_expr(&mut d.index_expr, context, children)?;
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
                 resolve_expr(x, context, children)?;
             }
         }

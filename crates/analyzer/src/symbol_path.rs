@@ -800,6 +800,40 @@ impl GenericSymbolPath {
         }
     }
 
+    /// Default value of a generic parameter, spelled for the place which omits
+    /// the argument. The value is written in terms of the scope declaring the
+    /// generic component, so its names may be missing at the referring side or
+    /// mean something else there.
+    pub fn qualify_default_argument(&mut self, component: &Symbol, reference: &Namespace) {
+        if !self.is_resolvable() {
+            return;
+        }
+
+        let declaration = component.inner_namespace();
+        self.resolve_imported(
+            scope::intern_namespace(&declaration),
+            &declaration.define_context,
+            None,
+        );
+
+        for path in &mut self.paths {
+            for arg in &mut path.arguments {
+                arg.qualify_default_argument(component, reference);
+            }
+        }
+
+        let head = self.base_path(0);
+        let Ok(declared) = symbol_table::resolve((&head, &declaration)) else {
+            return;
+        };
+        // The same spelling already names the same symbol at the referring side.
+        if symbol_table::resolve((&head, reference)).is_ok_and(|x| x.found.id == declared.found.id)
+        {
+            return;
+        }
+        self.append_namespace_path(&declaration, reference);
+    }
+
     pub fn append_namespace_path(&mut self, namespace: &Namespace, target_namespace: &Namespace) {
         fn is_defined_in_package(symbol: &Symbol) -> bool {
             if matches!(
