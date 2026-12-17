@@ -31,7 +31,7 @@ use crate::ir::statement::ProtoAssignStatement;
 use crate::ir::variable::{
     ModuleVariableMeta, ModuleVariables, VarOffset, Variable, VariableMeta, align_up_64,
     collect_string_widths, create_variable_meta, ff_cacheline_pad_enabled, native_bytes,
-    value_size, write_native_value,
+    test_module_storage, value_size, write_native_value,
 };
 use crate::ir::{
     CompiledBatchStmt, Event, Op, ProtoCaseArm, ProtoCaseStatement, ProtoDeclaration,
@@ -47,6 +47,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
+use veryl_analyzer::ir::peel::is_test_module;
 use veryl_parser::resource_table::StrId;
 
 pub struct Module {
@@ -505,8 +506,10 @@ impl ProtoModule {
                 &ModuleVariableMeta {
                     name: self.name,
                     hierarchy: vec![],
+                    is_test: false,
                     variable_meta: self.tb_variables.clone(),
                     children: Default::default(),
+                    nodump: false,
                 },
                 ff_base,
                 comb_base,
@@ -6162,7 +6165,7 @@ pub(crate) fn lower_function_loops(
     src: &air::Module,
     analyzer_context: &mut veryl_analyzer::conv::Context,
 ) -> bool {
-    if veryl_analyzer::ir::peel::is_test_module(src) {
+    if is_test_module(src) {
         return false;
     }
     let mut functions = analyzer_context.functions.clone();
@@ -6211,7 +6214,8 @@ pub(crate) fn peeled_declarations(
 /// is what `peeled_declarations` returns for `src`. Comb-side `let` writes
 /// are moved into the FF block consuming them, so everything downstream
 /// classifies and runs this form, while the analyzer's own checks and the
-/// emitted SystemVerilog keep the declarations as converted.
+/// emitted SystemVerilog keep the declarations as converted.  A test module
+/// keeps them too: a moved write would store only on the clock edge.
 pub(crate) fn simulated_declarations(
     src: &air::Module,
     analyzer_context: &mut veryl_analyzer::conv::Context,
@@ -6258,6 +6262,10 @@ pub(crate) fn simulated_declarations(
             (src.declarations.clone(), table)
         }
     };
+
+    if is_test_module(src) {
+        return (declarations, ff_table);
+    }
 
     let plans =
         veryl_analyzer::ir::comb_to_ff_hoist::plan_hoists(&declarations, &ff_table, &src.variables);
@@ -6401,6 +6409,9 @@ impl Conv<&air::Module> for ProtoModule {
 
         context.scope_contexts.pop();
 
+        let is_test = is_test_module(src);
+        let test_storage = test_module_storage(is_test, &variable_meta, &all_child_modules);
+
         // Build unified comb list: execution-side only.
         // Merged-JIT children contribute their comb-only CB via `post_comb_fns`;
         // the originals are preserved inside each CB's `original_stmts` and
@@ -6480,6 +6491,7 @@ impl Conv<&air::Module> for ProtoModule {
             for o in component_comb_offsets(&all_external_components) {
                 blocklist.insert(o.raw());
             }
+            blocklist.extend(test_storage.iter().filter(|x| !x.is_ff()).map(|x| x.raw()));
             blocklist
         } else {
             HashSet::default()
@@ -6535,6 +6547,7 @@ impl Conv<&air::Module> for ProtoModule {
             // Component input connections read these offsets but appear in no
             // statement list.
             protect.extend(component_comb_offsets(&all_external_components));
+            protect.extend(test_storage.iter().copied());
             protect
         } else {
             HashSet::default()
@@ -6542,10 +6555,11 @@ impl Conv<&air::Module> for ProtoModule {
 
         // Comb relayout / fusion inputs: the offsets referenced outside any
         // statement list (external-component connects, nested derived-clock
-        // candidates) — the relayout must not treat them as dead space, and
-        // the fusion must not inline the defs they read.  Gathered while the
-        // meta structures still hold the plain bump layout.  Folded into the
-        // pipeline key below so a cache hit implies the same transforms.
+        // candidates, test-module variables) — the relayout must not treat
+        // them as dead space, and the fusion must not inline the defs they
+        // read.  Gathered while the meta structures still hold the plain bump
+        // layout.  Folded into the pipeline key below so a cache hit implies
+        // the same transforms.
         // The unfused field defs join on the miss path, once the pass has run.
         let aux_extra_base: Option<Vec<VarOffset>> =
             if comb_layout::enabled(context.config.use_4state)
@@ -6557,6 +6571,10 @@ impl Conv<&air::Module> for ProtoModule {
                     extra_offsets.push(*off);
                 }
                 extra_offsets.extend(component_comb_offsets(&all_external_components));
+                let from = extra_offsets.len();
+                extra_offsets.extend(test_storage);
+                // The pipeline key hashes the list.
+                extra_offsets[from..].sort_unstable_by_key(|x| (x.is_ff(), x.raw()));
                 Some(extra_offsets)
             } else {
                 None
@@ -6690,8 +6708,10 @@ impl Conv<&air::Module> for ProtoModule {
                         build_offset_path_map(&ModuleVariableMeta {
                             name: src.name,
                             hierarchy: Vec::new(),
+                            is_test,
                             variable_meta: variable_meta.clone(),
                             children: Arc::new(all_child_modules.clone()),
+                            nodump: false,
                         })
                     });
                 crate::ir::hier::inject(
@@ -7066,6 +7086,12 @@ impl Conv<&air::Module> for ProtoModule {
             }
             // A component reads its input connections from comb_values too.
             block_vo.extend(component_comb_offsets(&all_external_components));
+            // Taken again: the relayout moved the storage.
+            block_vo.extend(test_module_storage(
+                is_test,
+                &variable_meta,
+                &all_child_modules,
+            ));
             let mut block: HashSet<isize> = HashSet::default();
             for vo in &block_vo {
                 if !vo.is_ff() {
@@ -7464,8 +7490,10 @@ impl Conv<&air::Module> for ProtoModule {
         let module_variable_meta = ModuleVariableMeta {
             name: src.name,
             hierarchy: vec![],
+            is_test,
             variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: false,
         };
 
         let inst_layout = InstLayout::build_from_top(&module_variable_meta);

@@ -617,6 +617,7 @@ mod hier;
 mod hier_ref;
 mod interface_body;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

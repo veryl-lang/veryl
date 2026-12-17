@@ -253,6 +253,8 @@ pub struct Variable {
     /// simulation starts. Only the wave dumper reads it, to declare the
     /// variable as its text.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 impl fmt::Display for Variable {
@@ -310,6 +312,8 @@ pub struct VariableShape {
     /// that an operation on its bits sees; `None` when the length of its text
     /// is not known before the simulation starts.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -755,6 +759,7 @@ pub fn create_variable_meta(
                 initial_values,
                 uniform_buffer,
                 string_width,
+                nodump: v.nodump,
             }),
             elements,
         };
@@ -803,9 +808,44 @@ pub struct ModuleVariableMeta {
     /// Generate-block prefix addressing this node (e.g. `["g_leaf[0]"]`), from
     /// `air::InstDeclaration::hierarchy`; empty for a plain instance or the top.
     pub hierarchy: Vec<StrId>,
+    /// A `#[test]` / `#[testbench]` module, whose variables no pass may leave
+    /// stale (see `test_module_storage`).
+    pub is_test: bool,
     pub variable_meta: HashMap<VarId, VariableMeta>,
     /// Shared: tests reusing a subtree share its metadata too.
     pub children: std::sync::Arc<Vec<ModuleVariableMeta>>,
+    /// The instance and everything below it are left out of a dumped
+    /// waveform (`#[nodump]`).
+    pub nodump: bool,
+}
+
+/// The storage of every variable of the `#[test]` / `#[testbench]` modules at
+/// or below a module, itself described by `is_test` and `variable_meta`.  A
+/// testbench component reads it by path at any time of the run, which no
+/// statement shows, so every pass that could leave it stale must keep it.  The
+/// other modules' variables are not covered.
+pub fn test_module_storage(
+    is_test: bool,
+    variable_meta: &HashMap<VarId, VariableMeta>,
+    children: &[ModuleVariableMeta],
+) -> HashSet<VarOffset> {
+    let mut ret = HashSet::default();
+    let mut add = |meta: &HashMap<VarId, VariableMeta>| {
+        for meta in meta.values() {
+            ret.extend(meta.elements.iter().map(|x| x.current));
+        }
+    };
+    if is_test {
+        add(variable_meta);
+    }
+    let mut stack: Vec<_> = children.iter().collect();
+    while let Some(x) = stack.pop() {
+        if x.is_test {
+            add(&x.variable_meta);
+        }
+        stack.extend(x.children.iter());
+    }
+    ret
 }
 
 /// Hierarchical variable tree with resolved pointers into the flat buffers.
@@ -853,6 +893,7 @@ impl ModuleVariables {
                     current_values,
                     next_values,
                     string_width: meta.string_width,
+                    nodump: meta.nodump,
                 },
             );
         }
@@ -966,6 +1007,17 @@ impl ModuleVariables {
     pub fn children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
         self.children
             .iter()
+            .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
+    }
+
+    /// The children that belong in a dumped waveform. `#[nodump]` instances
+    /// are skipped on the metadata, before their variables are resolved: a
+    /// large simulation-only memory would otherwise be built just to be
+    /// thrown away.
+    pub(crate) fn dumped_children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
+        self.children
+            .iter()
+            .filter(|m| !m.nodump)
             .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
     }
 
