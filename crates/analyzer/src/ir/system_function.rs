@@ -97,6 +97,11 @@ pub enum SystemFunctionKind {
     Readmemh(Input, Output),
     Display(Vec<Input>),
     Write(Vec<Input>),
+    /// `$sformatf(format, args...)`: the formatted text as a `string`.
+    Sformatf(Vec<Input>),
+    /// `$sformat(output, format, args...)`: writes the formatted text to
+    /// `output`.
+    Sformat(Output, Vec<Input>),
     Assert {
         kind: AssertKind,
         cond: Input,
@@ -124,6 +129,8 @@ impl SystemFunctionKind {
             Self::Readmemh(..)
             | Self::Display(_)
             | Self::Write(_)
+            | Self::Sformatf(_)
+            | Self::Sformat(..)
             | Self::Assert { .. }
             | Self::Finish => false,
         }
@@ -147,9 +154,11 @@ impl SystemFunctionKind {
                 ret.signed = matches!(self, Self::Signed(_));
                 ret
             }
+            Self::Sformatf(_) => Type::new(TypeKind::String),
             Self::Readmemh(..)
             | Self::Display(_)
             | Self::Write(_)
+            | Self::Sformat(..)
             | Self::Assert { .. }
             | Self::Finish => Type::new(TypeKind::Void),
         }
@@ -355,6 +364,39 @@ impl SystemFunctionCall {
                     .collect();
                 SystemFunctionKind::Write(inputs)
             }
+            "$sformatf" => {
+                if args.is_empty() {
+                    context.insert_error(AnalyzerError::mismatch_function_arity(
+                        "$sformatf",
+                        1,
+                        0,
+                        &token,
+                    ));
+                    return Err(ir_error!(token));
+                }
+                let inputs: Vec<Input> = args
+                    .into_iter()
+                    .map(|arg| create_input(context, name, None, arg))
+                    .collect();
+                SystemFunctionKind::Sformatf(inputs)
+            }
+            "$sformat" => {
+                if args.len() < 2 {
+                    context.insert_error(AnalyzerError::mismatch_function_arity(
+                        "$sformat",
+                        2,
+                        args.len(),
+                        &token,
+                    ));
+                    return Err(ir_error!(token));
+                }
+                let output = create_output(context, name, None, args.remove(0));
+                let inputs: Vec<Input> = args
+                    .into_iter()
+                    .map(|arg| create_input(context, name, None, arg))
+                    .collect();
+                SystemFunctionKind::Sformat(output, inputs)
+            }
             "$assert" | "$assert_continue" => {
                 if args.is_empty() {
                     context.insert_error(AnalyzerError::mismatch_function_arity(
@@ -481,6 +523,8 @@ impl SystemFunctionCall {
             SystemFunctionKind::Readmemh(_, _) => None,
             SystemFunctionKind::Display(_) => None,
             SystemFunctionKind::Write(_) => None,
+            SystemFunctionKind::Sformatf(_) => None,
+            SystemFunctionKind::Sformat(..) => None,
             SystemFunctionKind::Assert { .. } => None,
             SystemFunctionKind::Finish => None,
             SystemFunctionKind::Signed(x) | SystemFunctionKind::Unsigned(x) => {
@@ -508,6 +552,8 @@ impl SystemFunctionCall {
             SystemFunctionKind::Readmemh(_, _) => self.comptime.clone(),
             SystemFunctionKind::Display(_) => self.comptime.clone(),
             SystemFunctionKind::Write(_) => self.comptime.clone(),
+            SystemFunctionKind::Sformatf(_) => self.comptime.clone(),
+            SystemFunctionKind::Sformat(..) => self.comptime.clone(),
             SystemFunctionKind::Assert { .. } => self.comptime.clone(),
             SystemFunctionKind::Finish => self.comptime.clone(),
             SystemFunctionKind::Signed(_) | SystemFunctionKind::Unsigned(_) => {
@@ -526,7 +572,7 @@ impl SystemFunctionCall {
         assign_table: &mut AssignTable,
         assign_context: AssignContext,
     ) {
-        if let SystemFunctionKind::Readmemh(_, x) = &self.kind {
+        if let SystemFunctionKind::Readmemh(_, x) | SystemFunctionKind::Sformat(x, _) = &self.kind {
             for x in x.local() {
                 x.eval_assign(context, assign_table, assign_context);
             }
@@ -551,6 +597,14 @@ impl fmt::Display for SystemFunctionCall {
             SystemFunctionKind::Write(args) => {
                 let args_str: Vec<_> = args.iter().map(|a| format!("{a}")).collect();
                 format!("$write({})", args_str.join(", ")).fmt(f)
+            }
+            SystemFunctionKind::Sformatf(args) => {
+                let args_str: Vec<_> = args.iter().map(|a| format!("{a}")).collect();
+                format!("$sformatf({})", args_str.join(", ")).fmt(f)
+            }
+            SystemFunctionKind::Sformat(output, args) => {
+                let args_str: Vec<_> = args.iter().map(|a| format!("{a}")).collect();
+                format!("$sformat({output}, {})", args_str.join(", ")).fmt(f)
             }
             SystemFunctionKind::Assert { kind, cond, args } => {
                 let name = kind.as_str();
@@ -591,7 +645,19 @@ impl SystemFunctionCall {
                     }
                 }
             }
-            SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+            SystemFunctionKind::Display(args)
+            | SystemFunctionKind::Write(args)
+            | SystemFunctionKind::Sformatf(args) => {
+                for arg in args {
+                    arg.0.set_instance(instance);
+                }
+            }
+            SystemFunctionKind::Sformat(output, args) => {
+                if let Output::Local(destinations) = output {
+                    for destination in destinations {
+                        destination.set_instance(instance);
+                    }
+                }
                 for arg in args {
                     arg.0.set_instance(instance);
                 }
@@ -630,7 +696,10 @@ impl SystemFunctionCall {
                 // First arg is filename literal, second is output array
                 // (written to, so handled via assignment, not reference).
             }
-            SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+            SystemFunctionKind::Display(args)
+            | SystemFunctionKind::Write(args)
+            | SystemFunctionKind::Sformatf(args)
+            | SystemFunctionKind::Sformat(_, args) => {
                 for arg in args {
                     process_input(arg, context, table);
                 }

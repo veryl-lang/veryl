@@ -466,7 +466,7 @@ impl ProtoExpression {
         match self {
             ProtoExpression::HierVariable(_)
             | ProtoExpression::StringBytes { .. }
-            | ProtoExpression::StringConcat { .. } => false,
+            | ProtoExpression::String { .. } => false,
             ProtoExpression::Variable {
                 dynamic_select,
                 select,
@@ -623,7 +623,7 @@ impl ProtoExpression {
         match self {
             ProtoExpression::HierVariable(_)
             | ProtoExpression::StringBytes { .. }
-            | ProtoExpression::StringConcat { .. } => None,
+            | ProtoExpression::String { .. } => None,
             ProtoExpression::Variable {
                 var_offset,
                 dynamic_select,

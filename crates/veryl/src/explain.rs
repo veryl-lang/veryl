@@ -70,7 +70,7 @@ pub(crate) fn exec(code: Option<&str>, format: Format) -> Result<bool> {
     Ok(success)
 }
 
-fn render(code: Option<&str>, format: Format) -> Result<(String, bool)> {
+pub(crate) fn render(code: Option<&str>, format: Format) -> Result<(String, bool)> {
     let Lookup { docs, suggestions } = lookup(code);
     let success = !docs.is_empty();
 

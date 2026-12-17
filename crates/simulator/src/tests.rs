@@ -182,10 +182,7 @@ fn analyze_top_inner(
     let parser = Parser::parse(code, &"").unwrap();
     let analyzer = Analyzer::new(&metadata);
     let mut context = Context::default();
-    context.config.defines = defines
-        .iter()
-        .map(|x| veryl_parser::resource_table::insert_str(x))
-        .collect();
+    context.config.set_defines(defines);
     symbol_table::set_defines(&context.config.defines);
 
     let mut errors = vec![];
@@ -619,6 +616,7 @@ mod guarded_cover;
 mod hier;
 mod hier_ref;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

@@ -9,6 +9,7 @@ use crate::conv::checker::generic::check_generic_refereence;
 use crate::conv::checker::portability::check_initial_assign_system_function_args;
 use crate::conv::component_ref::conv_component_ref;
 use crate::conv::context::RuntimeFunctionEffect;
+use crate::conv::expression::integral_comptime;
 use crate::conv::instance::InstanceHistoryError;
 use crate::conv::package_const::PackageConstUse;
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent, UnitRecord};
@@ -30,7 +31,7 @@ use crate::symbol_table::{self, ResolveResult};
 use crate::tb_component::is_tb_namespace;
 use crate::r#unsafe::Unsafe;
 use crate::unsafe_table;
-use crate::value::Value;
+use crate::value::{Value, parse_integral_literal};
 use crate::{HashMap, HashSet, ir_error};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -3323,6 +3324,25 @@ pub fn eval_factor_symbol_external(
     ret
 }
 
+/// The value of `$define::NAME` given by a numeric `NAME=VALUE` define. Any
+/// other value stays opaque, as SystemVerilog text substitution.
+fn eval_define_value(
+    context: &mut Context,
+    path: &GenericSymbolPath,
+    token: TokenRange,
+) -> Option<Comptime> {
+    let [namespace, name] = path.paths.as_slice() else {
+        return None;
+    };
+    let value = context.config.define_values.get(&name.base())?;
+    if namespace.base() != resource_table::insert_str("$define") || !name.arguments.is_empty() {
+        return None;
+    }
+    let value = value.to_string();
+    let literal = parse_integral_literal(&value)?;
+    Some(integral_comptime(context, literal, token))
+}
+
 pub fn eval_factor_symbol(
     context: &mut Context,
     path: GenericSymbolPath,
@@ -3553,6 +3573,10 @@ pub fn eval_factor_symbol(
             return eval_struct_member(context, &symbol.found, &path, VarPath::default(), token);
         }
         SymbolKind::SystemVerilog => {
+            if let Some(x) = eval_define_value(context, &path, token) {
+                return Ok(ir::Factor::Value(x));
+            }
+
             let r#type = ir::Type::new(ir::TypeKind::SystemVerilog);
             let mut x = Comptime::from_type(r#type, ClockDomain::None, token);
 

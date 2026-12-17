@@ -287,7 +287,7 @@ impl Collector {
     }
 
     fn add_system_function_call(&mut self, context: &mut Context, call: &SystemFunctionCall) {
-        if let SystemFunctionKind::Readmemh(_, x) = &call.kind {
+        if let SystemFunctionKind::Readmemh(_, x) | SystemFunctionKind::Sformat(x, _) = &call.kind {
             for dst in x.local() {
                 self.add(context, dst);
             }
