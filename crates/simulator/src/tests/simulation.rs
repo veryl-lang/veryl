@@ -41070,3 +41070,49 @@ fn package_type_widths_ignore_same_named_locals() {
         }
     }
 }
+
+#[test]
+fn wide_select_of_defaulted_port() {
+    // The default `0` of an unconnected 256-bit input is a 32-bit expression.
+    // Kept at that width, a select of more than 64 bits of the port yields a
+    // malformed narrow value, and a conditional over it hit an unreachable.
+    use num_bigint::BigUint;
+    let code = r#"
+    module Child (
+        i_sel : input  logic         ,
+        i_wide: input  logic<256> = 0,
+        i_q   : input  logic<128>    ,
+        o_d   : output logic<128>    ,
+    ) {
+        assign o_d = if i_sel ? i_wide[255:128] : i_q;
+    }
+
+    module Top (
+        i_sel: input  logic     ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        inst u: Child (
+            i_sel,
+            i_q  ,
+            o_d  ,
+        );
+    }
+    "#;
+    let q = (BigUint::from(1u32) << 100u32) + 5u32;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i_q", Value::new_biguint(q.clone(), 128, false));
+        sim.set("i_sel", Value::new(0, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(*sim.get("o_d").unwrap().payload(), q, "{config:?}");
+        sim.set("i_sel", Value::new(1, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            *sim.get("o_d").unwrap().payload(),
+            BigUint::from(0u32),
+            "{config:?}"
+        );
+    }
+}
