@@ -3764,6 +3764,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             hierarchy: src.hierarchy.clone(),
             variable_meta: child_variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: src.nodump,
         };
 
         Ok(ProtoDeclaration {

@@ -507,6 +507,7 @@ impl ProtoModule {
                     hierarchy: vec![],
                     variable_meta: self.tb_variables.clone(),
                     children: Default::default(),
+                    nodump: false,
                 },
                 ff_base,
                 comb_base,
@@ -6692,6 +6693,7 @@ impl Conv<&air::Module> for ProtoModule {
                             hierarchy: Vec::new(),
                             variable_meta: variable_meta.clone(),
                             children: Arc::new(all_child_modules.clone()),
+                            nodump: false,
                         })
                     });
                 crate::ir::hier::inject(
@@ -7466,6 +7468,7 @@ impl Conv<&air::Module> for ProtoModule {
             hierarchy: vec![],
             variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: false,
         };
 
         let inst_layout = InstLayout::build_from_top(&module_variable_meta);

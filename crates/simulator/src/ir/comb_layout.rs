@@ -857,6 +857,7 @@ mod tests {
             hierarchy: vec![],
             variable_meta: Default::default(),
             children: std::sync::Arc::new(children),
+            nodump: false,
         }
     }
 

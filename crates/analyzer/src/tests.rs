@@ -5037,6 +5037,56 @@ fn mismatch_attribute_args() {
         errors[0],
         AnalyzerError::MismatchAttributeArgs { .. }
     ));
+
+    let code = r#"
+    module ModuleA {
+        #[nodump(foo)]
+        var a: logic;
+        assign a = 1;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn nodump_attribute() {
+    let code = r#"
+    interface InterfaceA {
+        var a: logic;
+    }
+    module ModuleB (
+        i: input  logic,
+        o: output logic,
+    ) {
+        assign o = i;
+    }
+    module ModuleA (
+        i: input  logic,
+        o: output logic,
+    ) {
+        #[nodump]
+        var a: logic;
+        #[nodump]
+        let b: logic = a;
+        #[nodump]
+        inst u_if: InterfaceA;
+        #[nodump]
+        inst u_b: ModuleB (
+            i: b    ,
+            o: u_if.a,
+        );
+        assign a = i;
+        assign o = u_if.a;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
