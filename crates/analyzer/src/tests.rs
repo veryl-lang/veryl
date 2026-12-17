@@ -16714,6 +16714,84 @@ fn invalid_logical_operand() {
 }
 
 #[test]
+fn function_without_return_value_in_expression() {
+    let code = |body: &str| {
+        format!(
+            r#"
+    package PackageA {{
+        function pf (a: input logic<8>) {{ $display("%0d", a); }}
+        function pg::<N: u32> (a: input logic<8>) {{ $display("%0d", a + N); }}
+    }}
+    interface InterfaceA {{
+        function h () {{ $display("h"); }}
+        function r () -> logic<8> {{ return 1; }}
+        modport mp {{ h: import, r: import }}
+    }}
+    module ModuleB (
+        i: input logic<8>,
+    ) {{
+        always_comb {{ $display("%0d", i); }}
+    }}
+    module ModuleA (
+        i_a: input   logic<8>       ,
+        o_a: output  logic<8>       ,
+        m  : modport InterfaceA::mp,
+    ) {{
+        function f (a: input logic<8>) {{ $display("%0d", a); }}
+        function g (a: input logic<8>) -> logic<8> {{ return a; }}
+        {body}
+    }}
+    "#
+        )
+    };
+
+    for (name, body) in [
+        ("f", "assign o_a = f(i_a);"),
+        ("f", "assign o_a = 1 + f(i_a);"),
+        ("f", "assign o_a = g(f(i_a));"),
+        ("f", "assign o_a = if f(i_a) ? 1 : 0;"),
+        (
+            "f",
+            "always_comb { if f(i_a) { o_a = 0; } else { o_a = 1; } }",
+        ),
+        ("f", "let a: logic<8> = f(i_a); assign o_a = a;"),
+        ("f", "assign o_a = i_a; inst u: ModuleB (i: f(i_a));"),
+        ("pf", "assign o_a = PackageA::pf(i_a);"),
+        ("pg", "assign o_a = PackageA::pg::<1>(i_a);"),
+        ("h", "assign o_a = m.h();"),
+        ("$display", "assign o_a = $display(\"%0d\", i_a);"),
+        ("$fwrite", "assign o_a = $fwrite(1);"),
+        ("$finish", "always_comb { o_a = $finish(); }"),
+    ] {
+        let errors = analyze_with_ir(&code(body));
+        let found: Vec<_> = errors
+            .iter()
+            .filter(|x| {
+                matches!(x, AnalyzerError::InvalidFactor { identifier: Some(x), .. } if x == name)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{body}: {errors:?}");
+    }
+
+    // With a return value, unknown to have none, or called as a statement.
+    for body in [
+        "assign o_a = g(i_a) + m.r();",
+        "assign o_a = $sv::f(i_a);",
+        "assign o_a = $fopen(1);",
+        "always_comb { o_a = i_a; f(i_a); m.h(); $display(\"%0d\", i_a); }",
+        "always_comb { o_a = i_a; PackageA::pf(i_a); PackageA::pg::<1>(i_a); }",
+    ] {
+        let errors = analyze_with_ir(&code(body));
+        assert!(
+            !errors
+                .iter()
+                .any(|x| matches!(x, AnalyzerError::InvalidFactor { .. })),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_factor() {
     let code = r#"
     module ModuleA {
@@ -23480,7 +23558,9 @@ fn mismatch_function_arity_system_function() {
 
     let code = r#"
     module ModuleA {
-        let _a: u32 = $readmemh("file.hex");
+        initial {
+            $readmemh("file.hex");
+        }
     }
     "#;
 

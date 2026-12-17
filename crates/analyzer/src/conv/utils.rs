@@ -2372,6 +2372,19 @@ pub fn build_for_statement(
     ))]))
 }
 
+/// Whether a call of `symbol` has a value.  What is not known to have none, as
+/// a SystemVerilog function, is taken to have one.
+fn has_return_value(symbol: &Symbol) -> bool {
+    match &symbol.kind {
+        SymbolKind::SystemFunction(x) => !x.is_task,
+        SymbolKind::Function(x) => x.ret.is_some(),
+        SymbolKind::ModportFunctionMember(x) => {
+            symbol_table::get(x.function).is_none_or(|x| has_return_value(&x))
+        }
+        _ => true,
+    }
+}
+
 pub fn eval_function_call(
     context: &mut Context,
     value: &IdentifierFactor,
@@ -2416,6 +2429,16 @@ pub fn eval_function_call(
 
         let resolved_path = context.resolve_path(value.expression_identifier.as_ref().into());
         let symbol = symbol_table::resolve(&resolved_path).map_err(|_| ir_error!(token))?;
+
+        if !has_return_value(&symbol.found) {
+            context.insert_error(AnalyzerError::invalid_factor(
+                Some(&symbol.found.token.text.to_string()),
+                "function without return value",
+                &token,
+                &[],
+            ));
+            return Err(ir_error!(token));
+        }
 
         match &symbol.found.kind {
             SymbolKind::SystemFunction(_) => {

@@ -10,6 +10,8 @@ use veryl_parser::veryl_token::{Token, VerylToken};
 pub struct SvSystemFunction {
     pub name: String,
     pub ports: Vec<(String, Direction)>,
+    /// A system task, which returns nothing.
+    pub is_task: bool,
 }
 
 impl SvSystemFunction {
@@ -20,6 +22,14 @@ impl SvSystemFunction {
                 .iter()
                 .map(|(name, direction)| (name.to_string(), *direction))
                 .collect(),
+            is_task: false,
+        }
+    }
+
+    pub fn task(name: &str, ports: &[(&str, Direction)]) -> Self {
+        Self {
+            is_task: true,
+            ..Self::new(name, ports)
         }
     }
 }
@@ -68,7 +78,10 @@ pub fn insert_symbols(symbol_table: &mut SymbolTable, namespace: &Namespace) {
         }
         namespace.pop();
 
-        let property = SystemFuncitonProperty { ports };
+        let property = SystemFuncitonProperty {
+            ports,
+            is_task: func.is_task,
+        };
         let symbol = Symbol::new(
             &token,
             SymbolKind::SystemFunction(property),
@@ -84,24 +97,24 @@ pub fn insert_symbols(symbol_table: &mut SymbolTable, namespace: &Namespace) {
 pub fn sv_system_functions() -> Vec<SvSystemFunction> {
     vec![
         // Simulation control system tasks
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$stop",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$finish",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new("$exit", &[]),
+        SvSystemFunction::task("$exit", &[]),
         // Veryl native testbench system tasks
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assert",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assert_continue",
             // it has optional args but not supported
             &[],
@@ -121,12 +134,12 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$printtimescale",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$timeformat",
             // it has optional args but not supported
             &[],
@@ -217,73 +230,73 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
         SvSystemFunction::new("$onehot0", &[("expression", Direction::Input)]),
         SvSystemFunction::new("$isunknown", &[("expression", Direction::Input)]),
         // Severity system tasks
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fatal",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$error",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$warning",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$info",
             // it has optional args but not supported
             &[],
         ),
         // Assertion control system tasks
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$asserton",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertoff",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertkill",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertpasson",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertpassoff",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertfailon",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertfailoff",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertnonvacuouson",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertvacuousoff",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$assertcontrol",
             // it has optional args but not supported
             &[("control_type", Direction::Input)],
@@ -366,8 +379,8 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         // Predefined coverage system tasks and system functions
-        SvSystemFunction::new("$set_coverage_db_name", &[("filename", Direction::Input)]),
-        SvSystemFunction::new("$load_coverage_db", &[("filename", Direction::Input)]),
+        SvSystemFunction::task("$set_coverage_db_name", &[("filename", Direction::Input)]),
+        SvSystemFunction::task("$load_coverage_db", &[("filename", Direction::Input)]),
         SvSystemFunction::new("$get_coverage", &[]),
         // Probabilistic distribution functions
         SvSystemFunction::new(
@@ -432,7 +445,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         // Stochastic analysis tasks and functions
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$q_initialize",
             &[
                 ("q_id", Direction::Input),
@@ -441,7 +454,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("status", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$q_add",
             &[
                 ("q_id", Direction::Input),
@@ -450,7 +463,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("status", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$q_remove",
             &[
                 ("q_id", Direction::Input),
@@ -463,7 +476,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             "$q_full",
             &[("q_id", Direction::Input), ("status", Direction::Output)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$q_exam",
             &[
                 ("q_id", Direction::Input),
@@ -473,7 +486,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         // Programmable logic array modeling system tasks
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$and$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -481,7 +494,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$and$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -489,7 +502,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$and$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -497,7 +510,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$and$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -505,7 +518,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$nand$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -513,7 +526,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$nand$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -521,7 +534,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$nand$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -529,7 +542,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$nand$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -537,7 +550,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$or$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -545,7 +558,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$or$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -553,7 +566,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$or$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -561,7 +574,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$or$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -569,7 +582,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$nor$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -577,7 +590,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$nor$array",
             &[
                 ("memory_identifier", Direction::Input),
@@ -585,7 +598,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$async$nor$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -593,7 +606,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("output_terms", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sync$nor$plane",
             &[
                 ("memory_identifier", Direction::Input),
@@ -605,195 +618,195 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
         SvSystemFunction::new("$system", &[("terminal_command_line", Direction::Input)]),
         SvSystemFunction::new("$stacktrace;", &[]),
         // Input/output system tasks and system functions
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$display",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$displayb",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$displayo",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$displayh",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$write",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$writeb",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$writeo",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$writeh",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$strobe",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$strobeb",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$strobeo",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$strobeh",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$monitor",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$monitorb",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$monitoro",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$monitorh",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new("$monitoron", &[]),
-        SvSystemFunction::new("$monitoroff", &[]),
+        SvSystemFunction::task("$monitoron", &[]),
+        SvSystemFunction::task("$monitoroff", &[]),
         SvSystemFunction::new(
             "$fopen",
             // it has optional args but not supported
             &[("filename", Direction::Input)],
         ),
-        SvSystemFunction::new("$fclose", &[("fd", Direction::Input)]),
-        SvSystemFunction::new(
+        SvSystemFunction::task("$fclose", &[("fd", Direction::Input)]),
+        SvSystemFunction::task(
             "$fdisplay",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fdisplayb",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fdisplayo",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fdisplayh",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fwrite",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fwriteb",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fwriteo",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fwriteh",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fstrobe",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fstrobeb",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fstrobeo",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fstrobeh",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fmonitor",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fmonitorb",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fmonitoro",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fmonitorh",
             // it has optional args but not supported
             &[("fd", Direction::Input)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$swrite",
             // it has optional args but not supported
             &[("output_var", Direction::Output)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$swriteb",
             // it has optional args but not supported
             &[("output_var", Direction::Output)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$swriteo",
             // it has optional args but not supported
             &[("output_var", Direction::Output)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$swriteh",
             // it has optional args but not supported
             &[("output_var", Direction::Output)],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$sformat",
             // it has optional args but not supported
             &[
@@ -843,7 +856,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         SvSystemFunction::new("$rewind", &[("fd", Direction::Input)]),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$fflush",
             // it has optional args but not supported
             &[],
@@ -855,7 +868,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
         ),
         SvSystemFunction::new("$feof", &[("fd", Direction::Input)]),
         // Loading memory array data from a file
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$readmemb",
             // it has optional args but not supported
             &[
@@ -863,7 +876,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("memory_name", Direction::Output),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$readmemh",
             // it has optional args but not supported
             &[
@@ -872,7 +885,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         // Writing memory array data to a file
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$writememb",
             // it has optional args but not supported
             &[
@@ -880,7 +893,7 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
                 ("memory_name", Direction::Input),
             ],
         ),
-        SvSystemFunction::new(
+        SvSystemFunction::task(
             "$writememh",
             // it has optional args but not supported
             &[
@@ -898,32 +911,32 @@ pub fn sv_system_functions() -> Vec<SvSystemFunction> {
             ],
         ),
         // Value change dump (VCD) files
-        SvSystemFunction::new("$dumpfile", &[("filename", Direction::Input)]),
-        SvSystemFunction::new(
+        SvSystemFunction::task("$dumpfile", &[("filename", Direction::Input)]),
+        SvSystemFunction::task(
             "$dumpvars",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new("$dumpoff", &[]),
-        SvSystemFunction::new("$dumpon", &[]),
-        SvSystemFunction::new("$dumpall", &[]),
-        SvSystemFunction::new("$dumplimit", &[("filesize", Direction::Input)]),
-        SvSystemFunction::new("$dumpflush", &[]),
-        SvSystemFunction::new(
+        SvSystemFunction::task("$dumpoff", &[]),
+        SvSystemFunction::task("$dumpon", &[]),
+        SvSystemFunction::task("$dumpall", &[]),
+        SvSystemFunction::task("$dumplimit", &[("filesize", Direction::Input)]),
+        SvSystemFunction::task("$dumpflush", &[]),
+        SvSystemFunction::task(
             "$dumpports",
             // it has optional args but not supported
             &[],
         ),
-        SvSystemFunction::new("$dumpportsoff", &[("filename", Direction::Input)]),
-        SvSystemFunction::new("$dumpportson", &[("filename", Direction::Input)]),
-        SvSystemFunction::new("$dumpportsall", &[("filename", Direction::Input)]),
-        SvSystemFunction::new(
+        SvSystemFunction::task("$dumpportsoff", &[("filename", Direction::Input)]),
+        SvSystemFunction::task("$dumpportson", &[("filename", Direction::Input)]),
+        SvSystemFunction::task("$dumpportsall", &[("filename", Direction::Input)]),
+        SvSystemFunction::task(
             "$dumpportslimit",
             &[
                 ("filelimit", Direction::Input),
                 ("filename", Direction::Input),
             ],
         ),
-        SvSystemFunction::new("$dumpportsflush", &[("filename", Direction::Input)]),
+        SvSystemFunction::task("$dumpportsflush", &[("filename", Direction::Input)]),
     ]
 }
