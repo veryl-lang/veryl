@@ -5299,6 +5299,145 @@ module M (
 }
 
 #[test]
+fn copied_global_function_fills_default_arguments() {
+    // `relay` leaves `T` of `inner` to its default, which names `cfg_pkg` of
+    // `dep`, not the one visible from `M`.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+    type data_t = logic<8>;
+}
+pub function inner::<W: u32, T: type = cfg_pkg::data_t> (x: input logic<32>) -> logic<32> {
+    var t: T;
+    t = x as T;
+    return t + W;
+}
+pub function relay::<W: u32 = cfg_pkg::W> (x: input logic<32>) -> logic<32> {
+    return inner::<W>(x);
+}
+"#;
+    let root = r#"
+package cfg_pkg {
+    const W: u32 = 4;
+    type data_t = logic<4>;
+}
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {
+    assign a = dep::relay::<>(x);
+    assign b = dep::relay::<cfg_pkg::W>(x);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    for expect in [
+        "always_comb a = dep___relay__dep_cfg_pkg_W(x);",
+        "always_comb b = dep___relay__cfg_pkg_W(x);",
+        "return dep___inner__dep_cfg_pkg_W__dep_cfg_pkg_data_t(x);",
+        "return dep___inner__cfg_pkg_W__dep_cfg_pkg_data_t(x);",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+    for (args, package) in [
+        ("dep_cfg_pkg_W__dep_cfg_pkg_data_t", "dep_cfg_pkg"),
+        ("cfg_pkg_W__dep_cfg_pkg_data_t", "root_cfg_pkg"),
+    ] {
+        let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+        assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+        let body = ret.split(&head).nth(1).unwrap();
+        let body = body.split("endfunction").next().unwrap();
+        assert!(body.contains("dep_cfg_pkg::data_t t;"), "{ret}");
+        assert!(body.contains(&format!("return t + {package}::W;")), "{ret}");
+    }
+}
+
+#[test]
+fn copied_global_function_expands_alias_argument() {
+    // `AP` of `dep` names `cfg_pkg` of `dep`, not the one visible from `M`.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+}
+pub alias package AP = cfg_pkg;
+pub function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+    return x + W;
+}
+pub function relay::<W: u32> (x: input logic<32>) -> logic<32> {
+    return inner::<W>(x);
+}
+pub function plain (x: input logic<32>) -> logic<32> {
+    return relay::<AP::W>(x);
+}
+"#;
+    let root = r#"
+package cfg_pkg {
+    const W: u32 = 4;
+}
+alias package AP = cfg_pkg;
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {
+    assign a = dep::plain(x);
+    assign b = dep::relay::<AP::W>(x);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    assert!(
+        ret.contains("always_comb b = dep___relay__cfg_pkg_W(x);"),
+        "{ret}"
+    );
+    assert!(
+        ret.contains("return dep___relay__dep_cfg_pkg_W(x);"),
+        "{ret}"
+    );
+    for (args, package) in [
+        ("cfg_pkg_W", "root_cfg_pkg"),
+        ("dep_cfg_pkg_W", "dep_cfg_pkg"),
+    ] {
+        let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+        assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+        let body = ret.split(&head).nth(1).unwrap();
+        let body = body.split("endfunction").next().unwrap();
+        assert!(body.contains(&format!("return x + {package}::W;")), "{ret}");
+    }
+}
+
+#[test]
+fn global_function_calls_with_inferred_arguments() {
+    let code = r#"
+function inner::<W: u32 = 8> (x: input logic<W>) -> logic<W> {
+    return x;
+}
+function relay (y: input logic<4>) -> logic<4> {
+    return inner(y);
+}
+module M (
+    y: input  logic<4>,
+    o: output logic<4>,
+) {
+    assign o = relay(y);
+}
+"#;
+
+    let ret = emit_with_default(code);
+    assert!(ret.contains("return __inner__4(y);"), "{ret}");
+    assert_eq!(
+        ret.matches("function automatic logic [4-1:0] __inner__4(")
+            .count(),
+        1,
+        "{ret}"
+    );
+    assert!(!ret.contains("__inner__8"), "{ret}");
+}
+
+#[test]
 fn regression_cast_to_positive_type_balanced_parens() {
     // `as p8/p16/p32/p64` must emit balanced parentheses (previously the
     // closing `))` was missing, producing invalid SystemVerilog).
