@@ -40918,6 +40918,66 @@ fn generic_function_arguments_of_same_named_packages() {
 }
 
 #[test]
+fn generic_function_relayed_in_another_project() {
+    let lib = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub function inner::<W: u32, T: type = cfg_pkg::data_t> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + W;
+    }
+    pub function relay::<W: u32 = cfg_pkg::W> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    pub package FuncPkg {
+        function func (x: input logic<32>) -> logic<32> {
+            return relay::<cfg_pkg::W>(x);
+        }
+    }
+    pub module Sub (
+        x: input  logic<32>,
+        y: output logic<32>,
+    ) {
+        assign y = relay::<cfg_pkg::W>(x);
+    }
+    "#;
+    let top = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+    }
+    module Top (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+        c: output logic<32>,
+        d: output logic<32>,
+    ) {
+        assign a = lib::FuncPkg::func(x);
+        inst u: lib::Sub (x, y: b);
+        assign c = lib::relay::<>(x);
+        assign d = lib::relay::<cfg_pkg::W>(x);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("a", 263), ("b", 263), ("c", 263), ("d", 259)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn isunknown() {
     let code = r#"
     module Top (

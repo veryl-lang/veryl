@@ -140,16 +140,14 @@ impl Signature {
     pub fn from_path(context: &mut Context, mut path: GenericSymbolPath) -> Option<Self> {
         let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
 
-        // A global function is emitted into the caller namespace, so qualify its
-        // arguments as seen from there. This goes before the maps are applied:
-        // the arguments they bring in are already qualified.
-        if path.is_generic()
-            && let (Some(current), Some(root)) =
-                (context.current_namespace(), context.root_namespace())
-            && symbol_table::resolve(&path).is_ok_and(|x| x.found.is_global_function())
+        // A function is converted as part of the component the conversion
+        // started from, so the arguments of a global function are spelled as
+        // seen from there.
+        if let (Some(current), Some(root)) = (context.current_namespace(), context.root_namespace())
         {
+            // Imports are those around the call, which can be in a block of `current`.
             path.resolve_imported(scope, &define_context, None);
-            path.append_namespace_path(&current, &root);
+            path.qualify_global_function_arguments(&current, &root);
         }
 
         // Apply generic maps before unaliasing: an alias reached through a

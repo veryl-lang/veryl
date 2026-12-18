@@ -839,14 +839,7 @@ impl ReferenceTable {
             }
 
             let refers_global_function =
-                symbol_table::resolve((&path.generic_path(), target_namespace))
-                    .is_ok_and(|x| x.found.is_global_function());
-            // This goes before the map is applied: the arguments it brings in are
-            // already spelled for `caller`.
-            if refers_global_function {
-                path.unalias(None);
-                path.append_namespace_path(target_namespace, caller);
-            }
+                path.qualify_global_function_arguments(target_namespace, caller);
 
             path.apply_map(generic_maps);
             path.unalias(None);
@@ -861,6 +854,28 @@ impl ReferenceTable {
             if let Ok(path_symbol) = symbol_table::resolve((&path.generic_path(), target_namespace))
             {
                 let ith = path.len() - 1;
+                if is_global_func && refers_global_function {
+                    // The calls in a global function are recorded as written,
+                    // without the inferred and default arguments.
+                    if generic_inference_table::apply_inferred_args(path, &path_symbol.found)
+                        == generic_inference_table::InferredApply::Applied
+                    {
+                        for arg in &mut path.paths[ith].arguments {
+                            arg.apply_map(generic_maps);
+                        }
+                    }
+                    let params = path_symbol.found.generic_parameters();
+                    let n_args = path.paths[ith].arguments.len();
+                    for (_, param) in params.iter().skip(n_args) {
+                        let Some(default) = &param.default_value else {
+                            break;
+                        };
+                        let mut arg = default.clone();
+                        arg.qualify_default_argument(&path_symbol.found, caller);
+                        arg.unalias(None);
+                        path.paths[ith].arguments.push(arg);
+                    }
+                }
                 Self::insert_generic_instance(
                     path,
                     ith,
