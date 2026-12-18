@@ -7,7 +7,9 @@
 //! four-state values to two-state types, and nothing drives X or Z.
 
 use crate::value::words_for;
-use crate::{ClockPort, InputPort, ModportRef, OutputPort, ResetPort, Result, SimCtx, Value, bail};
+use crate::{
+    ClockPort, Error, InputPort, ModportRef, OutputPort, ResetPort, Result, SimCtx, Value, bail,
+};
 use num_bigint::{BigInt, BigUint, Sign};
 use smallvec::SmallVec;
 use std::fmt;
@@ -80,7 +82,8 @@ pub trait Packed: Sized {
     /// Writes the value into the bits `[offset, offset + width)` of `words`.
     fn pack(&self, words: &mut [u64], offset: u32, width: u32);
 
-    /// The value of a [`Value`], whose X and Z bits read as 0.
+    /// The value of a [`Value`], whose X and Z bits read as 0. Its width must
+    /// be one the type takes; `TryFrom<&Value>` goes by the value instead.
     fn from_value(value: &Value) -> Result<Self> {
         let Value::Bits {
             words,
@@ -94,12 +97,7 @@ pub trait Packed: Sized {
             );
         };
         check_width::<Self>("a value", *width)?;
-        let words: SmallVec<[u64; 4]> = words
-            .iter()
-            .enumerate()
-            .map(|(i, w)| w & !mask_xz.get(i).copied().unwrap_or(0))
-            .collect();
-        Self::unpack(&words, 0, *width)
+        Self::unpack(&two_state(words, mask_xz), 0, *width)
     }
 
     /// The value as a [`Value`] of `width` bits.
@@ -143,6 +141,15 @@ pub trait Enum: FixedWidth + Copy + 'static {
 
 fn type_name<T>() -> &'static str {
     std::any::type_name::<T>()
+}
+
+/// `words` with the X and Z bits of `mask_xz` read as 0.
+fn two_state(words: &[u64], mask_xz: &[u64]) -> SmallVec<[u64; 4]> {
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| w & !mask_xz.get(i).copied().unwrap_or(0))
+        .collect()
 }
 
 fn check_width<T: Packed>(what: &str, width: u32) -> Result<()> {
@@ -484,6 +491,109 @@ impl<T: Packed, const N: usize> Packed for [T; N] {
     }
 }
 
+/// The value of `value` as a `T`, by the value rather than its width: bits
+/// wider than `T` takes are narrowed if the bits dropped only extend the
+/// value kept, by zeros or, when `T` is `signed`, by its sign bit. The shared
+/// body of the `TryFrom<&Value>` impls.
+#[doc(hidden)]
+pub fn try_from_value<T: Packed>(value: &Value, signed: bool) -> Result<T> {
+    let Value::Bits {
+        words,
+        mask_xz,
+        width,
+    } = value
+    else {
+        return T::from_value(value); // reports that it is not bits
+    };
+    let width = *width;
+    if T::fits(width) {
+        return T::from_value(value);
+    }
+    // The widest width `T` takes, below the value's.
+    let Some(narrow) = (1..width).rev().find(|x| T::fits(*x)) else {
+        bail!(
+            "a value of {width} bits cannot be converted to `{}`",
+            type_name::<T>()
+        );
+    };
+    let words = two_state(words, mask_xz);
+    let extension = if signed && get_bits(&words, narrow - 1, 1) != 0 {
+        u64::MAX
+    } else {
+        0
+    };
+    let mut pos = narrow;
+    while pos < width {
+        let chunk = (width - pos).min(64);
+        if get_bits(&words, pos, chunk) != extension & mask(chunk) {
+            bail!(
+                "the value of {width} bits does not fit `{}`",
+                type_name::<T>()
+            );
+        }
+        pos += chunk;
+    }
+    T::unpack(&words, 0, narrow)
+}
+
+// `TryFrom<&Value>` is implemented type by type: the coherence rules allow no
+// blanket impl over `T: Packed`. Unlike `Packed::from_value`, it goes by the
+// value: the 32 bits of an unsized literal `7` convert to a `u8`. A `Value`
+// does not know its signedness: the top bit of one no wider than a signed
+// type is its sign, so 8 bits of 200 are -56 as an `i32`.
+
+macro_rules! try_from_value {
+    ($signed:literal: $($ty:ty),*) => {$(
+        impl TryFrom<&Value> for $ty {
+            type Error = Error;
+
+            fn try_from(value: &Value) -> Result<Self> {
+                try_from_value(value, $signed)
+            }
+        }
+    )*};
+}
+
+try_from_value!(false: bool, u8, u16, u32, u64, u128, BigUint);
+try_from_value!(true: i8, i16, i32, i64, i128, BigInt);
+
+impl<const S: bool, const N: usize, const B: usize, const OM: u8> TryFrom<&Value>
+    for bnum::Integer<S, N, B, OM>
+{
+    type Error = Error;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        try_from_value(value, S)
+    }
+}
+
+/// The width must be one the array takes: it decides the elements' width, so
+/// a value is not narrowed.
+impl<T: Packed, const N: usize> TryFrom<&Value> for [T; N] {
+    type Error = Error;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::from_value(value)
+    }
+}
+
+/// A clone, whatever the value is: X and Z are kept.
+impl TryFrom<&Value> for Value {
+    type Error = Error;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Ok(value.clone())
+    }
+}
+
+impl TryFrom<&Value> for String {
+    type Error = Error;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        value.as_str().map(|x| x.to_string())
+    }
+}
+
 /// What supplies a modport's members: a [`ModportRef`] a test module
 /// passed to a method, or anything else naming ports by member.
 pub trait MemberSource {
@@ -750,5 +860,105 @@ mod tests {
         assert_eq!(u8::from_value(&value).unwrap(), 0b1010);
         assert!(bool::from_value(&value).is_err());
         assert_eq!(0xau8.to_value(4), Value::from_u64(0xa, 4));
+    }
+
+    fn bits(words: &[u64], width: u32) -> Value {
+        Value::from_bits(SmallVec::from_slice(words), SmallVec::new(), width)
+    }
+
+    /// The integer `-1` of `width` bits.
+    fn ones(width: u32) -> Value {
+        bits(&[u64::MAX; 8], width)
+    }
+
+    #[test]
+    fn try_from_value_goes_by_the_value() {
+        for width in [4, 8, 32, 64, 65, 128, 200] {
+            let value = Value::from_u64(7, width);
+            assert_eq!(u8::try_from(&value).unwrap(), 7);
+            assert_eq!(i8::try_from(&value).unwrap(), 7);
+            assert_eq!(u64::try_from(&value).unwrap(), 7);
+            assert_eq!(u128::try_from(&value).unwrap(), 7);
+            assert_eq!(i128::try_from(&value).unwrap(), 7);
+            assert_eq!(BigUint::try_from(&value).unwrap(), BigUint::from(7u8));
+
+            let value = ones(width);
+            assert_eq!(i8::try_from(&value).unwrap(), -1);
+            assert_eq!(i64::try_from(&value).unwrap(), -1);
+            assert_eq!(i128::try_from(&value).unwrap(), -1);
+            assert_eq!(BigInt::try_from(&value).unwrap(), BigInt::from(-1));
+        }
+
+        assert!(bool::try_from(&Value::from_u64(1, 32)).unwrap());
+        assert!(bool::try_from(&Value::from_u64(2, 32)).is_err());
+
+        assert_eq!(u8::try_from(&Value::from_u64(255, 32)).unwrap(), 255);
+        let err = u8::try_from(&Value::from_u64(256, 32)).unwrap_err();
+        assert_eq!(err.to_string(), "the value of 32 bits does not fit `u8`");
+        assert!(u8::try_from(&ones(32)).is_err());
+        // Only the top bit is lost.
+        assert!(u8::try_from(&bits(&[7, 0, 1], 129)).is_err());
+        assert!(u128::try_from(&bits(&[7, 0, 1], 129)).is_err());
+
+        let int = |x: i32| i8::try_from(&Value::from(x));
+        assert_eq!(int(127).unwrap(), 127);
+        assert_eq!(int(-128).unwrap(), -128);
+        assert!(int(128).is_err());
+        assert!(int(200).is_err());
+        assert!(int(-129).is_err());
+
+        assert!(u8::try_from(&Value::from_u64(0, 0)).is_err());
+    }
+
+    #[test]
+    fn try_from_value_bnum() {
+        use bnum::types::{I256, U256};
+        let seven = Value::from_u64(7, 512);
+        assert_eq!(
+            U256::try_from(&seven).unwrap(),
+            U256::try_from(7u64).unwrap()
+        );
+        assert_eq!(
+            I256::try_from(&ones(512)).unwrap(),
+            I256::try_from(-1i64).unwrap()
+        );
+        assert!(U256::try_from(&ones(257)).is_err());
+        assert_eq!(
+            bnum::Int::<3>::try_from(&ones(32)).unwrap(),
+            bnum::Int::<3>::try_from(-1i64).unwrap()
+        );
+        assert!(bnum::Int::<3>::try_from(&Value::from_u64(1 << 23, 32)).is_err());
+    }
+
+    #[test]
+    fn try_from_value_array_needs_its_width() {
+        let array = |width| <[u8; 2]>::try_from(&Value::from_u64(0x102, width));
+        assert_eq!(array(16).unwrap(), [2, 1]);
+        assert!(array(32).is_err());
+    }
+
+    #[test]
+    fn try_from_value_reads_xz_as_zero() {
+        // X and Z in the bits kept and in those dropped.
+        let value = Value::from_bits(
+            SmallVec::from_slice(&[0xf00f]),
+            SmallVec::from_slice(&[0xf005]),
+            32,
+        );
+        assert_eq!(u8::try_from(&value).unwrap(), 0b1010);
+        assert_eq!(Value::try_from(&value).unwrap(), value);
+    }
+
+    #[test]
+    fn try_from_value_string() {
+        fn get<T: for<'a> TryFrom<&'a Value, Error = Error>>(value: &Value) -> Result<T> {
+            value.try_into()
+        }
+        let text = Value::from("7");
+        assert_eq!(get::<String>(&text).unwrap(), "7");
+        // Text is not parsed.
+        assert!(get::<u8>(&text).is_err());
+        assert!(get::<String>(&Value::from(7u8)).is_err());
+        assert!(get::<u8>(&Value::Unit).is_err());
     }
 }
