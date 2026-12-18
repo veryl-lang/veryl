@@ -1,8 +1,9 @@
 use crate::HashMap;
-use crate::ir::{Comptime, FuncPath, Function, VarId, VarPath, Variable};
+use crate::ir::{Comptime, Declaration, FuncPath, Function, VarId, VarPath, Variable};
 use crate::symbol::Direction;
 use indent::indent_all_by;
 use std::fmt;
+use std::sync::Arc;
 use veryl_parser::resource_table::StrId;
 
 #[derive(Clone)]
@@ -13,6 +14,11 @@ pub struct Interface {
     pub variables: HashMap<VarId, Variable>,
     pub functions: HashMap<VarId, Function>,
     pub modports: HashMap<StrId, Vec<(StrId, Direction)>>,
+    /// Logic of the body, copied into the module of each instance.
+    pub declarations: Arc<Vec<Declaration>>,
+    /// Variables declared inside a process or a function, which are not
+    /// members.
+    pub local_variables: Arc<HashMap<VarId, Variable>>,
 }
 
 impl Interface {
@@ -43,6 +49,11 @@ impl fmt::Display for Interface {
         }
 
         for (_, x) in functions {
+            let text = format!("{}\n", x);
+            ret.push_str(&indent_all_by(2, text));
+        }
+
+        for x in self.declarations.iter() {
             let text = format!("{}\n", x);
             ret.push_str(&indent_all_by(2, text));
         }

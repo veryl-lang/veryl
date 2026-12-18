@@ -1466,6 +1466,15 @@ pub struct Variable {
     pub nodump: bool,
 }
 
+fn fit_width(mut value: Value, width: usize) -> Value {
+    if value.width() >= width {
+        value.trunc(width);
+        value
+    } else {
+        value.expand(width, true).into_owned()
+    }
+}
+
 impl Variable {
     /// Writes in `initial` are not drivers (`#[allow(initial_assign)]`).
     pub fn allow_initial_assign(&self) -> bool {
@@ -1500,6 +1509,14 @@ impl Variable {
             vec![0u32.into(); total_array]
         };
         let array_path_offsets = vec![0; r#type.array.dims()];
+        // An initial value such as a port default keeps the width of its
+        // expression; hold it at the declared width, as a write would.
+        let value = match r#type.total_width() {
+            Some(width) if !r#type.is_string() => {
+                value.into_iter().map(|x| fit_width(x, width)).collect()
+            }
+            _ => value,
+        };
 
         Self {
             id,
@@ -1523,7 +1540,7 @@ impl Variable {
     pub fn set_value(
         &mut self,
         index: &[usize],
-        mut value: Value,
+        value: Value,
         range: Option<(usize, usize)>,
     ) -> bool {
         let Some(index) = self.r#type.array.calc_index(index) else {
@@ -1540,13 +1557,7 @@ impl Variable {
             return true;
         }
         if let Some(total_width) = self.total_width() {
-            let value_width = value.width();
-            let value = if value_width >= total_width {
-                value.trunc(total_width);
-                value
-            } else {
-                value.expand(total_width, true).into_owned()
-            };
+            let value = fit_width(value, total_width);
 
             if let Some(x) = self.value.get_mut(index) {
                 if let Some((beg, end)) = range {

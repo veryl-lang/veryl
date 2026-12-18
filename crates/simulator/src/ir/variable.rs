@@ -848,6 +848,23 @@ pub fn test_module_storage(
     ret
 }
 
+impl ModuleVariableMeta {
+    /// The instance's name below its parent, generate blocks included.
+    pub fn qualified_name(&self) -> String {
+        qualified_name(&self.hierarchy, self.name)
+    }
+}
+
+fn qualified_name(hierarchy: &[StrId], name: StrId) -> String {
+    let mut ret = String::new();
+    for x in hierarchy {
+        ret.push_str(&x.to_string());
+        ret.push('.');
+    }
+    ret.push_str(&name.to_string());
+    ret
+}
+
 /// Hierarchical variable tree with resolved pointers into the flat buffers.
 /// A module's own variables are resolved; its children are resolved from the
 /// shared metadata when asked for, since a large design holds far more
@@ -1011,6 +1028,29 @@ impl ModuleVariables {
         self.children
             .iter()
             .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
+    }
+
+    /// See `ModuleVariableMeta::qualified_name`.
+    pub fn qualified_name(&self) -> String {
+        qualified_name(&self.hierarchy, self.name)
+    }
+
+    /// The variables `path` names, here or through child instances.  An
+    /// instance in a generate block is addressed by its full path
+    /// (`dut.g[0].u.x`), as testbench references address it.  Scopes of one
+    /// module may hold variables of the same path, so there can be several.
+    pub fn find_variables(&self, path: &VarPath) -> Vec<Variable> {
+        let mut ret = vec![];
+        for child in self.children.iter() {
+            if let Some(n) = air::qualified_prefix_len(&child.hierarchy, child.name, &path.0)
+                && n < path.0.len()
+            {
+                let child = ModuleVariables::new(child, self.ff_base, self.comb_base);
+                ret.extend(child.find_variables(&VarPath::from_slice(&path.0[n..])));
+            }
+        }
+        ret.extend(self.variables.values().filter(|x| x.path == *path).cloned());
+        ret
     }
 
     /// The children that belong in a dumped waveform. `#[nodump]` instances

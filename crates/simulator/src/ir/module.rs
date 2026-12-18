@@ -5013,7 +5013,7 @@ fn compute_scc_stats(sorted: &[ProtoStatement]) -> (usize, usize, usize) {
 pub(crate) fn build_offset_path_map(meta: &ModuleVariableMeta) -> HashMap<VarOffset, String> {
     let mut map = HashMap::default();
     fn walk(meta: &ModuleVariableMeta, prefix: &str, out: &mut HashMap<VarOffset, String>) {
-        let name = meta.name.to_string();
+        let name = meta.qualified_name();
         let mod_prefix = if prefix.is_empty() {
             name.clone()
         } else {
