@@ -1,9 +1,11 @@
-use crate::ir::{ModuleVariables, Value, read_native_value};
+use crate::HashMap;
+use crate::ir::{ModuleVariables, Value, Variable, read_native_value};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use vcd::{self, SimulationCommand, TimescaleUnit};
 use veryl_metadata::WaveFormTimescale;
+use veryl_parser::resource_table::StrId;
 
 /// Write adapter backed by a shared `Vec<u8>`, used in tests to capture VCD output.
 pub struct SharedVec(pub Arc<Mutex<Vec<u8>>>);
@@ -353,15 +355,23 @@ impl WaveDumper {
     }
 
     pub fn add_module(&mut self, name: &str) {
+        self.add_scope(
+            name,
+            vcd::ScopeType::Module,
+            fst_writer::FstScopeType::Module,
+        );
+    }
+
+    fn add_scope(&mut self, name: &str, vcd: vcd::ScopeType, fst: fst_writer::FstScopeType) {
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
-                v.writer.add_module(name).unwrap();
+                v.writer.scope_def(vcd, name).unwrap();
             }
             WaveDumperKind::Fst(f) => match &mut f.state {
                 FstState::Header(h) => {
-                    h.scope(name, "", fst_writer::FstScopeType::Module).unwrap();
+                    h.scope(name, "", fst).unwrap();
                 }
-                _ => panic!("FST: add_module called after header finished"),
+                _ => panic!("FST: add_scope called after header finished"),
             },
         }
     }
@@ -489,11 +499,29 @@ impl WaveDumper {
     pub fn setup_module(&mut self, module_vars: &ModuleVariables, dump_vars: &mut Vec<DumpVar>) {
         self.add_module(&sanitize_wave_name(&module_vars.name.to_string()));
 
+        let mut scope = WaveScope::default();
         for x in module_vars.variables.values() {
             if x.nodump {
                 continue;
             }
-            let name = sanitize_wave_name(&x.path.to_string());
+            if let Some((name, path)) = x.path.0.split_last() {
+                scope.descend(path).variables.push((*name, x));
+            }
+        }
+        // A `#[nodump]` instance takes its whole scope out, so a large
+        // simulation-only model costs neither dump time nor file size.
+        for x in module_vars.dumped_children() {
+            let path = x.hierarchy.clone();
+            scope.descend(&path).instances.push(x);
+        }
+        self.setup_scope(scope, dump_vars);
+
+        self.upscope();
+    }
+
+    fn setup_scope(&mut self, scope: WaveScope, dump_vars: &mut Vec<DumpVar>) {
+        for (name, x) in scope.variables {
+            let name = sanitize_wave_name(&name.to_string());
             let width = x.width as u32;
             // One pointer per array element (scalar = one). Dump a `name[i]`
             // wire per element, not just element [0].
@@ -522,13 +550,19 @@ impl WaveDumper {
             }
         }
 
-        // A `#[nodump]` instance takes its whole scope out, so a large
-        // simulation-only model costs neither dump time nor file size.
-        for child in module_vars.dumped_children() {
-            self.setup_module(&child, dump_vars);
+        for (name, scope) in scope.scopes {
+            self.add_scope(
+                &sanitize_wave_name(&name.to_string()),
+                vcd::ScopeType::Begin,
+                fst_writer::FstScopeType::Begin,
+            );
+            self.setup_scope(scope, dump_vars);
+            self.upscope();
         }
 
-        self.upscope();
+        for child in scope.instances {
+            self.setup_module(&child, dump_vars);
+        }
     }
 
     /// Name the FF arena the write log addresses; the gate applies to the
@@ -735,6 +769,31 @@ impl Drop for FstDumper {
         if let FstState::Body(body) = old {
             let _ = body.finish();
         }
+    }
+}
+
+/// The contents of one scope inside a module.  The leading segments of a path
+/// name the generate blocks, the interface instance or the function enclosing
+/// it, each a scope of its own.
+#[derive(Default)]
+struct WaveScope<'a> {
+    variables: Vec<(StrId, &'a Variable)>,
+    scopes: Vec<(StrId, WaveScope<'a>)>,
+    /// Positions in `scopes`.
+    index: HashMap<StrId, usize>,
+    instances: Vec<ModuleVariables>,
+}
+
+impl WaveScope<'_> {
+    fn descend(&mut self, path: &[StrId]) -> &mut Self {
+        let Some((name, path)) = path.split_first() else {
+            return self;
+        };
+        let i = *self.index.entry(*name).or_insert_with(|| {
+            self.scopes.push((*name, WaveScope::default()));
+            self.scopes.len() - 1
+        });
+        self.scopes[i].1.descend(path)
     }
 }
 
