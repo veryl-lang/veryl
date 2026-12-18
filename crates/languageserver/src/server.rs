@@ -66,6 +66,7 @@ pub enum MsgToServer {
     Initialize {
         capability: Capability,
     },
+    PreloadWorkspace(Vec<Url>),
     DidOpen {
         url: Url,
         text: String,
@@ -126,11 +127,53 @@ pub enum MsgFromServer {
     Formatting(Option<Vec<TextEdit>>),
 }
 
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
+
 pub struct BackgroundTask {
     metadata: Metadata,
     paths: Vec<PathSet>,
+    pre_read: HashMap<PathBuf, String>,
     total: usize,
     progress: bool,
+    last_progress_at: Option<Instant>,
+    last_progress_pcnt: Option<u32>,
+}
+
+/// Pre-reads source files in parallel so disk I/O overlaps across worker
+/// threads. Parsing stays on the server thread because `veryl_parser`'s
+/// `resource_table` and `text_table` are `thread_local!`.
+fn preread_sources(paths: &[PathSet]) -> HashMap<PathBuf, String> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(workers);
+    let mut results = HashMap::with_capacity(paths.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for p in chunk {
+                        if let Ok(text) = std::fs::read_to_string(&p.src) {
+                            local.push((p.src.clone(), text));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(entries) = h.join() {
+                results.extend(entries);
+            }
+        }
+    });
+    results
 }
 
 pub enum ServerConfigItem {
@@ -258,6 +301,7 @@ impl Server {
                     self.work_done_progress = capability.work_done_progress;
                     self.semantic_tokens_refresh = capability.semantic_tokens_refresh;
                 }
+                MsgToServer::PreloadWorkspace(urls) => self.preload_workspace(urls),
                 MsgToServer::DidOpen { url, text, version } => self.did_open(&url, &text, version),
                 MsgToServer::DidChange { url, text, version } => {
                     self.on_change(&url, &text, version)
@@ -293,12 +337,22 @@ impl Server {
             task.progress = true;
         }
         if let Some(path) = task.paths.pop() {
-            self.background_analyze(&path, &task.metadata);
-            let pcnt = (task.total - task.paths.len()) * 100 / task.total;
-            self.progress_report(
-                &format!("{}", path.src.file_name().unwrap().to_string_lossy()),
-                pcnt as u32,
-            );
+            let pre = task.pre_read.remove(&path.src);
+            self.background_analyze(&path, &task.metadata, pre);
+            let pcnt = ((task.total - task.paths.len()) * 100 / task.total) as u32;
+            let should_report = task.last_progress_pcnt != Some(pcnt)
+                && (pcnt == 100
+                    || task
+                        .last_progress_at
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_REPORT_INTERVAL));
+            if should_report {
+                self.progress_report(
+                    &format!("{}", path.src.file_name().unwrap().to_string_lossy()),
+                    pcnt,
+                );
+                task.last_progress_at = Some(Instant::now());
+                task.last_progress_pcnt = Some(pcnt);
+            }
         }
         if !task.paths.is_empty() {
             self.background_tasks.push_front(task);
@@ -338,6 +392,35 @@ impl Server {
 }
 
 impl Server {
+    fn preload_workspace(&mut self, urls: Vec<Url>) {
+        for url in urls {
+            let Some(path) = url.to_file_path() else {
+                continue;
+            };
+            let candidate = if path.is_dir() {
+                path.join("Veryl.toml")
+            } else {
+                path.into_owned()
+            };
+            let Ok(metadata_path) = Metadata::search_from(&candidate) else {
+                continue;
+            };
+            if self.loaded_projects.contains_key(&metadata_path)
+                || self
+                    .background_tasks
+                    .iter()
+                    .any(|task| task.metadata.metadata_path == metadata_path)
+            {
+                continue;
+            }
+            if let Ok(metadata) = Metadata::load(&metadata_path)
+                && let Some(manifest_url) = Url::from_file_path(&metadata_path)
+            {
+                self.queue_background_analysis(metadata, &manifest_url);
+            }
+        }
+    }
+
     fn did_open(&mut self, url: &Url, text: &str, version: i32) {
         if let Ok(metadata) = self.get_metadata(url)
             && !self.loaded_projects.contains_key(&metadata.metadata_path)
@@ -489,11 +572,15 @@ impl Server {
                     }
                 }
             }
+            let pre_read = preread_sources(&paths);
             self.background_tasks.push_back(BackgroundTask {
                 total: paths.len(),
                 metadata,
                 paths,
+                pre_read,
                 progress: false,
+                last_progress_at: None,
+                last_progress_pcnt: None,
             });
         }
     }
@@ -840,15 +927,24 @@ impl Server {
         );
     }
 
-    fn background_analyze(&mut self, path: &PathSet, metadata: &Metadata) {
+    fn background_analyze(
+        &mut self,
+        path: &PathSet,
+        metadata: &Metadata,
+        pre_text: Option<String>,
+    ) {
         let src = path.src.clone();
         // Files open in the editor are analyzed from their buffer by
         // `on_change`; never cache or re-analyze them from disk here.
         if self.document_map.contains_key(&src) {
             return;
         }
-        let Ok(text) = std::fs::read_to_string(&src) else {
-            return;
+        let text = match pre_text {
+            Some(t) => t,
+            None => match std::fs::read_to_string(&src) {
+                Ok(t) => t,
+                Err(_) => return,
+            },
         };
         let track_references = path.prj == metadata.project.name;
         if track_references
