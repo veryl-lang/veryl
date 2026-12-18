@@ -311,9 +311,9 @@ fn find_var_at_offset(
     }
     for child in module.children() {
         let child_prefix = if prefix.is_empty() {
-            format!("{}", child.name)
+            child.qualified_name()
         } else {
-            format!("{}.{}", prefix, child.name)
+            format!("{}.{}", prefix, child.qualified_name())
         };
         if let Some(name) =
             find_var_at_offset(&child, buf_base, buf_len, target_offset, &child_prefix)
@@ -615,7 +615,9 @@ mod event_threads;
 mod guarded_cover;
 mod hier;
 mod hier_ref;
+mod interface_body;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

@@ -1845,6 +1845,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings,
                     component: component_arc,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
             ir::Component::Interface(component) => {
@@ -1860,7 +1861,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                 }
 
                 let base = value.identifier.text();
-                context.extract_interface_member(
+                let members = context.extract_interface_member(
                     base,
                     &array,
                     component.clone(),
@@ -1868,6 +1869,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     clock_domain,
                     token,
                 );
+                context.extract_interface_body(base, &array, component, &members, token);
 
                 // insert path of interface instance
                 let path = VarPath::new(value.identifier.text());
@@ -1965,6 +1967,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings: vec![],
                     component,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
         }

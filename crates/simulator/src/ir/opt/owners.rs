@@ -454,7 +454,11 @@ pub fn build_inputs(
     while let Some((pid, m)) = stack.pop() {
         let id = node_parent.len() as u32;
         node_parent.push(pid);
-        node_path.push(format!("{}.{}", node_path[pid as usize], m.name));
+        node_path.push(format!(
+            "{}.{}",
+            node_path[pid as usize],
+            m.qualified_name()
+        ));
         add_vars(
             &m.variable_meta,
             id,

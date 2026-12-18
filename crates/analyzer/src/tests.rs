@@ -5037,6 +5037,56 @@ fn mismatch_attribute_args() {
         errors[0],
         AnalyzerError::MismatchAttributeArgs { .. }
     ));
+
+    let code = r#"
+    module ModuleA {
+        #[nodump(foo)]
+        var a: logic;
+        assign a = 1;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn nodump_attribute() {
+    let code = r#"
+    interface InterfaceA {
+        var a: logic;
+    }
+    module ModuleB (
+        i: input  logic,
+        o: output logic,
+    ) {
+        assign o = i;
+    }
+    module ModuleA (
+        i: input  logic,
+        o: output logic,
+    ) {
+        #[nodump]
+        var a: logic;
+        #[nodump]
+        let b: logic = a;
+        #[nodump]
+        inst u_if: InterfaceA;
+        #[nodump]
+        inst u_b: ModuleB (
+            i: b    ,
+            o: u_if.a,
+        );
+        assign a = i;
+        assign o = u_if.a;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -29792,6 +29842,51 @@ fn tb_component_in_inactive_ifdef_of_test_module() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn interface_body_is_checked_in_the_instantiating_module() {
+    let code = |body: &str| {
+        format!(
+            r#"
+    interface InterfaceA {{
+        var a: logic<8>;
+        var b: logic<8>;
+        assign b = a + 1;
+    }}
+    module ModuleA (
+        x: input  logic<8>,
+        o: output logic<8>,
+    ) {{
+        inst u: InterfaceA;
+        {body}
+        assign o = u.b;
+    }}
+    "#
+        )
+    };
+
+    // `u.b` is driven, by the interface.
+    let errors = analyze(&code("assign u.a = x;"));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Driven there and here.
+    let errors = analyze(&code("assign u.a = x; assign u.b = x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::MultipleAssignment { .. })),
+        "{errors:?}"
+    );
+
+    // Closed into a loop here.
+    let errors = analyze(&code("assign u.a = u.b ^ x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::CombinationalLoop { .. })),
+        "{errors:?}"
+    );
+}
+
 #[track_caller]
 fn analyze_projects(inputs: &[(&str, &str)]) -> Vec<AnalyzerError> {
     symbol_table::clear();
@@ -29890,4 +29985,29 @@ fn package_local_generic_default_argument() {
 
     let errors = analyze_with_ir(code);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn invalid_select_wider_than_64_bits() {
+    // A select past a narrow value's width can be wider than 64 bits; it is
+    // reported, not an internal error in the evaluation of the condition.
+    let code = r#"
+    module ModuleA (
+        i_sel: input  logic     ,
+        i_n  : input  logic<32> ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        assign o_d = if i_sel ? i_n[127:0] : i_q;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[..],
+        [AnalyzerError::InvalidSelect {
+            kind: crate::analyzer_error::InvalidSelectKind::OutOfRange { .. },
+            ..
+        }]
+    ));
 }
