@@ -750,7 +750,10 @@ impl Conv<&Factor> for ir::Expression {
                                 return Err(ir_error!(token));
                             };
 
-                            msb_table::insert(msb.msb.msb_token.token.id, dim + 1);
+                            msb_table::insert(
+                                msb.msb.msb_token.token.id,
+                                msb_table::MsbDimension::Size(dim + 1),
+                            );
 
                             let msb = msb_dimension_width(&r#type, dim)
                                 .map(|x| x.saturating_sub(1))

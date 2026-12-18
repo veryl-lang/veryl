@@ -12994,6 +12994,73 @@ fn unknown_member() {
 }
 
 #[test]
+fn unknown_msb_through_type_parameter() {
+    // A type parameter naming itself, directly or through another, has no msb.
+    let code = r#"
+    module ModuleA #(
+        const P: type = P,
+    ) (
+        p: input P,
+        o: output logic,
+    ) {
+        assign o = p[msb];
+    }
+    "#;
+
+    let errors = analyze_with_large_stack(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+
+    let code = r#"
+    module ModuleA #(
+        const A: type = B,
+        const B: type = A,
+    ) (
+        a: input A,
+        o: output logic,
+    ) {
+        assign o = a[msb];
+    }
+    "#;
+
+    let errors = analyze_with_large_stack(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+
+    // A `param` can be overridden, so its default doesn't give the msb.
+    let code = r#"
+    module ModuleA #(
+        param P: type = S,
+    ) (
+        p: input P,
+        o: output logic<32>,
+    ) {
+        struct S {
+            a: logic<8>,
+            b: logic<4>,
+        }
+        assign o = p[msb];
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn unknown_msb() {
     let code = r#"
     module ModuleA {

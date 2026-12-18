@@ -16,7 +16,7 @@ use veryl_analyzer::definition_table::{self, Definition};
 use veryl_analyzer::generic_inference_table::{self, InferredApply};
 use veryl_analyzer::ir::{self, IrResult};
 use veryl_analyzer::literal::{Literal, TypeLiteral};
-use veryl_analyzer::msb_table;
+use veryl_analyzer::msb_table::{self, MsbDimension};
 use veryl_analyzer::namespace::{DefineContext, Namespace};
 use veryl_analyzer::reset_value_table;
 use veryl_analyzer::resolved_type_table;
@@ -3797,12 +3797,12 @@ impl VerylWalker for Emitter {
     /// Semantic action for non-terminal 'Msb'
     fn msb(&mut self, arg: &Msb) {
         let identifier = self.resolved_identifier.last().unwrap();
-        let demension_number = msb_table::get(arg.msb_token.token.id).unwrap();
-
-        let text = if demension_number == 0 {
-            format!("($bits({identifier}) - 1)")
-        } else {
-            format!("($size({identifier}, {demension_number}) - 1)")
+        let text = match msb_table::get(arg.msb_token.token.id).unwrap() {
+            MsbDimension::Bits(selects) => {
+                let selects = "[0]".repeat(selects);
+                format!("($bits({identifier}{selects}) - 1)")
+            }
+            MsbDimension::Size(number) => format!("($size({identifier}, {number}) - 1)"),
         };
         self.token(&arg.msb_token.replace(&text));
     }

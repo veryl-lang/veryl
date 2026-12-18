@@ -1,29 +1,37 @@
 use crate::AnalyzerError;
-use crate::msb_table;
+use crate::HashSet;
+use crate::msb_table::{self, MsbDimension};
 use crate::namespace::Namespace;
 use crate::symbol::{Direction, ParameterProperty, SymbolKind, Type, TypeKind};
 use crate::symbol_table::{self, Msb};
 
 fn trace_type(r#type: &Type) -> Vec<(Type, Option<SymbolKind>)> {
     let mut ret = vec![(r#type.clone(), None)];
-    if let TypeKind::UserDefined(ref x) = r#type.kind
+    let mut visited = HashSet::default();
+    let mut r#type = r#type.clone();
+    // A type can name itself through parameters (`const P: type = P`), so
+    // stop at a symbol already seen and leave the msb unknown.
+    while let TypeKind::UserDefined(ref x) = r#type.kind
         && let Some(id) = x.symbol
+        && visited.insert(id)
     {
         let symbol = symbol_table::get(id).unwrap();
         ret.last_mut().unwrap().1 = Some(symbol.kind.clone());
-        match &symbol.kind {
-            SymbolKind::TypeDef(x) => {
-                if let Some(r#type) = &x.r#type {
-                    ret.append(&mut trace_type(r#type));
-                }
+        let next = match &symbol.kind {
+            SymbolKind::TypeDef(x) => x.r#type.clone(),
+            // A `param` can be overridden, so only a `const` has a known type.
+            SymbolKind::Parameter(x)
+                if matches!(x.r#type.kind, TypeKind::Type) && x.kind.is_const() =>
+            {
+                parameter_type(x, &symbol.namespace)
             }
-            SymbolKind::Parameter(x) if matches!(x.r#type.kind, TypeKind::Type) => {
-                if let Some(r#type) = parameter_type(x, &symbol.namespace) {
-                    ret.append(&mut trace_type(&r#type));
-                }
-            }
-            _ => (),
-        }
+            _ => None,
+        };
+        let Some(next) = next else {
+            break;
+        };
+        ret.push((next.clone(), None));
+        r#type = next;
     }
     ret
 }
@@ -85,7 +93,7 @@ pub fn check_msb(list: Vec<Msb>) -> Vec<AnalyzerError> {
                 for (i, (t, k)) in types.iter().enumerate() {
                     let dims = t.array.len() + t.width.len();
                     if select_dimension < dims {
-                        demension_number = Some(dimension + 1);
+                        demension_number = Some(MsbDimension::Size(dimension + 1));
                         break;
                     }
                     select_dimension -= dims;
@@ -99,9 +107,9 @@ pub fn check_msb(list: Vec<Msb>) -> Vec<AnalyzerError> {
                                 | Some(SymbolKind::Union(_))
                         )
                     {
-                        // An aggregate is one packed dim. 0 stands for the
-                        // whole identifier, which an element is not.
-                        demension_number = Some(if dimension == 0 { 0 } else { dimension + 1 });
+                        // Tools disagree on `$size` over a struct or union
+                        // dim, so take `$bits` of the selected element.
+                        demension_number = Some(MsbDimension::Bits(dimension));
                         break;
                     }
                 }

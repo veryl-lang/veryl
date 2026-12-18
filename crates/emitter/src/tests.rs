@@ -5297,7 +5297,7 @@ fn msb_dimension_through_a_named_type() {
     let code = r#"module M #(
     const P: type = logic<8>,
     const Q: type = P<4>,
-    param R: type = S,
+    const R: type = S,
 ) (
     p: input P,
     q: input Q,
@@ -5344,14 +5344,14 @@ fn msb_dimension_through_a_named_type() {
         "q[($size(q, 1) - 1)]",
         "q[0][($size(q, 2) - 1)]",
         "r[($size(r, 1) - 1)]",
-        "r[0][($size(r, 2) - 1)]",
+        "r[0][($bits(r[0]) - 1)]",
         "t[($size(t, 1) - 1)]",
         "t[0][($size(t, 2) - 1)]",
         "u[($size(u, 1) - 1)]",
         "u[0][($size(u, 2) - 1)]",
         "u[0][0][($size(u, 3) - 1)]",
-        "s[0][($size(s, 2) - 1)]",
-        "e[0][($size(e, 2) - 1)]",
+        "s[0][($bits(s[0]) - 1)]",
+        "e[0][($bits(e[0]) - 1)]",
     ] {
         assert!(ret.contains(expected), "{expected} is missing:\n{ret}");
     }
