@@ -1,12 +1,54 @@
-use crate::analyzer_error::AnalyzerError;
+use crate::analyzer_error::{AnalyzerError, InvalidImportKind};
 use crate::conv::Context;
-use crate::symbol::SymbolKind;
+use crate::symbol::{Symbol, SymbolKind};
 use crate::symbol_path::GenericSymbolPath;
 use crate::symbol_table::{self, ResolveErrorCause};
+use std::rc::Rc;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
 
 pub fn check_import(context: &mut Context, value: &ImportDeclaration) {
+    check_import_paths(value, |path, is_wildcard, range| {
+        check_import_path(context, path, is_wildcard, range);
+    });
+}
+
+/// A file-scope import is emitted into every component of the file, so one out
+/// of a package of the file would be emitted into that package itself and into
+/// what is declared before it.
+pub fn check_file_scope_import(context: &mut Context, value: &ImportDeclaration) {
+    let source = value.import.import_token.token.source;
+    check_import_paths(value, |path, is_wildcard, range| {
+        if let Ok(symbol) = symbol_table::resolve(path)
+            && let Some(package) = imported_package(&symbol.found, is_wildcard)
+            && package.token.source == source
+        {
+            context.insert_error(AnalyzerError::invalid_import(
+                InvalidImportKind::SameFilePackage,
+                range,
+            ));
+        }
+    });
+}
+
+/// The package a member is imported out of.  There is none for an import of a
+/// package itself, which only makes its name visible.
+fn imported_package(symbol: &Rc<Symbol>, is_wildcard: bool) -> Option<Rc<Symbol>> {
+    if symbol.is_package(true) {
+        return is_wildcard.then(|| Symbol::trace_component_symbol(symbol))?;
+    }
+    let parent = symbol.get_parent()?;
+    if matches!(parent.kind, SymbolKind::Enum(_)) {
+        parent.get_parent_package()
+    } else {
+        symbol.get_parent_package()
+    }
+}
+
+fn check_import_paths(
+    value: &ImportDeclaration,
+    mut check: impl FnMut(&GenericSymbolPath, bool, &TokenRange),
+) {
     let base: GenericSymbolPath = value.scoped_identifier.as_ref().into();
 
     match value
@@ -15,12 +57,7 @@ pub fn check_import(context: &mut Context, value: &ImportDeclaration) {
         .map(|x| x.import_declaration_opt_group.as_ref())
     {
         Some(ImportDeclarationOptGroup::Star(_)) => {
-            check_import_path(
-                context,
-                &base,
-                true,
-                &value.scoped_identifier.as_ref().into(),
-            );
+            check(&base, true, &value.scoped_identifier.as_ref().into());
         }
         Some(ImportDeclarationOptGroup::MultipleImportList(x)) => {
             // `import pkg::{a, b};` imports each item individually, so check
@@ -29,16 +66,11 @@ pub fn check_import(context: &mut Context, value: &ImportDeclaration) {
             for item in items {
                 let mut path = base.clone();
                 path.append(&item.identifier.identifier_token.token, &[]);
-                check_import_path(context, &path, false, &item.identifier.as_ref().into());
+                check(&path, false, &item.identifier.as_ref().into());
             }
         }
         None => {
-            check_import_path(
-                context,
-                &base,
-                false,
-                &value.scoped_identifier.as_ref().into(),
-            );
+            check(&base, false, &value.scoped_identifier.as_ref().into());
         }
     }
 }
@@ -129,6 +161,9 @@ fn check_import_path(
     };
 
     if !is_valid_import {
-        context.insert_error(AnalyzerError::invalid_import(range));
+        context.insert_error(AnalyzerError::invalid_import(
+            InvalidImportKind::NotImportable,
+            range,
+        ));
     }
 }

@@ -1,6 +1,4 @@
 package veryl_testcase_Package90;
-    import veryl_testcase_Package90::EnumPkg_P;
-
     typedef enum logic [3-1:0] {
         EnumPkg_P,
         EnumPkg_Q,
@@ -8,11 +6,7 @@ package veryl_testcase_Package90;
     } EnumPkg;
 endpackage
 
-
-
 module veryl_testcase_Module90A;
-    import veryl_testcase_Package90::EnumPkg_P;
-
     import veryl_testcase_Package90::EnumPkg_P;
 
 
@@ -20,8 +14,6 @@ module veryl_testcase_Module90A;
 endmodule
 
 module veryl_testcase_Module90B
-    import veryl_testcase_Package90::EnumPkg_P;
-
     import veryl_testcase_Package90::EnumPkg_P;
 
 #(
@@ -33,8 +25,6 @@ module veryl_testcase_Module90B
 endmodule
 
 module veryl_testcase_Module90C
-    import veryl_testcase_Package90::EnumPkg_P;
-
     import veryl_testcase_Package90::EnumPkg_P;
 
 (
@@ -51,8 +41,6 @@ module veryl_testcase_Module90C
 endmodule
 
 module veryl_testcase_Module90D;
-    import veryl_testcase_Package90::EnumPkg_P;
-
     if (1) begin :g0
         import veryl_testcase_Package90::EnumPkg_P;
         veryl_testcase_Package90::EnumPkg _a; always_comb _a = veryl_testcase_Package90::EnumPkg_P;
@@ -73,8 +61,6 @@ module veryl_testcase_Module90D;
 endmodule
 
 module veryl_testcase_Module90E;
-    import veryl_testcase_Package90::EnumPkg_P;
-
 
 
     typedef enum logic [3-1:0] {
@@ -98,14 +84,10 @@ endmodule
 interface veryl_testcase_Interface90A;
     import veryl_testcase_Package90::EnumPkg_P;
 
-    import veryl_testcase_Package90::EnumPkg_P;
-
 
 endinterface
 
 interface veryl_testcase_Interface90B
-    import veryl_testcase_Package90::EnumPkg_P;
-
     import veryl_testcase_Package90::EnumPkg_P;
 
 #(
@@ -117,8 +99,6 @@ interface veryl_testcase_Interface90B
 endinterface
 
 package veryl_testcase_Package90Z;
-    import veryl_testcase_Package90::EnumPkg_P;
-
     import veryl_testcase_Package90::EnumPkg_P;
 
 

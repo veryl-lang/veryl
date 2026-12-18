@@ -30161,6 +30161,77 @@ fn other_project_generic_default_argument() {
 }
 
 #[test]
+fn file_scope_import_of_package_in_same_file() {
+    let package = r#"
+    package PackageA {
+        const A: u32 = 1;
+        const B: u32 = 2;
+        enum EnumA: logic { P, Q }
+        function f () -> u32 { return 1; }
+    }
+    package PackageB::<N: u32> {
+        const C: u32 = N;
+    }
+    package PackageC {
+        const C: u32 = 1;
+        const D: u32 = 1;
+    }
+    "#;
+    let same_file = |errors: &[AnalyzerError]| {
+        errors
+            .iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    AnalyzerError::InvalidImport {
+                        kind: crate::analyzer_error::InvalidImportKind::SameFilePackage,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+
+    for (import, n) in [
+        ("PackageA::A", 1),
+        ("PackageA::*", 1),
+        ("PackageA::{A, B}", 2),
+        ("PackageA::f", 1),
+        ("PackageA::EnumA", 1),
+        ("PackageA::EnumA::P", 1),
+        ("PackageA::EnumA::*", 1),
+        ("PackageB::<1>::C", 1),
+        ("PackageB::<1>::*", 1),
+        ("prj::PackageA::A", 1),
+        ("AliasC::C", 1),
+        ("AliasC::*", 1),
+        // Only the name of the package is imported.
+        ("prj::PackageA", 0),
+    ] {
+        let module = "alias package AliasC = PackageC; module ModuleA {}";
+        let code = format!("{package} import {import}; {module}");
+        let errors = analyze_projects(&[("prj", &code)]);
+        assert_eq!(same_file(&errors), n, "{import}: {errors:?}");
+        assert_eq!(errors.len(), n, "{import}: {errors:?}");
+
+        // Wherever the package is.
+        let code = format!("import {import}; {module} {package}");
+        let errors = analyze_projects(&[("prj", &code)]);
+        assert_eq!(same_file(&errors), n, "{import}: {errors:?}");
+
+        // From another file, even by an alias declared here.
+        let code = format!("import {import}; {module}");
+        let errors = analyze_projects(&[("prj", package), ("prj", &code)]);
+        assert!(errors.is_empty(), "{import}: {errors:?}");
+
+        // In a component.
+        let code = format!("{package} {module} module ModuleB {{ import {import}; }}");
+        let errors = analyze_projects(&[("prj", &code)]);
+        assert!(errors.is_empty(), "{import}: {errors:?}");
+    }
+}
+
+#[test]
 fn package_local_generic_default_argument() {
     let code = r#"
     package PackageA {
