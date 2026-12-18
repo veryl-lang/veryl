@@ -218,8 +218,6 @@ fn analyze_multi_file_prj(
 ) -> Result<Ir, SimulatorError> {
     symbol_table::clear();
 
-    let metadata = Metadata::create_default("prj").unwrap();
-
     // Parse all files and run pass1 for each
     let mut parsers = vec![];
     let mut analyzers = vec![];
@@ -232,6 +230,7 @@ fn analyze_multi_file_prj(
         } else {
             prjs[prjs.len() - 1]
         };
+        let metadata = Metadata::create_default(prj).unwrap();
         let parser = Parser::parse(code, &path).unwrap();
         let analyzer = Analyzer::new(&metadata);
         all_errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));

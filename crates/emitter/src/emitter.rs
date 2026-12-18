@@ -2590,6 +2590,7 @@ impl Emitter {
                 scope::intern_namespace(&symbol.namespace),
                 &symbol.namespace.define_context,
                 Some(&map),
+                None,
             );
             type_symbol.ok().map(|x| {
                 (
@@ -3065,7 +3066,7 @@ impl Emitter {
         for source in base.kind.get_mixin_sources() {
             let (scope, define_context) = scope::token_scope(source.paths[0].base.id)?;
             let (Ok(source_symbol), source_path) =
-                resolve_generic_path(source, scope, &define_context, Some(&maps))
+                resolve_generic_path(source, scope, &define_context, Some(&maps), None)
             else {
                 continue;
             };
@@ -3478,21 +3479,14 @@ impl Emitter {
     ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
         let path: GenericSymbolPath = arg.into();
 
-        let (result, mapped_path) = self.resolve_generic_path(&path, None);
-        // GenericParameter resolved in the function namespace takes priority over the caller,
-        // so fall through to the bound_namespace lookup to find the actual generic argument.
-        let is_generic_param = result
-            .as_ref()
-            .ok()
-            .is_some_and(|r| matches!(r.found.kind, SymbolKind::GenericParameter(_)));
-        if (result.is_ok() && !is_generic_param) || self.bound_namespace.is_none() {
-            return (result, mapped_path);
-        }
-
-        // For unbound function, resolved generic params are in the binding (caller) namespace.
-        // Substituting the mapped path again would replace an argument that shares its
-        // name with a generic parameter.
-        self.resolve_generic_path(&path, self.bound_namespace.as_ref())
+        // Generic arguments are seen from the caller namespace, other names from
+        // where they are written.
+        let is_generic_arg = self.generic_map.last().is_some_and(|maps| {
+            maps.iter()
+                .any(|x| x.argument(&path.paths[0].base).is_some())
+        });
+        let namespace = self.bound_namespace.as_ref().filter(|_| is_generic_arg);
+        self.resolve_generic_path(&path, namespace)
     }
 
     fn resolve_generic_path(
@@ -3507,10 +3501,17 @@ impl Emitter {
                 scope::intern_namespace(namespace),
                 &namespace.define_context,
                 generic_map,
+                self.bound_namespace.as_ref(),
             )
         } else {
             let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
-            resolve_generic_path(path, scope, &define_context, generic_map)
+            resolve_generic_path(
+                path,
+                scope,
+                &define_context,
+                generic_map,
+                self.bound_namespace.as_ref(),
+            )
         }
     }
 
@@ -7825,15 +7826,32 @@ fn emitting_identifier_token(
     identifier_token_with_prefix_suffix(token, &prefix, &suffix)
 }
 
+/// `caller` is the namespace which the global function containing `path` is
+/// emitted into.
 pub fn resolve_generic_path(
     path: &GenericSymbolPath,
     scope: scope::ScopeId,
     define_context: &DefineContext,
     generic_maps: Option<&Vec<GenericMap>>,
+    caller: Option<&Namespace>,
 ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
     let mut path = path.clone();
 
     path.resolve_imported(scope, define_context, generic_maps);
+    if let Some(caller) = caller
+        && path.is_generic()
+        && symbol_table::resolve(SymbolPathNamespace::from_scope(
+            path.generic_path(),
+            scope,
+            define_context.clone(),
+        ))
+        .is_ok_and(|x| x.found.is_global_function())
+    {
+        // Spelled as the analyzer registered the instance, before the map brings
+        // in arguments which already are.
+        path.unalias(None);
+        path.append_namespace_path(&scope::namespace(scope, define_context), caller);
+    }
     if let Some(maps) = generic_maps {
         // Expanding aliases first exposes the generic parameters inside alias targets, so
         // that a single substitution reaches them too. Substituting a second time instead
@@ -7911,9 +7929,9 @@ pub fn resolve_generic_path(
             // Alias target may be a generic parameter if it is defined in a generic package.
             // Need to apply parent's generic map to resolve a generic parameter.
             let map = parent.generic_maps();
-            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map));
+            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map), caller);
         }
-        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps);
+        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps, caller);
     }
 
     (result, path)

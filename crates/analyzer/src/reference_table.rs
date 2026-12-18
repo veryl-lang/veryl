@@ -816,10 +816,36 @@ impl ReferenceTable {
         }
 
         let target_namespace = &target.inner_namespace();
+        // A global function is emitted into the caller namespace, others stay
+        // where they are defined.
+        let caller = if is_global_func {
+            namespace
+        } else {
+            target_namespace
+        };
+        // A function belongs to the module, interface or package defining it, or
+        // to the caller if it is a global function. Select the symbol so that
+        // the instances of generic functions are affiliated with that component.
+        let affiliation = if matches!(target.kind, SymbolKind::Function(_)) {
+            affiliation_symbol
+        } else {
+            inst_symbol
+        };
+
         for path in &mut subordinate_paths {
             // check recursive reference
             if path.paths[0].base.text == target.token.text {
                 continue;
+            }
+
+            let refers_global_function =
+                symbol_table::resolve((&path.generic_path(), target_namespace))
+                    .is_ok_and(|x| x.found.is_global_function());
+            // This goes before the map is applied: the arguments it brings in are
+            // already spelled for `caller`.
+            if refers_global_function {
+                path.unalias(None);
+                path.append_namespace_path(target_namespace, caller);
             }
 
             path.apply_map(generic_maps);
@@ -828,13 +854,6 @@ impl ReferenceTable {
             // qualified from `target`'s inner namespace: the caller's namespace
             // neither sees `target`'s imports nor tells whether the referred
             // symbol lives in another project.
-            // A global function is emitted into the namespace that refers to
-            // it, so its arguments stay as written there. Qualifying them from
-            // the caller's namespace would prefix an argument seen through an
-            // import and break the match with the emitted mangled name.
-            let refers_global_function =
-                symbol_table::resolve((&path.generic_path(), target_namespace))
-                    .is_ok_and(|x| x.found.is_global_function());
             if !is_global_func && !refers_global_function {
                 path.append_namespace_path(target_namespace, &target.namespace);
             }
@@ -842,34 +861,14 @@ impl ReferenceTable {
             if let Ok(path_symbol) = symbol_table::resolve((&path.generic_path(), target_namespace))
             {
                 let ith = path.len() - 1;
-                if is_global_func {
-                    Self::insert_generic_instance(
-                        path,
-                        ith,
-                        namespace,
-                        &path_symbol.found,
-                        &mut generic_maps.to_vec(),
-                        affiliation_symbol,
-                    );
-                } else {
-                    // A generic function's own references belong to the
-                    // component the function instance belongs to, not to the
-                    // function instance: the emitter keeps an instance in a
-                    // generic component only if it is affiliated with it.
-                    let affiliation = if matches!(target.kind, SymbolKind::Function(_)) {
-                        affiliation_symbol
-                    } else {
-                        inst_symbol
-                    };
-                    Self::insert_generic_instance(
-                        path,
-                        ith,
-                        target_namespace,
-                        &path_symbol.found,
-                        &mut generic_maps.to_vec(),
-                        affiliation,
-                    );
-                }
+                Self::insert_generic_instance(
+                    path,
+                    ith,
+                    caller,
+                    &path_symbol.found,
+                    &mut generic_maps.to_vec(),
+                    affiliation,
+                );
             }
         }
     }

@@ -4,7 +4,8 @@ use crate::ir::ValueVariant;
 use crate::namespace::Namespace;
 use crate::symbol::GenericMap;
 use crate::symbol::{
-    AliasInterfaceProperty, AliasModuleProperty, GenericBoundKind, SymbolId, SymbolKind, TypeKind,
+    AliasInterfaceProperty, AliasModuleProperty, GenericBoundKind, Symbol, SymbolId, SymbolKind,
+    TypeKind,
 };
 use crate::symbol_path::GenericSymbolPath;
 use crate::value::Value;
@@ -117,6 +118,15 @@ impl Signature {
         self.generic_parameters.push((id, value));
     }
 
+    fn add_generic_arguments(&mut self, base: &Symbol, arguments: Vec<GenericSymbolPath>) {
+        let params = base.generic_parameters();
+        if arguments.len() == params.len() {
+            for ((name, _), arg) in params.into_iter().zip(arguments) {
+                self.add_generic_parameter(name, arg);
+            }
+        }
+    }
+
     pub fn add_modport_signature(&mut self, id: StrId, sig: Signature) {
         self.modport_signatures.push((id, sig));
     }
@@ -127,8 +137,21 @@ impl Signature {
         self.modport_signatures.sort();
     }
 
-    pub fn from_path(context: &mut Context, path: GenericSymbolPath) -> Option<Self> {
+    pub fn from_path(context: &mut Context, mut path: GenericSymbolPath) -> Option<Self> {
         let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
+
+        // A global function is emitted into the caller namespace, so qualify its
+        // arguments as seen from there. This goes before the maps are applied:
+        // the arguments they bring in are already qualified.
+        if path.is_generic()
+            && let (Some(current), Some(root)) =
+                (context.current_namespace(), context.root_namespace())
+            && symbol_table::resolve(&path).is_ok_and(|x| x.found.is_global_function())
+        {
+            path.resolve_imported(scope, &define_context, None);
+            path.append_namespace_path(&current, &root);
+        }
+
         // Apply generic maps before unaliasing: an alias reached through a
         // generic parameter bound by a proto package is the one of the package
         // given as its argument, not the proto one.
@@ -224,7 +247,17 @@ impl Signature {
                 // Apply generic map
                 let path = context.resolve_path(path);
 
-                if let Some((found, full_path)) =
+                let function = symbol_table::get_rc(sig.symbol).unwrap();
+                if function.is_global_function() {
+                    // Take the arguments from the call. The instance is registered
+                    // by the name seen from the namespace it is emitted into, which
+                    // can differ from the one seen from the root caller.
+                    let arguments = path.paths.last().unwrap().arguments.iter();
+                    let arguments = arguments
+                        .map(|x| context.canonical_generic_argument(x))
+                        .collect();
+                    sig.add_generic_arguments(&function, arguments);
+                } else if let Some((found, full_path)) =
                     symbol_table::resolve_generic_structural(&path, path.paths[0].base.id)
                         .ok()
                         .map(|r| (r.found.clone(), r.full_path.clone()))
@@ -237,27 +270,13 @@ impl Signature {
                         };
 
                         let base = symbol_table::get_rc(inst.base).unwrap();
-                        let params = base.generic_parameters();
-                        // A global function instance is shared by every caller
-                        // passing the same argument text, so its arguments name
-                        // the first caller's symbols.
-                        let arguments = match path.paths.last() {
-                            Some(x) if base.is_global_function() => x
-                                .arguments
-                                .iter()
-                                .map(|x| context.canonical_generic_argument(x))
-                                .collect(),
-                            _ => inst.arguments.clone(),
-                        };
-                        if arguments.len() == params.len() {
-                            for (i, (name, _)) in params.iter().enumerate() {
-                                let mut arg = arguments[i].clone();
-                                if let Some(current_namespace) = &current_namespace {
-                                    arg.append_namespace_path(current_namespace, &base.namespace);
-                                }
-                                sig.add_generic_parameter(*name, arg);
+                        let mut arguments = inst.arguments.clone();
+                        if let Some(current_namespace) = &current_namespace {
+                            for arg in &mut arguments {
+                                arg.append_namespace_path(current_namespace, &base.namespace);
                             }
                         }
+                        sig.add_generic_arguments(&base, arguments);
                     }
 
                     sig.full_path
