@@ -452,6 +452,18 @@ fn place_concat_element(
 
 impl ProtoExpression {
     pub fn can_build_binary(&self) -> bool {
+        if let ProtoExpression::Variable {
+            dynamic_select: Some(dyn_sel),
+            ..
+        }
+        | ProtoExpression::DynamicVariable {
+            dynamic_select: Some(dyn_sel),
+            ..
+        } = self
+            && dyn_sel.limit.is_some()
+        {
+            return false;
+        }
         if let Some(ds) = super::selection::selected(self) {
             return ds.window > 0
                 && ds.index_expr.width() <= 64

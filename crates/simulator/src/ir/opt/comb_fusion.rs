@@ -3158,6 +3158,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 8,
+                limit: None,
             }));
         }
         let hidden = assign(0x10, 1, arr);

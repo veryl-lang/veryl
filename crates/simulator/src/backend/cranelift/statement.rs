@@ -220,6 +220,13 @@ impl ProtoAssignDynamicStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if self
+            .dynamic_select
+            .as_ref()
+            .is_some_and(|d| d.limit.is_some())
+        {
+            return false;
+        }
         if let Some(ds) = self
             .dynamic_select
             .as_ref()
@@ -1407,6 +1414,13 @@ impl ProtoAssignStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if self
+            .dynamic_select
+            .as_ref()
+            .is_some_and(|d| d.limit.is_some())
+        {
+            return false;
+        }
         if let Some(ds) = self
             .dynamic_select
             .as_ref()

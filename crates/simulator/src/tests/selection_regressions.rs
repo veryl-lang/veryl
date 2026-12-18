@@ -1602,3 +1602,273 @@ fn multidimensional_union_array_member_write() {
         &[("o", "96'h4444000000000000")],
     );
 }
+
+#[test]
+fn dynamic_part_select_write_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        k: input  logic<4> ,
+        o: output logic<10>,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        always_comb {
+            p            = 0;
+            p.word[k+:2] = 2'b11;
+        }
+        assign o = p;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(8, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x100, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_read_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        k: input  logic<4> ,
+        i: input  logic<10>,
+        o: output logic<2> ,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        assign p = i;
+        assign o = p.word[k+:2];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(8, 4, false));
+        sim.set("i", Value::new(0x200, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let expected = if config.use_4state { "2'bx0" } else { "2'b00" };
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::from_str(expected).unwrap(),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_write_on_member_element_stays_in_element() {
+    let code = r#"
+    module Top (
+        k: input  logic<4> ,
+        o: output logic<18>,
+    ) {
+        struct Packet {
+            word: logic<2, 9>,
+        }
+        var p: Packet;
+        always_comb {
+            p               = 0;
+            p.word[0][k+:2] = 2'b11;
+        }
+        assign o = p;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(8, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x100, 18, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_read_on_array_element_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        j: input  logic    ,
+        k: input  logic<4> ,
+        i: input  logic<10>,
+        o: output logic<2> ,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var a: Packet [2];
+        assign a[0] = i;
+        assign a[1] = i;
+        assign o    = a[j].word[k+:2];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("j", Value::new(1, 1, false));
+        sim.set("k", Value::new(8, 4, false));
+        sim.set("i", Value::new(0x200, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let expected = if config.use_4state { "2'bx0" } else { "2'b00" };
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::from_str(expected).unwrap(),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_wide_read_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        k: input  logic<8>  ,
+        i: input  logic<201>,
+        o: output logic<150>,
+    ) {
+        struct Packet {
+            sibling: logic     ,
+            word   : logic<200>,
+        }
+        var p: Packet;
+        assign p = i;
+        assign o = p.word[k+:150];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(100, 8, false));
+        sim.set(
+            "i",
+            Value::from_str(&format!("201'b1{}", "0".repeat(200))).unwrap(),
+        );
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let high = if config.use_4state { "x" } else { "0" };
+        let expected = format!("150'b{}{}", high.repeat(50), "0".repeat(100));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::from_str(&expected).unwrap(),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn unrolled_part_select_write_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        o: output logic<10>,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        always_comb {
+            p = 0;
+            for i in 0..2 {
+                p.word[8 * i+:2] = 2'b11;
+            }
+        }
+        assign o = p;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x103, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn unrolled_part_select_read_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<4>,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        assign p = i;
+        always_comb {
+            o = 0;
+            for j in 0..2 {
+                o[j * 2+:2] = p.word[8 * j+:2];
+            }
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x200, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let expected = if config.use_4state {
+            "4'bx000"
+        } else {
+            "4'b0000"
+        };
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::from_str(expected).unwrap(),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_ff_write_on_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        clk: input  clock    ,
+        rst: input  reset    ,
+        k  : input  logic<4> ,
+        o  : output logic<10>,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        always_ff {
+            if_reset {
+                p = 0;
+            } else {
+                p.word[k+:2] = 2'b11;
+            }
+        }
+        assign o = p;
+    }
+    "#;
+    for mut config in Config::all() {
+        config.aot_c_min_stmts = 0;
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clock = sim.get_clock("clk").unwrap();
+        let reset = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clock, &reset);
+        sim.set("k", Value::new(8, 4, false));
+        sim.step(&clock);
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x100, 10, false),
+            "{config:?}"
+        );
+    }
+}
