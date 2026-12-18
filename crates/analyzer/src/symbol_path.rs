@@ -834,6 +834,30 @@ impl GenericSymbolPath {
         self.append_namespace_path(&declaration, reference);
     }
 
+    /// A global function is emitted into the namespace of its caller, so the
+    /// generic arguments of a call to one, written in `namespace`, are spelled
+    /// as seen from `caller`. This goes before a generic map is applied: the
+    /// arguments it brings in already are. Returns whether the path refers to
+    /// a global function.
+    pub fn qualify_global_function_arguments(
+        &mut self,
+        namespace: &Namespace,
+        caller: &Namespace,
+    ) -> bool {
+        let is_global_function = symbol_table::resolve((&self.generic_path(), namespace))
+            .is_ok_and(|x| x.found.is_global_function());
+        if is_global_function && self.is_generic() {
+            self.resolve_imported(
+                scope::intern_namespace(namespace),
+                &namespace.define_context,
+                None,
+            );
+            self.unalias(None);
+            self.append_namespace_path(namespace, caller);
+        }
+        is_global_function
+    }
+
     pub fn append_namespace_path(&mut self, namespace: &Namespace, target_namespace: &Namespace) {
         fn is_defined_in_package(symbol: &Symbol) -> bool {
             if matches!(

@@ -7838,19 +7838,8 @@ pub fn resolve_generic_path(
     let mut path = path.clone();
 
     path.resolve_imported(scope, define_context, generic_maps);
-    if let Some(caller) = caller
-        && path.is_generic()
-        && symbol_table::resolve(SymbolPathNamespace::from_scope(
-            path.generic_path(),
-            scope,
-            define_context.clone(),
-        ))
-        .is_ok_and(|x| x.found.is_global_function())
-    {
-        // Spelled as the analyzer registered the instance, before the map brings
-        // in arguments which already are.
-        path.unalias(None);
-        path.append_namespace_path(&scope::namespace(scope, define_context), caller);
+    if let Some(caller) = caller {
+        path.qualify_global_function_arguments(&scope::namespace(scope, define_context), caller);
     }
     if let Some(maps) = generic_maps {
         // Expanding aliases first exposes the generic parameters inside alias targets, so
@@ -7900,7 +7889,11 @@ pub fn resolve_generic_path(
                     break;
                 };
                 let mut arg = default.clone();
-                arg.qualify_default_argument(symbol, &namespace);
+                let reference = match caller {
+                    Some(caller) if symbol.is_global_function() => caller,
+                    _ => &namespace,
+                };
+                arg.qualify_default_argument(symbol, reference);
                 arg.unalias(None);
                 if let Some(maps) = generic_maps {
                     arg.apply_map(maps);
