@@ -2188,6 +2188,7 @@ fn struct_constructor() {
     module ModuleA {
         var a: PackageA::StructB;
         var b: PackageA::StructB;
+        var c: PackageA::StructA;
 
         always_comb {
             a = PackageA::StructB'{
@@ -2198,6 +2199,7 @@ fn struct_constructor() {
                 v: PackageA::StructA'{ x: 1, y: 64'hffffffffffff },
                 ..default('0)
             };
+            c = PackageA::StructA'{ ..default(5) };
         }
     }
     "#;
@@ -2205,10 +2207,12 @@ fn struct_constructor() {
     let exp = r#"module ModuleA {
   var var0(a): struct {v: struct {x: logic<32>, y: logic<32>}, w: struct {x: logic<32>, y: logic<32>}} = 128'hxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
   var var1(b): struct {v: struct {x: logic<32>, y: logic<32>}, w: struct {x: logic<32>, y: logic<32>}} = 128'hxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+  var var2(c): struct {x: logic<32>, y: logic<32>} = 64'hxxxxxxxxxxxxxxxx;
 
   comb {
     var0 = 128'h00000001000000020000000300000004;
     var1 = 128'h00000001ffffffff0000000000000000;
+    var2 = 64'h0000000500000005;
   }
 }
 "#;

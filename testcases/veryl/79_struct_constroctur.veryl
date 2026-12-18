@@ -20,4 +20,6 @@ module Module79 {
     }
 
     let _e: StructWithUnion = StructWithUnion'{uu: StructA'{a: 5, bb: 5},};
+
+    let _f: StructA = StructA'{..default(0)};
 }

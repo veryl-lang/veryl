@@ -2475,8 +2475,8 @@ pub fn eval_struct_constructor(
         && let IdentifierFactorOptGroup::StructConstructor(x) =
             x.identifier_factor_opt_group.as_ref()
     {
-        let items: Vec<_> = x.struct_constructor.struct_constructor_list.as_ref().into();
-        let default = &x.struct_constructor.struct_constructor_opt;
+        let items = x.struct_constructor.items();
+        let default = x.struct_constructor.default_item();
 
         let path: GenericSymbolPath = value.expression_identifier.as_ref().into();
         let r#type = symbol::Type {
