@@ -1317,11 +1317,33 @@ pub enum AnalyzerError {
         help("{kind}"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("\"{src}\" can't be assigned to \"{dst}\"")]
+    #[error("assignment from \"{src}\" to \"{dst}\" performs an implicit conversion")]
     MismatchAssignment {
         src: String,
         dst: String,
         kind: MismatchAssignmentKind,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        #[label(collection, "instantiated at")]
+        inst_context: Vec<SourceSpan>,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(incompatible_assignment),
+        help("{kind}"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("\"{src}\" can't be assigned to \"{dst}\"")]
+    IncompatibleAssignment {
+        src: String,
+        dst: String,
+        kind: IncompatibleAssignmentKind,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -2910,6 +2932,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
             AnalyzerError::MemberAccessOnArray { input, .. } => input,
             AnalyzerError::MismatchAssignment { input, .. } => input,
+            AnalyzerError::IncompatibleAssignment { input, .. } => input,
             AnalyzerError::MismatchAttributeArgs { input, .. } => input,
             AnalyzerError::MismatchCaseLabel { input, .. } => input,
             AnalyzerError::MismatchClockDomain { input, .. } => input,
@@ -3048,6 +3071,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
             AnalyzerError::MemberAccessOnArray { input, .. } => input,
             AnalyzerError::MismatchAssignment { input, .. } => input,
+            AnalyzerError::IncompatibleAssignment { input, .. } => input,
             AnalyzerError::MismatchAttributeArgs { input, .. } => input,
             AnalyzerError::MismatchCaseLabel { input, .. } => input,
             AnalyzerError::MismatchClockDomain { input, .. } => input,
@@ -3223,6 +3247,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { instance, .. } => instance,
             AnalyzerError::MemberAccessOnArray { instance, .. } => instance,
             AnalyzerError::MismatchAssignment { instance, .. } => instance,
+            AnalyzerError::IncompatibleAssignment { instance, .. } => instance,
             AnalyzerError::ImplicitClockConversion { instance, .. } => instance,
             AnalyzerError::InvalidClockAssignment { instance, .. } => instance,
             AnalyzerError::NonPositiveValue { instance, .. } => instance,
@@ -3361,6 +3386,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { instance, .. } => instance.as_ref(),
             AnalyzerError::MemberAccessOnArray { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchAssignment { instance, .. } => instance.as_ref(),
+            AnalyzerError::IncompatibleAssignment { instance, .. } => instance.as_ref(),
             AnalyzerError::ImplicitClockConversion { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidClockAssignment { instance, .. } => instance.as_ref(),
             AnalyzerError::NonPositiveValue { instance, .. } => instance.as_ref(),
@@ -3499,6 +3525,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { token_source, .. } => *token_source,
             AnalyzerError::MemberAccessOnArray { token_source, .. } => *token_source,
             AnalyzerError::MismatchAssignment { token_source, .. } => *token_source,
+            AnalyzerError::IncompatibleAssignment { token_source, .. } => *token_source,
             AnalyzerError::ImplicitClockConversion { token_source, .. } => *token_source,
             AnalyzerError::InvalidClockAssignment { token_source, .. } => *token_source,
             AnalyzerError::NonPositiveValue { token_source, .. } => *token_source,
@@ -4322,6 +4349,25 @@ impl AnalyzerError {
     ) -> Self {
         let (input, inst_context) = source_with_context(token, inst_context);
         AnalyzerError::MismatchAssignment {
+            src: src.to_string(),
+            dst: dst.to_string(),
+            kind,
+            input,
+            error_location: token.into(),
+            inst_context,
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn incompatible_assignment(
+        src: &str,
+        dst: &str,
+        kind: IncompatibleAssignmentKind,
+        token: &TokenRange,
+        inst_context: &[TokenRange],
+    ) -> Self {
+        let (input, inst_context) = source_with_context(token, inst_context);
+        AnalyzerError::IncompatibleAssignment {
             src: src.to_string(),
             dst: dst.to_string(),
             kind,
@@ -5387,6 +5433,10 @@ pub enum MismatchTypeKind {
         expected: usize,
         actual: usize,
     },
+    StructMemberCount {
+        expected: usize,
+        actual: usize,
+    },
     ConnectMultipleExpression,
     NonStructType {
         actual: String,
@@ -5440,6 +5490,9 @@ impl fmt::Display for MismatchTypeKind {
                     f,
                     "array literal is expected to {expected} elements, but it has {actual} elements"
                 )
+            }
+            MismatchTypeKind::StructMemberCount { expected, actual } => {
+                write!(f, "struct pattern requires {expected} members, but has {actual}")
             }
             MismatchTypeKind::ConnectMultipleExpression => {
                 "connect requires a single expression, but multiple expressions are provided".fmt(f)
@@ -5595,14 +5648,9 @@ impl fmt::Display for MultipleDefaultKind {
     }
 }
 
-/// Refines the `mismatch_assignment` help. The severity stays a warning: the
-/// check is conservative and a false positive must not stop a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MismatchAssignmentKind {
     Normal,
-    /// The unpacked dimensions disagree, which no SystemVerilog tool accepts
-    /// and which the simulator reports for itself when it reaches one.
-    ArrayShape,
     /// A port connection of another width, which is truncated or extended.
     PortWidth {
         port: usize,
@@ -5614,11 +5662,8 @@ pub enum MismatchAssignmentKind {
 impl fmt::Display for MismatchAssignmentKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MismatchAssignmentKind::Normal => "".fmt(f),
-            MismatchAssignmentKind::ArrayShape => {
-                "the unpacked dimensions disagree; give both sides the same ones".fmt(f)
-            }
-            MismatchAssignmentKind::PortWidth {
+            Self::Normal => "make the conversion explicit if intended".fmt(f),
+            Self::PortWidth {
                 port,
                 connection,
                 truncated,
@@ -5628,6 +5673,35 @@ impl fmt::Display for MismatchAssignmentKind {
                     f,
                     "the port is {port} bits wide but the connection is {connection} bits, so it is {effect}; connect a value of the port's width, or cast it with `as`"
                 )
+            }
+        }
+    }
+}
+
+/// Explains an assignment rejected by the language's type compatibility rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IncompatibleAssignmentKind {
+    Normal,
+    ArrayShape,
+    ArrayElement,
+    InstanceWidth { width: usize, total: usize },
+    EnumValue,
+}
+
+impl fmt::Display for IncompatibleAssignmentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Normal => "use assignment-compatible types or an explicit conversion".fmt(f),
+            Self::ArrayShape => {
+                "the unpacked dimensions disagree; give both sides the same ones".fmt(f)
+            }
+            Self::ArrayElement => "unpacked arrays require equivalent element types".fmt(f),
+            Self::InstanceWidth { width, total } => write!(
+                f,
+                "connect {width} bits to broadcast to each instance or {total} bits to supply separate values"
+            ),
+            Self::EnumValue => {
+                "X/Z enumeration values require an explicit 4-state base type".fmt(f)
             }
         }
     }

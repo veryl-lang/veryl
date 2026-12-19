@@ -1,0 +1,15 @@
+---
+source: crates/tests/src/lib.rs
+expression: out
+---
+incompatible_assignment (https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#incompatible_assignment)
+
+  × "logic<8>[2]" can't be assigned to "bit<8>[2]"
+   ╭─[../../testcases/error/incompatible_assignment_array_element.veryl:5:18]
+ 4 │ ) {
+ 5 │     assign dst = src;
+   ·                  ─┬─
+   ·                   ╰── Error location
+ 6 │ }
+   ╰────
+  help: unpacked arrays require equivalent element types

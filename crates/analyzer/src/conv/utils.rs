@@ -1,7 +1,7 @@
 use crate::analyzer_error::{
     AnalyzerError, CaseLabelMismatch, ComponentInterfaceMismatchKind, ExceedLimitKind,
-    InvalidForRangeKind, InvalidForStepKind, MismatchAssignmentKind, MismatchTypeKind,
-    MultipleDefaultKind, UnevaluableValueKind,
+    IncompatibleAssignmentKind, InvalidForRangeKind, InvalidForStepKind, MismatchAssignmentKind,
+    MismatchTypeKind, MultipleDefaultKind, UnevaluableValueKind,
 };
 use crate::conv::checker::anonymous::check_anonymous;
 use crate::conv::checker::clock_domain::check_clock_domain;
@@ -194,21 +194,106 @@ fn format_positive_type_name(r#type: &ir::Type) -> Option<String> {
 pub fn eval_expr(
     context: &mut Context,
     dst_type: Option<ir::Type>,
-    expr: &Expression,
+    syntax: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
-    let token: TokenRange = expr.into();
-    let expr: IrResult<ir::Expression> = Conv::conv(context, expr);
+    eval_expr_inner(context, |_, _| dst_type, syntax, allow_anonymous, None)
+}
+
+// Assignment-like contexts (10.8) supply both a packed width and the type
+// of each pattern. Check both conditional arms before folding discards one.
+pub(crate) fn eval_assignment_rhs(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    dst: &ir::Type,
+) -> Option<AnalyzerError> {
+    let mut error = None;
+    expr.eval_comptime_with(context, dst.total_width(), |context, expr| {
+        if has_pattern(expr) || (dst.is_array() && matches!(expr, ir::Expression::Ternary(..))) {
+            error = check_pattern(context, expr, dst);
+        }
+        if error.is_none()
+            && dst.is_array()
+            && (dst.is_scalar_enum() || dst.is_string())
+            && check_strict_array_literal(context, dst, expr)
+        {
+            // The initializer takes its array type from the destination. The
+            // packed type inferred for a concatenation loses enum identity.
+            expr.comptime_mut().r#type = dst.clone();
+        }
+        // A packed fold would discard the item boundaries of an unpacked
+        // concatenation, including one selected by a constant condition.
+        !(dst.is_array()
+            && matches!(
+                expr,
+                ir::Expression::Concatenation(..) | ir::Expression::Ternary(..)
+            ))
+    });
+    error
+}
+
+fn eval_expr_inner(
+    context: &mut Context,
+    dst_type: impl FnOnce(&mut Context, &ir::Expression) -> Option<ir::Type>,
+    syntax: &Expression,
+    allow_anonymous: bool,
+    port: Option<(&ShapeRef, TokenRange)>,
+) -> IrResult<(Comptime, ir::Expression)> {
+    let token: TokenRange = syntax.into();
+    let expr: IrResult<ir::Expression> = Conv::conv(context, syntax);
 
     if let Ok(mut expr) = expr {
         check_anonymous(context, &expr, allow_anonymous, token);
 
-        let mut comptime = if let Some(dst_type) = dst_type {
-            let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
+        let mut comptime = if let Some(dst_type) = dst_type(context, &expr) {
+            // Folding can discard the operands that determine an instance
+            // array connection's width, or a conditional's untaken pattern.
+            let instance_array = port.is_some_and(|(instances, _)| !instances.is_empty());
+            let fill = instance_array && is_fill_expression(&expr);
+            let pattern = instance_array && has_pattern(&expr);
+            let pattern_error = eval_assignment_rhs(context, &mut expr, &dst_type);
+            let mut comptime = expr.comptime().clone();
 
-            check_compatibility(context, &dst_type, &comptime, &token);
-            if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
-                check_strict_array_literal(context, &dst_type, &expr);
+            if let Some(error) = pattern_error {
+                // A mixed concatenation/pattern with the wrong shape cannot
+                // use the contextual unpacked concatenation exception.
+                if dst_type.array_shape_mismatch(&comptime) {
+                    check_compatibility_inner(context, &dst_type, &comptime, &token, None);
+                } else {
+                    context.insert_error(error);
+                }
+                comptime.r#type = dst_type;
+                return Ok((comptime, expr));
+            }
+            if let Some((instances, port_token)) = port {
+                if context.inst_port_kind == Some(VarKind::Input)
+                    && dst_type.include_clock_reset()
+                    && is_unpacked_array_expression(&dst_type, syntax)
+                {
+                    check_clock_array_elements(context, &dst_type, &expr);
+                } else {
+                    let width = match (fill, allow_anonymous) {
+                        (true, _) => PortWidth::Fill,
+                        _ if pattern => PortWidth::Pattern,
+                        (_, true) if has_port_destination(&expr) => PortWidth::SelfDetermined,
+                        (_, false) if expr.is_self_determined() => PortWidth::SelfDetermined,
+                        _ => PortWidth::Contextual,
+                    };
+                    check_port_assignment(
+                        context,
+                        &dst_type,
+                        &comptime,
+                        instances,
+                        port_token,
+                        Some(syntax),
+                        width,
+                    );
+                }
+            } else {
+                check_compatibility_inner(context, &dst_type, &comptime, &token, Some(syntax));
+            }
+            if dst_type.is_array() || port.is_some() {
+                lower_assignment_pattern(context, &mut expr, &dst_type);
             }
 
             comptime.r#type = dst_type;
@@ -359,6 +444,30 @@ pub struct ArrayLiteralExpression {
 }
 
 impl ArrayLiteralExpression {
+    /// A conditional can supply a row at any nesting depth. Its two arms
+    /// share the dimensions not consumed by the surrounding braces.
+    pub fn conditional_row_type(&self, dst: &ir::Type) -> Option<ir::Type> {
+        if self.index.len() >= dst.array.dims() || !matches!(self.expr, ir::Expression::Ternary(..))
+        {
+            return None;
+        }
+        let mut row = dst.clone();
+        row.array.drain(..self.index.len());
+        Some(row)
+    }
+
+    /// An item can supply several elements through a whole row or a slice.
+    pub fn array_reference(&self) -> Option<&ir::Factor> {
+        if let ir::Expression::Term(factor) = &self.expr
+            && factor.comptime().r#type.is_array()
+            && factor.array_index().is_some()
+        {
+            Some(factor)
+        } else {
+            None
+        }
+    }
+
     pub fn to_var_index(&self) -> VarIndex {
         let mut ret = vec![];
         for i in &self.index {
@@ -726,6 +835,247 @@ pub fn check_assign_clock_domain(
     }
 }
 
+pub fn eval_assignment(
+    context: &mut Context,
+    lhs: VarPathSelect,
+    rhs: &Expression,
+    inferred: Option<(Comptime, ir::Expression)>,
+    token: TokenRange,
+) -> IrResult<Option<Vec<ir::Statement>>> {
+    // Lowering maps member and struct array writes to a flat bit range.
+    // Keep the original coordinates for the pattern's assignment context.
+    let dims = lhs.1.dimension();
+    let range = lhs.1.is_range();
+    let Some(mut dst) = lhs.to_assign_destination(context, false) else {
+        return Ok(None);
+    };
+    let mut expr = if let Some(inferred) = inferred {
+        inferred
+    } else {
+        eval_expr_inner(
+            context,
+            |context, expr| {
+                if !dst.select.is_empty()
+                    && has_pattern(expr)
+                    && let Some(ty) = selected_pattern_type(context, &dst, dims, range)
+                {
+                    return Some(ty);
+                }
+                Some(assign_rhs_context_type(context, &dst))
+            },
+            rhs,
+            false,
+            None,
+        )?
+    };
+    eval_assign_statement(context, &mut dst, &mut expr, token).map(Some)
+}
+
+fn has_pattern(expr: &ir::Expression) -> bool {
+    match expr {
+        ir::Expression::ArrayLiteral(..) => true,
+        ir::Expression::Ternary(_, yes, no, _) => has_pattern(yes) || has_pattern(no),
+        _ => false,
+    }
+}
+
+fn selected_pattern_type(
+    context: &mut Context,
+    dst: &ir::AssignDestination,
+    dims: usize,
+    range: bool,
+) -> Option<ir::Type> {
+    let mut packed = dims.checked_sub(dst.index.dimension())?;
+    let mut ty = if let Some(path) = &dst.comptime.part_select {
+        let (member, prefix) = path.part_select.split_last()?;
+        packed = packed.checked_sub(path.base.width().dims())?;
+        for part in prefix {
+            packed = packed.checked_sub(part.r#type.width().dims())?;
+        }
+        member.r#type.clone()
+    } else {
+        dst.comptime.r#type.clone()
+    };
+    ty.array = dst.comptime.r#type.array.clone();
+    if packed != 0 {
+        let rest = ty.width().as_slice().get(packed..)?.to_vec();
+        ty.set_concrete_width(Shape::new(rest));
+        // Even a one-element slice keeps its outer dimension (7.4.5).
+        if range {
+            let len = dst.total_width(context)?.checked_div(ty.total_width()?)?;
+            let mut shape = vec![Some(len)];
+            shape.extend_from_slice(ty.width().as_slice());
+            ty.set_concrete_width(Shape::new(shape));
+        }
+    }
+    Some(ty)
+}
+
+// A default stops at a matching subaggregate or a simple bit vector.
+// Otherwise it applies recursively (IEEE 1800-2023 6.11.1, 10.9.1–2).
+fn nested_default(value: ir::Expression) -> ir::Expression {
+    let token = value.token_range();
+    ir::Expression::ArrayLiteral(
+        vec![ir::ArrayLiteralItem::Defaul(Box::new(value))],
+        Box::new(Comptime::create_unknown(token)),
+    )
+}
+
+fn default_descends(ty: &ir::Type, value: &ir::Expression) -> bool {
+    if has_pattern(value) {
+        return false;
+    }
+    let src = &value.comptime().r#type;
+    if ty.is_array() || src.is_array() {
+        return ty.array.dims() > src.array.dims();
+    }
+    (ty.is_struct() || ty.width().dims() > 1)
+        && (ty.kind != src.kind || ty.width() != src.width() || ty.signed != src.signed)
+}
+
+// Keep unpacked indices in ascending order. At the packed boundary use
+// the same item sizing and bit order as a standalone packed assignment.
+pub(crate) fn lower_assignment_pattern(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    ty: &ir::Type,
+) {
+    if !ty.is_array() {
+        if has_pattern(expr) && pack_pattern(expr, ty).is_some() {
+            expr.eval_comptime(context, ty.total_width());
+        }
+        return;
+    }
+    // In an unpacked concatenation each operand supplies one element
+    // here (10.10). A packed replication stays inside that element.
+    if let ir::Expression::Concatenation(items, comptime) = expr
+        && matches_unpacked_concatenation(ty, items.len())
+    {
+        let mut values = Vec::with_capacity(items.len());
+        for (mut value, repeat) in std::mem::take(items) {
+            if repeat.is_some() {
+                let token = value.token_range();
+                value = ir::Expression::Concatenation(
+                    vec![(value, repeat)],
+                    Box::new(Comptime::create_unknown(token)),
+                );
+                value.eval_comptime(context, None);
+            }
+            values.push(ir::ArrayLiteralItem::Value(Box::new(value), None));
+        }
+        *expr = ir::Expression::ArrayLiteral(values, comptime.clone());
+    }
+    match expr {
+        ir::Expression::Ternary(_, yes, no, _) => {
+            lower_assignment_pattern(context, yes, ty);
+            lower_assignment_pattern(context, no, ty);
+        }
+        ir::Expression::ArrayLiteral(items, _) => {
+            let mut element = ty.clone();
+            element.array.drain(..1);
+            for item in items {
+                let value = match item {
+                    ir::ArrayLiteralItem::Value(value, _) | ir::ArrayLiteralItem::Defaul(value) => {
+                        value
+                    }
+                };
+                if !element.is_array() && !has_pattern(value) {
+                    // Apply the element width before arithmetic can discard
+                    // a carry or shift out a bit (IEEE 1800-2023 10.9.1).
+                    let mut item = value.comptime().expr_context;
+                    if let Some(width) = element.total_width()
+                        && width > item.width
+                    {
+                        item.width = width;
+                        value.apply_context(context, item);
+                    }
+                } else {
+                    lower_assignment_pattern(context, value, &element);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Positional packed patterns run from the most significant element down.
+// Size each item before concatenating so its neighbors cannot affect its width.
+fn pack_pattern(expr: &mut ir::Expression, ty: &ir::Type) -> Option<()> {
+    if let ir::Expression::Ternary(_, yes, no, comptime) = expr {
+        pack_pattern(yes, ty)?;
+        pack_pattern(no, ty)?;
+        comptime.evaluated = false;
+        return Some(());
+    }
+    let ir::Expression::ArrayLiteral(items, literal) = expr else {
+        return Some(());
+    };
+    let token = literal.token;
+    let PatternLayout {
+        element,
+        size,
+        members,
+    } = pattern_layout(ty)?;
+    let size = size?;
+    let mut parts = vec![];
+    let mut pos = 0usize;
+    let mut default = None;
+    let number = |n: usize| ir::Expression::create_value(Value::new(n as u64, 32, false), token);
+    let mut append =
+        |value: &ir::Expression, item: &ir::Type, count: usize, default: bool| -> Option<()> {
+            if value.comptime().r#type.is_array() {
+                return None;
+            }
+            let mut value = if default && default_descends(item, value) {
+                nested_default(value.clone())
+            } else {
+                value.clone()
+            };
+            pack_pattern(&mut value, item)?;
+            let cast = ir::Expression::Binary(
+                Box::new(value),
+                Op::As,
+                Box::new(number(item.total_width()?)),
+                Box::new(Comptime::create_unknown(token)),
+            );
+            parts.push((cast, (count > 1).then(|| number(count))));
+            Some(())
+        };
+    let mut emit =
+        |value: &ir::Expression, start: usize, end: usize, default: bool| -> Option<()> {
+            if let Some(members) = members {
+                for member in members.get(start..end)? {
+                    append(value, &member.r#type, 1, default)?;
+                }
+            } else if end > start {
+                append(value, &element, end - start, default)?;
+            }
+            Some(())
+        };
+    for item in items {
+        match item {
+            ir::ArrayLiteralItem::Value(value, repeat) => {
+                let count = match repeat {
+                    Some(n) => n.comptime().get_value().ok()?.to_usize_saturating()?,
+                    None => 1,
+                };
+                let end = pos.checked_add(count)?;
+                if end > size {
+                    return None;
+                }
+                emit(value, pos, end, false)?;
+                pos = end;
+            }
+            ir::ArrayLiteralItem::Defaul(value) => default = Some(value),
+        }
+    }
+    if pos < size {
+        emit(default?, pos, size, true)?;
+    }
+    *expr = ir::Expression::Concatenation(parts, Box::new(Comptime::create_unknown(token)));
+    Some(())
+}
+
 pub fn eval_assign_statement(
     context: &mut Context,
     dst: &mut ir::AssignDestination,
@@ -739,12 +1089,26 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
-    let array_exprs = eval_array_literal(
-        context,
-        Some(&dst.comptime.r#type.array),
-        Some(dst.comptime.r#type.width()),
-        expr,
-    )?;
+    // Use the same MSB-first order for a whole packed value and a slice.
+    // Keeping one write also preserves dynamic selects and member offsets.
+    let array_exprs = if !comptime.r#type.is_array() && has_pattern(expr) {
+        if pack_pattern(expr, &comptime.r#type).is_some() {
+            expr.eval_comptime(context, width);
+        }
+        None
+    } else if matches!(expr, ir::Expression::ArrayLiteral(..))
+        && ir::peel::reads_variable(expr, dst.id)
+    {
+        // Keep one assignment so all RHS elements see the pre-write value.
+        None
+    } else {
+        eval_array_literal(
+            context,
+            Some(&dst.comptime.r#type.array),
+            Some(dst.comptime.r#type.width()),
+            expr,
+        )?
+    };
     if let Some(exprs) = array_exprs {
         for mut expr in exprs {
             check_reset_non_elaborative(context, &mut expr.expr);
@@ -811,6 +1175,14 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
         return full;
     }
     if !matches!(full.kind, ir::TypeKind::Logic | ir::TypeKind::Bit) {
+        return full;
+    }
+    // Keep the remaining packed dimensions for assignment patterns. A
+    // two-row slice of logic<8, 2> takes two pairs of bits.
+    if dst.select.dimension() < full.width().dims() {
+        if let Some(shape) = dst.select.eval_comptime(context, &full, false) {
+            full.set_concrete_width(shape);
+        }
         return full;
     }
     let Some(w) = dst.total_width(context) else {
@@ -926,11 +1298,68 @@ pub fn eval_array_range_assign(
         return Ok(Some(vec![]));
     }
 
+    // A slice is one assignment (IEEE 1800-2023 7.6). For overlapping
+    // reads, initialize a local let before writing any of the destinations.
     let mut statements = vec![];
-    for (mut dst, sub_expr) in dsts.into_iter().zip(outer) {
+    let mut writes = vec![];
+    // A nonblocking write already samples the old state. Locals of an
+    // always_ff block still use blocking assignments.
+    let id = dsts[0].id;
+    let nonblocking = context.is_affiliated(Affiliation::AlwaysFf)
+        && context
+            .variables
+            .get(&id)
+            .is_some_and(|v| matches!(v.affiliation, Affiliation::Module | Affiliation::Interface));
+    let sample = if !nonblocking && n > 1 && ir::peel::reads_variable(&rhs_expr, id) {
+        let path = VarPath::new(resource_table::insert_str(&format!(
+            "$slice_{}",
+            context.var_id
+        )));
+        let id = eval_variable(
+            context,
+            &path,
+            VarKind::Let,
+            &rhs_comptime.r#type,
+            rhs_comptime.clock_domain,
+            token,
+        );
+        Some((id, path))
+    } else {
+        None
+    };
+    for (i, (mut dst, sub_expr)) in dsts.into_iter().zip(outer).enumerate() {
         let mut expr = (rhs_comptime.clone(), sub_expr);
-        statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        expr.0.r#type = elem_type.clone();
+        if let Some((id, path)) = &sample {
+            let index = VarIndex::from_position(&[i]);
+            let comptime = Comptime::from_type(elem_type.clone(), rhs_comptime.clock_domain, token);
+            let mut temp = ir::AssignDestination {
+                id: *id,
+                path: path.clone(),
+                index: index.clone(),
+                select: VarSelect::default(),
+                comptime: comptime.clone(),
+                token,
+            };
+            statements.extend(eval_assign_statement(context, &mut temp, &mut expr, token)?);
+            let mut read = ir::Expression::Term(Box::new(ir::Factor::Variable(
+                *id,
+                index,
+                VarSelect::default(),
+                comptime,
+            )));
+            read.eval_comptime(context, elem_type.total_width());
+            writes.extend(eval_assign_statement(
+                context,
+                &mut dst,
+                &mut (read.comptime().clone(), read),
+                token,
+            )?);
+        } else {
+            statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        }
     }
+    statements.extend(writes);
     Ok(Some(statements))
 }
 
@@ -943,26 +1372,25 @@ fn eval_array_literal_expressions(
 
     let mut value: Option<Value> = None;
     let mut prev = None;
-    for expr in exprs {
-        if let ir::Expression::Term(factor) = &expr.expr
-            && factor.array_index().is_some_and(VarIndex::is_range)
+    for mut expr in exprs {
+        if prev.as_ref() != Some(&expr.index)
+            && let Some(part) = value.take()
         {
+            ret.push(part);
+        }
+        if let Some(ty) = expr.conditional_row_type(r#type) {
+            let Some(values) = eval_array_literal_values(context, &ty, &mut expr.expr)? else {
+                return Ok(None);
+            };
+            ret.extend(values);
+            continue;
+        }
+        if let Some(factor) = expr.array_reference() {
             let Some(values) = factor.array_values(context) else {
                 return Ok(None);
             };
-            if let Some(part) = value.take() {
-                ret.push(part);
-            }
             ret.extend(values);
-            prev = None;
             continue;
-        }
-
-        if prev != Some(expr.index.clone())
-            && let Some(x) = value
-        {
-            ret.push(x);
-            value = None;
         }
 
         let mut part_type = r#type.clone();
@@ -1002,13 +1430,15 @@ fn eval_array_literal_expressions(
 
 /// Fold an array-literal expression into its per-element values, or `None`
 /// when it isn't a resolvable array literal.
-fn eval_array_literal_values(
+pub(crate) fn eval_array_literal_values(
     context: &mut Context,
     r#type: &ir::Type,
     expr: &mut ir::Expression,
 ) -> IrResult<Option<Vec<Value>>> {
     if let ir::Expression::Ternary(condition, yes, no, _) = expr {
-        if !condition.comptime().is_const {
+        // During evaluation of a function body the caller has already
+        // supplied values for its formals, even though they aren't constants.
+        if !condition.comptime().is_const && context.function_ret_var.is_none() {
             return Ok(None);
         }
         let Some(condition) = condition.eval_value(context) else {
@@ -1095,7 +1525,7 @@ fn insert_const_variable(
 /// hit this because it evaluates each element in the destination type context.
 /// A width that isn't a real one is left untouched: `None`, and `string`, whose
 /// `total_width()` answers 1 while the text lives in the element itself.
-fn fit_array_elements(mut values: Vec<Value>, r#type: &ir::Type) -> Vec<Value> {
+pub(crate) fn fit_array_elements(mut values: Vec<Value>, r#type: &ir::Type) -> Vec<Value> {
     if r#type.is_string() {
         return values;
     }
@@ -4822,23 +5252,35 @@ pub struct PortConnects {
 
 pub fn get_port_connects(
     context: &mut Context,
-    component: &ir::Module,
     port: &InstPortItem,
     port_path: &VarPath,
     port_type: &ir::Type,
+    instances: &ShapeRef,
     token: TokenRange,
 ) -> IrResult<PortConnects> {
     let mut ret = vec![];
     let mut interface_binding = None;
-
+    let is_output = context.inst_port_kind == Some(VarKind::Output);
     if matches!(
         port_type.kind,
         ir::TypeKind::Modport(_, _) | ir::TypeKind::AbstractInterface(_)
     ) {
-        if let Some(x) = &port.inst_port_item_opt {
-            // for check_compatibility
-            let _ = eval_expr(context, Some(port_type.clone()), &x.expression, false)?;
-        }
+        // Check the same interface type and instance dimensions for both
+        // `p` and `p: p`, before expanding the modport's members.
+        let shorthand;
+        let expression = if let Some(x) = &port.inst_port_item_opt {
+            x.expression.as_ref()
+        } else {
+            shorthand = Expression::from(port.identifier.as_ref());
+            &shorthand
+        };
+        eval_expr_inner(
+            context,
+            |_, _| Some(port_type.clone()),
+            expression,
+            false,
+            Some((instances, token)),
+        )?;
 
         let (dst_path, dst_select) = if let Some(x) = &port.inst_port_item_opt {
             let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
@@ -4905,38 +5347,41 @@ pub fn get_port_connects(
             }
         }
     } else if let Some(x) = &port.inst_port_item_opt {
-        let mut allow_anonymous = true;
-
-        if let Some(id) = component.ports.get(port_path)
-            && let Some(variable) = component.variables.get(id)
-            && variable.kind == VarKind::Input
-        {
-            allow_anonymous = false;
-        }
-
-        let (comptime, expr) = eval_expr(
+        let allow_anonymous = context.inst_port_kind != Some(VarKind::Input);
+        let (_, expr) = eval_expr_inner(
             context,
-            Some(port_type.clone()),
+            |_, _| (!is_output).then(|| port_type.clone()),
             &x.expression,
             allow_anonymous,
+            Some((instances, token)),
         )?;
 
-        check_compatibility(context, port_type, &comptime, &token);
-        // An anonymous or unassignable output connection is reported as such.
-        let checked = if allow_anonymous {
-            expr.is_assignable()
-                && !matches!(&expr, ir::Expression::Term(x) if matches!(x.as_ref(), ir::Factor::Anonymous(_)))
-        } else {
-            expr.is_self_determined()
-        };
-        check_port_width(context, port_type, expr.comptime(), checked, &token);
+        // An output has no destination type until the connection is evaluated.
+        if is_output && has_port_destination(&expr) {
+            check_port_assignment(
+                context,
+                port_type,
+                expr.comptime(),
+                instances,
+                token,
+                None,
+                PortWidth::SelfDetermined,
+            );
+        }
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
-        check_compatibility(context, port_type, &comptime, &token);
-        check_port_width(context, port_type, &comptime, true, &token);
+        check_port_assignment(
+            context,
+            port_type,
+            &comptime,
+            instances,
+            token,
+            None,
+            PortWidth::SelfDetermined,
+        );
 
         comptime.token = token;
         let expr = ir::Expression::Term(Box::new(ir::Factor::Variable(
@@ -5426,8 +5871,8 @@ pub fn check_strict_type_assignment(
     if mismatch {
         context.insert_error(AnalyzerError::mismatch_type(
             MismatchTypeKind::Assignment {
-                src: strict_assignment_type_name(src),
-                dst: strict_assignment_type_name(dst),
+                src: assignment_type_name(src),
+                dst: assignment_type_name(dst),
                 to_enum: dst.is_enum(),
             },
             token,
@@ -5440,7 +5885,7 @@ pub fn check_strict_type_assignment(
 /// An enum reads as its base type in `Type`'s own text, which leaves two
 /// different enums indistinguishable, so it is named here. A bare `'0`/`'x`
 /// is typed with an internal width of zero, which is not shown either.
-fn strict_assignment_type_name(r#type: &ir::Type) -> String {
+fn assignment_type_name(r#type: &ir::Type) -> String {
     let name = match &r#type.kind {
         ir::TypeKind::Enum(x) => {
             symbol_table::get(x.id).map(|symbol| format!("enum {}", symbol.token))
@@ -5462,39 +5907,57 @@ fn strict_assignment_type_name(r#type: &ir::Type) -> String {
     name
 }
 
-/// Check each element of an array literal stored into an array of `string`
-/// or enum, which the whole-array check can't see through.
-pub fn check_strict_array_literal(context: &mut Context, dst: &ir::Type, expr: &ir::Expression) {
-    if dst.array.is_empty() || !(dst.is_string() || dst.is_scalar_enum()) {
-        return;
-    }
-    if let ir::Expression::ArrayLiteral(items, _) = expr {
-        let mut element_type = dst.clone();
-        element_type.array.clear();
-        check_strict_array_items(context, &element_type, items);
-    }
-}
-
-fn check_strict_array_items(
+/// Check a contextual initializer before folding can remove a conditional arm.
+/// Ordinary array references are checked by the caller as a whole.
+fn check_strict_array_literal(
     context: &mut Context,
-    element_type: &ir::Type,
-    items: &[ir::ArrayLiteralItem],
-) {
-    for item in items {
-        let expr = match item {
-            ir::ArrayLiteralItem::Value(expr, _) | ir::ArrayLiteralItem::Defaul(expr) => expr,
-        };
-        if let ir::Expression::ArrayLiteral(items, _) = expr.as_ref() {
-            check_strict_array_items(context, element_type, items);
-        } else {
+    dst: &ir::Type,
+    expr: &ir::Expression,
+) -> bool {
+    let check = |context: &mut Context, ty: &ir::Type, value: &ir::Expression| {
+        if !check_strict_array_literal(context, ty, value) {
             check_strict_type_assignment(
                 context,
-                element_type,
-                &expr.comptime().r#type,
-                &expr.token_range(),
+                ty,
+                &value.comptime().r#type,
+                &value.token_range(),
             );
         }
+    };
+    if let ir::Expression::Ternary(_, yes, no, _) = expr {
+        check(context, dst, yes);
+        check(context, dst, no);
+        return true;
     }
+    if !dst.is_array() {
+        return false;
+    }
+    let mut element = dst.clone();
+    element.array.drain(..1);
+    match expr {
+        ir::Expression::ArrayLiteral(items, _) => {
+            for item in items {
+                let value = match item {
+                    ir::ArrayLiteralItem::Value(x, _) | ir::ArrayLiteralItem::Defaul(x) => x,
+                };
+                check(context, &element, value);
+            }
+        }
+        ir::Expression::Concatenation(items, _)
+            if matches_unpacked_concatenation(dst, items.len()) =>
+        {
+            for (value, repeat) in items {
+                // A replication is itself a packed concatenation.
+                check(
+                    context,
+                    &element,
+                    if repeat.is_some() { expr } else { value },
+                );
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 pub fn check_compatibility(
@@ -5503,19 +5966,300 @@ pub fn check_compatibility(
     src: &ir::Comptime,
     token: &TokenRange,
 ) {
-    // An output port's value flows from the port into the connected
-    // variable, the reverse of `dst`/`src` here; an inout flows both ways.
-    let reported = match context.inst_port_kind {
-        Some(VarKind::Output) => check_strict_type_assignment(context, &src.r#type, dst, token),
-        Some(VarKind::Inout) => {
-            check_strict_type_assignment(context, dst, &src.r#type, token)
-                || check_strict_type_assignment(context, &src.r#type, dst, token)
+    check_compatibility_inner(context, dst, src, token, None);
+}
+
+// Folding can hide both a concatenation and the difference between a string
+// literal and a string object. Inspect the original result expressions only,
+// excluding conditions, case labels and replication counts.
+fn all_results(expr: &Expression, matches: &mut impl FnMut(&Factor) -> bool) -> bool {
+    let conditional = &expr.if_expression;
+    let last = &conditional.expression01;
+    let operand = &last.expression02;
+    if !last.expression01_list.is_empty()
+        || !operand.expression02_list.is_empty()
+        || operand.expression02_opt.is_some()
+        || !conditional
+            .if_expression_list
+            .iter()
+            .all(|x| all_results(&x.expression0, matches))
+    {
+        return false;
+    }
+    match operand.factor.as_ref() {
+        Factor::LParenExpressionRParen(x) => all_results(&x.expression, matches),
+        Factor::CaseExpression(x) => {
+            let x = &x.case_expression;
+            all_results(&x.expression0, matches)
+                && all_results(&x.expression1, matches)
+                && x.case_expression_list
+                    .iter()
+                    .all(|arm| all_results(&arm.expression, matches))
         }
-        _ => check_strict_type_assignment(context, dst, &src.r#type, token),
+        Factor::SwitchExpression(x) => {
+            let x = &x.switch_expression;
+            all_results(&x.expression, matches)
+                && all_results(&x.expression0, matches)
+                && x.switch_expression_list
+                    .iter()
+                    .all(|arm| all_results(&arm.expression, matches))
+        }
+        factor => matches(factor),
+    }
+}
+
+// IEEE 1800-2023 6.16 and 11.4.12.2 allow a concatenation of literals
+// to act as an integral value, even when the analyzer gives it type string.
+fn is_literal_string(expr: &Expression) -> bool {
+    all_results(expr, &mut |factor| match factor {
+        Factor::StringLiteral(_) => true,
+        Factor::LBraceConcatenationListRBrace(x) => {
+            let items: Vec<_> = x.concatenation_list.as_ref().into();
+            items.iter().all(|item| is_literal_string(&item.expression))
+        }
+        _ => false,
+    })
+}
+
+// Each conditional result has its own assignment context (IEEE 1800-2023
+// 10.8). A concatenation and an assignment pattern can therefore supply the
+// same unpacked array even when the inferred expression type is packed.
+fn is_unpacked_array_expression(dst: &ir::Type, expr: &Expression) -> bool {
+    dst.is_array()
+        && all_results(expr, &mut |factor| match factor {
+            Factor::LBraceConcatenationListRBrace(x) => matches_unpacked_concatenation(
+                dst,
+                x.concatenation_list.concatenation_list_list.len() + 1,
+            ),
+            // Conditional patterns have already been sized before folding.
+            Factor::QuoteLBraceArrayLiteralListRBrace(_) => true,
+            _ => false,
+        })
+}
+
+// The concatenation evaluator accepts only scalar operands here, so
+// each item supplies one element of the final unpacked dimension (10.10).
+fn matches_unpacked_concatenation(dst: &ir::Type, len: usize) -> bool {
+    matches!(dst.array.as_slice(), [size] if size.is_none_or(|n| n == len))
+}
+
+// Validation and lowering must consume the same dimension at each brace.
+struct PatternLayout<'a> {
+    element: ir::Type,
+    size: Option<usize>,
+    members: Option<&'a [ir::TypeKindMember]>,
+}
+
+fn pattern_layout(dst: &ir::Type) -> Option<PatternLayout<'_>> {
+    let mut element = dst.clone();
+    let (size, members) = if let Some(size) = dst.array.first() {
+        element.array.drain(..1);
+        (*size, None)
+    } else if let Some(size) = dst.width().first() {
+        element.width_mut().drain(..1);
+        (*size, None)
+    } else if let ir::TypeKind::Struct(s) = &dst.kind {
+        (Some(s.members.len()), Some(s.members.as_slice()))
+    } else {
+        return None;
     };
-    if reported {
+    Some(PatternLayout {
+        element,
+        size,
+        members,
+    })
+}
+
+// Match positional items against the next dimension or structure member.
+// Count repetitions without materializing them, even in an untaken arm.
+fn check_pattern(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    dst: &ir::Type,
+) -> Option<AnalyzerError> {
+    if let ir::Expression::Ternary(_, yes, no, _) = expr {
+        return check_pattern(context, yes, dst).or_else(|| check_pattern(context, no, dst));
+    }
+    let ir::Expression::ArrayLiteral(items, literal) = expr else {
+        return subarray_error(dst, expr);
+    };
+
+    let Some(PatternLayout {
+        element,
+        size,
+        members,
+    }) = pattern_layout(dst)
+    else {
+        if !matches!(dst.kind, ir::TypeKind::Bit | ir::TypeKind::Logic) {
+            return None;
+        }
+        // All packed dimensions have already been consumed.
+        return Some(AnalyzerError::mismatch_type(
+            MismatchTypeKind::Assignment {
+                src: "assignment pattern".into(),
+                dst: dst.to_string(),
+                to_enum: false,
+            },
+            &literal.token,
+        ));
+    };
+
+    let mut actual = 0usize;
+    let mut default = None;
+    for item in items {
+        let (value, count) = match item {
+            ir::ArrayLiteralItem::Value(value, repeat) => {
+                let n = if let Some(repeat) = repeat {
+                    eval_repeat(context, repeat)?.to_usize_saturating()?
+                } else {
+                    1
+                };
+                (value, n)
+            }
+            ir::ArrayLiteralItem::Defaul(value) => {
+                if default.replace(value.as_mut()).is_some() {
+                    return Some(AnalyzerError::multiple_default(
+                        MultipleDefaultKind::ArrayLiteral,
+                        "default",
+                        &literal.token,
+                    ));
+                }
+                continue;
+            }
+        };
+        let end = actual.saturating_add(count);
+        if let Some(members) = members {
+            for member in members.iter().take(end).skip(actual) {
+                if let Some(error) = check_pattern(context, value, &member.r#type) {
+                    return Some(error);
+                }
+            }
+        } else if count != 0
+            && let Some(error) = check_pattern(context, value, &element)
+        {
+            return Some(error);
+        }
+        actual = end;
+    }
+    if let Some(value) = default.as_deref_mut() {
+        // A row can initialize every matching inner subarray. Make each
+        // implicit level explicit for subsequent IR lowering (10.9.1).
+        if dst.is_array() && default_descends(&element, value) {
+            *value = nested_default(value.clone());
+        }
+        if has_pattern(value) || value.comptime().r#type.is_array() {
+            if let Some(members) = members {
+                // Each remaining member supplies its own context (10.9.2).
+                for member in members.iter().skip(actual) {
+                    if let Some(error) = check_pattern(context, value, &member.r#type) {
+                        return Some(error);
+                    }
+                }
+            } else if let Some(error) = check_pattern(context, value, &element) {
+                return Some(error);
+            }
+        }
+    }
+    let mut expected = size?;
+    if default.is_some() {
+        // A wider vector arm can supply additional positions for a default.
+        // Positional patterns still have to cover the declared destination.
+        if !dst.is_array() && dst.width().dims() == 1 && !dst.is_struct() {
+            expected = expected.max(literal.expr_context.width);
+        }
+        if actual <= expected {
+            return None;
+        }
+    }
+    (actual != expected).then(|| {
+        let kind = if members.is_some() {
+            MismatchTypeKind::StructMemberCount { expected, actual }
+        } else {
+            MismatchTypeKind::ArrayDimension { expected, actual }
+        };
+        AnalyzerError::mismatch_type(kind, &literal.token)
+    })
+}
+
+// Patterns and conditional arms were checked before folding. A direct
+// argument must match the formal shape before per-element copy-in.
+pub(crate) fn check_input_array(dst: &ir::Type, expr: &ir::Expression) -> Option<AnalyzerError> {
+    if (dst.is_array() || expr.comptime().r#type.is_array())
+        && !matches!(
+            expr,
+            ir::Expression::ArrayLiteral(..) | ir::Expression::Ternary(..)
+        )
+    {
+        subarray_error(dst, expr)
+    } else {
+        None
+    }
+}
+
+// A positional item representing a whole row needs a compatible subarray.
+fn subarray_error(dst: &ir::Type, expr: &ir::Expression) -> Option<AnalyzerError> {
+    if let ir::Expression::Concatenation(items, _) = expr
+        && matches_unpacked_concatenation(dst, items.len())
+    {
+        return None;
+    }
+    let src = expr.comptime();
+    let kind = if dst.array_shape_mismatch(src) {
+        IncompatibleAssignmentKind::ArrayShape
+    } else if array_elements_mismatch(dst, &src.r#type) {
+        IncompatibleAssignmentKind::ArrayElement
+    } else {
+        return None;
+    };
+    Some(AnalyzerError::incompatible_assignment(
+        &src.r#type.to_string(),
+        &dst.to_string(),
+        kind,
+        &expr.token_range(),
+        &[],
+    ))
+}
+
+// Unpacked array assignments require equivalent element types (IEEE
+// 1800-2023 7.6, 6.22.2). Enum destinations are checked separately.
+fn array_elements_mismatch(dst: &ir::Type, src: &ir::Type) -> bool {
+    if !dst.is_array() || !src.is_array() || dst.is_scalar_enum() {
+        return false;
+    }
+    if dst.kind.is_float() || src.kind.is_float() {
+        return !dst.is_unknown()
+            && !src.is_unknown()
+            && !dst.is_systemverilog()
+            && !src.is_systemverilog()
+            && dst.kind != src.kind;
+    }
+    if !dst.kind.is_bit_sized() || !src.kind.is_bit_sized() {
+        return false;
+    }
+    let width_mismatch = dst
+        .total_width()
+        .zip(src.total_width())
+        .is_some_and(|(a, b)| a != b);
+    width_mismatch
+        || dst.is_4state() != src.is_4state()
+        || dst.signed != src.signed
+        || src.is_scalar_enum()
+}
+
+fn check_compatibility_inner(
+    context: &mut Context,
+    dst: &ir::Type,
+    src: &ir::Comptime,
+    token: &TokenRange,
+    syntax: Option<&Expression>,
+) {
+    if check_strict_type_assignment(context, dst, &src.r#type, token)
+        || (context.inst_port_kind == Some(VarKind::Inout)
+            && check_strict_type_assignment(context, &src.r#type, dst, token))
+    {
         return;
     }
+
     if dst.is_positive
         && let Ok(value) = src.get_value()
         && !(src.r#type.is_positive && value.is_xz())
@@ -5527,102 +6271,226 @@ pub fn check_compatibility(
             token,
         ));
     }
-    // This branch is reached via `eval_expr` BEFORE its dst_type
-    // overwrite, so `src` is the connected value's own type; the later
-    // call on the same connection sees the overwritten (matching) type
-    // and stays silent.
-    match context.inst_port_kind {
-        Some(VarKind::Input) if dst.include_clock_reset() => {
-            check_implicit_clock_conversion(context, dst, src, token);
-            return;
-        }
-        // An output port is written into the connected variable, so the
-        // variable is the destination of a struct having clock/reset members.
-        Some(VarKind::Output)
-            if src.r#type.has_clock_reset_member()
-                && !src.r#type.accepts_clock_reset_aggregate(dst) =>
-        {
-            context.insert_error(AnalyzerError::mismatch_assignment(
+    let from = &src.r#type;
+    let shape_mismatch = dst.array_shape_mismatch(src);
+    if !shape_mismatch {
+        if array_elements_mismatch(dst, from) {
+            context.insert_error(AnalyzerError::incompatible_assignment(
+                &from.to_string(),
                 &dst.to_string(),
-                &src.r#type.to_string(),
-                MismatchAssignmentKind::Normal,
+                IncompatibleAssignmentKind::ArrayElement,
                 token,
                 &[],
             ));
             return;
         }
-        _ => (),
+        if context.inst_port_kind == Some(VarKind::Input) && dst.include_clock_reset() {
+            check_implicit_clock_conversion(context, dst, src, token);
+            return;
+        }
+        if dst.compatible(src, context.in_generic) {
+            return;
+        }
     }
-    // The unpacked dimensions are asked on their own axis rather than inside
-    // `compatible`, which answers from the element kind for a 2-state, clock or
-    // reset destination and never reaches its array branch for one. The answer
-    // only refines the help: the severity is the same conservative warning.
-    let kind = if dst.array_shape_mismatch(src) {
-        Some(MismatchAssignmentKind::ArrayShape)
-    } else if !dst.compatible(src, context.in_generic) {
-        Some(MismatchAssignmentKind::Normal)
+
+    let warning = if shape_mismatch {
+        syntax.is_some_and(|expr| is_unpacked_array_expression(dst, expr))
+    } else if dst.is_array() || from.is_array() {
+        // Equivalent packed elements can still differ in Veryl clock annotations.
+        dst.has_clock_reset_member() && from.is_4state()
     } else {
-        None
+        // Integral and real conversions can lose information (6.22.3).
+        !dst.is_scalar_enum()
+            && (dst.is_2state() || dst.is_clock() || dst.is_reset() || dst.has_clock_reset_member())
+            && (from.kind.is_bit_sized()
+                || from.kind.is_float()
+                || (from.is_string() && syntax.is_some_and(is_literal_string)))
     };
-    if let Some(kind) = kind {
-        context.insert_error(AnalyzerError::mismatch_assignment(
-            &src.r#type.to_string(),
-            &dst.to_string(),
-            kind,
+    let src_type = assignment_type_name(from);
+    let dst_type = dst.to_string();
+    let error = if warning {
+        AnalyzerError::mismatch_assignment(
+            &src_type,
+            &dst_type,
+            MismatchAssignmentKind::Normal,
             token,
             &[],
-        ));
+        )
+    } else {
+        let kind = if shape_mismatch {
+            IncompatibleAssignmentKind::ArrayShape
+        } else {
+            IncompatibleAssignmentKind::Normal
+        };
+        AnalyzerError::incompatible_assignment(&src_type, &dst_type, kind, token, &[])
+    };
+    context.insert_error(error);
+}
+
+fn has_port_destination(expr: &ir::Expression) -> bool {
+    expr.is_assignable()
+        && !matches!(expr, ir::Expression::Term(x) if matches!(x.as_ref(), ir::Factor::Anonymous(_)))
+}
+
+enum PortWidth {
+    SelfDetermined,
+    Contextual,
+    Fill,
+    Pattern,
+}
+
+// Explicit and shorthand connections use the same direction and instance
+// selection. For explicit inputs, retain the syntax before constant folding.
+fn check_port_assignment(
+    context: &mut Context,
+    port: &ir::Type,
+    actual: &Comptime,
+    instances: &ShapeRef,
+    token: TokenRange,
+    syntax: Option<&Expression>,
+    width: PortWidth,
+) {
+    if invalid_instance_width(context, port, &actual.r#type, instances, &token, &width) {
+        return;
     }
+    let element = actual.for_instance_port(port, instances);
+    let source;
+    let (dst, src) = if context.inst_port_kind == Some(VarKind::Output) {
+        // The child output drives the connected variable (IEEE 1800-2023 23.3.3).
+        source = Comptime::from_type(port.clone(), ClockDomain::None, token);
+        (&element.r#type, &source)
+    } else {
+        (port, element.as_ref())
+    };
+    // Forwarded generic interfaces have no signature before specialization.
+    if dst.is_interface()
+        && matches!(src.r#type.kind, ir::TypeKind::AbstractInterface(_))
+        && !dst.array_shape_mismatch(src)
+    {
+        return;
+    }
+    let location = syntax.map(TokenRange::from).unwrap_or(token);
+    check_compatibility_inner(context, dst, src, &location, syntax);
+    if matches!(width, PortWidth::SelfDetermined)
+        && (instances.is_empty() || actual.r#type.is_array())
+    {
+        check_port_width(context, dst, src, &token);
+    }
+}
+
+// Determine which operands supply the width before folding (IEEE 1800-2023
+// Table 11-21). A shift count, exponent or condition has its own width.
+fn is_fill_expression(expr: &ir::Expression) -> bool {
+    match expr {
+        ir::Expression::Term(_) => expr.unbased_unsized_literal_token().is_some(),
+        ir::Expression::Unary(op, x, _) => !op.unary_x_self_determined() && is_fill_expression(x),
+        ir::Expression::Binary(x, op, y, _) => {
+            *op != Op::As
+                && !op.binary_op_self_determined()
+                && !op.binary_x_self_determined()
+                && is_fill_expression(x)
+                && (op.binary_y_self_determined() || is_fill_expression(y))
+        }
+        ir::Expression::Ternary(_, yes, no, _) => is_fill_expression(yes) && is_fill_expression(no),
+        _ => false,
+    }
+}
+
+// A packed connection to an array of instances either broadcasts a single
+// port value or supplies one part-select per instance (IEEE 1800-2023 23.3.3.5).
+fn invalid_instance_width(
+    context: &mut Context,
+    port: &ir::Type,
+    actual: &ir::Type,
+    instances: &ShapeRef,
+    token: &TokenRange,
+    sizing: &PortWidth,
+) -> bool {
+    if instances.is_empty()
+        || context.in_generic
+        || port.is_array()
+        || actual.is_array()
+        || !port.kind.is_bit_sized()
+        || !actual.kind.is_bit_sized()
+    {
+        return false;
+    }
+    let (Some(width), Some(connection)) = (port.total_width(), actual.total_width()) else {
+        return false;
+    };
+    let connection = match (sizing, connection) {
+        // An assignment pattern takes the port type even in a conditional
+        // arm (10.8). A wider opposite arm still widens the result.
+        (PortWidth::Pattern, n) => n.max(width),
+        // An unsized fill is one bit in a self-determined context (5.7.1).
+        (PortWidth::Fill, 0) => 1,
+        (_, 0) => return false,
+        (_, n) => n,
+    };
+    if width == 0 || width == connection {
+        return false;
+    }
+    let Some(total) = instances.total().and_then(|n| n.checked_mul(width)) else {
+        return false;
+    };
+    if connection == total {
+        return false;
+    }
+    let (src, dst) = if context.inst_port_kind == Some(VarKind::Output) {
+        (port, actual)
+    } else {
+        (actual, port)
+    };
+    context.insert_error(AnalyzerError::incompatible_assignment(
+        &assignment_type_name(src),
+        &dst.to_string(),
+        IncompatibleAssignmentKind::InstanceWidth { width, total },
+        token,
+        &[],
+    ));
+    true
 }
 
 /// Report a port connected to a value of another width, which SystemVerilog
 /// truncates or extends in silence. Only a value having a width of its own is
 /// reported: an operation is evaluated at the port's width, and a constant
 /// is sized by it.
-pub fn check_port_width(
-    context: &mut Context,
-    port_type: &ir::Type,
-    src: &Comptime,
-    self_determined: bool,
-    token: &TokenRange,
-) {
+fn check_port_width(context: &mut Context, dst: &ir::Type, src: &Comptime, token: &TokenRange) {
     let src_type = &src.r#type;
     // A generic body is analyzed without its arguments, so an instance of a
     // generic module parameter has the proto's port widths.
     if context.in_generic
-        || !self_determined
         || src.is_const
-        || port_type.is_unknown()
-        || port_type.is_systemverilog()
+        || dst.is_unknown()
+        || dst.is_systemverilog()
         || src_type.is_unknown()
         || src_type.is_systemverilog()
-        || port_type.is_string()
+        || dst.is_string()
         || src_type.is_string()
-        || port_type.is_array() != src_type.is_array()
-        || port_type.array_shape_mismatch(src)
-        || !port_type.compatible(src, false)
+        || dst.is_array()
+        || src_type.is_array()
+        || !dst.compatible(src, false)
     {
         return;
     }
-    let (Some(port), Some(connection)) = (port_type.total_width(), src_type.total_width()) else {
+    let (Some(to), Some(from)) = (dst.total_width(), src_type.total_width()) else {
         return;
     };
-    if port == connection || port == 0 || connection == 0 {
+    if to == from || to == 0 || from == 0 {
         return;
     }
-    // An output port's value flows into the connection.
-    let (from, to, truncated) = if matches!(context.inst_port_kind, Some(VarKind::Output)) {
-        (port_type, src_type, port > connection)
+    let (port, connection) = if context.inst_port_kind == Some(VarKind::Output) {
+        (from, to)
     } else {
-        (src_type, port_type, connection > port)
+        (to, from)
     };
     context.insert_error(AnalyzerError::mismatch_assignment(
-        &from.to_string(),
-        &to.to_string(),
+        &src_type.to_string(),
+        &dst.to_string(),
         MismatchAssignmentKind::PortWidth {
             port,
             connection,
-            truncated,
+            truncated: from > to,
         },
         token,
         &[],
@@ -5655,21 +6523,51 @@ pub fn check_function_arg_aggregate(
     }
 }
 
+// The packed type inferred for a concatenation loses the annotations
+// of its individual elements. Check the original elements at the binding.
+pub(crate) fn check_clock_array_elements(
+    context: &mut Context,
+    dst: &ir::Type,
+    expr: &ir::Expression,
+) -> bool {
+    if !dst.is_array() {
+        return check_implicit_clock_conversion(context, dst, expr.comptime(), &expr.token_range());
+    }
+    if let ir::Expression::Ternary(_, yes, no, _) = expr {
+        return check_clock_array_elements(context, dst, yes)
+            || check_clock_array_elements(context, dst, no);
+    }
+    let mut element = dst.clone();
+    element.array.drain(..1);
+    match expr {
+        ir::Expression::Concatenation(items, _) => items
+            .iter()
+            .any(|(x, _)| check_clock_array_elements(context, &element, x)),
+        ir::Expression::ArrayLiteral(items, _) => items.iter().any(|item| match item {
+            ir::ArrayLiteralItem::Value(x, _) | ir::ArrayLiteralItem::Defaul(x) => {
+                check_clock_array_elements(context, &element, x)
+            }
+        }),
+        _ => check_implicit_clock_conversion(context, dst, expr.comptime(), &expr.token_range()),
+    }
+}
+
 /// Reject implicit conversion to a clock/reset-typed input port or
 /// function argument, or to a struct one having clock/reset members.
 /// `$sv` ports are SystemVerilog-typed and never reach this check, which
-/// keeps the SystemVerilog boundary unchecked by design.
+/// keeps the SystemVerilog boundary unchecked by design. Returns true
+/// after reporting a conversion so an array connection can stop at one.
 pub fn check_implicit_clock_conversion(
     context: &mut Context,
     dst: &ir::Type,
     src: &Comptime,
     token: &TokenRange,
-) {
+) -> bool {
     if !dst.include_clock_reset() {
-        return;
+        return false;
     }
     if src.r#type.is_unknown() || src.r#type.is_systemverilog() || src.is_const {
-        return;
+        return false;
     }
     let ok = if dst.is_clock() {
         src.r#type.is_clock()
@@ -5686,6 +6584,7 @@ pub fn check_implicit_clock_conversion(
             &[],
         ));
     }
+    !ok
 }
 
 pub fn check_module_with_unevaluable_generic_parameters(ident: &Identifier) -> bool {

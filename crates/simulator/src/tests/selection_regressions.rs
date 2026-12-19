@@ -1602,3 +1602,102 @@ fn multidimensional_union_array_member_write() {
         &[("o", "96'h4444000000000000")],
     );
 }
+
+#[test]
+fn packed_assignment_patterns_preserve_selected_bits() {
+    check_struct_array(
+        r#"
+        var a: s_t<2, 3>;
+        always_comb {
+            a = '0;
+            a[0][i] = '{8'h12, 8'h34};
+            a[1][2].hdr = if i[0] ? '{1'b1, 1'b0, 1'b1, 1'b0, 1'b0, 1'b1, 1'b0, 1'b1} : 8'h00;
+            a[1][2].body = '{1'b1 repeat 8};
+        }
+        assign o = a;
+        assign p = a[1][2];
+        "#,
+        &[],
+        &[("o", "96'ha5ff00000000000012340000"), ("p", "16'ha5ff")],
+    );
+}
+
+#[test]
+fn packed_defaults_descend_to_simple_vectors_and_struct_members() {
+    check_struct_array(
+        r#"
+        struct Pair { a: logic, b: logic, }
+        struct Nested { pair: Pair, flag: logic, }
+        var a: logic<2,2,2,2>;
+        var b: Pair<2,2>;
+        var c: Nested<2>;
+        always_comb {
+            a = '0;
+            b = '0;
+            c = '0;
+            a[0] = '{default:1'b1};
+            b[0] = '{default:1'b1};
+            c[0] = '{default:1'b1};
+        }
+        var pair: Pair;
+        var copies: Pair<2>;
+        assign pair = 2'b10;
+        assign copies = '{default: pair};
+        assign o = {a, b, 2'b0, c};
+        assign p = copies;
+        "#,
+        &[],
+        // Each two-bit vector gets 01. Pair gets two separate ones,
+        // unless the default already has the matching structure type.
+        &[("o", "96'h550f07"), ("p", "16'h000a")],
+    );
+}
+
+#[test]
+fn whole_and_selected_packed_patterns_have_the_same_order() {
+    check_struct_array(
+        r#"
+        var a: logic<4>;
+        var b: logic<4>;
+        assign a = '{1'b1, 1'b1, 1'b0, 1'b0};
+        assign b[3:0] = '{1'b1, 1'b1, 1'b0, 1'b0};
+        assign o = 0;
+        assign p = {a, b};
+        "#,
+        &[],
+        &[("p", "16'h00cc")],
+    );
+}
+
+#[test]
+fn unpacked_default_fills_each_matching_row() {
+    check_struct_array(
+        r#"
+        var row: logic [2];
+        var a: logic [2, 2, 2];
+        assign row = '{1'b1, 1'b0};
+        assign a = '{default: row};
+        assign o = 0;
+        assign p = {a[0][0][0], a[0][0][1], a[0][1][0], a[0][1][1],
+                    a[1][0][0], a[1][0][1], a[1][1][0], a[1][1][1]};
+        "#,
+        &[],
+        &[("p", "16'h00aa")],
+    );
+}
+
+#[test]
+fn packed_elements_of_unpacked_patterns_keep_their_bit_order() {
+    check_struct_array(
+        r#"
+        var a: logic<4> [2];
+        var b: logic<2, 2, 2> [2];
+        assign a = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{1'b0, 1'b1, 1'b0, 1'b1}};
+        assign b = '{default: 1'b1};
+        assign o = {a[0], a[1]};
+        assign p = {b[0], b[1]};
+        "#,
+        &[],
+        &[("o", "96'ha5"), ("p", "16'h5555")],
+    );
+}

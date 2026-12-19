@@ -1332,7 +1332,7 @@ fn function() {
   var var4(FuncA.c): logic = 1'hx;
   input var6(FuncB.a): logic = 1'hx;
   output var7(FuncB.b): logic = 1'hx;
-  var var9(FuncC.return): logic<2> = 2'hx;
+  var var9(FuncC.return): struct {x: logic<1>, y: logic<1>} = 2'hx;
   input var10(FuncC.a): struct {x: logic<1>, y: logic<1>} = 2'hx;
   var var11(a): logic = 1'hx;
   var var12(b): logic = 1'hx;
@@ -1589,7 +1589,7 @@ fn array_literal() {
             c = '{'{1, 2, 3}, 10};
         }
 
-        const X: u32[3, 4] = '{10, 11, 12};
+        const X: u32[3, 4] = '{'{10 repeat 4}, '{11 repeat 4}, '{12 repeat 4}};
         const Y: bit<3, 4> = '{10, 11, 12};
     }
     "#;
@@ -1605,8 +1605,17 @@ fn array_literal() {
   var var1[5](b): logic = 1'hx;
   var var2(c): logic<2, 3, 4> = 24'hxxxxxx;
   const var3[0](X): bit<32> = 32'h0000000a;
-  const var3[1](X): bit<32> = 32'h0000000b;
-  const var3[2](X): bit<32> = 32'h0000000c;
+  const var3[1](X): bit<32> = 32'h0000000a;
+  const var3[2](X): bit<32> = 32'h0000000a;
+  const var3[3](X): bit<32> = 32'h0000000a;
+  const var3[4](X): bit<32> = 32'h0000000b;
+  const var3[5](X): bit<32> = 32'h0000000b;
+  const var3[6](X): bit<32> = 32'h0000000b;
+  const var3[7](X): bit<32> = 32'h0000000b;
+  const var3[8](X): bit<32> = 32'h0000000c;
+  const var3[9](X): bit<32> = 32'h0000000c;
+  const var3[10](X): bit<32> = 32'h0000000c;
+  const var3[11](X): bit<32> = 32'h0000000c;
   const var4(Y): bit<3, 4> = 12'habc;
 
   comb {
@@ -1620,10 +1629,7 @@ fn array_literal() {
     var1[32'h00000001][32'h00000000] = 32'sh00000004;
     var1[32'h00000001][32'h00000001] = 32'sh00000005;
     var1[32'h00000001][32'h00000002] = 32'sh00000006;
-    var2[32'h00000000][32'h00000000] = 32'sh00000001;
-    var2[32'h00000000][32'h00000001] = 32'sh00000002;
-    var2[32'h00000000][32'h00000002] = 32'sh00000003;
-    var2[32'h00000001] = 32'sh0000000a;
+    var2 = 24'h12300a;
   }
 }
 "#;

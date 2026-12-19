@@ -2088,6 +2088,12 @@ fn reads_only_constants(context: &Context, expr: &Expression) -> bool {
     }
 }
 
+pub(crate) fn reads_variable(expr: &Expression, id: VarId) -> bool {
+    let mut found = false;
+    expr_reads(expr, &mut |read| found |= read == id);
+    found
+}
+
 fn expr_reads(expr: &Expression, f: &mut impl FnMut(VarId)) {
     match expr {
         Expression::Term(x) => match x.as_ref() {
@@ -2122,16 +2128,8 @@ fn expr_reads(expr: &Expression, f: &mut impl FnMut(VarId)) {
             }
         }
         Expression::ArrayLiteral(items, _) => {
-            for item in items {
-                match item {
-                    ArrayLiteralItem::Value(x, rep) => {
-                        expr_reads(x, f);
-                        if let Some(rep) = rep {
-                            expr_reads(rep, f);
-                        }
-                    }
-                    ArrayLiteralItem::Defaul(x) => expr_reads(x, f),
-                }
+            for expr in items.iter().flat_map(ArrayLiteralItem::expressions) {
+                expr_reads(expr, f);
             }
         }
         Expression::StructConstructor(_, items, _) => {

@@ -1,0 +1,9 @@
+module Child (
+    data: input logic<8>,
+) {}
+
+module incompatible_assignment_instance_width (
+    data: input logic<12>,
+) {
+    inst u: Child [2] ( data );
+}

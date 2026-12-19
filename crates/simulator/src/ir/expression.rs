@@ -3740,7 +3740,7 @@ fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) 
 /// sampling `guard` first: those statements may write what `guard` reads,
 /// and both the branch and the returned expression must see the value from
 /// before them.
-fn guard_deferred(
+pub(crate) fn guard_deferred(
     context: &mut Context,
     guard: ProtoExpression,
     cond: impl FnOnce(&ProtoExpression) -> ProtoExpression,
@@ -4171,7 +4171,16 @@ pub(crate) fn array_slice_elements(
     if !factor.array_index().is_some_and(air::VarIndex::is_range) {
         return Ok(None);
     }
-    let shape = match factor.as_ref() {
+    array_reference_elements(context, factor, target).map(Some)
+}
+
+/// A whole row in a pattern and an explicit slice use the same element order.
+pub(crate) fn array_reference_elements(
+    context: &mut Context,
+    factor: &air::Factor,
+    target: Option<&air::Type>,
+) -> Result<Vec<ProtoExpression>, SimulatorError> {
+    let shape = match factor {
         air::Factor::Variable(id, _, _, _) => context
             .scope()
             .variable_meta
@@ -4183,7 +4192,7 @@ pub(crate) fn array_slice_elements(
         air::Factor::HierVariable(reference) => reference.array.clone(),
         _ => unreachable!("only variable references have array indices"),
     };
-    let mut reference = factor.as_ref().clone();
+    let mut reference = factor.clone();
     let count = reference
         .comptime()
         .r#type
@@ -4201,7 +4210,7 @@ pub(crate) fn array_slice_elements(
         };
         elements.push(element);
     }
-    Ok(Some(elements))
+    Ok(elements)
 }
 
 /// `$clog2(x)` and `$onehot(x)` of an argument known only at run time, as a
@@ -5261,7 +5270,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                     expr_context,
                 })
             }
-            _ => panic!("unhandled Expression variant"),
+            air::Expression::ArrayLiteral(_, comptime) => {
+                Err(SimulatorError::unsupported_description(&comptime.token))
+            }
         }
     }
 }

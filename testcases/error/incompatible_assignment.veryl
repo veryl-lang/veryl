@@ -1,0 +1,9 @@
+module Child (
+    data: input logic<8> [2],
+) {}
+
+module incompatible_assignment (
+    data: input logic<8> [3],
+) {
+    inst u: Child ( data );
+}

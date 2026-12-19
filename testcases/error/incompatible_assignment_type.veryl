@@ -1,0 +1,17 @@
+interface Bus {
+    var data: logic;
+
+    modport sink {
+        data: input,
+    }
+}
+
+module Child (
+    bus: modport Bus::sink,
+) {}
+
+module incompatible_assignment_type {
+    inst u: Child (
+        bus: 0,
+    );
+}

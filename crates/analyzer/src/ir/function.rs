@@ -1,7 +1,8 @@
 use crate::conv::Context;
 use crate::conv::utils::{
-    check_compatibility, check_function_arg_aggregate, check_implicit_clock_conversion,
-    eval_array_literal,
+    check_clock_array_elements, check_compatibility, check_function_arg_aggregate,
+    check_input_array, eval_array_literal_values, eval_assignment_rhs, fit_array_elements,
+    lower_assignment_pattern,
 };
 use crate::ir::assign_table::{AssignContext, AssignTable};
 use crate::ir::ff_table::AssignTarget;
@@ -193,14 +194,24 @@ pub(crate) struct FunctionValueCache {
     values: HashMap<FunctionValueKey, Value>,
 }
 
-/// The element values behind an unpacked-array actual argument: the folded
-/// array a const reference carries, or the elements of the variable it names.
+/// Evaluate an unpacked input or local assignment in the destination shape.
 /// Partial indices and slices retain the source's flat element order.
-pub(crate) fn array_arg_values(
+pub(crate) fn array_assignment_values(
     context: &mut Context,
     expr: &Expression,
-    len: usize,
+    dst: &crate::ir::Type,
 ) -> Option<Vec<Value>> {
+    let len = dst.total_array()?;
+    if matches!(expr, Expression::ArrayLiteral(..) | Expression::Ternary(..)) {
+        if len > context.config.evaluate_array_limit {
+            return None;
+        }
+        let values = eval_array_literal_values(context, dst, &mut expr.clone()).ok()??;
+        if values.len() != len {
+            return None;
+        }
+        return Some(fit_array_elements(values, dst));
+    }
     let Expression::Term(factor) = expr else {
         return None;
     };
@@ -301,20 +312,16 @@ impl FunctionCall {
         let mut evaluated_arrays = Vec::new();
         for (path, expr) in &self.inputs {
             let id = *func.arg_map.get(path)?;
-            let total = context
-                .variables
-                .get(&id)?
-                .r#type
-                .total_array()
-                .unwrap_or(1);
-            if context.variables.get(&id)?.r#type.is_array() {
+            let formal = &context.variables.get(&id)?.r#type;
+            if formal.is_array() {
                 // An unpacked array has no single value to evaluate --
                 // `get_value(&[])` wants one index per dimension -- so the
                 // whole-array actual has to be copied element by element, the
                 // way the simulator's inliner does for the same shape.  Having
                 // no `Value`, it cannot key a cache entry either, so a call
                 // taking one is evaluated every time.
-                let values = array_arg_values(context, expr, total)?;
+                let formal = formal.clone();
+                let values = array_assignment_values(context, expr, &formal)?;
                 cacheable = false;
                 evaluated_arrays.push((id, values));
                 continue;
@@ -425,7 +432,11 @@ impl FunctionCall {
         // of `AssignTable.refernced` (e.g. the combinational-loop detector)
         // see input-variable references at the call site.
         for expr in self.inputs.values() {
-            expr.eval_assign(context, assign_table, assign_context);
+            // A call can consume only part of an array. The loop detector
+            // follows the formal's individual reads through a literal.
+            if !matches!(expr, Expression::ArrayLiteral(..)) {
+                expr.eval_assign(context, assign_table, assign_context);
+            }
         }
         for output in self.outputs.values() {
             for dst in output {
@@ -744,23 +755,14 @@ impl Arguments {
                 match direction {
                     Direction::Input => {
                         let arg_type = &arg.comptime.r#type;
-                        // Argument expressions are initially converted without a
-                        // destination type. Apply the resolved formal shape here,
-                        // where the actual-to-formal binding is first available.
-                        if matches!(expr, Expression::ArrayLiteral(..)) {
-                            eval_array_literal(
-                                context,
-                                Some(&arg_type.array),
-                                Some(arg_type.width()),
-                                &mut expr,
-                            )?;
+                        // The formal type is first available at argument binding.
+                        if let Some(error) = eval_assignment_rhs(context, &mut expr, arg_type)
+                            .or_else(|| check_input_array(arg_type, &expr))
+                        {
+                            context.insert_error(error);
+                            return Err(ir_error!(token));
                         }
-                        // A function input is assignment-like. Propagate the
-                        // formal's packed width through the actual expression
-                        // before it can be folded, just as an assignment does.
-                        // Otherwise `f(2'b11 + 2'b01)` evaluates the addition
-                        // at 2 bits even when `f` takes a wider argument.
-                        let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
+                        let expr_comptime = expr.comptime();
                         let expr_token = expr_comptime.token;
                         let expr_type = expr_comptime.r#type.clone();
                         if !crate::conv::utils::check_strict_type_assignment(
@@ -769,9 +771,6 @@ impl Arguments {
                             &expr_type,
                             &expr_token,
                         ) {
-                            crate::conv::utils::check_strict_array_literal(
-                                context, arg_type, &expr,
-                            );
                             check_function_arg_aggregate(
                                 context,
                                 arg_type,
@@ -780,15 +779,9 @@ impl Arguments {
                             );
                         }
                         if arg_type.include_clock_reset() {
-                            let expr_comptime = expr.eval_comptime(context, None);
-                            let expr_token = expr_comptime.token;
-                            check_implicit_clock_conversion(
-                                context,
-                                arg_type,
-                                expr_comptime,
-                                &expr_token,
-                            );
+                            check_clock_array_elements(context, arg_type, &expr);
                         }
+                        lower_assignment_pattern(context, &mut expr, arg_type);
                         inputs.push((path.clone(), expr));
                     }
                     Direction::Output => {

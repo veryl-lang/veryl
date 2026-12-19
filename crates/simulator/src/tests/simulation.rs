@@ -3866,6 +3866,31 @@ fn inst_array_port_default_value() {
 }
 
 #[test]
+fn packed_patterns_on_input_ports() {
+    let code = r#"
+    module Sub (p: input logic<4>, q: input logic<2,4>, y: output logic<12>) {
+        assign y = {p, q};
+    }
+    module Top (c: input logic, a: input logic<2>, y: output logic<12>) {
+        inst u: Sub (
+            p: if c ? '{default: 1'b1} : a,
+            q: '{4'h3, 4'hc},
+            y,
+        );
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(2, 2, false));
+        for (c, expected) in [(1, 0xf3c), (0, 0x23c)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(expected, 12, false));
+        }
+    }
+}
+
+#[test]
 fn inst_multi_dim_array_port_default_value() {
     // A multi-dimensional array port and an array of structs take their
     // defaults element by element in the same row-major order.
@@ -3880,20 +3905,25 @@ fn inst_multi_dim_array_port_default_value() {
     module Sub (
         i_m: input  logic<8>  [2, 3] = '{'{8'h1, 8'h2, 8'h3}, '{8'h4, 8'h5, 8'h6}},
         i_s: input  Pkg::Pair [2]    = '{default: 8'hc3}                         ,
+        i_t: input  Pkg::Pair [2]    = '{default: 8'hc3 as Pkg::Pair}            ,
         o_m: output logic<8>                                                     ,
         o_s: output logic<8>                                                     ,
+        o_t: output logic<8>                                                     ,
     ) {
         assign o_m = {i_m[0][2], 4'h0} | i_m[1][0];
         assign o_s = {i_s[1].lo, i_s[0].hi};
+        assign o_t = {i_t[1].lo, i_t[0].hi};
     }
 
     module Top (
         o_m: output logic<8>,
         o_s: output logic<8>,
+        o_t: output logic<8>,
     ) {
         inst s: Sub (
             o_m,
             o_s,
+            o_t,
         );
     }
     "#;
@@ -3907,7 +3937,10 @@ fn inst_multi_dim_array_port_default_value() {
         sim.step(&Event::clock(VarId::SYNTHETIC));
 
         assert_eq!(sim.get("o_m").unwrap(), Value::new(0x34, 8, false));
-        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x3c, 8, false));
+        // The integral default descends to each four-bit member. A
+        // matching Pair default initializes each struct as a whole.
+        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x33, 8, false));
+        assert_eq!(sim.get("o_t").unwrap(), Value::new(0x3c, 8, false));
     }
 }
 
@@ -10628,6 +10661,262 @@ fn function_call_array_literal_arg_in_ff() {
 }
 
 #[test]
+fn packed_patterns_in_function_arguments_and_returns() {
+    let code = r#"
+    module Top (a: input logic<4>, b: input logic<4>, y: output logic<16>) {
+        function pass(p: input logic<2,4>) -> logic<2,4> {
+            return p;
+        }
+        function pair(x: input logic<4>, z: input logic<4>) -> logic<2,4> {
+            return '{x, z};
+        }
+        assign y = {pass('{a, b}), pair(a, b)};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        sim.set("b", Value::new(12, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c3c, 16, false));
+    }
+}
+
+#[test]
+fn function_struct_patterns_use_the_declared_members() {
+    let code = r#"
+    module Top (a: input logic<4>, b: input logic<4>, y: output logic<24>) {
+        struct Pair { hi: logic<4>, lo: logic<4>, }
+        function pair(x: input logic<4>, z: input logic<4>) -> Pair {
+            return '{x, z};
+        }
+        function fill() -> Pair {
+            return '{default: 1'b1};
+        }
+        function pass(p: input Pair) -> Pair {
+            return p;
+        }
+        assign y = {pair(a, b), fill(), pass('{b, a})};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        sim.set("b", Value::new(12, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c11c3, 24, false));
+    }
+}
+
+#[test]
+fn function_array_patterns_in_constants_and_conditionals() {
+    let code = r#"
+    module Top (c: input logic, a: input logic<4>, y: output logic<16>, z: output logic<16>) {
+        function rows(x: input logic<2, 4> [2]) -> logic<16> {
+            return {x[0], x[1]};
+        }
+        const V: logic<16> = rows('{'{4'h3, 4'hc}, '{4'h9, 4'h6}});
+        assign y = V;
+        assign z = rows(if c ? '{'{a, 4'hc}, '{4'h9, 4'h6}} : '{default: '1});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(3, 4, false));
+        for (c, expected) in [(1, 0x3c96), (0, 0xffff)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
+fn array_pattern_element_width_in_function_arguments() {
+    let code = r#"
+    module Top(a: input logic<4>, y: output logic<16>, z: output logic<16>) {
+        function pair(x: input logic<8>[2]) -> logic<16> { return {x[0], x[1]}; }
+        const V: logic<16> = pair('{4'hf + 4'h1, 4'h8 << 2});
+        assign y = V;
+        assign z = pair('{a + 4'h1, a << 2});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(15, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x1020, 16, false));
+        assert_eq!(sim.get("z").unwrap(), Value::new(0x103c, 16, false));
+    }
+}
+
+#[test]
+fn array_pattern_condition_uses_bound_function_input() {
+    let code = r#"
+    module Top(y: output logic<32>) {
+        function pair(x: input logic<8>[2]) -> logic<16> { return {x[0], x[1]}; }
+        function wrap(c: input logic) -> logic<16> {
+            return pair(if c ? '{8'h3c, 8'h96} : '{8'h9a, 8'hbc});
+        }
+        const V: logic<32> = {wrap(1'b1), wrap(1'b0)};
+        assign y = V;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c969abc, 32, false));
+    }
+}
+
+#[test]
+fn array_pattern_whole_rows_in_function_arguments() {
+    let code = r#"
+    module Top(a: input logic<4>, y: output logic<16>, z: output logic<16>) {
+        function matrix(x: input logic<4>[2, 2]) -> logic<16> {
+            return {x[0][0], x[0][1], x[1][0], x[1][1]};
+        }
+        const ROW: logic<4>[2] = '{4'h3, 4'hc};
+        const V: logic<16> = matrix('{default: ROW});
+        let row: logic<4>[2] = '{a, 4'h6};
+        assign y = V;
+        assign z = matrix('{row, ROW});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("a", Value::new(9, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c3c, 16, false));
+        assert_eq!(sim.get("z").unwrap(), Value::new(0x963c, 16, false));
+    }
+}
+
+#[test]
+fn array_pattern_conditional_assignment_with_rows() {
+    let code = r#"
+    module Top(c: input logic, y: output logic<16>) {
+        let row: logic<4>[2] = '{4'h3, 4'hc};
+        var x: logic<4>[2, 2];
+        assign x = if c ? '{row, row} : '{default: '0};
+        assign y = {x[0][0], x[0][1], x[1][0], x[1][1]};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        for (c, expected) in [(1, 0x3c3c), (0, 0)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
+fn array_pattern_unpacked_concatenation_keeps_item_order() {
+    let code = r#"
+    module Top(c: input logic, y: output logic<16>, z: output logic<16>) {
+        function pair(x: input logic<8>[2]) -> logic<16> { return {x[0], x[1]}; }
+        const X: logic<8>[2] = {8'h3c, 8'h96};
+        assign y = {X[0], X[1]};
+        assign z = pair(if c ? {4'hf + 4'h1, 4'h8 << 2} : {4'h3 repeat 2, 4'hc repeat 2});
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        for (c, expected) in [(1, 0x1020), (0, 0x33cc)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
+fn array_pattern_local_conditional_in_constant_function() {
+    let code = r#"
+    module Top(y: output logic<32>) {
+        function f(c: input logic) -> logic<16> {
+            var x: logic<8>[2];
+            x = if c ? '{8'h3c, 8'h96} : '{4'hf + 4'h1, 4'h8 << 2};
+            return {x[0], x[1]};
+        }
+        const V: logic<32> = {f(1'b1), f(1'b0)};
+        assign y = V;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("y").unwrap(), Value::new(0x3c961020, 32, false));
+    }
+}
+
+#[test]
+fn array_pattern_conditional_row_in_function_argument() {
+    let code = r#"
+    module Top(c: input logic, y: output logic<16>, z: output logic<16>) {
+        function matrix(x: input logic<4>[2, 2]) -> logic<16> {
+            return {x[0][0], x[0][1], x[1][0], x[1][1]};
+        }
+        const OTHER: logic<4>[2] = '{4'h9, 4'h6};
+        const V: logic<16> = matrix('{if 1'b1 ? '{4'h3, 4'hc} : '{default: '0}, OTHER});
+        assign y = V;
+        assign z = matrix('{if c ? '{4'h3, 4'hc} : '{default: '0}, OTHER});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        for (c, expected) in [(1, 0x3c96), (0, 0x0096)] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y").unwrap(), Value::new(0x3c96, 16, false));
+            assert_eq!(sim.get("z").unwrap(), Value::new(expected, 16, false));
+        }
+    }
+}
+
+#[test]
+fn array_pattern_swap_reads_original_elements() {
+    for (lhs, rhs) in [
+        ("x", "{x[1], x[0]}"),
+        ("x", "'{x[1], x[0]}"),
+        ("x[0+:2]", "{x[1], x[0]}"),
+        ("x[0:1]", "'{x[1], x[0]}"),
+    ] {
+        let code = format!(
+            r#"
+        module Top(a: input logic<8>, y: output logic<16>, z: output logic<16>) {{
+            function swap(v: input logic<8>) -> logic<16> {{
+                var x: logic<8>[2];
+                x = '{{v, 8'h96}};
+                {lhs} = {rhs};
+                return {{x[0], x[1]}};
+            }}
+            const V: logic<16> = swap(8'h3c);
+            assign y = V;
+            assign z = swap(a);
+        }}
+        "#
+        );
+        for config in Config::all() {
+            let ir =
+                analyze_top_inner(&code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
+            let mut sim = Simulator::new(ir, None);
+            for a in [0xaa, 0x55] {
+                sim.set("a", Value::new(a, 8, false));
+                sim.step(&Event::clock(VarId::SYNTHETIC));
+                assert_eq!(sim.get("y").unwrap(), Value::new(0x963c, 16, false));
+                assert_eq!(sim.get("z").unwrap(), Value::new(0x9600 | a, 16, false));
+            }
+        }
+    }
+}
+
+#[test]
 fn function_call_array_literal_arg_shapes() {
     let code = r#"
     module Top (
@@ -10643,6 +10932,7 @@ fn function_call_array_literal_arg_shapes() {
         indexed: output logic<4>,
         packed_out: output logic,
         packed_value: output logic<4>,
+        packed_rows: output logic<16>,
     ) {
         function identity (
             x: input logic<4>,
@@ -10688,6 +10978,10 @@ fn function_call_array_literal_arg_shapes() {
             return x;
         }
 
+        function rows(x: input logic<2, 4> [2]) -> logic<16> {
+            return {x[0], x[1]};
+        }
+
         assign single = pick1('{a});
         assign repeated = pack3('{identity(a) repeat 2, default: identity(b)});
         assign matrix = pack2x2('{'{a, b}, '{c, d}});
@@ -10698,6 +10992,7 @@ fn function_call_array_literal_arg_shapes() {
         );
         assign packed_out = packed_bit('{'{'{0, 0}, '{0, 0}}, '{'{0, 0}, '{0, 1}}});
         assign packed_value = packed_pattern('{1, 0, 0, 1});
+        assign packed_rows = rows('{'{a, b}, '{c, d}});
     }
     "#;
 
@@ -10726,7 +11021,12 @@ fn function_call_array_literal_arg_shapes() {
         assert_eq!(sim.get("single").unwrap(), Value::new(0xa, 4, false));
         assert_eq!(sim.get("repeated").unwrap(), Value::new(0xaab, 12, false));
         assert_eq!(sim.get("matrix").unwrap(), Value::new(0xabcd, 16, false));
-        assert_eq!(sim.get("packed_out").unwrap(), Value::new(1, 1, false));
+        // Unpacked indices ascend, packed indices descend from the MSB.
+        assert_eq!(sim.get("packed_out").unwrap(), Value::new(0, 1, false));
+        assert_eq!(
+            sim.get("packed_rows").unwrap(),
+            Value::new(0xabcd, 16, false)
+        );
         assert_eq!(sim.get("packed_value").unwrap(), Value::new(9, 4, false));
     }
 }
@@ -35810,9 +36110,9 @@ fn whole_unpacked_array_unsized_fill() {
 
     for config in Config::all() {
         // The analyzer reports the fill against the array type as a
-        // `mismatch_assignment` warning, which `build` and `test` carry on
-        // through; that it does so at all is its own question.
-        let ir = analyze_top_allowing_mismatch_assignment(code, &config, "Top").unwrap();
+        // `incompatible_assignment` error. Bypass it to exercise native fill
+        // expansion independently of SystemVerilog assignment compatibility.
+        let ir = analyze_top_allowing_incompatible_assignment(code, &config, "Top").unwrap();
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
         let rst = sim.get_reset("rst").unwrap();

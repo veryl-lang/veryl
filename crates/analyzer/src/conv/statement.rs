@@ -3,10 +3,11 @@ use crate::conv::checker::portability::check_initial_assign_system_function_args
 use crate::conv::utils::{
     CaseOperand, TbMethodCallPosition, TypePosition, argument_list, assign_rhs_context_type,
     build_for_range, build_for_statement, case_patterns, check_assign_clock_domain,
-    eval_array_range_assign, eval_assign_statement, eval_case_target, eval_expr, eval_variable,
-    expand_connect, expand_connect_const, function_call, get_return_str,
-    hoist_component_method_call, single_function_call_factor, switch_condition, tb_method_call,
-    to_hier_assign_destination, try_infer_decl_type, try_infer_var_assign,
+    eval_array_range_assign, eval_assign_statement, eval_assignment, eval_case_target, eval_expr,
+    eval_variable, expand_connect, expand_connect_const, function_call, get_return_str,
+    hoist_component_method_call, lower_assignment_pattern, single_function_call_factor,
+    switch_condition, tb_method_call, to_hier_assign_destination, try_infer_decl_type,
+    try_infer_var_assign,
 };
 use crate::conv::{Context, Conv};
 use crate::ir::{
@@ -377,16 +378,13 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             return Ok(ir::StatementBlock(vec![statement]));
                         }
 
-                        if let Some(mut dst) = dst.to_assign_destination(context, false) {
-                            let mut expr = if let Some(inferred) = inferred {
-                                inferred
-                            } else {
-                                let ctx_type = assign_rhs_context_type(context, &dst);
-                                eval_expr(context, Some(ctx_type), &x.assignment.expression, false)?
-                            };
-
-                            let statements =
-                                eval_assign_statement(context, &mut dst, &mut expr, token)?;
+                        if let Some(statements) = eval_assignment(
+                            context,
+                            dst,
+                            &x.assignment.expression,
+                            inferred,
+                            token,
+                        )? {
                             Ok(ir::StatementBlock(statements))
                         } else {
                             // check expression even if dst can't be determined
@@ -867,12 +865,13 @@ impl Conv<&ReturnStatement> for ir::Statement {
 
         if let Some(dst) = dst.to_assign_destination(context, false) {
             let width = dst.total_width(context);
-            let (_, expr) = eval_expr(
+            let (_, mut expr) = eval_expr(
                 context,
                 Some(dst.comptime.r#type.clone()),
                 &value.expression,
                 false,
             )?;
+            lower_assignment_pattern(context, &mut expr, &dst.comptime.r#type);
             Ok(ir::Statement::Assign(ir::AssignStatement {
                 hier_dst: None,
                 dst: vec![dst],

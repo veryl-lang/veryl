@@ -3870,7 +3870,8 @@ fn comb_loop_function_copyin_sign_extension_preserves_array_elements() {
                 function high (x: input i16[2]) -> logic {{ return x[{element}][15]; }}
                 assign values[0] = {{feedback, 7'b0}} as i8;
                 assign values[1] = 0;
-                assign feedback = high(values);
+                // A pattern converts each signed element to i16 on copy-in.
+                assign feedback = high('{{values[0], values[1]}});
                 assign o = feedback;
             }}
             "#

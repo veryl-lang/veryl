@@ -10,6 +10,7 @@ use crate::literal::TypeLiteral;
 use crate::symbol::ClockDomain;
 use crate::symbol::{Direction, SymbolId};
 use crate::value::Value;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 use veryl_parser::resource_table::StrId;
@@ -604,6 +605,24 @@ impl Clone for Comptime {
 }
 
 impl Comptime {
+    /// A port connection can be broadcast or supply one value per instance
+    /// (IEEE 1800-2023 23.3.3.5). Remove matching leading dimensions only
+    /// for checking one instance, keeping the actual expression intact.
+    pub(crate) fn for_instance_port(&self, port: &Type, instances: &ShapeRef) -> Cow<'_, Self> {
+        let array = &self.r#type.array;
+        let n = instances.dims();
+        if n == 0
+            || array.dims() != n + port.array.dims()
+            || !array_compatible(instances, ShapeRef::new(&array.as_slice()[..n]))
+        {
+            return Cow::Borrowed(self);
+        }
+
+        let mut element = self.clone();
+        element.r#type.array.drain(..n);
+        Cow::Owned(element)
+    }
+
     /// Whether an evaluated expression is a legal elaboration-time constant.
     /// A concrete numeric value is not required (e.g. an external SV constant).
     pub fn is_elaboration_const(&self) -> bool {
@@ -1145,25 +1164,14 @@ impl Type {
     }
 
     /// Whether an incompatibility is a mismatch of the UNPACKED dimensions.
-    /// That one is illegal SystemVerilog (IEEE 1800-2023 7.6 at a port, an
-    /// unmatched array assignment elsewhere) and it miscompiles in silence,
-    /// so the diagnostic names it rather than reporting a bare
-    /// incompatibility.
+    /// Incompatible unpacked shapes are illegal SystemVerilog (IEEE 1800-2023
+    /// 7.6 and 23.3.3.5), so they have a separate error diagnostic rather than
+    /// the implicit scalar conversion warning.
     pub fn array_shape_mismatch(&self, src: &Comptime) -> bool {
         if self.is_unknown()
             || self.is_systemverilog()
             || src.r#type.is_unknown()
             || src.r#type.is_systemverilog()
-        {
-            return false;
-        }
-        // An UNSIZED fill (`'0` / `'1`) has no width of its own -- the
-        // sentinel is `bit<0>` -- and SystemVerilog lets it fill any target,
-        // an unpacked array included. It is not a shape mismatch, and calling
-        // it one rejects `mem = '0;`, which every port writes.
-        if src.r#type.array.is_empty()
-            && let ValueVariant::Numeric(x) = &src.value
-            && x.width() == 0
         {
             return false;
         }
@@ -1375,7 +1383,7 @@ impl Type {
 
 /// Compare array shapes with `None` (e.g. a dimension from a `$sv::`
 /// constant that Veryl can't evaluate) treated as a wildcard.
-fn array_compatible(a: &Shape, b: &Shape) -> bool {
+fn array_compatible(a: &ShapeRef, b: &ShapeRef) -> bool {
     a.dims() == b.dims()
         && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
             (None, _) | (_, None) => true,
