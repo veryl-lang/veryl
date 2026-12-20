@@ -28045,10 +28045,64 @@ fn mixed_array_initial_write_preserves_its_neighbor() {
         let dump = sim.ir.dump_variables();
         assert!(dump.contains("lanes[2] = 8'h51"), "{config:?} {dump}");
         assert!(dump.contains("lanes[1] = 8'ha7"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
         sim.step(&clk);
         let dump = sim.ir.dump_variables();
         assert!(dump.contains("lanes[2] = 8'ha7"), "{config:?} {dump}");
         assert!(dump.contains("lanes[1] = 8'h23"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+// An initial block stores into FF slots directly, bypassing the write log, so
+// the comb readers of those FFs must still settle afterwards.
+#[test]
+fn initial_ff_writes_reach_comb_readers() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var a: logic<8>;
+        #[allow(initial_assign)]
+        var b: logic<8>;
+        always_ff (clk) {
+            a = data;
+            b = a;
+        }
+        initial {
+            b = 8'h51;
+            a = 8'ha7;
+        }
+        assign value = {b, a};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
+        sim.step(&clk);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
     }
 }
 
