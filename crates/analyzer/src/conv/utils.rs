@@ -448,6 +448,7 @@ pub fn eval_array_literal(
     context: &mut Context,
     context_array: Option<&ShapeRef>,
     context_width: Option<&ShapeRef>,
+    kind_width: usize,
     expr: &mut ir::Expression,
 ) -> IrResult<Option<Vec<ArrayLiteralExpression>>> {
     let token = expr.token_range();
@@ -501,14 +502,16 @@ pub fn eval_array_literal(
                     };
 
                     let exprs = if let Some(x) =
-                        eval_array_literal(context, next_array, next_width, expr)?
+                        eval_array_literal(context, next_array, next_width, kind_width, expr)?
                     {
                         x
                     } else {
+                        let mut expr = expr.as_ref().clone();
+                        apply_element_width(context, &mut expr, next_array, next_width, kind_width);
                         vec![ArrayLiteralExpression {
                             index: vec![],
                             select: vec![],
-                            expr: expr.as_ref().clone(),
+                            expr,
                         }]
                     };
 
@@ -529,14 +532,16 @@ pub fn eval_array_literal(
                 }
                 ir::ArrayLiteralItem::Defaul(expr) => {
                     let exprs = if let Some(x) =
-                        eval_array_literal(context, next_array, next_width, expr)?
+                        eval_array_literal(context, next_array, next_width, kind_width, expr)?
                     {
                         x
                     } else {
+                        let mut expr = expr.as_ref().clone();
+                        apply_element_width(context, &mut expr, next_array, next_width, kind_width);
                         vec![ArrayLiteralExpression {
                             index: vec![],
                             select: vec![],
-                            expr: expr.as_ref().clone(),
+                            expr,
                         }]
                     };
 
@@ -600,6 +605,32 @@ pub fn eval_array_literal(
     }
 
     Ok(Some(ret))
+}
+
+/// An element of an array literal is assigned to its element, so it is
+/// sized in that element's width (IEEE 1800-2023 10.9.1), not its own.
+fn apply_element_width(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    element_array: Option<&ShapeRef>,
+    element_width: Option<&ShapeRef>,
+    kind_width: usize,
+) {
+    if element_array.is_some_and(|x| !x.is_empty()) {
+        return;
+    }
+    let Some(width) = element_width
+        .and_then(|x| x.total())
+        .and_then(|x| x.checked_mul(kind_width))
+    else {
+        return;
+    };
+    let mut expr_context = expr.comptime().expr_context;
+    if expr_context.width >= width {
+        return;
+    }
+    expr_context.width = width;
+    context.without_errors(|context| expr.apply_context(context, expr_context));
 }
 
 pub fn eval_repeat(context: &mut Context, expr: &mut ir::Expression) -> Option<Value> {
@@ -743,6 +774,7 @@ pub fn eval_assign_statement(
         context,
         Some(&dst.comptime.r#type.array),
         Some(dst.comptime.r#type.width()),
+        dst.comptime.r#type.kind.width().unwrap_or(1),
         expr,
     )?;
     if let Some(exprs) = array_exprs {
@@ -1042,7 +1074,13 @@ fn eval_array_literal_values(
                 .collect(),
         ));
     }
-    let Some(exprs) = eval_array_literal(context, Some(&r#type.array), Some(r#type.width()), expr)?
+    let Some(exprs) = eval_array_literal(
+        context,
+        Some(&r#type.array),
+        Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
+        expr,
+    )?
     else {
         return Ok(None);
     };
