@@ -41858,3 +41858,59 @@ module Top (
         }
     }
 }
+
+#[test]
+fn an_array_literal_element_is_sized_in_its_element_width() {
+    // `in0 + in1` is assigned to an 8-bit element, so it must not wrap at
+    // the 4 bits of its operands.
+    let code = r#"
+module Top (
+    clk: input clock,
+    in0: input logic<4>,
+    in1: input logic<4>,
+    q_ff: output logic<8>,
+    q_call: output logic<8>,
+    q_assign: output logic<8>,
+    q_struct: output logic<8>,
+) {
+    struct S {
+        hi: logic<4>,
+        lo: logic<4>,
+    }
+    var ss: S[2];
+    always_comb {
+        ss       = '{in0 + in1, 0};
+        q_struct = ss[0];
+    }
+    function f (x: input logic<8>[1]) -> logic<8> {
+        return x[0];
+    }
+    var arr: logic<8>[2];
+    always_ff (clk) {
+        q_ff = f('{in0 + in1});
+    }
+    assign q_call = f('{in0 + in1});
+    always_comb {
+        arr = '{in0 + in1, default: in0 + in1 + 1};
+        q_assign = arr[0] + arr[1];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("in0", Value::new(0xf, 4, false));
+        sim.set("in1", Value::new(0xf, 4, false));
+        sim.step(&clk);
+        for (port, want) in [
+            ("q_ff", 0x1e),
+            ("q_call", 0x1e),
+            ("q_assign", 0x3d),
+            ("q_struct", 0x1e),
+        ] {
+            let want = Value::new(want, 8, false);
+            assert_eq!(sim.get(port).unwrap(), want, "{port} {config:?}");
+        }
+    }
+}

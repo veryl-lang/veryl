@@ -132,6 +132,7 @@ pub(crate) fn array_literal_element_exprs(
         &mut context.scope().analyzer_context,
         Some(&r#type.array),
         Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
         &mut expr,
     ) else {
         return Ok(None);
@@ -5277,6 +5278,7 @@ fn conv_assign_statements_inner(
                 &mut scope.analyzer_context,
                 Some(&dst_type.array),
                 Some(dst_type.width()),
+                dst_type.kind.width().unwrap_or(1),
                 &mut expr_clone,
             )
             .unwrap()
@@ -6251,6 +6253,7 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                     &mut context.scope().analyzer_context,
                     Some(&arg_meta.r#type.array),
                     Some(arg_meta.r#type.width()),
+                    arg_meta.r#type.kind.width().unwrap_or(1),
                     &mut expr,
                 )
                 .map_err(|_| SimulatorError::unsupported_description(&src.comptime.token))?

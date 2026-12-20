@@ -752,6 +752,7 @@ impl Arguments {
                                 context,
                                 Some(&arg_type.array),
                                 Some(arg_type.width()),
+                                arg_type.kind.width().unwrap_or(1),
                                 &mut expr,
                             )?;
                         }
