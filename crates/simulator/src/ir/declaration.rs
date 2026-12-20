@@ -7,7 +7,7 @@ use crate::ir::expression::{
 use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
 use crate::ir::hier::HierInstance;
 use crate::ir::module::{
-    BitRange, ReadOffsets, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
+    AccessOffsets, BitRange, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
 };
 use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
@@ -328,10 +328,10 @@ fn stable_topo_sort_impl(
     let mut stmt_reads: Vec<Vec<(VarOffset, BitRange)>> = Vec::with_capacity(n);
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     {
-        // A runtime-indexed write is reported as its first and last element
+        // A runtime-indexed access is reported as its first and last element
         // only; the elements between them have to be materialized here or
-        // their readers bind to no writer at all. See `ReadOffsets`.
-        let read_offsets = ReadOffsets::collect(&statements);
+        // their accesses bind to nothing at all. See `AccessOffsets`.
+        let accesses = AccessOffsets::collect(&statements);
         let mut ins = vec![];
         let mut bit_outs = vec![];
         let mut interior = vec![];
@@ -341,11 +341,14 @@ fn stable_topo_sort_impl(
             s.gather_variable_offsets(&mut ins, &mut outs);
             let mut reads = vec![];
             s.gather_reads_with_ranges(&mut reads);
+            interior.clear();
+            accesses.interior_reads(s, &mut interior);
+            reads.extend(interior.iter().map(|off| (*off, None)));
             stmt_reads.push(reads);
             bit_outs.clear();
             gather_bit_aware_outputs(s, &mut bit_outs);
             interior.clear();
-            read_offsets.interior_writes(s, &mut interior);
+            accesses.interior_writes(s, &mut interior);
             // An interior element carries no bit range of its own: the write
             // covers the whole element.
             outs.extend_from_slice(&interior);
