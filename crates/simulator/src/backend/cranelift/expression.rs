@@ -269,6 +269,33 @@ fn const_shift_amount(y: &ProtoExpression) -> Option<u64> {
     }
 }
 
+/// The count of a wide shift as a u64, saturated when a bit above bit 63 is
+/// set: such a count is past any width.
+fn load_shift_count(
+    builder: &mut FunctionBuilder,
+    y_ptr: CraneliftValue,
+    y_width: usize,
+) -> CraneliftValue {
+    let flags = MemFlagsData::trusted();
+    let low = builder.ins().load(I64, flags, y_ptr, 0);
+    let words = y_width.div_ceil(64);
+    if words <= 1 {
+        return low;
+    }
+    let mut high = builder.ins().iconst(I64, 0);
+    for i in 1..words {
+        let mut word = builder.ins().load(I64, flags, y_ptr, (i * 8) as i32);
+        if i == words - 1 && !y_width.is_multiple_of(64) {
+            word = builder
+                .ins()
+                .band_imm_u(word, ((1u64 << (y_width % 64)) - 1) as i64);
+        }
+        high = builder.ins().bor(high, word);
+    }
+    let saturated = builder.ins().iconst(I64, -1);
+    builder.ins().select(high, saturated, low)
+}
+
 pub(super) fn marshal_wide_operand(
     context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
@@ -1460,8 +1487,15 @@ impl ProtoExpression {
                             y_payload = band_const(builder, y_payload, width_mask, false);
                         }
                         if let Some(ym) = y_mask_xz {
-                            let ym = builder.ins().ireduce(I64, ym);
-                            y_mask_xz = Some(band_const(builder, ym, width_mask, false));
+                            y_mask_xz = Some(if shift_op {
+                                // Only whether the count has an unknown bit
+                                // matters, and it may lie above the width.
+                                let unknown = icmp_const(builder, IntCC::NotEqual, ym, 0, true);
+                                builder.ins().uextend(I64, unknown)
+                            } else {
+                                let ym = builder.ins().ireduce(I64, ym);
+                                band_const(builder, ym, width_mask, false)
+                            });
                         }
                         y_wide = false;
                     }
@@ -2245,10 +2279,10 @@ impl ProtoExpression {
                                     op,
                                     signed,
                                     x.width(),
+                                    expr_context.width,
                                     x_mask_xz,
                                     y_payload,
                                     builder,
-                                    needs_wide,
                                 );
                                 builder.ins().select(y_is_xz, full_mask, shifted)
                             } else {
@@ -2262,10 +2296,10 @@ impl ProtoExpression {
                                 op,
                                 signed,
                                 x.width(),
+                                expr_context.width,
                                 x_mask_xz,
                                 y_payload,
                                 builder,
-                                needs_wide,
                             );
                             Some((payload, Some(shifted)))
                         } else {
@@ -3406,7 +3440,7 @@ impl ProtoExpression {
             }
             Op::LogicShiftL | Op::ArithShiftL => {
                 // Shift amount: extract from y_ptr as u64
-                let amount = builder.ins().load(I64, MemFlagsData::trusted(), y_ptr, 0);
+                let amount = load_shift_count(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 call_helper_void(
                     context,
@@ -3422,7 +3456,7 @@ impl ProtoExpression {
                 emit_wide_shift_const_inline(builder, x_ptr, c, op_nb, true)
             }
             Op::LogicShiftR => {
-                let amount = builder.ins().load(I64, MemFlagsData::trusted(), y_ptr, 0);
+                let amount = load_shift_count(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 call_helper_void(
                     context,
@@ -3443,7 +3477,7 @@ impl ProtoExpression {
                 emit_wide_shift_const_inline(builder, x_ptr, c, op_nb, true)
             }
             Op::ArithShiftR => {
-                let amount = builder.ins().load(I64, MemFlagsData::trusted(), y_ptr, 0);
+                let amount = load_shift_count(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 // `>>>` in an unsigned context is a logical shift (mirrors the
                 // narrow path and the interpreter). Signed, marshal_wide_operand
@@ -3506,7 +3540,7 @@ impl ProtoExpression {
                 } else {
                     src
                 };
-                let amount = builder.ins().load(I64, MemFlagsData::trusted(), y_ptr, 0);
+                let amount = load_shift_count(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 let (helper, last) = match op {
                     Op::LogicShiftL | Op::ArithShiftL => (wide_fn_addrs::shl(), nb_val),

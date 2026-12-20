@@ -41605,3 +41605,121 @@ fn wide_select_of_defaulted_port() {
         );
     }
 }
+
+#[test]
+fn a_four_state_shift_past_the_width_moves_the_unknown_bits_out_too() {
+    // A count at or past the width clears or sign-fills the unknown bits
+    // just like the payload.
+    let code = r#"
+module Top (
+    n: input u32,
+    a: input signed logic<63>,
+    b: input logic<63>,
+    sar: output signed logic<63>,
+    shr: output logic<63>,
+    shl: output logic<63>,
+) {
+    assign sar = a >>> n;
+    assign shr = b >> n;
+    assign shl = b << n;
+}
+"#;
+    let full = (1u128 << 63) - 1;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for n in [63, 64, 65, 127, 200] {
+            sim.set("n", Value::new(n, 32, false));
+            sim.set("b", Value::from_u128(0x5, 0x28, 63, false));
+            for (sign_mask, fill) in [(0, 0), (1 << 62, full)] {
+                sim.set("a", Value::from_u128(0x5, 0x28 | sign_mask, 63, false));
+                let want = Value::from_u128(0, fill, 63, false);
+                assert_eq!(sim.get("sar").unwrap(), want, "n={n} {config:?}");
+            }
+            let zero = Value::new(0, 63, false);
+            assert_eq!(sim.get("shr").unwrap(), zero, "n={n} {config:?}");
+            assert_eq!(sim.get("shl").unwrap(), zero, "n={n} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wide_shift_count_past_64_bits_shifts_everything_out() {
+    // Every bit of the count takes part, so 2^64 + 1 is not a shift by one.
+    let code = r#"
+module Top (
+    amount: input logic<70>,
+    huge: input logic<200>,
+    value: input logic<130>,
+    svalue: input signed logic<130>,
+    shl: output logic<130>,
+    shr: output logic<130>,
+    sar: output signed logic<130>,
+    shl_huge: output logic<130>,
+) {
+    assign shl_huge = value << huge;
+    assign shl = value << amount;
+    assign shr = value >> amount;
+    assign sar = svalue >>> amount;
+}
+"#;
+    let ones = (num_bigint::BigUint::from(1u8) << 130u32) - 1u8;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("value", Value::new(0x55, 130, false));
+        sim.set("svalue", Value::new_biguint(ones.clone(), 130, false));
+        for count in [
+            130u128,
+            (1 << 38) | 1,
+            1 << 63,
+            1 << 64,
+            (1 << 64) + 1,
+            (1 << 69) | 3,
+        ] {
+            sim.set("amount", Value::from_u128(count, 0, 70, false));
+            let zero = Value::new(0, 130, false);
+            assert_eq!(sim.get("shl").unwrap(), zero, "{count} {config:?}");
+            assert_eq!(sim.get("shr").unwrap(), zero, "{count} {config:?}");
+            let all = Value::new_biguint(ones.clone(), 130, false);
+            assert_eq!(sim.get("sar").unwrap(), all, "{count} {config:?}");
+        }
+        let huge = (num_bigint::BigUint::from(1u8) << 150u32) | num_bigint::BigUint::from(1u8);
+        sim.set("huge", Value::new_biguint(huge, 200, false));
+        let zero = Value::new(0, 130, false);
+        assert_eq!(sim.get("shl_huge").unwrap(), zero, "{config:?}");
+    }
+}
+
+#[test]
+fn an_unknown_bit_above_64_in_a_shift_count_makes_a_narrow_shift_unknown() {
+    // An unknown bit anywhere in the count makes the whole result unknown.
+    let code = r#"
+module Top (
+    amount: input logic<70>,
+    value: input logic<8>,
+    svalue: input signed logic<8>,
+    shl: output logic<8>,
+    shr: output logic<8>,
+    sar: output signed logic<8>,
+) {
+    assign shl = value << amount;
+    assign shr = value >> amount;
+    assign sar = svalue >>> amount;
+}
+"#;
+    let unknown = Value::from_u128(0, 0xff, 8, false);
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("value", Value::new(0x55, 8, false));
+        sim.set("svalue", Value::new(0x85, 8, false));
+        for bit in [2, 64, 69] {
+            sim.set("amount", Value::from_u128(0, 1 << bit, 70, false));
+            for port in ["shl", "shr", "sar"] {
+                let got = sim.get(port).unwrap();
+                assert_eq!(got, unknown, "{port} bit {bit} {config:?}");
+            }
+        }
+    }
+}
