@@ -595,6 +595,13 @@ pub fn eval_array_literal(
                 ));
                 return Err(ir_error!(token));
             }
+
+            // A packed dimension is `[N-1:0]`, so the first item is its highest index.
+            if !is_array {
+                for expr in &mut ret {
+                    expr.select[0] = target_len - 1 - expr.select[0];
+                }
+            }
         } else {
             // TODO target_len is unknown
             return Err(ir_error!(token));
@@ -770,10 +777,20 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
+    // A literal assigned to a packed element (`n[1] = '{..}`) fills that
+    // element, so it is shaped by the dimensions after the select.
+    let full_width = dst.comptime.r#type.width();
+    let preselected = dst.select.dimension();
+    let preselected = if dst.select.is_range() || preselected >= full_width.dims() {
+        0
+    } else {
+        preselected
+    };
+    let element_width: &ShapeRef = full_width[preselected..].into();
     let array_exprs = eval_array_literal(
         context,
         Some(&dst.comptime.r#type.array),
-        Some(dst.comptime.r#type.width()),
+        Some(element_width),
         dst.comptime.r#type.kind.width().unwrap_or(1),
         expr,
     )?;
@@ -790,7 +807,11 @@ pub fn eval_assign_statement(
             // dimensions not consumed by this lowering; explicit LHS indices
             // have already been removed from the destination type.
             dst.comptime.r#type.array.drain(0..index.dimension());
-            dst.select = select;
+            if preselected == 0 {
+                dst.select = select;
+            } else {
+                dst.select.append(select);
+            }
 
             let statement = ir::Statement::Assign(ir::AssignStatement {
                 hier_dst: None,
