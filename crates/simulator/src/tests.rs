@@ -97,6 +97,7 @@ enum Allowed {
     Nothing,
     CombLoop,
     MismatchAssignment,
+    UnassignVariable,
 }
 
 impl Allowed {
@@ -108,6 +109,7 @@ impl Allowed {
             Allowed::MismatchAssignment => {
                 matches!(error, AnalyzerError::MismatchAssignment { .. })
             }
+            Allowed::UnassignVariable => matches!(error, AnalyzerError::UnassignVariable { .. }),
         }
     }
 }
@@ -166,6 +168,17 @@ fn analyze_top_allowing_mismatch_assignment(
     top: &str,
 ) -> Result<Ir, SimulatorError> {
     analyze_top_inner(code, config, top, Allowed::MismatchAssignment, &[])
+}
+
+/// For the tests of an always_comb that reads a variable before writing it,
+/// which the analyzer warns about whatever the attributes say.
+#[track_caller]
+fn analyze_top_allowing_unassign_variable(
+    code: &str,
+    config: &Config,
+    top: &str,
+) -> Result<Ir, SimulatorError> {
+    analyze_top_inner(code, config, top, Allowed::UnassignVariable, &[])
 }
 
 #[track_caller]

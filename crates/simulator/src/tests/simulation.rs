@@ -19205,6 +19205,35 @@ fn always_comb_preserves_statement_order() {
     }
 }
 
+// IEEE 1800 9.2.2.2: a variable an always_comb writes is not in its
+// sensitivity, so `c = b` sees `b` from before the block ran.
+#[test]
+fn always_comb_read_ahead_of_write_sees_the_previous_value() {
+    let code = r#"
+    module Top (
+        a: input  logic,
+        c: output logic,
+    ) {
+        var b: logic;
+
+        always_comb {
+            c = b;
+            b = a;
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let mut ir = analyze_top_allowing_unassign_variable(code, &config, "Top").unwrap();
+        ir.skip_settle_converge_check();
+        let mut sim = Simulator::new(ir, None);
+        for (a, c) in [(0, 0), (1, 0), (0, 1)] {
+            sim.set("a", Value::new(a, 1, false));
+            assert_eq!(sim.get("c").unwrap().payload_u64(), c, "a={a} {config:?}");
+        }
+    }
+}
+
 // A function argument is an assignment-like context: the actual is evaluated
 // at the formal's width, so a signed operand is sign-extended before the
 // operator.
