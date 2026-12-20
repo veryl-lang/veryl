@@ -608,6 +608,7 @@ mod component;
 mod component_sim;
 mod dataflow;
 mod derived_clock;
+mod diff_fuzz;
 mod dut_reuse;
 mod error;
 mod event_threads;
