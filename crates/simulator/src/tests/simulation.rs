@@ -36405,6 +36405,28 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
 }
 
 #[test]
+fn a_wide_left_shift_drops_the_bits_it_moves_past_its_width() {
+    // Computed in a 128-bit word, `x << 96` at 100 bits keeps the bits it moves
+    // past bit 99 unless masked, and a comparison reads all 128.
+    let code = r#"
+module Top (
+    a: input logic<63>,
+    b: input logic<100>,
+    o: output logic,
+) {
+    assign o = ({37'h0, a} << 96) <: b;
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("a", Value::new(0x11, 63, false));
+        sim.set("b", Value::from_u128(1 << 97, 0, 100, false));
+        assert_eq!(sim.get("o").unwrap(), Value::new(1, 1, false), "{config:?}");
+    }
+}
+
+#[test]
 fn a_false_cycle_left_to_the_positional_metric_settles_in_one_pass() {
     // 4-state does not rename the loops' self-reassignments, so the two
     // blocks form a cycle over `v` at whole-variable grain. The

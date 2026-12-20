@@ -11742,9 +11742,17 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                         && matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR)
                     {
                         let w = expr_context.width;
-                        return Some(format!(
+                        let shifted = format!(
                             "(((__uint128_t)({ys})) >= {w} ? (__uint128_t)0 : (({xs}) {c_op} ({ys})))"
-                        ));
+                        );
+                        // A left shift moves bits past the width, where an
+                        // inlined comparison still sees them.
+                        let left = matches!(op, Op::LogicShiftL | Op::ArithShiftL);
+                        return Some(if needs_clean && left && w < 128 {
+                            mask_u128(&shifted, w)
+                        } else {
+                            shifted
+                        });
                     }
                     // Operand-derived overflow predicate, computable in parallel
                     // with the op. When it proves no carry past `width` the mask is
