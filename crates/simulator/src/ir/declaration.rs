@@ -685,7 +685,13 @@ fn stable_topo_sort_impl(
                     .map(|(_, wr)| *wr)
                     .collect()
             };
-            let Some((hi, lo)) = *rr else {
+            // A whole read by a statement that writes part of the variable
+            // still takes the other bits from their writers, so it is carved
+            // like a ranged read.
+            let writes_itself = writer_ranges
+                .get(key)
+                .is_some_and(|ws| ws.iter().any(|(p, _)| *p == reader_idx));
+            let Some((hi, lo)) = rr.or(writes_itself.then_some((usize::MAX, 0))) else {
                 split_reads.push((*key, *rr));
                 continue;
             };
@@ -744,11 +750,6 @@ fn stable_topo_sort_impl(
                     adj_opt[writer_idx].insert(reader_idx);
                     cause!(writer_idx, reader_idx, "raw-settled");
                 }
-            } else if relevant.binary_search(&reader_idx).is_ok() {
-                // A read of unknown range from a statement that also writes
-                // the variable: produced intra-statement, so it stays in
-                // source order.  It gets no edges from the other writers, so
-                // a dependency on them is not ordered.
             } else if let Some(&writer_idx) = (!split_driver.contains(key))
                 .then(|| {
                     relevant
