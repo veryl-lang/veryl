@@ -153,6 +153,26 @@ jobs:
           --config 'profile.dev.package.veryl-parser.opt-level=1'
           --config 'profile.dev.package.veryl-analyzer.opt-level=1'
           --config 'profile.dev.package.veryl-simulator.opt-level=1'
+      # The simulator's self-checks rerun each settle, gate and template cell
+      # against a full evaluation; they are read at run time, so the binaries
+      # built above are reused. One target suffices: the checks are portable.
+      - name: Run simulator tests under self-checks
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          VERYL_DATAFLOW_CHECK: "1"
+          VERYL_DATAFLOW_CHECK_PANIC: "1"
+          VERYL_EVENT_GATE_CHECK: "1"
+          VERYL_HIER_CELLS_CHECK: "1"
+          VERYL_MASTER_CONE_CHECK: "1"
+          VERYL_SETTLE_CONVERGE_CHECK: "1"
+          VERYL_WAVE_GATE_CHECK: "1"
+        run: >-
+          cargo test --locked --target ${{ matrix.target }}
+          --config 'profile.dev.package."*".opt-level=1'
+          --config 'profile.dev.package.veryl-parser.opt-level=1'
+          --config 'profile.dev.package.veryl-analyzer.opt-level=1'
+          --config 'profile.dev.package.veryl-simulator.opt-level=1'
+          -p veryl-simulator -p veryl-tests
       - name: sccache stats
         if: always()
         run: sccache --show-stats

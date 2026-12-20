@@ -22,7 +22,7 @@ use crate::FuncPtr;
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain, same_var_read};
 use crate::ir::opt::event_gate::{
     EVENT_GATE_AUTO_OFF_STREAK, EVENT_GATE_REARM_CAP, EVENT_GATE_REARM_FIRES, EventGate,
-    GATE_COUNT, GATE_HELD, GATE_IDLE, GATE_OFF, GATE_PERIOD,
+    GATE_COUNT, GATE_HELD, GATE_IDLE, GATE_OFF, GATE_PERIOD, GATE_WRONG_SKIP,
 };
 use crate::ir::write_log::static_field_byte_span;
 use crate::ir::{
@@ -5854,11 +5854,11 @@ static __attribute__((noinline, unused)) int veryl_gt_held(const uint8_t *comb_v
                  \x20       unsigned int ck_n0 = *(unsigned int*)(ck_lb + {ncnt}), ck_w0 = *(unsigned int*)(ck_lb + {wcnt});\n\
                  {osnap}{calls}\
                  \x20       if (!(veryl_evg_unchanged(ff_values, write_log, ck_n0, ck_w0){ocmp})) {{\n\
-                 \x20         static int ck_said; if (!ck_said) {{ ck_said = 1; __builtin_printf(\"[event_gate] WRONG SKIP gate {k} {cone}\\n\"); }}\n\
+                 \x20         eg[{wrong}] = 1;\n\
                  \x20       }} }}\n",
                 ncnt = WRITE_LOG_NARROW_OFFSET_COUNT,
                 wcnt = WRITE_LOG_WIDE_OFFSET_COUNT,
-                cone = g.cone,
+                wrong = GATE_WRONG_SKIP,
             )
         } else {
             String::new()
@@ -20819,6 +20819,11 @@ mod tests {
             eprintln!("emit_event_gate_skips_an_idle_subtree_and_reruns_on_a_changed_read: no cc");
             return;
         }
+        // Check mode runs every skip, which these tests prove by disturbing
+        // what a run would rewrite.
+        if crate::ir::opt::event_gate::check() {
+            return;
+        }
         let a = ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -20935,6 +20940,11 @@ mod tests {
         // already holds.
         if !cc_available() {
             eprintln!("emit_event_gate_judges_a_narrow_write_by_the_entry_it_pushed: no cc");
+            return;
+        }
+        // Check mode runs every skip, which these tests prove by disturbing
+        // what a run would rewrite.
+        if crate::ir::opt::event_gate::check() {
             return;
         }
         let a = ProtoAssignStatement {

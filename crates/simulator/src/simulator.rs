@@ -1251,6 +1251,9 @@ impl Simulator {
         } else {
             self.step_with_derived_clocks(events, resets);
         }
+        if crate::ir::opt::event_gate::check() {
+            self.fail_on_wrong_skip();
+        }
     }
 
     /// Folds with `step_events`.
@@ -1316,6 +1319,18 @@ impl Simulator {
         if has_components {
             for event in events {
                 self.fire_components(Self::component_event(event, resets));
+            }
+        }
+    }
+
+    /// Every event's gates, since derived clocks and event threads fire
+    /// events this step was not given.
+    #[cold]
+    fn fail_on_wrong_skip(&self) {
+        let comb = self.ir.comb_values.as_ptr();
+        for (event, gates) in &self.ir.event_gates {
+            if let Some(cone) = unsafe { gates.wrong_skip(comb) } {
+                panic!("event gate {cone:?} of {event:?} skipped a fire that writes");
             }
         }
     }

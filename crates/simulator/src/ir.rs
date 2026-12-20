@@ -835,15 +835,18 @@ impl Ir {
             if a != b && !localized(i) {
                 if dataflow {
                     panic!(
-                        "dataflow settle did not converge ({}): comb byte {i} changed \
+                        "dataflow settle did not converge ({}): comb byte {i} ({:?}) changed \
                          {a:#x} -> {b:#x} on an extra pass",
                         self.name,
+                        self.var_name_at(VarOffset::Comb(i as isize)),
                     );
                 }
                 panic!(
-                    "settle did not converge in {} pass(es) ({}): comb byte {i} changed \
+                    "settle did not converge in {} pass(es) ({}): comb byte {i} ({:?}) changed \
                      {a:#x} -> {b:#x} on an extra pass -- required_comb_passes is too low",
-                    self.required_comb_passes, self.name,
+                    self.required_comb_passes,
+                    self.name,
+                    self.var_name_at(VarOffset::Comb(i as isize)),
                 );
             }
         }
