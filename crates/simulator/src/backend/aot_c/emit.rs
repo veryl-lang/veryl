@@ -156,16 +156,16 @@ VW_FN int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_
   for(unsigned i=words;i-->0;){ uint64_t av=vw_sext_word(a,i,aw,as), bv=vw_sext_word(b,i,bw,bs);
     if(av<bv) return -1; if(av>bv) return 1; } return 0; }
 VW_FN void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
-  unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
+  unsigned n=VW_NW(nb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=n;i-->0;){ int64_t si=(int64_t)i-(int64_t)ws;
     uint64_t lo = si>=0 ? VW_RD(a,(unsigned)si) : 0;
     uint64_t hi = si>0 ? VW_RD(a,(unsigned)si-1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo<<bs)|(hi>>(64-bs))); } }
 VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
-  unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
+  unsigned n=VW_NW(nb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
-  for(unsigned i=0;i<n;i++){ unsigned si=i+ws;
+  for(unsigned i=0;i<n;i++){ uint64_t si=i+ws;
     uint64_t lo = si<n ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<n ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
@@ -173,8 +173,8 @@ VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
    bit-select needs only its own result window, not the whole shifted
    source. */
 VW_FN void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
-  unsigned dn=VW_NW(dnb), an=VW_NW(anb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
-  for(unsigned i=0;i<dn;i++){ unsigned si=i+ws;
+  unsigned dn=VW_NW(dnb), an=VW_NW(anb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
+  for(unsigned i=0;i<dn;i++){ uint64_t si=i+ws;
     uint64_t lo = si<an ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<an ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
@@ -1497,6 +1497,47 @@ fn wide_shift_amount(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     }
 }
 
+/// The count of a shift as a C `uint64_t`; see `load_shift_count` in the
+/// Cranelift backend.
+fn wide_shift_count(y: &ProtoExpression, pre: &mut String) -> Option<String> {
+    let w = y.width();
+    if w <= 64 {
+        return wide_shift_amount(y, pre);
+    }
+    let t = next_wide_tmp();
+    if !y.builds_wide_pointer() {
+        let c = emit_expr(y)?;
+        let c = if w < 128 {
+            mask_u128(&format!("(__uint128_t)({c})"), w)
+        } else {
+            format!("(__uint128_t)({c})")
+        };
+        return Some(format!(
+            "({{ __uint128_t _sc{t} = {c}; (_sc{t} >> 64) ? ~(uint64_t)0 : (uint64_t)_sc{t}; }})"
+        ));
+    }
+    let r = emit_wide_expr(y, pre)?;
+    let words = w.div_ceil(64);
+    let top = if w.is_multiple_of(64) {
+        format!("_sp{t}[{last}]", last = words - 1)
+    } else {
+        format!(
+            "(_sp{t}[{last}] & 0x{m:x}ULL)",
+            last = words - 1,
+            m = (1u64 << (w % 64)) - 1
+        )
+    };
+    let mut high = top;
+    for i in 1..words - 1 {
+        high = format!("{high} | _sp{t}[{i}]");
+    }
+    Some(format!(
+        "({{ const veryl_u64_ua* _sp{t} = (const veryl_u64_ua*)({addr}); \
+            ({high}) ? ~(uint64_t)0 : _sp{t}[0]; }})",
+        addr = r.addr,
+    ))
+}
+
 /// Emit a scalar read-modify-write for a `<=64`-bit wide bit-select store
 /// `dst[hi:lo] <= src`, where `word_addr(k)` yields the C `veryl_u64_ua*`
 /// address of the destination's 64-bit word `k`.  Such a field spans one or
@@ -1659,7 +1700,7 @@ fn emit_wide_binary(
                 ));
                 x_ref.addr = format!("((uint8_t*)_w{t})");
             }
-            let amount = wide_shift_amount(y, pre)?;
+            let amount = wide_shift_count(y, pre)?;
             let fname = match op {
                 Op::LogicShiftL | Op::ArithShiftL => "shl",
                 Op::LogicShiftR => "lshr",
@@ -11933,7 +11974,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             let src_nw = wide_words(src_nb);
                             let mut pre = String::new();
                             let xr = emit_wide_operand(x, src_nb, &mut pre)?;
-                            let count = emit_expr(y)?;
+                            let count = wide_shift_count(y, &mut pre)?;
                             let shift_fn = if expr_context.signed {
                                 "vw_ashr"
                             } else {
