@@ -36313,7 +36313,7 @@ fn string_crosses_ports_functions_and_hierarchy() {
 
 #[test]
 fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
-    use crate::ir::module::ReadOffsets;
+    use crate::ir::module::AccessOffsets;
     use crate::ir::{
         ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
         ProtoStatement, VarOffset,
@@ -36388,7 +36388,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         reader(122, 908),
         reader(192, 912),
     ];
-    let reads = ReadOffsets::collect(&stmts);
+    let reads = AccessOffsets::collect(&stmts);
     let mut interior = vec![];
     reads.interior_writes(&stmts[0], &mut interior);
 
@@ -36402,6 +36402,131 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
     let mut outs = vec![];
     stmts[0].gather_variable_offsets(&mut ins, &mut outs);
     assert_eq!(outs, vec![VarOffset::Comb(100), VarOffset::Comb(192)]);
+}
+
+#[test]
+fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
+    use crate::ir::module::compute_required_passes;
+    use crate::ir::{
+        ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
+        ProtoStatement, VarOffset,
+    };
+
+    // The pass count checks an order the sort may not have fully linearized,
+    // so it has to see the same middle-element edges the sort binds.
+    let context = ExpressionContext {
+        width: 8,
+        signed: false,
+    };
+    let assign = |dst: isize, expr: ProtoExpression| {
+        ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Comb(dst),
+            dst_width: 8,
+            select: None,
+            dynamic_select: None,
+            rhs_select: None,
+            expr,
+            dst_ff_current_offset: 0,
+            comb_direct: false,
+            token: Default::default(),
+        })
+    };
+    let index = ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(800),
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        var_full_width: 8,
+        expr_context: context,
+    };
+    // `o = a[i]` over 24 elements of 4 bytes each, based at 100, then
+    // `a[5] = 7`: the read sits before its writer.
+    let read = ProtoExpression::DynamicVariable {
+        base_offset: VarOffset::Comb(100),
+        stride: 4,
+        element_native_bytes: 4,
+        index_expr: Box::new(index.clone()),
+        num_elements: 24,
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        expr_context: context,
+    };
+    let seven = ProtoExpression::Value {
+        value: Value::new(7, 8, false),
+        width: 8,
+        expr_context: context,
+    };
+    let sorted = vec![assign(900, read), assign(120, seven.clone())];
+    assert!(compute_required_passes("test", &sorted) > 1);
+
+    // And the mirror: `o = a[5]`, then `a[i] = 7`.
+    let element = ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(120),
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        var_full_width: 8,
+        expr_context: context,
+    };
+    let write = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+        dst_base: VarOffset::Comb(100),
+        dst_stride: 4,
+        dst_num_elements: 24,
+        dst_index_expr: index,
+        dst_width: 8,
+        select: None,
+        dynamic_select: None,
+        rhs_select: None,
+        expr: seven,
+        dst_ff_current_base_offset: 0,
+        comb_direct: false,
+    }));
+    let sorted = vec![assign(900, element), write];
+    assert!(compute_required_passes("test", &sorted) > 1);
+}
+
+#[test]
+fn a_runtime_indexed_read_settles_after_a_constant_write_of_a_middle_element() {
+    // The read `a[i]` is reported as its first and last element only, so the
+    // write of `a[1]` has to be bound to it separately. The self-reassignment
+    // splits the first block into statements, which leaves that write free to
+    // be scheduled after the read.
+    let code = r#"
+module Top (
+    i: input logic<2>,
+    x: input logic<3>,
+    y: input logic<3>,
+    o: output logic<3>,
+) {
+    var a: logic<3> [4];
+    always_comb {
+        a[1] = a[2] & x;
+        a[1] = a[1] | y;
+        a[0] = x;
+    }
+    always_comb {
+        a[2] = x + 1;
+        a[3] = y;
+        o = a[i];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for (x, y) in [(5u64, 2u64), (1, 4), (6, 0)] {
+            sim.set("i", Value::new(1, 2, false));
+            sim.set("x", Value::new(x, 3, false));
+            sim.set("y", Value::new(y, 3, false));
+            let want = ((x + 1) & 7 & x) | y;
+            assert_eq!(
+                sim.get("o").unwrap(),
+                Value::new(want, 3, false),
+                "{config:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -2121,10 +2121,10 @@ fn analyze_dependency_at(
         // boundaries, so the dependency survives as an edge between
         // distinct atoms.
         let atoms = self_referenced_bit_atoms(table);
-        // A runtime-indexed write names its first and last element only,
-        // so nothing here would order a reader of a MIDDLE element after
-        // the loop that fills it. See `ReadOffsets`.
-        let read_offsets = ReadOffsets::collect(table.iter().copied());
+        // A runtime-indexed access names its first and last element only,
+        // so nothing here would order the accesses of a MIDDLE element.
+        // See `AccessOffsets`.
+        let accesses = AccessOffsets::collect(table.iter().copied());
 
         let mut dag = Dag::<Node, ()>::new();
         let mut dag_nodes: HashMap<Node, _> = HashMap::default();
@@ -2142,7 +2142,9 @@ fn analyze_dependency_at(
             let mut outputs = vec![];
             x.gather_variable_offsets(&mut inputs, &mut outputs);
             let interior_from = outputs.len();
-            read_offsets.interior_writes(x, &mut outputs);
+            accesses.interior_writes(x, &mut outputs);
+            let interior_read_from = inputs.len();
+            accesses.interior_reads(x, &mut inputs);
             let stmt_node = Node::Statement(id);
             let stmt = dag.add_node(stmt_node);
             dag_nodes.insert(stmt_node, stmt);
@@ -2160,6 +2162,7 @@ fn analyze_dependency_at(
                 // An interior element is written whole; `gather_bit_aware_outputs`
                 // keeps the base+last encoding and would leave it out.
                 bit_writes.extend(outputs[interior_from..].iter().map(|off| (*off, None)));
+                bit_reads.extend(inputs[interior_read_from..].iter().map(|off| (*off, None)));
             }
 
             edges.clear();
@@ -2767,7 +2770,7 @@ fn entries_on_cycle(table: &[&ProtoStatement]) -> Vec<bool> {
     use daggy::petgraph::algo::tarjan_scc;
 
     let n = table.len();
-    let read_offsets = ReadOffsets::collect(table.iter().copied());
+    let accesses = AccessOffsets::collect(table.iter().copied());
     let mut graph: Graph<(), ()> = Graph::new();
     let stmt_nodes: Vec<_> = (0..n).map(|_| graph.add_node(())).collect();
     let mut var_nodes: HashMap<VarOffset, daggy::petgraph::graph::NodeIndex> = HashMap::default();
@@ -2777,7 +2780,8 @@ fn entries_on_cycle(table: &[&ProtoStatement]) -> Vec<bool> {
         ins.clear();
         outs.clear();
         stmt.gather_variable_offsets(&mut ins, &mut outs);
-        read_offsets.interior_writes(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut outs);
+        accesses.interior_reads(stmt, &mut ins);
         let out_set: HashSet<VarOffset> = outs.iter().copied().collect();
         let in_set: HashSet<VarOffset> = ins
             .iter()
@@ -4420,59 +4424,49 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
     }
 }
 
-/// The offsets some statement in a scope reads, indexed for span lookup.
+/// The offsets some statement in a scope reads, and those it writes,
+/// indexed for span lookup.
 ///
-/// A runtime-indexed write reports only its FIRST and LAST element
+/// A runtime-indexed access reports only its FIRST and LAST element
 /// (`gather_variable_offsets`), so an ordering pass that binds readers to
-/// writers by exact offset never binds a reader of a middle element. That
-/// reader is then free to run BEFORE the loop that fills it, which reads as
-/// "the array kept only its endpoints".
+/// writers by exact offset never binds an access to a middle element: a
+/// reader of one runs BEFORE the loop that fills it, and a runtime-indexed
+/// read runs before the constant-indexed write of one.
 ///
 /// Materializing every element would be the O(N²) expansion the base+last
-/// encoding exists to avoid, so only offsets something actually READS are
-/// materialized: a memory written by a loop and read by another runtime
-/// index costs nothing here.
-pub(crate) struct ReadOffsets {
+/// encoding exists to avoid, so only the middle elements the other side
+/// names exactly are materialized: a memory written by a loop and read by
+/// another runtime index costs nothing here.
+pub(crate) struct AccessOffsets {
+    reads: SortedOffsets,
+    writes: SortedOffsets,
+}
+
+#[derive(Default)]
+struct SortedOffsets {
     comb: Vec<isize>,
     ff: Vec<isize>,
 }
 
-impl ReadOffsets {
-    pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a ProtoStatement>) -> Self {
-        let mut comb = Vec::new();
-        let mut ff = Vec::new();
-        let mut ins = Vec::new();
-        let mut outs = Vec::new();
-        let mut reads = Vec::new();
-        for s in statements {
-            ins.clear();
-            outs.clear();
-            s.gather_variable_offsets(&mut ins, &mut outs);
-            reads.clear();
-            s.gather_reads_with_ranges(&mut reads);
-            for off in ins.iter().copied().chain(reads.iter().map(|(o, _)| *o)) {
-                if off.is_ff() { &mut ff } else { &mut comb }.push(off.raw());
-            }
+impl SortedOffsets {
+    fn push(&mut self, off: VarOffset) {
+        if off.is_ff() {
+            &mut self.ff
+        } else {
+            &mut self.comb
         }
-        for v in [&mut comb, &mut ff] {
+        .push(off.raw());
+    }
+
+    fn finish(&mut self) {
+        for v in [&mut self.comb, &mut self.ff] {
             v.sort_unstable();
             v.dedup();
         }
-        Self { comb, ff }
     }
 
-    /// Every interior element `stmt` writes through a runtime index that
-    /// something reads. Appends; the caller clears.
-    pub(crate) fn interior_writes(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
-        let mut spans = Vec::new();
-        stmt.gather_dynamic_write_spans(&mut spans);
-        for (base, stride, num) in spans {
-            self.interior_of(base, stride, num, out);
-        }
-    }
-
-    /// The elements of `(base, stride, num)` BETWEEN its endpoints that
-    /// something reads. The endpoints themselves are already reported by
+    /// The elements of `(base, stride, num)` BETWEEN its endpoints that are
+    /// in the set. The endpoints themselves are already reported by
     /// `gather_variable_offsets`.
     fn interior_of(&self, base: VarOffset, stride: isize, num: usize, out: &mut Vec<VarOffset>) {
         if num <= 2 || stride == 0 {
@@ -4489,6 +4483,53 @@ impl ReadOffsets {
                 continue;
             }
             out.push(VarOffset::new(base.is_ff(), o));
+        }
+    }
+}
+
+impl AccessOffsets {
+    pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a ProtoStatement>) -> Self {
+        let mut reads = SortedOffsets::default();
+        let mut writes = SortedOffsets::default();
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        let mut ranged = Vec::new();
+        for s in statements {
+            ins.clear();
+            outs.clear();
+            s.gather_variable_offsets(&mut ins, &mut outs);
+            ranged.clear();
+            s.gather_reads_with_ranges(&mut ranged);
+            for off in ins.iter().copied().chain(ranged.iter().map(|(o, _)| *o)) {
+                reads.push(off);
+            }
+            for &off in &outs {
+                writes.push(off);
+            }
+        }
+        reads.finish();
+        writes.finish();
+        Self { reads, writes }
+    }
+
+    /// Every interior element `stmt` writes through a runtime index that
+    /// something reads. Appends; the caller clears.
+    pub(crate) fn interior_writes(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
+        let mut spans = Vec::new();
+        stmt.gather_dynamic_write_spans(&mut spans);
+        for (base, stride, num) in spans {
+            self.reads.interior_of(base, stride, num, out);
+        }
+    }
+
+    /// Every interior element `stmt` reads through a runtime index that
+    /// something writes. Appends; the caller clears.
+    pub(crate) fn interior_reads(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
+        let mut ranges = Vec::new();
+        stmt.gather_dynamic_read_ranges(&mut ranges);
+        for (is_ff, base, stride, num) in ranges {
+            let base = VarOffset::new(is_ff, base);
+            self.writes.interior_of(base, stride, num, out);
         }
     }
 }
@@ -5340,11 +5381,18 @@ struct PassEdges {
 }
 
 fn pass_edges(sorted: &[ProtoStatement]) -> PassEdges {
+    // The sort binds the middle elements of runtime-indexed accesses, so the
+    // count it is checked against has to see them too. See `AccessOffsets`.
+    let accesses = AccessOffsets::collect(sorted);
+    let mut interior = vec![];
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     let mut full_writers: HashMap<VarOffset, Vec<usize>> = HashMap::default();
     for (pos, stmt) in sorted.iter().enumerate() {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        interior.clear();
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.iter().map(|off| (*off, None)));
         for (key, br) in outs {
             writer_ranges.entry(key).or_default().push((pos, br));
         }
@@ -5373,10 +5421,14 @@ fn pass_edges(sorted: &[ProtoStatement]) -> PassEdges {
             ins.clear();
             outs.clear();
             stmt.gather_variable_offsets(&mut ins, &mut outs);
+            accesses.interior_writes(stmt, &mut outs);
             output_set.clear();
             output_set.extend(outs.iter().cloned());
             reads.clear();
             stmt.gather_reads_with_ranges(&mut reads);
+            interior.clear();
+            accesses.interior_reads(stmt, &mut interior);
+            reads.extend(interior.iter().map(|off| (*off, None)));
 
             for (key, rr) in &reads {
                 if output_set.contains(key) {
@@ -5856,10 +5908,11 @@ pub(crate) fn reorder_by_level(sorted: Vec<ProtoStatement>) -> Vec<ProtoStatemen
     let mut var_last_use: HashMap<VarOffset, usize> = HashMap::default();
     let mut levels: Vec<usize> = Vec::with_capacity(sorted.len());
 
-    // The sort this pass reorders binds a runtime-indexed write to readers of
-    // its interior elements; leveling has to see the same writes or it hoists
-    // those readers straight back above the write. See `ReadOffsets`.
-    let read_offsets = ReadOffsets::collect(&sorted);
+    // The sort this pass reorders binds a runtime-indexed access to the other
+    // accesses of its interior elements; leveling has to see the same edges
+    // or it hoists the reader straight back above the write. See
+    // `AccessOffsets`.
+    let accesses = AccessOffsets::collect(&sorted);
 
     for stmt in &sorted {
         let mut inputs = vec![];
@@ -5880,7 +5933,8 @@ pub(crate) fn reorder_by_level(sorted: Vec<ProtoStatement>) -> Vec<ProtoStatemen
                 stmt.gather_variable_offsets(&mut inputs, &mut outputs);
             }
         }
-        read_offsets.interior_writes(stmt, &mut outputs);
+        accesses.interior_writes(stmt, &mut outputs);
+        accesses.interior_reads(stmt, &mut inputs);
 
         let raw_level = inputs
             .iter()
