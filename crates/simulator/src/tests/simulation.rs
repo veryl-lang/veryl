@@ -36405,6 +36405,57 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
 }
 
 #[test]
+fn a_false_cycle_left_to_the_positional_metric_settles_in_one_pass() {
+    // 4-state does not rename the loops' self-reassignments, so the two
+    // blocks form a cycle over `v` at whole-variable grain. The
+    // statement-level sort orders them but cannot prove the pass count, so it
+    // is left to the positional metric, which finds no backward edge.
+    let code = r#"
+module Top (
+    i: input logic<6>,
+    o: output logic<13>,
+    p: output logic,
+) {
+    var v: logic<13>;
+    always_comb {
+        v[12:6] = 0;
+        for k in 0..3 {
+            v[12:6] = v[12:6] ^ ({1'h0, v[5:0]} >> k);
+        }
+        o = v;
+    }
+    always_comb {
+        v[5:0] = i;
+        for k in 0..3 {
+            v[5:0] = v[5:0] ^ k;
+        }
+        p = v[7];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for i in [0u64, 0x15, 0x3f] {
+            sim.set("i", Value::new(i, 6, false));
+            let lo = i ^ 3;
+            let hi = lo ^ (lo >> 1) ^ (lo >> 2);
+            let v = (hi << 6) | lo;
+            assert_eq!(
+                sim.get("o").unwrap(),
+                Value::new(v, 13, false),
+                "{config:?}"
+            );
+            assert_eq!(
+                sim.get("p").unwrap(),
+                Value::new((v >> 7) & 1, 1, false),
+                "{config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
     use crate::ir::module::compute_required_passes;
     use crate::ir::{

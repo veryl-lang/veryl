@@ -1716,10 +1716,11 @@ fn run_comb_pipeline(
     // settle resolves it) or duplicate ProtoStatements from an IR
     // assembly bug.  Under the positional metric the settled kind
     // always leaves a counted backward edge, so SCC + single-pass can
-    // only be the duplicate bug.  Exact-hint paths are exempt (a
-    // strict block-aware schedule legitimately settles a false SCC in
-    // one pass); the test-local `nontrivial_comb_scc == 0` assertions
-    // cover the historical duplicate scenarios there.
+    // only be the duplicate bug.  Exact-hint paths and linearized orders are
+    // exempt: either honours every edge at a finer grain than this view, so
+    // it legitimately settles a false SCC in one pass; the test-local
+    // `nontrivial_comb_scc == 0` assertions cover the historical duplicate
+    // scenarios there.
     //
     // Skip the (heavy: Tarjan + per-stmt I/O scan) computation in
     // release-without-tests since the assert is a no-op there and the
@@ -1730,7 +1731,7 @@ fn run_comb_pipeline(
         0
     };
     debug_assert!(
-        nontrivial_comb_scc == 0 || passes_hint.is_some() || required_comb_passes > 1,
+        nontrivial_comb_scc == 0 || passes_hint.is_some() || linearized || required_comb_passes > 1,
         "ProtoModule {:?}: {} nontrivial SCC(s) in unified_sorted but a \
          single-pass schedule — this indicates duplicate ProtoStatements \
          in the simulator IR.",
