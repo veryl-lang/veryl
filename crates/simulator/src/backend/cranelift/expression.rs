@@ -296,6 +296,42 @@ fn load_shift_count(
     builder.ins().select(high, saturated, low)
 }
 
+/// Whether a condition holds: some bit of it is a known 1. A condition
+/// wider than 128 bits arrives as a pointer to its buffer.
+pub(super) fn build_condition(
+    cond: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<CraneliftValue> {
+    let (payload, mask_xz) = cond.build_binary(context, builder)?;
+    if returns_wide_pointer(cond) {
+        let width = cond.materialized_width();
+        let nb = calc_native_bytes(width);
+        let payload = wide_operand_as_ptr(builder, true, width, payload, nb);
+        let known = match mask_xz {
+            Some(mask_xz) => {
+                let mask_xz = wide_operand_as_ptr(builder, true, width, mask_xz, nb);
+                emit_wide_binary_op(
+                    context,
+                    builder,
+                    wide_fn_addrs::band_not(),
+                    payload,
+                    mask_xz,
+                    nb,
+                )
+            }
+            None => payload,
+        };
+        return Some(emit_wide_is_nonzero(context, builder, known, nb));
+    }
+    let known = match mask_xz {
+        Some(mask_xz) => builder.ins().band_not(payload, mask_xz),
+        None => payload,
+    };
+    let wide = builder.func.dfg.value_type(known) == I128;
+    Some(icmp_const(builder, IntCC::NotEqual, known, 0, wide))
+}
+
 pub(super) fn marshal_wide_operand(
     context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
@@ -2514,13 +2550,12 @@ impl ProtoExpression {
                     return self.build_binary_wide_ternary(context, builder);
                 }
 
-                let (cond_payload, cond_mask_xz) = cond.build_binary(context, builder)?;
+                let cond_nz = build_condition(cond, context, builder)?;
                 let (mut true_payload, mut true_mask_xz) =
                     true_expr.build_binary(context, builder)?;
                 let (mut false_payload, mut false_mask_xz) =
                     false_expr.build_binary(context, builder)?;
 
-                let cond_wide = cond.width() > 64;
                 let result_wide = *width > 64;
                 let t_wide = true_expr.width() > 64;
                 let f_wide = false_expr.width() > 64;
@@ -2610,12 +2645,6 @@ impl ProtoExpression {
                     }
                 }
 
-                let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                    builder.ins().band_not(cond_payload, mask_xz)
-                } else {
-                    cond_payload
-                };
-                let cond_nz = icmp_const(builder, IntCC::NotEqual, effective_cond, 0, cond_wide);
                 let payload = builder.ins().select(cond_nz, true_payload, false_payload);
 
                 let z = zero_for_width(context, builder, *width);
@@ -2977,13 +3006,57 @@ impl ProtoExpression {
                 _ => unreachable!(),
             };
 
-            // 4-state: if x has any X/Z bits, result is X
+            // 4-state: an unknown bit makes the result unknown unless a known
+            // bit decides it, a known 1 for an OR and a known 0 for an AND.
             if let Some(x_mask_xz) = x_mask_xz {
                 let x_mask_ptr = wide_operand_as_ptr(builder, is_x_ptr, x_width, x_mask_xz, x_nb);
                 let is_xz = emit_wide_is_nonzero(context, builder, x_mask_ptr, x_nb);
+                let decided = match op {
+                    Op::BitOr | Op::BitNor | Op::LogicNot => {
+                        let known_ones = emit_wide_binary_op(
+                            context,
+                            builder,
+                            wide_fn_addrs::band_not(),
+                            x_ptr,
+                            x_mask_ptr,
+                            x_nb,
+                        );
+                        let known_one = emit_wide_is_nonzero(context, builder, known_ones, x_nb);
+                        Some((known_one, matches!(op, Op::BitOr)))
+                    }
+                    Op::BitAnd | Op::BitNand => {
+                        let maybe_ones = emit_wide_binary_op(
+                            context,
+                            builder,
+                            wide_fn_addrs::bor(),
+                            x_ptr,
+                            x_mask_ptr,
+                            x_nb,
+                        );
+                        let all_maybe_one = call_helper_ret(
+                            context,
+                            builder,
+                            HelperSig::Reduce,
+                            wide_fn_addrs::is_all_ones(),
+                            &[maybe_ones, packed_val],
+                        );
+                        let known_zero = builder.ins().icmp_imm_s(IntCC::Equal, all_maybe_one, 0);
+                        Some((known_zero, matches!(op, Op::BitNand)))
+                    }
+                    _ => None,
+                };
                 let one = builder.ins().iconst(I64, 1);
-                let payload = builder.ins().select(is_xz, context.zero, payload);
-                let mask_xz = builder.ins().select(is_xz, one, context.zero);
+                let (payload, unknown) = match decided {
+                    Some((decided, value)) => {
+                        let value = if value { one } else { context.zero };
+                        let payload = builder.ins().select(decided, value, payload);
+                        let undecided = builder.ins().icmp_imm_s(IntCC::Equal, decided, 0);
+                        (payload, builder.ins().band(is_xz, undecided))
+                    }
+                    None => (payload, is_xz),
+                };
+                let payload = builder.ins().select(unknown, context.zero, payload);
+                let mask_xz = builder.ins().select(unknown, one, context.zero);
                 return Some((payload, Some(mask_xz)));
             }
             return Some((payload, None));
@@ -4231,18 +4304,9 @@ impl ProtoExpression {
         };
 
         let nb = calc_native_bytes(*width);
-        let (cond_payload, cond_mask_xz) = cond.build_binary(context, builder)?;
+        let cond_nz = build_condition(cond, context, builder)?;
         let (true_payload, true_mask_xz) = true_expr.build_binary(context, builder)?;
         let (false_payload, false_mask_xz) = false_expr.build_binary(context, builder)?;
-
-        // Condition is always narrow
-        let cond_wide = cond.width() > 64;
-        let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-            builder.ins().band_not(cond_payload, mask_xz)
-        } else {
-            cond_payload
-        };
-        let cond_nz = icmp_const(builder, IntCC::NotEqual, effective_cond, 0, cond_wide);
 
         // Materialize a branch as a wide pointer for `emit_wide_select`, deciding
         // pointer-vs-scalar by the ACTUAL value (`returns_wide_pointer`), not

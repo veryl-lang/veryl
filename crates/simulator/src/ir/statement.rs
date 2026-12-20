@@ -4236,10 +4236,10 @@ fn value_is_true(v: &Value) -> bool {
     match v {
         Value::U64(x) => (x.payload & !x.mask_xz) != 0,
         Value::BigUint(x) => {
-            use veryl_analyzer::value::biguint_to_u128;
-            let payload = biguint_to_u128(&x.payload);
-            let mask_xz = biguint_to_u128(&x.mask_xz);
-            (payload & !mask_xz) != 0
+            let mut masks = x.mask_xz.iter_u64_digits();
+            x.payload
+                .iter_u64_digits()
+                .any(|digit| digit & !masks.next().unwrap_or(0) != 0)
         }
     }
 }
