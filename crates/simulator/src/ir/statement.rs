@@ -2493,6 +2493,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets(inputs);
                 }
+                outputs.push(x.var_offset);
                 for s in &x.body {
                     s.gather_variable_offsets(inputs, outputs);
                 }
@@ -2828,6 +2829,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets_expanded(fold, inputs);
                 }
+                outputs.push(fold.canon(x.var_offset));
                 for s in &x.body {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }

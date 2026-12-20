@@ -21696,37 +21696,50 @@ fn iterator_read_in_a_function_keeps_the_loop() {
 /// loop's store must reach that reader within the same settle.
 #[test]
 fn loop_variable_storage_read_outside_the_loop_settles() {
-    let code = r#"
+    for z in ["f()", "i + 1"] {
+        let code = format!(
+            r#"
     module Top (
         a: input  logic<8>,
         o: output logic<8>,
         z: output logic<32>,
-    ) {
+    ) {{
         var i: logic<32>;
         assign i = 7;
-        always_comb {
+        always_comb {{
             o = a;
-            for i in 0..4 {
-                if i == 3 {
+            for i in 0..4 {{
+                if i == 3 {{
                     break;
-                }
+                }}
                 o = o + i;
-            }
-        }
-        function f () -> logic<32> {
+            }}
+        }}
+        function f () -> logic<32> {{
             return i + 1;
-        }
-        assign z = f();
-    }
-    "#;
-    for config in Config::all() {
-        let ir = analyze(code, &config);
-        let mut sim = Simulator::new(ir, None);
-        for a in [0u64, 5, 9] {
-            sim.set("a", Value::new(a, 8, false));
-            sim.step(&Event::clock(VarId::SYNTHETIC));
-            assert_eq!(sim.get("o").unwrap().payload_u64(), a + 3, "{config:?}");
-            assert_eq!(sim.get("z").unwrap().payload_u64(), 4, "{config:?}");
+        }}
+        assign z = {z};
+    }}
+    "#
+        );
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            // A step settles twice, which would hide a reader ordered before
+            // the loop: check a single settle first.
+            sim.set("a", Value::new(5, 8, false));
+            assert_eq!(
+                sim.get("z").unwrap(),
+                Value::new(4, 32, false),
+                "{z} {config:?}"
+            );
+            assert_eq!(sim.get("o").unwrap().payload_u64(), 8, "{z} {config:?}");
+            for a in [0u64, 5, 9] {
+                sim.set("a", Value::new(a, 8, false));
+                sim.step(&Event::clock(VarId::SYNTHETIC));
+                assert_eq!(sim.get("o").unwrap().payload_u64(), a + 3, "{z} {config:?}");
+                assert_eq!(sim.get("z").unwrap().payload_u64(), 4, "{z} {config:?}");
+            }
         }
     }
 }

@@ -5609,8 +5609,6 @@ fn dataflow_event_covered(stmts: &[ProtoStatement], marks: &DataflowMarks) -> bo
     let mut outs: Vec<VarOffset> = Vec::new();
     for st in stmts {
         st.gather_variable_offsets(&mut ins, &mut outs);
-        // `emit_for` stores the loop variable without a mark.
-        crate::ir::opt::dataflow::loop_vars(st, &mut outs);
     }
     outs.iter().all(|o| match o {
         VarOffset::Comb(off) if *off >= 0 => {

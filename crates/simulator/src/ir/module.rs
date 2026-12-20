@@ -4531,6 +4531,7 @@ pub(crate) fn gather_bit_aware_outputs(
             }
         }
         ProtoStatement::For(x) => {
+            out.push((x.var_offset, None));
             for s in &x.body {
                 gather_bit_aware_outputs(s, out);
             }
