@@ -7325,7 +7325,16 @@ impl Conv<&air::Module> for ProtoModule {
         let event_access_of = |flat: &[ProtoStatement]| collect_event_access(flat, use_4state);
         for (e, stmts) in &all_event_statements {
             let flat = crate::ir::statement::flat_stmts(stmts);
-            event_comb_writes.insert(e.clone(), event_comb_write_offsets(&flat));
+            // An initial or final block stores into FF slots directly
+            // (`make_ff_stores_direct`), so no log commit marks the readers.
+            let direct_ff_store = (e.is_initial() || *e == Event::Final)
+                && flat.iter().any(ProtoStatement::writes_ff);
+            let writes = if direct_ff_store {
+                None
+            } else {
+                event_comb_write_offsets(&flat)
+            };
+            event_comb_writes.insert(e.clone(), writes);
             if track_access {
                 event_access.insert(e.clone(), event_access_of(&flat));
             }
