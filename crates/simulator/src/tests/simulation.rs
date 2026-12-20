@@ -41723,3 +41723,138 @@ module Top (
         }
     }
 }
+
+#[test]
+fn a_condition_wider_than_128_bits_holds_on_any_known_one() {
+    // Every bit of the condition counts, also above bit 127, where the JIT
+    // holds it as a pointer to its buffer.
+    let code = r#"
+module Top (
+    sel: input logic<130>,
+    a: input logic<8>,
+    b: input logic<8>,
+    t: output logic<8>,
+    w: output logic<130>,
+    i: output logic<8>,
+) {
+    assign t = if sel ? a : b;
+    assign w = if sel ? {a, 122'd0} : 130'd1;
+    always_comb {
+        if sel {
+            i = a;
+        } else {
+            i = b;
+        }
+    }
+}
+"#;
+    use num_bigint::BigUint;
+    let bit = |n: u32| BigUint::from(1u8) << n;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("a", Value::new(0xa5, 8, false));
+        sim.set("b", Value::new(0x3c, 8, false));
+        let mut cases = vec![
+            (BigUint::from(0u8), BigUint::from(0u8), false),
+            (bit(100), BigUint::from(0u8), true),
+            (bit(129), BigUint::from(0u8), true),
+        ];
+        if config.use_4state {
+            cases.push((bit(129), bit(3), true));
+        }
+        for (payload, mask, holds) in cases {
+            let label = format!("sel={payload:#x} mask={mask:#x} {config:?}");
+            let mut sel = Value::new_biguint(payload, 130, false);
+            if let Value::BigUint(x) = &mut sel {
+                *x.mask_xz = mask;
+            }
+            sim.set("sel", sel);
+            let (narrow, wide) = if holds {
+                (0xa5, BigUint::from(0xa5u8) << 122u32)
+            } else {
+                (0x3c, BigUint::from(1u8))
+            };
+            assert_eq!(
+                sim.get("t").unwrap(),
+                Value::new(narrow, 8, false),
+                "{label}"
+            );
+            assert_eq!(
+                sim.get("i").unwrap(),
+                Value::new(narrow, 8, false),
+                "{label}"
+            );
+            assert_eq!(
+                sim.get("w").unwrap(),
+                Value::new_biguint(wide, 130, false),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_known_bit_decides_a_wide_four_state_reduction() {
+    // An unknown bit leaves `|`, `!` and `&` unknown only when no known bit
+    // decides them: a known 1 for an OR, a known 0 for an AND.
+    let code = r#"
+module Top (
+    x: input logic<130>,
+    or_r: output logic,
+    nor_r: output logic,
+    not_r: output logic,
+    and_r: output logic,
+    nand_r: output logic,
+) {
+    assign or_r = |x;
+    assign nor_r = ~|x;
+    assign not_r = !x;
+    assign and_r = &x;
+    assign nand_r = ~&x;
+}
+"#;
+    use num_bigint::BigUint;
+    let ones = (BigUint::from(1u8) << 130u32) - 1u8;
+    let x_bit = BigUint::from(1u8) << 3u32;
+    let known = Value::new(1, 1, false);
+    let known_zero = Value::new(0, 1, false);
+    let unknown = Value::from_u128(0, 1, 1, false);
+    // (payload, mask, |x, &x)
+    let cases = [
+        (
+            BigUint::from(1u8) << 100u32,
+            x_bit.clone(),
+            &known,
+            &known_zero,
+        ),
+        (BigUint::from(0u8), x_bit.clone(), &unknown, &known_zero),
+        (&ones ^ &x_bit, x_bit.clone(), &known, &unknown),
+    ];
+    let not = |v: &Value| {
+        if *v == known {
+            known_zero.clone()
+        } else if *v == known_zero {
+            known.clone()
+        } else {
+            unknown.clone()
+        }
+    };
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for (payload, mask, or, and) in &cases {
+            let label = format!("x={payload:#x} mask={mask:#x} {config:?}");
+            let mut x = Value::new_biguint(payload.clone(), 130, false);
+            if let Value::BigUint(v) = &mut x {
+                *v.mask_xz = mask.clone();
+            }
+            sim.set("x", x);
+            assert_eq!(&sim.get("or_r").unwrap(), *or, "{label}");
+            assert_eq!(sim.get("nor_r").unwrap(), not(or), "{label}");
+            assert_eq!(sim.get("not_r").unwrap(), not(or), "{label}");
+            assert_eq!(&sim.get("and_r").unwrap(), *and, "{label}");
+            assert_eq!(sim.get("nand_r").unwrap(), not(and), "{label}");
+        }
+    }
+}

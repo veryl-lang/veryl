@@ -1,6 +1,7 @@
 //! Cranelift codegen impl blocks for `ProtoStatement` and friends,
 //! sibling to the IR-side impls in `crate::ir::statement`.
 
+use super::expression::build_condition;
 use super::helpers::*;
 use super::runtime::{
     Context as CraneliftContext, MARK_COMPARE_MAX_BYTES, emit_inline_write_log_push,
@@ -2517,12 +2518,7 @@ impl ProtoIfStatement {
 
         // Evaluate condition
         if let Some(x) = &self.cond {
-            let (cond_payload, cond_mask_xz) = x.build_binary(context, builder)?;
-            let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                builder.ins().band_not(cond_payload, mask_xz)
-            } else {
-                cond_payload
-            };
+            let effective_cond = build_condition(x, context, builder)?;
             builder
                 .ins()
                 .brif(effective_cond, true_block, &[], false_block, &[]);
@@ -2957,12 +2953,7 @@ impl ProtoCaseStatement {
             let body_block = builder.create_block();
             let next_block = builder.create_block();
 
-            let (cond_payload, cond_mask_xz) = arm.cond.build_binary(context, builder)?;
-            let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                builder.ins().band_not(cond_payload, mask_xz)
-            } else {
-                cond_payload
-            };
+            let effective_cond = build_condition(&arm.cond, context, builder)?;
             builder
                 .ins()
                 .brif(effective_cond, body_block, &[], next_block, &[]);
