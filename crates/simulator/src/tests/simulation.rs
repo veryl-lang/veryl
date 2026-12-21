@@ -42026,3 +42026,53 @@ module Top (
         }
     }
 }
+
+#[test]
+fn operations_wider_than_the_packed_helper_width_run_on_every_config() {
+    use num_bigint::BigUint;
+
+    // The JIT and AOT-C wide helpers take the width in 16 bits, some of them
+    // rounded up to whole words, so wider operations must still compute
+    // right, on the interpreter.
+    for width in [65500usize, 65535, 70000] {
+        let code = format!(
+            r#"
+module Top (
+    i : input  logic<{width}>,
+    sh: input  logic<32>,
+    n : output logic<{width}>,
+    a : output logic,
+    s : output logic<{width}>,
+    t : output logic<{width}>,
+) {{
+    var si: signed logic<{width}>;
+    assign si = i;
+    assign n  = ~i;
+    assign a  = &i;
+    assign s  = si >>> 1;
+    assign t  = si >>> sh;
+}}
+"#
+        );
+        let ones = (BigUint::from(1u32) << width) - 1u32;
+        let top = BigUint::from(1u32) << (width - 1);
+        let next = BigUint::from(1u32) << (width - 2);
+        let cases = [
+            (top.clone(), &ones ^ &top, 0u32, &top | &next),
+            (ones.clone(), BigUint::from(0u32), 1, ones.clone()),
+        ];
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            sim.set("sh", Value::new(1, 32, false));
+            for (i, n, a, s) in &cases {
+                sim.set("i", Value::new_biguint(i.clone(), width, false));
+                let mut get = |port| sim.get(port).unwrap().payload().into_owned();
+                assert_eq!(get("n"), *n, "n {width} {config:?}");
+                assert_eq!(get("a"), BigUint::from(*a), "a {width} {config:?}");
+                assert_eq!(get("s"), *s, "s {width} {config:?}");
+                assert_eq!(get("t"), *s, "t {width} {config:?}");
+            }
+        }
+    }
+}
