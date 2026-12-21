@@ -204,10 +204,10 @@ pub struct ComponentRef {
 pub enum ComponentRefRole {
     Input,
     Output(Box<AssignDestination>),
-    /// Fires the component's `on_clock`.
-    Clock(VarId),
-    /// Fires the component's `on_reset`.
-    Reset(VarId),
+    /// Fires the component's `on_clock`: the variable and its element.
+    Clock(VarId, u32),
+    /// Fires the component's `on_reset`: the variable and its element.
+    Reset(VarId, u32),
 }
 
 #[derive(Clone)]
@@ -428,6 +428,9 @@ pub struct InstDeclaration {
     /// module each deep-clone the `Component`, blowing pass2 memory.
     pub component: Arc<Component>,
     pub token: TokenRange,
+    /// Leaves the instance and everything below it out of the native
+    /// simulator's waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 impl InstDeclaration {

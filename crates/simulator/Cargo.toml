@@ -45,10 +45,11 @@ target-lexicon   = "0.13.4"
 wasmtime         = {version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "std"]}
 
 [dev-dependencies]
-criterion       = {workspace = true}
-mimalloc        = {workspace = true}
-veryl-component = {version = "0.2.0", path = "../component"}
-wellen          = "0.25.5"
+celox-test-suite = "=0.11.0"
+criterion        = {workspace = true}
+mimalloc         = {workspace = true}
+veryl-component  = {version = "0.2.0", path = "../component"}
+wellen           = "0.25.5"
 
 # Only the Linux/x86_64 RWX code arena uses libc (raw mmap + MADV_HUGEPAGE).
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]

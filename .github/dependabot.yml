@@ -11,6 +11,9 @@ updates:
   groups:
     minor-patch:
       update-types: ["minor", "patch"]
+  # A new corpus brings new failures to triage in the expected list.
+  ignore:
+    - dependency-name: celox-test-suite
 # Each bump also regenerates the matching actions.lock entries.
 - package-ecosystem: github-actions
   directory: "/"

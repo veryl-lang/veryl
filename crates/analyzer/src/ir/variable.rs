@@ -1137,7 +1137,7 @@ impl VarSelect {
                     // Even if beg is unknown, single select can be determined
                     if self.1.is_none() {
                         let mut ret = r#type.to_owned();
-                        ret.drain(0..dim);
+                        ret.drain(0..dim.min(ret.dims()));
                         let ret = if !is_array && ret.is_empty() {
                             Some(Shape::new(vec![Some(1)]))
                         } else {
@@ -1460,6 +1460,19 @@ pub struct Variable {
     pub assigned: Vec<BigUint>,
     pub affiliation: Affiliation,
     pub token: TokenRange,
+    /// Left out of the native simulator's waveform (`#[nodump]`). Resolved
+    /// here, while the attribute table is at hand, rather than by the
+    /// simulator.
+    pub nodump: bool,
+}
+
+fn fit_width(mut value: Value, width: usize) -> Value {
+    if value.width() >= width {
+        value.trunc(width);
+        value
+    } else {
+        value.expand(width, true).into_owned()
+    }
 }
 
 impl Variable {
@@ -1496,6 +1509,14 @@ impl Variable {
             vec![0u32.into(); total_array]
         };
         let array_path_offsets = vec![0; r#type.array.dims()];
+        // An initial value such as a port default keeps the width of its
+        // expression; hold it at the declared width, as a write would.
+        let value = match r#type.total_width() {
+            Some(width) if !r#type.is_string() => {
+                value.into_iter().map(|x| fit_width(x, width)).collect()
+            }
+            _ => value,
+        };
 
         Self {
             id,
@@ -1507,6 +1528,7 @@ impl Variable {
             assigned,
             affiliation,
             token: *token,
+            nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
         }
     }
 
@@ -1518,7 +1540,7 @@ impl Variable {
     pub fn set_value(
         &mut self,
         index: &[usize],
-        mut value: Value,
+        value: Value,
         range: Option<(usize, usize)>,
     ) -> bool {
         let Some(index) = self.r#type.array.calc_index(index) else {
@@ -1535,13 +1557,7 @@ impl Variable {
             return true;
         }
         if let Some(total_width) = self.total_width() {
-            let value_width = value.width();
-            let value = if value_width >= total_width {
-                value.trunc(total_width);
-                value
-            } else {
-                value.expand(total_width, true).into_owned()
-            };
+            let value = fit_width(value, total_width);
 
             if let Some(x) = self.value.get_mut(index) {
                 if let Some((beg, end)) = range {

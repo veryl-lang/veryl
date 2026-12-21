@@ -11,10 +11,20 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+/// The widest value the helpers that take a packed `nb`/`width` can address.
+/// The backends leave anything wider to the interpreter.
+pub const MAX_PACKED_WIDTH: usize = 0xFFFF;
+
+/// Whether a `width`-bit value, rounded up to its whole storage as some
+/// helpers are given it, fits the packed `width`.
+pub fn fits_packed_width(width: usize) -> bool {
+    crate::ir::variable::native_bytes(width) * 8 <= MAX_PACKED_WIDTH
+}
+
 /// Pack nb (byte count) and width (bit count) into a single u32.
 #[inline]
 pub fn pack_nb_width(nb: usize, width: usize) -> u32 {
-    debug_assert!(nb < 65536 && width < 65536);
+    debug_assert!(nb <= MAX_PACKED_WIDTH && width <= MAX_PACKED_WIDTH);
     (nb as u32) | ((width as u32) << 16)
 }
 

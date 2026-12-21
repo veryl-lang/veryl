@@ -1,0 +1,32 @@
+interface Interface100 {
+    var data: logic<8>;
+}
+
+module Module100A (
+    i: input  logic<8>,
+    o: output logic<8>,
+) {
+    assign o = i;
+}
+
+module Module100 (
+    i: input  logic<8>,
+    o: output logic<8>,
+) {
+    #[nodump]
+    var a: logic<8>;
+    #[nodump]
+    let b: logic<8> = a + 1;
+
+    #[nodump]
+    inst u_if: Interface100;
+
+    #[nodump]
+    inst u_a: Module100A (
+        i: b        ,
+        o: u_if.data,
+    );
+
+    assign a = i;
+    assign o = u_if.data;
+}

@@ -190,6 +190,85 @@ fn hier_ref_get_var_hierarchical_path() {
     }
 }
 
+/// `Simulator::get_var` addresses an instance in a generate block by its full
+/// path, as testbench references do, and not by the instance name alone, which
+/// its siblings share.
+#[test]
+fn get_var_through_generate_blocks() {
+    let code = r#"
+    module Leaf #(
+        param V: u32 = 0,
+    ) (
+        clk: input  clock   ,
+        x  : input  logic<8>,
+        o  : output logic<8>,
+    ) {
+        // A register: the storage of a net nothing reads may be stale.
+        var v: logic<8>;
+        always_ff {
+            v = x + V;
+        }
+        assign o = v;
+    }
+    module Mid (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+    ) {
+        for i in 0..2 :g {
+            for j in 0..2 :h {
+                inst u: Leaf #(V: i * 2 + j) (clk, x, o: o[i * 2 + j]);
+            }
+        }
+    }
+    module Top (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+        p  : output logic<8>    ,
+        q  : output logic<8>    ,
+    ) {
+        inst m: Mid (clk, x, o);
+        if 1 == 1 :c {
+            inst u: Leaf #(V: 4) (clk, x, o: p);
+        }
+        inst u: Leaf #(V: 5) (clk, x, o: q);
+    }
+    "#;
+    let paths = [
+        ("m.g[0].h[0].u", 0),
+        ("m.g[0].h[1].u", 1),
+        ("m.g[1].h[0].u", 2),
+        ("m.g[1].h[1].u", 3),
+        ("c.u", 4),
+        ("u", 5),
+    ];
+    for config in Config::all() {
+        let ir = analyze_top(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x10, 8, false));
+        let clk = sim.get_clock("clk").unwrap();
+        sim.step(&clk);
+        for (path, offset) in paths {
+            assert_eq!(
+                sim.get_var(&format!("{path}.v")),
+                Some(Value::new(0x10 + offset, 8, false)),
+                "{path} config={config:?}"
+            );
+        }
+        for path in [
+            "m.u.v",
+            "m.g[0].u.v",
+            "m.h[0].u.v",
+            "m.g[2].h[0].u.v",
+            "m.g[0].h[0].v",
+            "g[0].h[0].u.v",
+        ] {
+            assert_eq!(sim.get_var(path), None, "{path} config={config:?}");
+        }
+    }
+}
+
 #[test]
 fn hier_ref_no_shadowing_by_nested_inst_name() {
     // A testbench-local struct variable that happens to share its name with

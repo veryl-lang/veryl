@@ -28,6 +28,8 @@ pub enum Attribute {
     Ignore,
     Inline,
     Export,
+    /// Keep the variables of the item out of the native simulator's waveform.
+    NoDump,
 }
 
 impl Attribute {
@@ -108,6 +110,7 @@ impl fmt::Display for Attribute {
             Attribute::Ignore => String::from("ignore"),
             Attribute::Inline => String::from("inline"),
             Attribute::Export => String::from("export"),
+            Attribute::NoDump => String::from("nodump"),
         };
         text.fmt(f)
     }
@@ -274,6 +277,7 @@ struct Pattern {
     pub ignore: StrId,
     pub inline: StrId,
     pub export: StrId,
+    pub nodump: StrId,
 }
 
 impl Pattern {
@@ -314,6 +318,7 @@ impl Pattern {
             ignore: resource_table::insert_str("ignore"),
             inline: resource_table::insert_str("inline"),
             export: resource_table::insert_str("export"),
+            nodump: resource_table::insert_str("nodump"),
         }
     }
 }
@@ -613,6 +618,13 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                     Err(AttributeError::MismatchArgs("no argument".to_string()))
                 } else {
                     Ok(Attribute::Export)
+                }
+            }
+            x if x == pat.nodump => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::NoDump)
                 }
             }
             _ => Err(AttributeError::UnknownAttribute),

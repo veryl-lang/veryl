@@ -15,6 +15,7 @@ mod interface;
 mod ir;
 mod module;
 mod op;
+mod rebind;
 mod shape;
 mod signature;
 pub mod span;
@@ -45,6 +46,7 @@ pub use interface::Interface;
 pub use ir::{Component, Ir, IrError, IrResult, SystemVerilog};
 pub use module::{Module, TbHandles};
 pub use op::Op;
+pub use rebind::Rebind;
 pub use shape::{Shape, ShapeRef};
 pub use signature::{Signature, stable_type};
 pub use statement::{

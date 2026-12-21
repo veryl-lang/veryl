@@ -1012,9 +1012,26 @@ impl<'a> Subst<'a> {
                     }
                 }
             }
-            SystemFunctionKind::Display(xs) | SystemFunctionKind::Write(xs) => {
+            SystemFunctionKind::Display(xs)
+            | SystemFunctionKind::Write(xs)
+            | SystemFunctionKind::Sformatf(xs) => {
                 for x in xs {
                     self.expr(&mut x.0)?;
+                }
+            }
+            SystemFunctionKind::Sformat(y, xs) => {
+                for x in xs {
+                    self.expr(&mut x.0)?;
+                }
+                if let ir::system_function::Output::Local(outputs) = y {
+                    for output in outputs {
+                        self.selector(
+                            output.id,
+                            &mut output.index,
+                            &mut output.select,
+                            &output.comptime,
+                        )?;
+                    }
                 }
             }
             SystemFunctionKind::Assert { cond, args, .. } => {
@@ -2008,9 +2025,19 @@ fn system_reads(call: &SystemFunctionCall, f: &mut impl FnMut(VarId)) {
                 selector_reads(&dst.index, &dst.select, f);
             }
         }
-        SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+        SystemFunctionKind::Display(args)
+        | SystemFunctionKind::Write(args)
+        | SystemFunctionKind::Sformatf(args) => {
             for x in args {
                 expr_reads(&x.0, f);
+            }
+        }
+        SystemFunctionKind::Sformat(out, args) => {
+            for x in args {
+                expr_reads(&x.0, f);
+            }
+            for dst in out.local() {
+                selector_reads(&dst.index, &dst.select, f);
             }
         }
         SystemFunctionKind::Assert { cond, args, .. } => {

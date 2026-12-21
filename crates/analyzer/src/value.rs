@@ -1361,6 +1361,16 @@ impl Value {
 
     pub fn select(&self, beg: usize, end: usize) -> Self {
         match self {
+            // A select past the value's width can be wider than 64 bits.
+            Self::U64(x) if beg >= end && beg - end >= 64 => {
+                let x = ValueBigUint {
+                    payload: Box::new(BigUint::from(x.payload)),
+                    mask_xz: Box::new(BigUint::from(x.mask_xz)),
+                    width: x.width,
+                    signed: x.signed,
+                };
+                Self::BigUint(x.select(beg, end))
+            }
             Self::U64(x) => Self::U64(x.select(beg, end)),
             Self::BigUint(x) => {
                 let ret = x.select(beg, end);

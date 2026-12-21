@@ -33,6 +33,9 @@ pub use value::Value;
 pub use variable::{
     Enum, FixedWidth, InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed,
 };
+// For the `TryFrom<&Value>` impls `import!` generates.
+#[doc(hidden)]
+pub use variable::try_from_value as __try_from_value;
 // `import!` gives an integer wider than 128 bits a type of `bnum`, named
 // through `::veryl_component` so that a crate using it needs no dependency
 // of its own on `bnum`.

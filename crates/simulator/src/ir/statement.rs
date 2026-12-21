@@ -132,6 +132,7 @@ pub(crate) fn array_literal_element_exprs(
         &mut context.scope().analyzer_context,
         Some(&r#type.array),
         Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
         &mut expr,
     ) else {
         return Ok(None);
@@ -434,8 +435,9 @@ pub enum ProtoComponentRef {
 #[derive(Clone, Debug, Hash)]
 pub struct ProtoComponentRefMember {
     pub expr: ProtoExpression,
-    /// The clock or reset variable whose events fire the component.
-    pub event_var: Option<VarId>,
+    /// The clock or reset variable, and its element, whose events fire the
+    /// component.
+    pub event_var: Option<(VarId, u32)>,
     pub desc: veryl_component_sys::PortDesc,
 }
 
@@ -984,7 +986,7 @@ pub(crate) fn format_conv_takes_arg(conv: char) -> bool {
     )
 }
 
-fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
+pub(crate) fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
     let chars: Vec<char> = format_str.chars().collect();
     let mut result = String::new();
     let mut arg_idx = 0;
@@ -2492,6 +2494,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets(inputs);
                 }
+                outputs.push(x.var_offset);
                 for s in &x.body {
                     s.gather_variable_offsets(inputs, outputs);
                 }
@@ -2827,6 +2830,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets_expanded(fold, inputs);
                 }
+                outputs.push(fold.canon(x.var_offset));
                 for s in &x.body {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }
@@ -4233,10 +4237,10 @@ fn value_is_true(v: &Value) -> bool {
     match v {
         Value::U64(x) => (x.payload & !x.mask_xz) != 0,
         Value::BigUint(x) => {
-            use veryl_analyzer::value::biguint_to_u128;
-            let payload = biguint_to_u128(&x.payload);
-            let mask_xz = biguint_to_u128(&x.mask_xz);
-            (payload & !mask_xz) != 0
+            let mut masks = x.mask_xz.iter_u64_digits();
+            x.payload
+                .iter_u64_digits()
+                .any(|digit| digit & !masks.next().unwrap_or(0) != 0)
         }
     }
 }
@@ -4429,6 +4433,34 @@ fn extract_display_args(
             .join(" ");
     }
 
+    conv_format_args(context, format_str, args)
+}
+
+/// `$sformatf`/`$sformat`'s arguments as `(format string, argument
+/// expressions)`: unlike `$display`, the first argument is always the
+/// format string, which must be a constant.
+pub(crate) fn extract_format_args(
+    context: &mut Context,
+    inputs: &[SystemFunctionInput],
+    token: &TokenRange,
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
+    let Some(first) = inputs.first() else {
+        return Err(SimulatorError::unsupported_description(token));
+    };
+    let format_str = if is_string_literal(&first.0) {
+        extract_string_value(&first.0)
+    } else {
+        None
+    }
+    .ok_or_else(|| SimulatorError::unsupported_description(&first.0.token_range()))?;
+    conv_format_args(context, format_str, &inputs[1..])
+}
+
+fn conv_format_args(
+    context: &mut Context,
+    mut format_str: String,
+    args: &[SystemFunctionInput],
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
     let specs = string_type_utils::format_arg_specs(&format_str, args.len());
     let mut exprs = Vec::new();
     // Whether each argument is a handle (printed by its text).
@@ -4649,6 +4681,29 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     vec![ProtoStatement::SystemFunctionCall(
                         ProtoSystemFunctionCall::Finish,
                     )]
+                }
+                // `$sformat(dst, ...)` is `dst = $sformatf(...)`.
+                SystemFunctionKind::Sformat(air::SystemFunctionOutput::Local(dst), inputs)
+                    if dst.len() == 1 =>
+                {
+                    let dst = dst[0].clone();
+                    let mut comptime = x.comptime.clone();
+                    comptime.r#type = air::Type::new(TypeKind::String);
+                    let call = air::SystemFunctionCall {
+                        kind: SystemFunctionKind::Sformatf(inputs.clone()),
+                        comptime,
+                    };
+                    let width = dst.total_width(&mut context.scope().analyzer_context);
+                    let assign = air::AssignStatement {
+                        dst: vec![dst],
+                        hier_dst: None,
+                        width,
+                        expr: air::Expression::Term(Box::new(air::Factor::SystemFunctionCall(
+                            call,
+                        ))),
+                        token: x.comptime.token,
+                    };
+                    Conv::conv(context, &assign)?
                 }
                 _ => {
                     return Err(SimulatorError::unsupported_description(&x.comptime.token));
@@ -5223,6 +5278,7 @@ fn conv_assign_statements_inner(
                 &mut scope.analyzer_context,
                 Some(&dst_type.array),
                 Some(dst_type.width()),
+                dst_type.kind.width().unwrap_or(1),
                 &mut expr_clone,
             )
             .unwrap()
@@ -6018,10 +6074,18 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             index_is_absolute_bits,
         ) = {
             let scope = context.scope();
-            let meta = scope.variable_meta.get(&id).unwrap();
+            let unsupported = || SimulatorError::unsupported_description(&dst.token);
+            let meta = scope.variable_meta.get(&id).ok_or_else(unsupported)?;
 
-            let index = dst.index.eval_value(&mut scope.analyzer_context).unwrap();
-            let index = meta.r#type.array.calc_index(&index).unwrap();
+            let index = dst
+                .index
+                .eval_value(&mut scope.analyzer_context)
+                .ok_or_else(unsupported)?;
+            let index = meta
+                .r#type
+                .array
+                .calc_index(&index)
+                .ok_or_else(unsupported)?;
 
             let need_dynamic = crate::ir::expression::packed_select_needs_dynamic(
                 &dst.select,
@@ -6170,18 +6234,17 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
         let mut result = Vec::new();
 
         // Clone to avoid borrow conflict with context
+        let unsupported = || SimulatorError::unsupported_description(&src.comptime.token);
         let func = context
             .scope()
             .analyzer_context
             .functions
             .get(&src.id)
-            .unwrap()
+            .ok_or_else(unsupported)?
             .clone();
-        let body = if let Some(ref idx) = src.index {
-            func.get_function(idx).unwrap()
-        } else {
-            func.get_function(&[]).unwrap()
-        };
+        let body = func
+            .get_function(src.index.as_deref().unwrap_or(&[]))
+            .ok_or_else(unsupported)?;
 
         for (var_path, expr) in &src.inputs {
             let arg_var_id = body.arg_map.get(var_path).unwrap();
@@ -6197,6 +6260,7 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                     &mut context.scope().analyzer_context,
                     Some(&arg_meta.r#type.array),
                     Some(arg_meta.r#type.width()),
+                    arg_meta.r#type.kind.width().unwrap_or(1),
                     &mut expr,
                 )
                 .map_err(|_| SimulatorError::unsupported_description(&src.comptime.token))?
@@ -6949,8 +7013,12 @@ fn conv_component_ref(
         let (dir, event_var) = match &m.role {
             air::ComponentRefRole::Input => (PortDescDir::Input, None),
             air::ComponentRefRole::Output(_) => (PortDescDir::Output, None),
-            air::ComponentRefRole::Clock(id) => (PortDescDir::Clock, Some(*id)),
-            air::ComponentRefRole::Reset(id) => (PortDescDir::Reset, Some(*id)),
+            air::ComponentRefRole::Clock(id, element) => {
+                (PortDescDir::Clock, Some((*id, *element)))
+            }
+            air::ComponentRefRole::Reset(id, element) => {
+                (PortDescDir::Reset, Some((*id, *element)))
+            }
         };
         // The component writes an output back into the storage `expr` reads.
         if dir == PortDescDir::Output

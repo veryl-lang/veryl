@@ -1333,14 +1333,41 @@ pub(crate) fn shift_mask_xz(
     op: &Op,
     signed: bool,
     x_width: usize,
+    width: usize,
     mask_xz: CraneliftValue,
     y_payload: CraneliftValue,
     builder: &mut FunctionBuilder,
-    wide: bool,
 ) -> CraneliftValue {
+    let wide = builder.func.dfg.value_type(mask_xz) == I128;
+    // The native shift wraps its count, so a count at or past the width must
+    // fill like the payload does: zeros, or copies of the sign bit's mask.
+    let past = |builder: &mut FunctionBuilder, limit: usize| {
+        icmp_const(
+            builder,
+            IntCC::UnsignedGreaterThanOrEqual,
+            y_payload,
+            limit as u128,
+            wide,
+        )
+    };
+    let zero_past = |builder: &mut FunctionBuilder, raw: CraneliftValue| {
+        if (1..=128).contains(&width) {
+            let past = past(builder, width);
+            let zero = iconst_for_width(builder, 0, wide);
+            builder.ins().select(past, zero, raw)
+        } else {
+            raw
+        }
+    };
     match op {
-        Op::LogicShiftL | Op::ArithShiftL => builder.ins().ishl(mask_xz, y_payload),
-        Op::LogicShiftR => builder.ins().ushr(mask_xz, y_payload),
+        Op::LogicShiftL | Op::ArithShiftL => {
+            let raw = builder.ins().ishl(mask_xz, y_payload);
+            zero_past(builder, raw)
+        }
+        Op::LogicShiftR => {
+            let raw = builder.ins().ushr(mask_xz, y_payload);
+            zero_past(builder, raw)
+        }
         Op::ArithShiftR => {
             if signed {
                 let native_bits = if wide { 128 } else { 64 };
@@ -1351,9 +1378,19 @@ pub(crate) fn shift_mask_xz(
                 let shl_amount = (native_bits - eff_width) as i64;
                 let shifted_up = builder.ins().ishl_imm_u(mask_xz, shl_amount);
                 let sign_extended = builder.ins().sshr_imm_u(shifted_up, shl_amount);
-                builder.ins().sshr(sign_extended, y_payload)
+                let raw = builder.ins().sshr(sign_extended, y_payload);
+                if eff_width >= 1 {
+                    let past = past(builder, eff_width);
+                    let fill = builder
+                        .ins()
+                        .sshr_imm_u(sign_extended, (eff_width - 1) as i64);
+                    builder.ins().select(past, fill, raw)
+                } else {
+                    raw
+                }
             } else {
-                builder.ins().ushr(mask_xz, y_payload)
+                let raw = builder.ins().ushr(mask_xz, y_payload);
+                zero_past(builder, raw)
             }
         }
         _ => unreachable!(),
