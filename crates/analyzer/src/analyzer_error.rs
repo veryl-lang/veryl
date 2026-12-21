@@ -665,11 +665,12 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(invalid_import),
-        help("fix import item"),
+        help("{}", kind.help()),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("This item can't be imported")]
+    #[error("{kind}")]
     InvalidImport {
+        kind: InvalidImportKind,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -3931,8 +3932,9 @@ impl AnalyzerError {
             instance: None,
         }
     }
-    pub fn invalid_import(token: &TokenRange) -> Self {
+    pub fn invalid_import(kind: InvalidImportKind, token: &TokenRange) -> Self {
         AnalyzerError::InvalidImport {
+            kind,
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -5259,6 +5261,35 @@ impl fmt::Display for InvalidWavedromKind {
             }
             InvalidWavedromKind::NoMatchingPorts => {
                 write!(f, "WaveDrom test has no signals matching module ports")
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvalidImportKind {
+    NotImportable,
+    SameFilePackage,
+}
+
+impl InvalidImportKind {
+    fn help(&self) -> &'static str {
+        match self {
+            InvalidImportKind::NotImportable => "fix import item",
+            InvalidImportKind::SameFilePackage => {
+                "move the import into the components using it, or the package to another file"
+            }
+        }
+    }
+}
+
+impl fmt::Display for InvalidImportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidImportKind::NotImportable => "This item can't be imported".fmt(f),
+            InvalidImportKind::SameFilePackage => {
+                "A member of a package declared in the same file can't be imported at file scope"
+                    .fmt(f)
             }
         }
     }
