@@ -580,7 +580,11 @@ ArgumentItem: ArgumentExpression [ Colon Expression ];
 
 ArgumentExpression: Expression;
 
-StructConstructor: QuoteLBrace StructConstructorList [ DotDot Defaul LParen Expression RParen ] RBrace;
+StructConstructor: QuoteLBrace StructConstructorGroup RBrace;
+
+StructConstructorGroup: StructConstructorList [ StructConstructorDefault ] | StructConstructorDefault;
+
+StructConstructorDefault: DotDot Defaul LParen Expression RParen;
 
 StructConstructorList: StructConstructorItem { Comma StructConstructorItem } [ Comma ];
 
