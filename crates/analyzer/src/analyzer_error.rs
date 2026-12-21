@@ -5471,6 +5471,11 @@ pub enum InvalidSelectKind {
         end: usize,
         size: usize,
     },
+    BelowZero {
+        beg: i64,
+        end: i64,
+    },
+    ForEveryIndex(Box<InvalidSelectKind>),
     OutOfDimension {
         dim: usize,
         size: usize,
@@ -5493,6 +5498,16 @@ impl fmt::Display for InvalidSelectKind {
                 } else {
                     format!("out of range [{beg}:{end}] > {size}").fmt(f)
                 }
+            }
+            InvalidSelectKind::BelowZero { beg, end } => {
+                if beg == end {
+                    format!("out of range [{beg}] < 0").fmt(f)
+                } else {
+                    format!("out of range [{beg}:{end}] < 0").fmt(f)
+                }
+            }
+            InvalidSelectKind::ForEveryIndex(kind) => {
+                format!("{kind} for every index value").fmt(f)
             }
             InvalidSelectKind::OutOfDimension { .. } => "out of dimension".fmt(f),
             InvalidSelectKind::SelectAfterRange => "select after range is not allowed".fmt(f),

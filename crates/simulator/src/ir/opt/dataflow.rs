@@ -498,7 +498,7 @@ type ValueRange = (u128, u128);
 /// The unsigned values `e` can evaluate to, `[lo, hi]`, or `None` when they
 /// cannot be bounded.  Values with X/Z bits are left out: such an index
 /// selects no element.
-fn value_range(e: &ProtoExpression) -> Option<ValueRange> {
+pub(crate) fn value_range(e: &ProtoExpression) -> Option<ValueRange> {
     use crate::ir::Op;
     let fits = |hi: u128, w: usize| w >= 128 || hi >> w == 0;
     let full = |w: usize| (w < 128).then(|| (0, (1u128 << w) - 1));

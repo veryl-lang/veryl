@@ -964,7 +964,6 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                     || dyn_sel.window <= 128
                     || dyn_sel.elem_width == 0
                     || dyn_sel.num_elements == 0
-                    || dyn_sel.limit.is_some()
                 {
                     return None;
                 }
@@ -3937,9 +3936,6 @@ fn emit_event_ff_assign_wide_dynsel(
 /// Event-path FF write (static dst): pushes a WriteLogEntry at the
 /// canonical current offset.  2-state narrow packed FFs only.
 fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Option<String> {
-    if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) {
-        return None;
-    }
     if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
         return selection::assign(a);
     }
@@ -4088,9 +4084,6 @@ fn dyn_ff_span(a: &ProtoAssignDynamicStatement, cur_base: isize, nb: usize) -> O
 /// AssignDynamicStatement::eval_step: merge into the NEXT slot, since
 /// same-event prior writes must be visible, and push the merged element.
 fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<String> {
-    if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) {
-        return None;
-    }
     if a.dynamic_select.as_ref().is_some_and(|d| d.adjusted()) {
         return selection::assign_dynamic(a);
     }
@@ -9125,19 +9118,6 @@ fn df_wrap_store(stmt: &ProtoStatement, marks: &DataflowMarks) -> Option<Option<
 }
 
 fn emit_stmt_inner(stmt: &ProtoStatement) -> Option<String> {
-    match stmt {
-        ProtoStatement::Assign(a)
-            if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) =>
-        {
-            return None;
-        }
-        ProtoStatement::AssignDynamic(a)
-            if a.dynamic_select.as_ref().is_some_and(|d| d.limit.is_some()) =>
-        {
-            return None;
-        }
-        _ => {}
-    }
     if !DF_WRAPPING.with(|w| w.get())
         && let Some(marks) = df_marks()
         && let Some(wrapped) = df_wrap_store(stmt, &marks)
@@ -10990,18 +10970,6 @@ pub fn emit_expr_root(expr: &ProtoExpression) -> Option<String> {
 }
 
 fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> {
-    if let ProtoExpression::Variable {
-        dynamic_select: Some(dyn_sel),
-        ..
-    }
-    | ProtoExpression::DynamicVariable {
-        dynamic_select: Some(dyn_sel),
-        ..
-    } = expr
-        && dyn_sel.limit.is_some()
-    {
-        return None;
-    }
     if selection::handles(expr) {
         let mut pre = String::new();
         let value = selection::read(expr, &mut pre)?;

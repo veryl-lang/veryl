@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, InvalidSelectKind};
 use crate::conv::Context;
 use crate::conv::utils::get_component;
+use crate::ir::select_range::part_select_out_of_range;
 use crate::ir::{
     Component, Expression, Factor, IrResult, Op, Shape, ShapeRef, Signature, VarIndex, VarPath,
     VarSelect, VarSelectOp,
@@ -139,7 +140,10 @@ impl PartSelectPath {
             .chain(self.part_select.iter().map(|part| &part.r#type))
             .enumerate()
         {
-            consumed_dims += if part == last && (r#type.is_struct_union() || r#type.is_enum()) {
+            let selects_below_member = part == last
+                && select.0.len().saturating_sub(consumed_dims) > r#type.width.dims()
+                && (r#type.is_struct_union() || r#type.is_enum());
+            consumed_dims += if selects_below_member {
                 member_select_type(r#type).width.dims()
             } else {
                 r#type.width.dims()
@@ -203,6 +207,11 @@ impl PartSelectPath {
             (None, None)
         };
 
+        let range_part = select
+            .1
+            .as_ref()
+            .zip(select.0.last())
+            .map(|((op, width), lead)| (op, lead, width));
         let mut select = select.0.as_slice();
         if range_select.is_some() {
             select = &select[0..select.len() - 1];
@@ -327,6 +336,20 @@ impl PartSelectPath {
             // Bounds-check a bit-select range against the deepest member's
             // innermost dimension, the same modulo-wrap hazard as an index.
             if !has_sub_part
+                && let Some((op, lead, width)) = range_part
+                && !matches!(op, VarSelectOp::Colon)
+                && let Some(Some(size)) = remaining_width.first().copied()
+                && let Some(op_width) = range_op_width
+                && let Some(kind) = part_select_out_of_range(context, op, lead, op_width, size)
+            {
+                let mut range = lead.token_range();
+                range.set_end(width.token_range());
+                context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                return None;
+            }
+            if !has_sub_part
+                && let Some((op, _, _)) = range_part
+                && matches!(op, VarSelectOp::Colon)
                 && let Some((range_beg, range_end)) = &range_select
                 && let Some(Some(size)) = remaining_width.first().copied()
             {

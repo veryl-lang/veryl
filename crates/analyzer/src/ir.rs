@@ -16,6 +16,7 @@ mod ir;
 mod module;
 mod op;
 mod rebind;
+mod select_range;
 mod shape;
 mod signature;
 pub mod span;

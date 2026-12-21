@@ -3015,6 +3015,15 @@ pub fn build_linear_index_expr(
     })
 }
 
+fn unsupported_select(select: &air::VarSelect) -> SimulatorError {
+    let token = select
+        .0
+        .first()
+        .map(|e| e.comptime().token)
+        .unwrap_or_default();
+    SimulatorError::unsupported_description(&token)
+}
+
 /// Build a `ProtoDynamicBitSelect` from a `VarSelect` containing variable
 /// expressions. Consumes the first `select_dims` dims of `width_shape`;
 /// unconsumed dims times `kind_width` form the returned element. A select
@@ -3070,14 +3079,7 @@ pub fn build_dynamic_bit_select(
             }
         })
         .collect::<Option<_>>()
-        .ok_or_else(|| {
-            let token = select
-                .0
-                .first()
-                .map(|e| e.comptime().token)
-                .unwrap_or_default();
-            SimulatorError::unsupported_description(&token)
-        })?;
+        .ok_or_else(|| unsupported_select(select))?;
 
     // Consumed = first select_dims dims (outermost), remaining = the rest (innermost).
     // elem_width = product of remaining dims * kind_width, except when the
@@ -3096,10 +3098,13 @@ pub fn build_dynamic_bit_select(
     };
 
     let num_elements: usize = consumed_dims.iter().product();
-    let limit = select
-        .2
-        .filter(|_| kind_width == 1 && select_dims == 1)
-        .and_then(|limit| u32::try_from(limit).ok());
+    let limit = match select.2 {
+        Some(limit) if kind_width == 1 && select_dims == 1 => {
+            Some(u32::try_from(limit).map_err(|_| unsupported_select(select))?)
+        }
+        Some(_) => return Err(unsupported_select(select)),
+        None => None,
+    };
 
     if select_dims > 1 && select.1.is_none() {
         let dimensions: Vec<_> = consumed_dims.iter().copied().map(Some).collect();
@@ -3245,17 +3250,23 @@ pub fn build_dynamic_bit_select(
                 _ => {
                     // Non-constant or descending bounds: not representable
                     // in the (elem_width, window) model.
-                    let token = select
-                        .0
-                        .first()
-                        .map(|e| e.comptime().token)
-                        .unwrap_or_default();
-                    return Err(SimulatorError::unsupported_description(&token));
+                    return Err(unsupported_select(select));
                 }
             }
         }
         _ => (index_expr, elem_width),
     };
+
+    // A window that provably ends at or below the limit needs no clipping,
+    // which keeps the select on the plain compiled path.
+    let limit = limit.filter(|&limit| {
+        crate::ir::opt::dataflow::value_range(&index_expr)
+            .and_then(|(_, hi)| {
+                hi.checked_mul(elem_width as u128)?
+                    .checked_add(window as u128)
+            })
+            .is_none_or(|end| end > u128::from(limit))
+    });
 
     Ok(ProtoDynamicBitSelect {
         low_adjust: 0,
@@ -4102,7 +4113,7 @@ impl ProtoDynamicBitSelect {
     }
 
     pub(crate) fn adjusted(&self) -> bool {
-        self.low_adjust != 0 || self.row_elements.is_some()
+        self.low_adjust != 0 || self.row_elements.is_some() || self.limit.is_some()
     }
 }
 

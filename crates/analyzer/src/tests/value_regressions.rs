@@ -1084,7 +1084,8 @@ module Top {{
 #[test]
 fn selection_contract_dynamic_read_marks_missing_bits_unknown() {
     for source_width in [2, 63, 64, 65, 128] {
-        for output_width in [1, 4] {
+        // A window wider than the source is out of range for every index.
+        for output_width in [1, 4].into_iter().filter(|&w| w <= source_width) {
             for index in [0, source_width - 1, source_width, source_width + 1] {
                 let select = if output_width == 1 {
                     "i".to_string()
