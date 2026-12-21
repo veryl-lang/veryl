@@ -1620,10 +1620,10 @@ fn array_literal() {
     var1[32'h00000001][32'h00000000] = 32'sh00000004;
     var1[32'h00000001][32'h00000001] = 32'sh00000005;
     var1[32'h00000001][32'h00000002] = 32'sh00000006;
-    var2[32'h00000000][32'h00000000] = 32'sh00000001;
-    var2[32'h00000000][32'h00000001] = 32'sh00000002;
-    var2[32'h00000000][32'h00000002] = 32'sh00000003;
-    var2[32'h00000001] = 32'sh0000000a;
+    var2[32'h00000001][32'h00000002] = 32'sh00000001;
+    var2[32'h00000001][32'h00000001] = 32'sh00000002;
+    var2[32'h00000001][32'h00000000] = 32'sh00000003;
+    var2[32'h00000000] = 32'sh0000000a;
   }
 }
 "#;
@@ -1662,6 +1662,38 @@ fn connect() {
 
         connect u2.master <> u3.slave;
     }
+    interface InterfaceB {
+        var c: logic;
+        var d: logic;
+        var x: logic;
+        var y: logic;
+        modport master {
+            c: input,
+            d: output,
+            x: output,
+            y: input,
+        }
+        modport slave {
+            c: input,
+            d: output,
+            x: input,
+            y: output,
+        }
+    }
+    module ModuleB {
+        inst u0: InterfaceB;
+        inst u1: InterfaceB;
+        inst u2: InterfaceB;
+        inst u3: InterfaceB;
+
+        // "c" is input and "d" is output in both modports:
+        // only these members are left out.
+        always_comb {
+            u0.master <> u1.slave;
+        }
+
+        connect u2.master <> u3.slave;
+    }
     "#;
 
     let exp = r#"module ModuleA {
@@ -1681,6 +1713,33 @@ fn connect() {
   comb {
     var10 = var15;
     var16 = var11;
+  }
+}
+module ModuleB {
+  var var0(u0.c): logic = 1'hx;
+  var var1(u0.x): logic = 1'hx;
+  var var2(u0.d): logic = 1'hx;
+  var var3(u0.y): logic = 1'hx;
+  var var7(u1.c): logic = 1'hx;
+  var var8(u1.x): logic = 1'hx;
+  var var9(u1.d): logic = 1'hx;
+  var var10(u1.y): logic = 1'hx;
+  var var14(u2.c): logic = 1'hx;
+  var var15(u2.x): logic = 1'hx;
+  var var16(u2.d): logic = 1'hx;
+  var var17(u2.y): logic = 1'hx;
+  var var21(u3.c): logic = 1'hx;
+  var var22(u3.x): logic = 1'hx;
+  var var23(u3.d): logic = 1'hx;
+  var var24(u3.y): logic = 1'hx;
+
+  comb {
+    var1 = var8;
+    var10 = var3;
+  }
+  comb {
+    var15 = var22;
+    var24 = var17;
   }
 }
 "#;

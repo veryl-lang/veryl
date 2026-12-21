@@ -516,7 +516,7 @@ fn value_range(e: &ProtoExpression) -> Option<ValueRange> {
         | ProtoExpression::Ternary { expr_context, .. }
         | ProtoExpression::DynamicVariable { expr_context, .. }
         | ProtoExpression::StringBytes { expr_context, .. }
-        | ProtoExpression::StringConcat { expr_context, .. } => expr_context.signed,
+        | ProtoExpression::String { expr_context, .. } => expr_context.signed,
         ProtoExpression::HierVariable(_) => true,
     };
     let boolean = Some((0, 1));
@@ -712,9 +712,7 @@ fn expr_read_bits(e: &ProtoExpression, out: &mut Reads) -> bool {
                     .as_ref()
                     .is_none_or(|d| expr_read_bits(&d.index_expr, out))
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            elements.iter().all(|(x, _)| expr_read_bits(x, out))
-        }
+        ProtoExpression::String { op, .. } => op.children().all(|x| expr_read_bits(x, out)),
         ProtoExpression::Binary { x, y, .. } => expr_read_bits(x, out) && expr_read_bits(y, out),
         ProtoExpression::Ternary {
             cond,
@@ -857,30 +855,6 @@ fn write_bits(s: &ProtoStatement, out: &mut Vec<(VarOffset, usize, usize)>) -> b
     }
 }
 
-/// The storage of every loop variable in `s`, which the loop stores at each
-/// iteration and the offset gathers do not report.
-pub fn loop_vars(s: &ProtoStatement, out: &mut Vec<VarOffset>) {
-    match s {
-        ProtoStatement::For(x) => {
-            out.push(x.var_offset);
-            x.body.iter().for_each(|s| loop_vars(s, out));
-        }
-        ProtoStatement::If(x) => x
-            .true_side
-            .iter()
-            .chain(x.false_side.iter())
-            .for_each(|s| loop_vars(s, out)),
-        ProtoStatement::Case(x) => x
-            .arms
-            .iter()
-            .flat_map(|a| a.body.iter())
-            .chain(x.default.iter())
-            .for_each(|s| loop_vars(s, out)),
-        ProtoStatement::SequentialBlock(b) => b.iter().for_each(|s| loop_vars(s, out)),
-        _ => {}
-    }
-}
-
 /// Side effects a cell can carry by running every settle: output, checks and
 /// `$finish`, none of which writes state the plan would have to track.
 fn output_effects_only(s: &ProtoStatement) -> bool {
@@ -1008,7 +982,6 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
             }
             _ => {
                 s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-                loop_vars(s, &mut outs);
             }
         }
         let mut x = StmtIo {

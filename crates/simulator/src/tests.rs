@@ -97,6 +97,7 @@ enum Allowed {
     Nothing,
     CombLoop,
     MismatchAssignment,
+    UnassignVariable,
 }
 
 impl Allowed {
@@ -108,6 +109,7 @@ impl Allowed {
             Allowed::MismatchAssignment => {
                 matches!(error, AnalyzerError::MismatchAssignment { .. })
             }
+            Allowed::UnassignVariable => matches!(error, AnalyzerError::UnassignVariable { .. }),
         }
     }
 }
@@ -168,6 +170,17 @@ fn analyze_top_allowing_mismatch_assignment(
     analyze_top_inner(code, config, top, Allowed::MismatchAssignment, &[])
 }
 
+/// For the tests of an always_comb that reads a variable before writing it,
+/// which the analyzer warns about whatever the attributes say.
+#[track_caller]
+fn analyze_top_allowing_unassign_variable(
+    code: &str,
+    config: &Config,
+    top: &str,
+) -> Result<Ir, SimulatorError> {
+    analyze_top_inner(code, config, top, Allowed::UnassignVariable, &[])
+}
+
 #[track_caller]
 fn analyze_top_inner(
     code: &str,
@@ -218,8 +231,6 @@ fn analyze_multi_file_prj(
 ) -> Result<Ir, SimulatorError> {
     symbol_table::clear();
 
-    let metadata = Metadata::create_default("prj").unwrap();
-
     // Parse all files and run pass1 for each
     let mut parsers = vec![];
     let mut analyzers = vec![];
@@ -232,6 +243,7 @@ fn analyze_multi_file_prj(
         } else {
             prjs[prjs.len() - 1]
         };
+        let metadata = Metadata::create_default(prj).unwrap();
         let parser = Parser::parse(code, &path).unwrap();
         let analyzer = Analyzer::new(&metadata);
         all_errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));
@@ -311,9 +323,9 @@ fn find_var_at_offset(
     }
     for child in module.children() {
         let child_prefix = if prefix.is_empty() {
-            format!("{}", child.name)
+            child.qualified_name()
         } else {
-            format!("{}.{}", prefix, child.name)
+            format!("{}.{}", prefix, child.qualified_name())
         };
         if let Some(name) =
             find_var_at_offset(&child, buf_base, buf_len, target_offset, &child_prefix)
@@ -609,13 +621,16 @@ mod component;
 mod component_sim;
 mod dataflow;
 mod derived_clock;
+mod diff_fuzz;
 mod dut_reuse;
 mod error;
 mod event_threads;
 mod guarded_cover;
 mod hier;
 mod hier_ref;
+mod interface_body;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

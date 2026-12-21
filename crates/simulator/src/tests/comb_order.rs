@@ -431,14 +431,19 @@ fn check_seeds(seeds: std::ops::Range<u64>, configs: &[Config], child: bool) {
                     for (k, &x) in inputs.iter().enumerate() {
                         sim.set(&format!("i{k}"), Value::new(x, 8, false));
                     }
-                    sim.step(&Event::clock(VarId::SYNTHETIC));
                     let want = reference(&design, &inputs);
-                    for (v, &w) in want.iter().enumerate() {
-                        assert_eq!(
-                            sim.get(&format!("o{v}")).unwrap(),
-                            Value::new(w, 8, false),
-                            "o{v}: seed {seed} order {perm} inputs {inputs:x?} {config:?}\n{code}"
-                        );
+                    // Before the step, reading settles once; the step settles again.
+                    for stepped in [false, true] {
+                        if stepped {
+                            sim.step(&Event::clock(VarId::SYNTHETIC));
+                        }
+                        for (v, &w) in want.iter().enumerate() {
+                            assert_eq!(
+                                sim.get(&format!("o{v}")).unwrap(),
+                                Value::new(w, 8, false),
+                                "o{v}: seed {seed} order {perm} stepped {stepped} inputs {inputs:x?} {config:?}\n{code}"
+                            );
+                        }
                     }
                 }
             }

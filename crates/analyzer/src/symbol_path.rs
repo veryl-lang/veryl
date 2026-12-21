@@ -800,6 +800,64 @@ impl GenericSymbolPath {
         }
     }
 
+    /// Default value of a generic parameter, spelled for the place which omits
+    /// the argument. The value is written in terms of the scope declaring the
+    /// generic component, so its names may be missing at the referring side or
+    /// mean something else there.
+    pub fn qualify_default_argument(&mut self, component: &Symbol, reference: &Namespace) {
+        if !self.is_resolvable() {
+            return;
+        }
+
+        let declaration = component.inner_namespace();
+        self.resolve_imported(
+            scope::intern_namespace(&declaration),
+            &declaration.define_context,
+            None,
+        );
+
+        for path in &mut self.paths {
+            for arg in &mut path.arguments {
+                arg.qualify_default_argument(component, reference);
+            }
+        }
+
+        let head = self.base_path(0);
+        let Ok(declared) = symbol_table::resolve((&head, &declaration)) else {
+            return;
+        };
+        // The same spelling already names the same symbol at the referring side.
+        if symbol_table::resolve((&head, reference)).is_ok_and(|x| x.found.id == declared.found.id)
+        {
+            return;
+        }
+        self.append_namespace_path(&declaration, reference);
+    }
+
+    /// A global function is emitted into the namespace of its caller, so the
+    /// generic arguments of a call to one, written in `namespace`, are spelled
+    /// as seen from `caller`. This goes before a generic map is applied: the
+    /// arguments it brings in already are. Returns whether the path refers to
+    /// a global function.
+    pub fn qualify_global_function_arguments(
+        &mut self,
+        namespace: &Namespace,
+        caller: &Namespace,
+    ) -> bool {
+        let is_global_function = symbol_table::resolve((&self.generic_path(), namespace))
+            .is_ok_and(|x| x.found.is_global_function());
+        if is_global_function && self.is_generic() {
+            self.resolve_imported(
+                scope::intern_namespace(namespace),
+                &namespace.define_context,
+                None,
+            );
+            self.unalias(None);
+            self.append_namespace_path(namespace, caller);
+        }
+        is_global_function
+    }
+
     pub fn append_namespace_path(&mut self, namespace: &Namespace, target_namespace: &Namespace) {
         fn is_defined_in_package(symbol: &Symbol) -> bool {
             if matches!(
@@ -901,8 +959,15 @@ impl GenericSymbolPath {
                 && let Ok(path_symbol) =
                     symbol_table::resolve((&self.slice(i).generic_path(), namespace))
             {
+                // A global function is emitted into the caller namespace, so its
+                // arguments are seen from there.
+                let arg_target = if path_symbol.found.is_global_function() {
+                    target_namespace
+                } else {
+                    &path_symbol.found.namespace
+                };
                 for arg in &mut self.paths[i].arguments {
-                    arg.append_namespace_path(namespace, &path_symbol.found.namespace);
+                    arg.append_namespace_path(namespace, arg_target);
                 }
             }
         }

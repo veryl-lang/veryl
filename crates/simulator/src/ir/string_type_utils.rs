@@ -19,7 +19,8 @@
 
 use crate::ir::context::{Context, Conv};
 use crate::ir::expression::{
-    Expression, ExpressionContext, ProtoExpression, conv_packed_select, storage_bounded_read,
+    Expression, ExpressionContext, ProtoExpression, StringOp, conv_packed_select,
+    storage_bounded_read,
 };
 use crate::ir::statement::{format_conv_takes_arg, parse_format_spec};
 use crate::simulator_error::SimulatorError;
@@ -80,9 +81,9 @@ fn unsupported(operation: &str, token: &TokenRange) -> SimulatorError {
 
 /// Rewrites a string expression into its handle form: a string constant
 /// becomes its handle, and a runtime `string` (a variable or an element of
-/// one, a function's return value, a hierarchical reference) and `?:` of
-/// those are retyped to read the handle itself, so the ordinary conversion
-/// of a variable, a call or a reference reads it.
+/// one, a function's return value, a `$sformatf`, a hierarchical reference)
+/// and `?:` of those are retyped to read the handle itself, so the ordinary
+/// conversion of a variable, a call or a reference reads it.
 pub fn to_handle_expr(
     context: &mut Context,
     expr: &air::Expression,
@@ -117,6 +118,15 @@ pub fn to_handle_expr(
                     Ok(air::Expression::Term(Box::new(air::Factor::FunctionCall(
                         call,
                     ))))
+                }
+                air::Factor::SystemFunctionCall(call)
+                    if matches!(call.kind, air::SystemFunctionKind::Sformatf(_)) =>
+                {
+                    let mut call = call.clone();
+                    call.comptime = handle_comptime(&call.comptime);
+                    Ok(air::Expression::Term(Box::new(
+                        air::Factor::SystemFunctionCall(call),
+                    )))
                 }
                 air::Factor::HierVariable(x)
                     if x.select.is_empty() && x.comptime.r#type.is_string() =>
@@ -157,8 +167,8 @@ pub fn conv_concat(
         };
         elements.push((Box::new(handle), repeat));
     }
-    Ok(ProtoExpression::StringConcat {
-        elements,
+    Ok(ProtoExpression::String {
+        op: StringOp::Concat(elements),
         expr_context: ExpressionContext {
             width: string_pool::HANDLE_WIDTH,
             signed: false,
