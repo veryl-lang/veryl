@@ -6074,10 +6074,18 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             index_is_absolute_bits,
         ) = {
             let scope = context.scope();
-            let meta = scope.variable_meta.get(&id).unwrap();
+            let unsupported = || SimulatorError::unsupported_description(&dst.token);
+            let meta = scope.variable_meta.get(&id).ok_or_else(unsupported)?;
 
-            let index = dst.index.eval_value(&mut scope.analyzer_context).unwrap();
-            let index = meta.r#type.array.calc_index(&index).unwrap();
+            let index = dst
+                .index
+                .eval_value(&mut scope.analyzer_context)
+                .ok_or_else(unsupported)?;
+            let index = meta
+                .r#type
+                .array
+                .calc_index(&index)
+                .ok_or_else(unsupported)?;
 
             let need_dynamic = crate::ir::expression::packed_select_needs_dynamic(
                 &dst.select,
@@ -6226,18 +6234,17 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
         let mut result = Vec::new();
 
         // Clone to avoid borrow conflict with context
+        let unsupported = || SimulatorError::unsupported_description(&src.comptime.token);
         let func = context
             .scope()
             .analyzer_context
             .functions
             .get(&src.id)
-            .unwrap()
+            .ok_or_else(unsupported)?
             .clone();
-        let body = if let Some(ref idx) = src.index {
-            func.get_function(idx).unwrap()
-        } else {
-            func.get_function(&[]).unwrap()
-        };
+        let body = func
+            .get_function(src.index.as_deref().unwrap_or(&[]))
+            .ok_or_else(unsupported)?;
 
         for (var_path, expr) in &src.inputs {
             let arg_var_id = body.arg_map.get(var_path).unwrap();
