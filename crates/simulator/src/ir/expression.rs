@@ -2247,7 +2247,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2275,7 +2275,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2897,7 +2897,11 @@ pub fn build_linear_index_expr(
     let mut valid: Option<ProtoExpression> = None;
 
     for (i, dim_size) in array.iter().enumerate().rev() {
-        let dim_size = dim_size.expect("array dimension size must be known");
+        let Some(dim_size) = *dim_size else {
+            return Err(SimulatorError::unsupported_description(
+                &index.indices[i].token_range(),
+            ));
+        };
         let mut idx_proto: ProtoExpression = Conv::conv(context, &index.indices[i])?;
         if !context.config.use_4state
             && let ProtoExpression::Value { value, .. } = &mut idx_proto
@@ -4553,7 +4557,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                         .scope()
                         .variable_meta
                         .get(id)
-                        .unwrap()
+                        .ok_or_else(|| SimulatorError::unsupported_description(&comptime.token))?
                         .r#type
                         .clone();
                     let (select_val, dynamic_select) =
@@ -5261,7 +5265,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                     expr_context,
                 })
             }
-            _ => panic!("unhandled Expression variant"),
+            air::Expression::ArrayLiteral(_, comptime) => {
+                Err(SimulatorError::unsupported_description(&comptime.token))
+            }
         }
     }
 }

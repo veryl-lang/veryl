@@ -852,9 +852,10 @@ impl RangeIndex {
 /// Pack `nb` (byte count) into the low 16 bits and `width` (bit count) into
 /// the high 16 bits — the irregular ABI of `wide_ashr`/`wide_scmp`/
 /// `wide_apply_mask`/`wide_fill_ones`/`wide_is_all_ones`.  Mirrors
-/// `wide_ops::pack_nb_width`.
-fn wpack(nb: usize, width: usize) -> u32 {
-    (nb as u32 & 0xFFFF) | ((width as u32) << 16)
+/// `wide_ops::pack_nb_width`; `None` when they do not fit.
+fn wpack(nb: usize, width: usize) -> Option<u32> {
+    let limit = crate::wide_ops::MAX_PACKED_WIDTH;
+    (nb <= limit && width <= limit).then_some(nb as u32 | ((width as u32) << 16))
 }
 
 /// A wide (>128-bit) value materialized for the AOT-C path.  `addr` is a C
@@ -994,7 +995,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                         {g0}vw_lshr_win((uint8_t*)_w{t}, (const uint8_t*)({buf} + {off:#x}), _di * {ew}ull, {res_nb}u, {src_nb}u);{g1} }} \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {mask}u); ",
                     ew = dyn_sel.elem_width,
-                    mask = wpack(res_nb, dyn_sel.window),
+                    mask = wpack(res_nb, dyn_sel.window)?,
                 ));
                 return Some(WideRef {
                     addr: format!("((uint8_t*)_w{t})"),
@@ -1020,7 +1021,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                     "uint64_t _w{t}[{res_nw}]; \
                      vw_lshr_win((uint8_t*)_w{t}, (const uint8_t*)({buf} + {off:#x}), {lo}ull, {res_nb}u, {src_nb}u); \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {mask}u); ",
-                    mask = wpack(res_nb, nbits),
+                    mask = wpack(res_nb, nbits)?,
                 ));
                 return Some(WideRef {
                     addr: format!("((uint8_t*)_w{t})"),
@@ -1144,7 +1145,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                  vw_lshr_win((uint8_t*)_w{w}, (const uint8_t*){elem}, {lo}ull, {res_nb}u, {src_nb}u); \
                  vw_apply_mask((uint8_t*)_w{w}, (const uint8_t*)0, {mask}u); ",
                 src_nb = *element_native_bytes,
-                mask = wpack(res_nb, nbits),
+                mask = wpack(res_nb, nbits)?,
             ));
             Some(WideRef {
                 addr: format!("((uint8_t*)_w{w})"),
@@ -1264,8 +1265,8 @@ fn emit_wide_rhs_field(
          vw_lshr((uint8_t*)_w{fld}, (const uint8_t*)_w{fld}, {rhs_lo}ull, {src_nb}u); \
          vw_apply_mask((uint8_t*)_w{fld}, (const uint8_t*)0, {pkf}u); ",
         src = r.addr,
-        pks = wpack(src_nb, src_w),
-        pkf = wpack(src_nb, nbits),
+        pks = wpack(src_nb, src_w)?,
+        pkf = wpack(src_nb, nbits)?,
     ));
     Some(WideRef {
         addr: format!("((uint8_t*)_w{fld})"),
@@ -1647,7 +1648,7 @@ fn emit_wide_binary(
     let result_nb = native_bytes(width);
     let op_nb = native_bytes(width.max(x.width()).max(y.width()));
     let nw = wide_words(op_nb);
-    let mask_pack = wpack(op_nb, width);
+    let mask_pack = wpack(op_nb, width)?;
     match op {
         Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitXnor | Op::Add | Op::Sub | Op::Mul => {
             let x_ref = emit_wide_operand_signed(x, op_nb, expr_context.signed, pre)?;
@@ -1696,7 +1697,7 @@ fn emit_wide_binary(
                     "uint64_t _w{t}[{nw}]; vw_copy((uint8_t*)_w{t}, {x}, {op_nb}u); \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
                     x = x_ref.addr,
-                    pack = wpack(op_nb, shift_width),
+                    pack = wpack(op_nb, shift_width)?,
                 ));
                 x_ref.addr = format!("((uint8_t*)_w{t})");
             }
@@ -1710,7 +1711,7 @@ fn emit_wide_binary(
             };
             // shl/lshr take plain nb; ashr packs the buffer width.
             let last = if is_ashr {
-                format!("{}u", wpack(op_nb, op_nb * 8))
+                format!("{}u", wpack(op_nb, op_nb * 8)?)
             } else {
                 format!("{op_nb}u")
             };
@@ -1766,7 +1767,7 @@ fn emit_wide_resize(
     let mask_width = if extends { width } else { width.min(src_width) };
     pre.push_str(&format!(
         "vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
-        pack = wpack(nb, mask_width),
+        pack = wpack(nb, mask_width)?,
     ));
     Some(WideRef {
         addr: format!("((uint8_t*)_w{t})"),
@@ -1800,7 +1801,7 @@ fn emit_wide_unary(
                 "uint64_t _w{t}[{nw}]; vw_{fname}((uint8_t*)_w{t}, {x}, {nb}u); \
                  vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {p}u); ",
                 x = x_ref.addr,
-                p = wpack(nb, width),
+                p = wpack(nb, width)?,
             ));
             Some(WideRef {
                 addr: format!("((uint8_t*)_w{t})"),
@@ -1889,7 +1890,7 @@ fn emit_wide_ternary(
         // invariantly masked.
         pre.push_str(&format!(
             "vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {p}u); ",
-            p = wpack(nb, width),
+            p = wpack(nb, width)?,
         ));
     }
     Some(WideRef {
@@ -2064,7 +2065,7 @@ fn emit_wide_concat_body(
 
     pre.push_str(&format!(
         "vw_apply_mask({bytes}, (const uint8_t*)0, {p}u); ",
-        p = wpack(nb, width),
+        p = wpack(nb, width)?,
     ));
     Some(())
 }
@@ -2097,8 +2098,8 @@ fn emit_wide_cmp_binary(
                 // mislocates a narrower operand's sign.
                 format!(
                     "vw_scmp_asym({a}, {b}, {ap}u, {bp}u)",
-                    ap = wpack(op_nb, x.width()),
-                    bp = wpack(op_nb, y.width())
+                    ap = wpack(op_nb, x.width())?,
+                    bp = wpack(op_nb, y.width())?
                 )
             } else {
                 format!("vw_ucmp({a}, {b}, {op_nb}u)")
@@ -2132,7 +2133,7 @@ fn emit_wide_reduce_unary(op: Op, x: &ProtoExpression) -> Option<String> {
     let x_nb = native_bytes(x.width());
     let x_ref = emit_wide_operand(x, x_nb, &mut pre)?;
     let a = x_ref.addr;
-    let packed = wpack(x_nb, x.width());
+    let packed = wpack(x_nb, x.width())?;
     let result = match op {
         Op::BitAnd => format!("(uint64_t)vw_is_all_ones({a}, {packed}u)"),
         Op::BitNand => format!("(uint64_t)(vw_is_all_ones({a}, {packed}u) ^ 1)"),
@@ -3373,7 +3374,7 @@ fn emit_event_ff_assign_wide(a: &ProtoAssignStatement, se_from: Option<usize>) -
         "uint64_t _w{d}[{nw}]; vw_copy((uint8_t*)_w{d}, {src}, {nb}u); \
          vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
         src = r.addr,
-        p = wpack(nb, eff_width),
+        p = wpack(nb, eff_width)?,
     ));
     // Dual-slot FF: mirror the narrow path by writing the next physical slot
     // directly (vestigial — ff_commit applies the log — but kept for parity).
@@ -3697,13 +3698,13 @@ fn emit_wide_dynsel_merge(
     dst_width: usize,
     nb: usize,
     nw: usize,
-) -> String {
+) -> Option<String> {
     let wmsk = next_wide_tmp(); // mask_range = fill_ones(win) << _sh
     let keep = next_wide_tmp(); // widthmask & ~mask_range
     let widm = next_wide_tmp(); // fill_ones(dst_width)
     let srcsh = next_wide_tmp();
     let newv = next_wide_tmp();
-    format!(
+    Some(format!(
         "{{ uint64_t _w{wmsk}[{nw}]; \
             vw_fill_ones((uint8_t*)_w{wmsk}, (const uint8_t*)0, {pkw}u); \
             vw_shl((uint8_t*)_w{wmsk}, (const uint8_t*)_w{wmsk}, {sh}, {nb}u); \
@@ -3721,9 +3722,9 @@ fn emit_wide_dynsel_merge(
             vw_band((uint8_t*)_w{newv}, {dst}, (const uint8_t*)_w{keep}, {nb}u); \
             vw_bor((uint8_t*)_w{newv}, (const uint8_t*)_w{newv}, (const uint8_t*)_w{srcsh}, {nb}u); \
             vw_copy({dst}, (const uint8_t*)_w{newv}, {nb}u); }}",
-        pkw = wpack(nb, win),
-        pkd = wpack(nb, dst_width),
-    )
+        pkw = wpack(nb, win)?,
+        pkd = wpack(nb, dst_width)?,
+    ))
 }
 
 /// Event-path wide FF write through a RUNTIME-indexed field narrower than a
@@ -3839,7 +3840,7 @@ fn emit_event_ff_assign_wide_dynsel_general(
         a.dst_width,
         nb,
         nw,
-    ));
+    )?);
     // Runtime index: the touched span is not known at emit time.
     inner.push_str(&emit_wide_ff_rmw_tail(
         &reg, nb, packed, dst_raw, cur_off, None,
@@ -3894,7 +3895,7 @@ fn emit_event_ff_assign_wide_dynsel(
          vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
         max = ne - 1,
         src = r.addr,
-        p = wpack(nb, ew),
+        p = wpack(nb, ew)?,
     ));
     let store = if packed {
         String::new()
@@ -4273,13 +4274,13 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
                 a.dst_width,
                 nb,
                 nw,
-            ));
+            )?);
         }
         (None, None) => pre.push_str(&format!(
             "uint64_t _w{d}[{nw}]; vw_copy((uint8_t*)_w{d}, {src}, {nb}u); \
              vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
             src = r.addr,
-            p = wpack(nb, a.dst_width),
+            p = wpack(nb, a.dst_width)?,
         )),
         // A field leaves the rest of the element standing, so the whole
         // element has to be read back and merged before the log push (which
@@ -9311,7 +9312,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                     // rhs value (masked to `win` below) as an nb-byte buffer.
                     let r = emit_wide_operand(eff_expr, nb, &mut pre)?;
                     let merge =
-                        emit_wide_dynsel_merge(&dst, &r.addr, "_sh", win, a.dst_width, nb, nw);
+                        emit_wide_dynsel_merge(&dst, &r.addr, "_sh", win, a.dst_width, nb, nw)?;
                     let (g0, g1) = oob_guard("_di_raw", dyn_sel.index_expr.width(), ne);
                     return Some(format!(
                         "{{ {pre}uint64_t _di_raw = (uint64_t)({idx}); \
@@ -9347,7 +9348,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nb = native_bytes(a.dst_width);
                 let nw = wide_words(nb);
                 let dst = format!("(uint8_t*)({dst_buf} + {store_off:#x})");
-                let dmask = wpack(nb, a.dst_width);
+                let dmask = wpack(nb, a.dst_width)?;
                 // Non-foldable rhs_select (rhs isn't a plain variable):
                 // extract `value.select(rhs_hi, rhs_lo)` from the wide RHS,
                 // then store the field — plain, or RMW into a dst bit-select.
@@ -9955,7 +9956,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nw = wide_words(nb);
                 let max_idx = a.dst_num_elements.saturating_sub(1);
                 let idx_str = emit_expr(&a.dst_index_expr)?;
-                let dmask = wpack(nb, a.dst_width);
+                let dmask = wpack(nb, a.dst_width)?;
                 // `_pa` is the element byte-address; declared in the block below
                 // before the wide ops reference it.  `pre` (the RHS scratch)
                 // does not reference `_pa`/`_idx`, so the ordering is sound.
@@ -9995,7 +9996,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                              vw_bor((uint8_t*)_w{newv}, (const uint8_t*)_w{newv}, (const uint8_t*)_w{srcsh}, {nb}u); \
                              vw_copy(_pa, (const uint8_t*)_w{newv}, {nb}u); \
                              vw_apply_mask(_pa, (const uint8_t*)0, {dmask}u);",
-                            pkn = wpack(nb, nbits),
+                            pkn = wpack(nb, nbits)?,
                             src = r.addr,
                         )
                     }
@@ -11999,7 +12000,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                 read_raw
                             };
                             let shift_arg = if expr_context.signed {
-                                format!("{pk}u", pk = wpack(src_nb, x_w))
+                                format!("{pk}u", pk = wpack(src_nb, x_w)?)
                             } else {
                                 format!("{src_nb}u")
                             };

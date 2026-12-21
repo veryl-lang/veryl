@@ -10679,7 +10679,7 @@ fn function_call_array_literal_arg_shapes() {
         function packed_bit (
             x: input logic<2, 2> [2],
         ) -> logic {
-            return x[1][1][1];
+            return x[1][0][0];
         }
 
         function packed_pattern (
@@ -32306,8 +32306,7 @@ fn a_constant_index_write_after_a_dynamic_one_does_not_erase_it() {
 fn an_array_literal_wired_to_a_port_reaches_every_element() {
     // An array literal takes its shape from the destination, which for a port
     // connection is the child's port.  Without that it reaches the generic
-    // expression conversion, which has no `ArrayLiteral` arm and panics —
-    // `build` and `check` stay clean, only the native simulator dies.
+    // expression conversion, which cannot shape it and rejects the design.
     let code = r#"
     module Sub (
         a: input  logic<8> [4],
@@ -41940,6 +41939,140 @@ module Top (
         ] {
             let want = Value::new(want, 8, false);
             assert_eq!(sim.get(port).unwrap(), want, "{port} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_packed_array_literal_fills_from_the_highest_index() {
+    // A packed dimension is declared `[N-1:0]`, so the first item of an
+    // assignment pattern lands in its highest index (IEEE 1800-2023 10.9.1).
+    let code = r#"
+module Top (
+    in0: input logic<4>,
+    q_assign: output logic<8>,
+    q_index: output logic<4>,
+    q_comb: output logic<8>,
+    q_nested: output logic<16>,
+    q_unpacked0: output logic<8>,
+    q_unpacked1: output logic<8>,
+    q_const: output logic<8>,
+    q_call: output logic<4>,
+    q_element: output logic<16>,
+    q_rows: output logic<16>,
+    q_uneven: output logic<12>,
+) {
+    function f (x: input logic<2, 4>) -> logic<4> {
+        return x[1];
+    }
+    const C: logic<2, 4> = '{4'h1, 4'h2};
+    var p: logic<2, 4>;
+    var r: logic<2, 4>;
+    var n: logic<2, 2, 4>;
+    var m: logic<2, 4> [2];
+    var e: logic<2, 2, 4>;
+    var w: logic<2, 2, 4>;
+    var u: logic<3, 2, 2>;
+    always_comb {
+        e    = 0;
+        e[1] = '{in0, 4'h2};
+    }
+    always_comb {
+        w[1] = '{in0, 4'h2};
+        w[0] = '{4'h3, 4'h4};
+    }
+    always_comb {
+        u    = 0;
+        u[2] = '{2'h1, 2'h2};
+    }
+    assign q_element = e;
+    assign q_rows    = w;
+    assign q_uneven  = u;
+    assign p = '{in0, 4'h2};
+    assign q_assign = p;
+    assign q_index = p[1];
+    always_comb {
+        r      = '{4'h3, in0};
+        q_comb = r;
+    }
+    assign n = '{'{in0, 4'h2}, '{4'h3, 4'h4}};
+    assign q_nested = n;
+    assign m = '{'{in0, 4'h2}, '{4'h3, 4'h4}};
+    assign q_unpacked0 = m[0];
+    assign q_unpacked1 = m[1];
+    assign q_const = C;
+    assign q_call = f('{in0, 4'h2});
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("in0", Value::new(0x1, 4, false));
+        for (port, width, want) in [
+            ("q_assign", 8, 0x12),
+            ("q_index", 4, 0x1),
+            ("q_comb", 8, 0x31),
+            ("q_nested", 16, 0x1234),
+            ("q_unpacked0", 8, 0x12),
+            ("q_unpacked1", 8, 0x34),
+            ("q_const", 8, 0x12),
+            ("q_call", 4, 0x1),
+            ("q_element", 16, 0x1200),
+            ("q_rows", 16, 0x1234),
+            ("q_uneven", 12, 0x600),
+        ] {
+            let want = Value::new(want, width, false);
+            assert_eq!(sim.get(port).unwrap(), want, "{port} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn operations_wider_than_the_packed_helper_width_run_on_every_config() {
+    use num_bigint::BigUint;
+
+    // The JIT and AOT-C wide helpers take the width in 16 bits, some of them
+    // rounded up to whole words, so wider operations must still compute
+    // right, on the interpreter.
+    for width in [65500usize, 65535, 70000] {
+        let code = format!(
+            r#"
+module Top (
+    i : input  logic<{width}>,
+    sh: input  logic<32>,
+    n : output logic<{width}>,
+    a : output logic,
+    s : output logic<{width}>,
+    t : output logic<{width}>,
+) {{
+    var si: signed logic<{width}>;
+    assign si = i;
+    assign n  = ~i;
+    assign a  = &i;
+    assign s  = si >>> 1;
+    assign t  = si >>> sh;
+}}
+"#
+        );
+        let ones = (BigUint::from(1u32) << width) - 1u32;
+        let top = BigUint::from(1u32) << (width - 1);
+        let next = BigUint::from(1u32) << (width - 2);
+        let cases = [
+            (top.clone(), &ones ^ &top, 0u32, &top | &next),
+            (ones.clone(), BigUint::from(0u32), 1, ones.clone()),
+        ];
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            sim.set("sh", Value::new(1, 32, false));
+            for (i, n, a, s) in &cases {
+                sim.set("i", Value::new_biguint(i.clone(), width, false));
+                let mut get = |port| sim.get(port).unwrap().payload().into_owned();
+                assert_eq!(get("n"), *n, "n {width} {config:?}");
+                assert_eq!(get("a"), BigUint::from(*a), "a {width} {config:?}");
+                assert_eq!(get("s"), *s, "s {width} {config:?}");
+                assert_eq!(get("t"), *s, "t {width} {config:?}");
+            }
         }
     }
 }
