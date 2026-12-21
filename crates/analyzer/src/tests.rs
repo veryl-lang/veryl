@@ -6683,6 +6683,64 @@ fn mismatch_type() {
             true,
         ),
         (
+            "param override of a generic package type from integer",
+            r#"
+            proto package Proto { type data_t; }
+            package Pkg { enum E: logic<2> { A, B } }
+            package DPkg for Proto { type data_t = Pkg::E; }
+            module Sub::<PKG: Proto> #(param P: PKG::data_t = Pkg::E::A) {}
+            module M { inst u: Sub::<DPkg> #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override of a generic package type from its enum",
+            r#"
+            proto package Proto { type data_t; }
+            package Pkg { enum E: logic<2> { A, B } }
+            package DPkg for Proto { type data_t = Pkg::E; }
+            module Sub::<PKG: Proto> #(param P: PKG::data_t = Pkg::E::A) {}
+            module M { inst u: Sub::<DPkg> #(P: Pkg::E::B); }
+            "#,
+            false,
+        ),
+        (
+            "param override of a generic type argument from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub::<T: type> #(param P: T = 0) {}
+            module M { inst u: Sub::<Pkg::E> #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override typed by an overridden type parameter from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = logic<2>, param P: T = 0) {}
+            module M { inst u: Sub #(T: Pkg::E, P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override typed by an overridden type parameter from its enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = logic<2>, param P: T = 0) {}
+            module M { inst u: Sub #(T: Pkg::E, P: Pkg::E::B); }
+            "#,
+            false,
+        ),
+        (
+            "param override typed by a type parameter overridden from an enum to logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = Pkg::E, param P: T = Pkg::E::A) {}
+            module M { inst u: Sub #(T: logic<2>, P: 1); }
+            "#,
+            false,
+        ),
+        (
             "port default from integer",
             r#"
             package Pkg { enum E: logic<2> { A, B } }
