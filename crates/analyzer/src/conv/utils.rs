@@ -2445,7 +2445,7 @@ pub fn build_for_statement(
 /// a SystemVerilog function, is taken to have one.
 fn has_return_value(symbol: &Symbol) -> bool {
     match &symbol.kind {
-        SymbolKind::SystemFunction(x) => !x.is_task,
+        SymbolKind::SystemFunction(x) => x.has_return,
         SymbolKind::Function(x) => x.ret.is_some(),
         SymbolKind::ModportFunctionMember(x) => {
             symbol_table::get(x.function).is_none_or(|x| has_return_value(&x))

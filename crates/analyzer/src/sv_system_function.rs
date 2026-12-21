@@ -10,8 +10,8 @@ use veryl_parser::veryl_token::{Token, VerylToken};
 pub struct SvSystemFunction {
     pub name: String,
     pub ports: Vec<(String, Direction)>,
-    /// A system task, which returns nothing.
-    pub is_task: bool,
+    /// `false` for a system task, which returns nothing.
+    pub has_return: bool,
 }
 
 impl SvSystemFunction {
@@ -22,13 +22,13 @@ impl SvSystemFunction {
                 .iter()
                 .map(|(name, direction)| (name.to_string(), *direction))
                 .collect(),
-            is_task: false,
+            has_return: true,
         }
     }
 
     pub fn task(name: &str, ports: &[(&str, Direction)]) -> Self {
         Self {
-            is_task: true,
+            has_return: false,
             ..Self::new(name, ports)
         }
     }
@@ -80,7 +80,7 @@ pub fn insert_symbols(symbol_table: &mut SymbolTable, namespace: &Namespace) {
 
         let property = SystemFuncitonProperty {
             ports,
-            is_task: func.is_task,
+            has_return: func.has_return,
         };
         let symbol = Symbol::new(
             &token,
