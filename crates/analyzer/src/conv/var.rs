@@ -589,6 +589,9 @@ impl Conv<&Expression> for Vec<VarPathSelect> {
                         ret.append(&mut x);
                     }
                 }
+                Factor::LParenExpressionRParen(x) => {
+                    ret = Conv::conv(context, x.expression.as_ref())?;
+                }
                 _ => (),
             }
         }

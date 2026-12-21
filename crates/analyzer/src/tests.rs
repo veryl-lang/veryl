@@ -14363,6 +14363,93 @@ fn non_constant_output_select() {
 }
 
 #[test]
+fn unassignable_function_output_argument() {
+    for dir in ["output", "inout"] {
+        for (call, ok) in [
+            ("d = f(a + 1);", false),
+            ("d = f(1);", false),
+            ("d = f({c repeat 2});", false),
+            ("d = f(_);", false),
+            ("d = f(x: a + 1);", false),
+            ("f(a + 1);", false),
+            ("d = f(g);", true),
+            ("d = f((g));", true),
+            ("d = f(e[1:0]);", true),
+            ("d = f({c, (e[0])});", true),
+            ("d = f(x: g);", true),
+        ] {
+            let code = format!(
+                r#"
+            module ModuleA (
+                a: input  logic<2>,
+                d: output logic<2>,
+                q: output logic<7>,
+            ) {{
+                function f (
+                    x: {dir} logic<2>,
+                ) -> logic<2> {{
+                    x = 1;
+                    return 2;
+                }}
+                var c: logic   ;
+                var e: logic<4>;
+                var g: logic<2>;
+                always_comb {{
+                    c = 0;
+                    e = 0;
+                    g = 0;
+                    d = 0;
+                    {call}
+                    q = {{c, e, g}};
+                }}
+            }}
+            "#
+            );
+            let errors = analyze(&code);
+            let unassignable = errors
+                .iter()
+                .filter(|e| matches!(e, AnalyzerError::UnassignableOutput { .. }))
+                .count();
+            if ok {
+                assert!(errors.is_empty(), "{dir} {call}: {errors:?}");
+            } else {
+                assert_eq!(unassignable, 1, "{dir} {call}: {errors:?}");
+            }
+        }
+    }
+
+    let code = r#"
+    interface InterfaceA {
+        var a: logic<2>;
+        modport mp {
+            a: output,
+        }
+    }
+    module ModuleA (
+        d: output logic<2>,
+    ) {
+        inst u: InterfaceA;
+        function f (
+            x: modport InterfaceA::mp,
+        ) -> logic<2> {
+            x.a = 1;
+            return 2;
+        }
+        always_comb {
+            d = f(u.a + 1);
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::UnassignableOutput { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn unassignable_output() {
     let code = r#"
     module ModuleA {

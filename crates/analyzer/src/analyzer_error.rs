@@ -2120,7 +2120,7 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("unassignable type is connected to output port")]
+    #[error("unassignable expression is connected to output")]
     UnassignableOutput {
         #[source_code]
         input: MultiSources,

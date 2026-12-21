@@ -231,6 +231,14 @@ pub(crate) fn array_arg_values(
     }
 }
 
+/// `_` is assignable as an unconnected port, but a function argument has no
+/// such form, so an actual that names no destination is rejected too.
+fn check_assignable_arg(context: &mut Context, expr: &Expression, dst: &[VarPathSelect]) {
+    if !expr.is_assignable() || dst.is_empty() {
+        context.insert_error(AnalyzerError::unassignable_output(&expr.token_range()));
+    }
+}
+
 fn check_output_arg_aggregate(
     context: &mut Context,
     formal: &crate::ir::Type,
@@ -793,6 +801,7 @@ impl Arguments {
                         inputs.push((path.clone(), expr));
                     }
                     Direction::Output => {
+                        check_assignable_arg(context, &expr, &dst);
                         let dst: Vec<_> = dst
                             .into_iter()
                             .filter_map(|x| x.to_assign_destination(context, false))
@@ -803,6 +812,7 @@ impl Arguments {
                     // `inout` is copy-in / copy-out: the actual is read on entry
                     // and written back on return.
                     Direction::Inout => {
+                        check_assignable_arg(context, &expr, &dst);
                         let arg_type = &arg.comptime.r#type;
                         let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
                         let expr_token = expr_comptime.token;
@@ -831,7 +841,10 @@ impl Arguments {
 
                 check_compatibility(context, &arg.comptime.r#type, expr_comptime, &expr_token);
 
-                let actual = &dst[0];
+                let Some(actual) = dst.first() else {
+                    context.insert_error(AnalyzerError::unassignable_output(&expr_token));
+                    continue;
+                };
                 for x in &arg.members {
                     let arg_path = x.0.clone();
                     let direction = x.2;
