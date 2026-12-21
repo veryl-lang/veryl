@@ -3258,6 +3258,8 @@ mod tests {
                     boundary: &[(8, 9)],
                     consumers: &consumers,
                     always,
+                    range_consumers: &[],
+                    shadow: None,
                 };
                 let stmt = assign(VarOffset::Comb(8), 0);
                 let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch)
@@ -3282,6 +3284,92 @@ mod tests {
             assert_eq!(run(false, 5, 0), [0b100, 0b1], "a change must mark");
             assert_eq!(run(false, 5, 5), [0, 0], "no change marks nothing");
             assert_eq!(run(true, 5, 5), [0b100, 0b1], "`always` marks every run");
+        }
+
+        /// A shadowed cell compares each boundary range with its shadow past
+        /// the dirty words, refreshes the shadow of a range that moved, and
+        /// marks only that range's readers.
+        #[test]
+        fn a_shadowed_cell_marks_the_readers_of_the_ranges_that_moved() {
+            let consumers = [(0u32, 0b11u64)];
+            let readers = [vec![(0u32, 0b1u64)], vec![(0u32, 0b10u64)]];
+            let run = |src: u8, sh0: u8, other: u16, sh1: u16| -> (u64, u8, u16) {
+                let watch = CellWatch {
+                    boundary: &[(8, 9), (12, 14)],
+                    consumers: &consumers,
+                    always: false,
+                    range_consumers: &readers,
+                    shadow: Some(8),
+                };
+                let stmt = assign(VarOffset::Comb(8), 0);
+                let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch)
+                    .expect("the cell must compile");
+                let mut comb = [0u8; 16];
+                comb[0] = src;
+                comb[12..14].copy_from_slice(&other.to_le_bytes());
+                let ff = [0u8; 8];
+                let mut log = WriteLogBuffer::with_capacity(4, 4);
+                let mut dirty = [0u64; 3];
+                let bytes = dirty.as_mut_ptr() as *mut u8;
+                unsafe {
+                    *bytes.add(8) = sh0;
+                    std::ptr::copy_nonoverlapping(sh1.to_le_bytes().as_ptr(), bytes.add(9), 2);
+                    f(
+                        ff.as_ptr(),
+                        comb.as_mut_ptr(),
+                        &mut log as *mut _ as *mut u8,
+                        dirty.as_mut_ptr() as isize,
+                    );
+                    let mut s1 = [0u8; 2];
+                    std::ptr::copy_nonoverlapping(bytes.add(9), s1.as_mut_ptr(), 2);
+                    (dirty[0], *bytes.add(8), u16::from_le_bytes(s1))
+                }
+            };
+            assert_eq!(run(5, 5, 7, 7), (0, 5, 7), "nothing moved");
+            assert_eq!(run(5, 3, 7, 7), (0b1, 5, 7), "only the first range moved");
+            assert_eq!(
+                run(5, 5, 0x1234, 0x1200),
+                (0b10, 5, 0x1234),
+                "only the second range moved"
+            );
+        }
+
+        /// Also one too long to compare inline.
+        #[test]
+        fn a_shadowed_cell_compares_a_long_range() {
+            const LEN: usize = 1021;
+            let readers = [vec![(0u32, 0b100u64)]];
+            let watch = CellWatch {
+                boundary: &[(8, 8 + LEN as u32)],
+                consumers: &readers[0],
+                always: false,
+                range_consumers: &readers,
+                shadow: Some(8),
+            };
+            let stmt = assign(VarOffset::Comb(8), 0);
+            let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch)
+                .expect("the cell must compile");
+            let mut comb = vec![7u8; 8 + LEN];
+            let ff = [0u8; 8];
+            let mut log = WriteLogBuffer::with_capacity(4, 4);
+            let mut dirty = vec![0u64; 1 + LEN.div_ceil(8)];
+            let mut run = |comb: &mut [u8]| {
+                dirty[0] = 0;
+                unsafe {
+                    f(
+                        ff.as_ptr(),
+                        comb.as_mut_ptr(),
+                        &mut log as *mut _ as *mut u8,
+                        dirty.as_mut_ptr() as isize,
+                    )
+                };
+                dirty[0]
+            };
+            assert_eq!(run(&mut comb), 0b100, "the shadow starts at zero");
+            assert_eq!(run(&mut comb), 0, "nothing moved");
+            comb[7 + LEN] = 1;
+            assert_eq!(run(&mut comb), 0b100, "the last byte moved");
+            assert_eq!(run(&mut comb), 0, "nothing moved");
         }
 
         /// A reporting cell copying comb byte 0 to byte 8 returns nonzero

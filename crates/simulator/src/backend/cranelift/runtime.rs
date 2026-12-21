@@ -1,3 +1,4 @@
+use super::helpers::WIDE_INLINE_NB;
 use crate::ir::opt::load_cache_lookahead::{FutureReads, compute_read_positions};
 use crate::ir::{Config, ProtoStatement, VarOffset};
 use crate::{HashMap, HashSet};
@@ -510,10 +511,16 @@ pub struct CellWatch<'a> {
     pub consumers: &'a [(u32, u64)],
     /// Mark the consumers on every run, without comparing.
     pub always: bool,
+    /// The readers of each boundary range.
+    pub range_consumers: &'a [Vec<(u32, u64)>],
+    /// Byte offset from the dirty words of the cell's range shadows: each
+    /// range is compared with the value it had at the cell's last run and
+    /// marks only its own readers.
+    pub shadow: Option<u32>,
 }
 
-/// Above this many bytes, a dataflow cell's boundary or an event's comb store
-/// marks its readers whenever it runs instead of comparing.
+/// Above this many bytes, a boundary compared across one run or an event's
+/// comb store marks its readers whenever it runs instead of comparing.
 pub(super) const MARK_COMPARE_MAX_BYTES: u32 = 64;
 
 /// A dataflow cell: `proto`, then its consumers' bits OR-ed into the `u64`
@@ -559,6 +566,8 @@ pub fn build_reporting_binary(
         boundary,
         consumers: &[],
         always: false,
+        range_consumers: &[],
+        shadow: None,
     };
     let (f, keep) = build_binary_inner(
         config,
@@ -574,6 +583,22 @@ pub fn build_reporting_binary(
         unsafe { std::mem::transmute::<FuncPtr, crate::ReportFuncPtr>(f) },
         keep,
     ))
+}
+
+/// Copies a boundary range over its shadow, and tells whether they differed.
+unsafe extern "C" fn refresh_shadow(new: *const u8, shadow: *mut u8, nb: u32) -> i64 {
+    // SAFETY: both hold `nb` bytes, in the comb and past the dirty words.
+    let (new, shadow) = unsafe {
+        (
+            std::slice::from_raw_parts(new, nb as usize),
+            std::slice::from_raw_parts_mut(shadow, nb as usize),
+        )
+    };
+    let moved = new != &*shadow;
+    if moved {
+        shadow.copy_from_slice(new);
+    }
+    moved as i64
 }
 
 /// The load widths covering `[a, b)`, widest first.
@@ -819,7 +844,10 @@ fn build_binary_inner(
     // are what memory holds.
     let wflags = MemFlagsData::trusted();
     let watch_bytes: u32 = watch.map_or(0, |w| w.boundary.iter().map(|&(a, b)| b - a).sum());
-    let compare = watch_bytes <= MARK_COMPARE_MAX_BYTES && !watch.is_some_and(|w| w.always);
+    let shadowed = watch.and_then(|w| w.shadow.filter(|_| !w.always && !report));
+    let compare = watch_bytes <= MARK_COMPARE_MAX_BYTES
+        && !watch.is_some_and(|w| w.always)
+        && shadowed.is_none();
     let mut before: Vec<(u32, Type, Value)> = Vec::new();
     if let Some(w) = watch
         && compare
@@ -878,6 +906,62 @@ fn build_binary_inner(
             acc = builder.ins().bor(acc, x);
         }
         builder.ins().return_(&[acc]);
+    } else if let (Some(w), Some(base)) = (watch, shadowed) {
+        let dirty = ff_delta_raw;
+        let mut at = base;
+        for (r, &(a, b)) in w.boundary.iter().enumerate() {
+            let sh = at;
+            at += b - a;
+            let mark = builder.create_block();
+            let next = builder.create_block();
+            if (b - a) as usize > WIDE_INLINE_NB {
+                let new = builder.ins().iadd_imm_s(comb_values, a as i64);
+                let shadow = builder.ins().iadd_imm_s(dirty, sh as i64);
+                let nb = builder.ins().iconst(I32, (b - a) as i64);
+                let moved = call_helper_ret(
+                    &mut cranelift_context,
+                    &mut builder,
+                    HelperSig::Compare,
+                    refresh_shadow as *const () as usize,
+                    &[new, shadow, nb],
+                );
+                builder.ins().brif(moved, mark, &[], next, &[]);
+                builder.switch_to_block(mark);
+            } else {
+                let pieces: Vec<(i32, Type, Value, Value)> = load_pieces(a, b)
+                    .into_iter()
+                    .map(|(o, ty)| {
+                        let s = (sh + o - a) as i32;
+                        let new = builder.ins().load(ty, wflags, comb_values, o as i32);
+                        let old = builder.ins().load(ty, wflags, dirty, s);
+                        (s, ty, new, old)
+                    })
+                    .collect();
+                let mut acc = builder.ins().iconst(I64, 0);
+                for &(_, ty, new, old) in &pieces {
+                    let x = builder.ins().bxor(old, new);
+                    let x = if ty == I64 {
+                        x
+                    } else {
+                        builder.ins().uextend(I64, x)
+                    };
+                    acc = builder.ins().bor(acc, x);
+                }
+                builder.ins().brif(acc, mark, &[], next, &[]);
+                builder.switch_to_block(mark);
+                for &(s, _, new, _) in &pieces {
+                    builder.ins().store(wflags, new, dirty, s);
+                }
+            }
+            for &(word, m) in &w.range_consumers[r] {
+                let off = (word * 8) as i32;
+                let v = builder.ins().load(I64, wflags, dirty, off);
+                let v = builder.ins().bor_imm_u(v, m as i64);
+                builder.ins().store(wflags, v, dirty, off);
+            }
+            builder.ins().jump(next, &[]);
+            builder.switch_to_block(next);
+        }
     } else if let Some(w) = watch
         && !w.consumers.is_empty()
     {
