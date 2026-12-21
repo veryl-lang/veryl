@@ -2247,7 +2247,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2275,7 +2275,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
