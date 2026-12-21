@@ -5393,6 +5393,7 @@ fn dump_vcd_generic_function() {
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
         sim.time += 1;
+        assert_eq!(sim.get("c").unwrap(), Value::new(11, 32, false));
 
         drop(sim);
         let dump = String::from_utf8(
@@ -5406,9 +5407,100 @@ fn dump_vcd_generic_function() {
         assert!(!dump.contains("::<"), "VCD should not contain '::<'");
         assert!(!dump.contains('>'), "VCD should not contain '>'");
         assert!(
-            dump.contains("Add1_32"),
-            "VCD should contain sanitized generic function name 'Add1_32'"
+            !dump.contains("Add1"),
+            "VCD should not dump generic function variables:\n{dump}"
         );
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" c $end"), "{dump}");
+    }
+}
+
+#[test]
+fn dump_vcd_omits_function_variables() {
+    let code = r#"
+    package Pkg {
+        function pkg_add (
+            p_arg: input logic<8>,
+        ) -> logic<8> {
+            var p_tmp: logic<8>;
+            p_tmp = p_arg + 2;
+            return p_tmp;
+        }
+    }
+
+    interface Bus {
+        var base: logic<8>;
+        function if_add (
+            i_arg: input logic<8>,
+        ) -> logic<8> {
+            let i_tmp: logic<8> = i_arg + base;
+            return i_tmp;
+        }
+    }
+
+    function global_add (
+        g_arg: input logic<8>,
+    ) -> logic<8> {
+        var g_tmp: logic<8>;
+        g_tmp = g_arg + 3;
+        return g_tmp;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        x: output logic<8>,
+        y: output logic<8>,
+        z: output logic<8>,
+    ) {
+        inst bus: Bus;
+        assign bus.base = 8'd10;
+
+        function add1 (
+            v: input logic<8>,
+        ) -> logic<8> {
+            var t: logic<8>;
+            t = v + 1;
+            return t;
+        }
+
+        assign x = add1(a) + add1(a + 8'd5);
+        assign y = Pkg::pkg_add(a) + global_add(a);
+        assign z = bus.if_add(a);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 4, &["x", "y", "z"]);
+        for forbidden in [
+            "add1",
+            " v $end",
+            " t $end",
+            " return $end",
+            "pkg_add",
+            "p_arg",
+            "p_tmp",
+            "global_add",
+            "g_arg",
+            "g_tmp",
+            "if_add",
+            "i_arg",
+            "i_tmp",
+        ] {
+            assert!(
+                !dump.contains(forbidden),
+                "VCD should not contain function item `{forbidden}`:\n{dump}"
+            );
+        }
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" x $end"), "{dump}");
+        assert!(dump.contains(" y $end"), "{dump}");
+        assert!(dump.contains(" z $end"), "{dump}");
+        assert!(dump.contains(" base $end"), "{dump}");
+        assert_eq!(values[0], Value::new((4 + 1) + (9 + 1), 8, false));
+        assert_eq!(values[1], Value::new((4 + 2) + (4 + 3), 8, false));
+        assert_eq!(values[2], Value::new(4 + 10, 8, false));
     }
 }
 

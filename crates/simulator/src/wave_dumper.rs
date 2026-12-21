@@ -1031,3 +1031,14 @@ fn escape_vcd_string(bytes: &[u8], out: &mut Vec<u8>) {
 
 // SAFETY: Same as Statement — see statement.rs.
 unsafe impl Send for DumpVar {}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_wave_name;
+
+    #[test]
+    fn sanitize_wave_name_strips_generic_and_scope_tokens() {
+        assert_eq!(sanitize_wave_name("Add1::<32>"), "Add1_32");
+        assert_eq!(sanitize_wave_name("Pkg::Sub::<8, 4>"), "Pkg_Sub_8, 4");
+    }
+}
