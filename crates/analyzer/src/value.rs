@@ -1772,6 +1772,25 @@ impl Value {
         }
     }
 
+    /// The value as a signed integer, saturating past i64. x/z is `None`.
+    pub fn to_i64_saturating(&self) -> Option<i64> {
+        if self.is_xz() {
+            return None;
+        }
+        match self {
+            Self::U64(x) => Some(x.to_i64().unwrap_or(i64::MAX)),
+            Self::BigUint(x) if x.signed => {
+                let x = x.to_bigint()?;
+                Some(x.to_i64().unwrap_or(if x.sign() == Sign::Minus {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }))
+            }
+            Self::BigUint(x) => Some(x.payload.to_i64().unwrap_or(i64::MAX)),
+        }
+    }
+
     /// The value as a count, index or bound, whatever its storage width:
     /// `to_usize` is `None` for every value wider than 64 bits, even a small
     /// one. A value past usize saturates to usize::MAX, so a bounds check or

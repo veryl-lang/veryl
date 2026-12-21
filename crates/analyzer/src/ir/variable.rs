@@ -6,6 +6,7 @@ use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::portability::check_initial_assign;
 use crate::conv::utils::eval_width_select;
 use crate::ir::ff_table::AssignTarget;
+use crate::ir::select_range::{constant_part_select_below_zero, part_select_out_of_range};
 use crate::ir::{
     AssignDestination, Comptime, Expression, Factor, FfTable, MemberSelectDomain, Op, Shape,
     ShapeRef, Type, TypeKind, ValueVariant,
@@ -1134,6 +1135,7 @@ impl VarSelect {
                 } else {
                     Some(Value::new(0, 1, false))
                 };
+                let lead_value = beg.clone().filter(|_| constant_beg);
 
                 let mut beg = if let Some(beg) = beg {
                     beg.to_usize_saturating().unwrap_or(0)
@@ -1159,6 +1161,23 @@ impl VarSelect {
                     let end = end_value.to_usize_saturating().unwrap_or(0);
                     if !matches!(op, VarSelectOp::Colon) && !end_value.is_xz() && end == 0 {
                         context.insert_error(AnalyzerError::zero_size(&range));
+                        return None;
+                    }
+                    if !end_value.is_xz()
+                        && let Some(lead) = &lead_value
+                        && let Some(kind) = constant_part_select_below_zero(op, lead, end)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                        return None;
+                    }
+                    if !constant_beg
+                        && !is_array
+                        && !end_value.is_xz()
+                        && let Some(Some(size)) = r#type.get(dim - 1).copied()
+                        && let Some(kind) =
+                            part_select_out_of_range(context, op, self.0.last().unwrap(), end, size)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
                         return None;
                     }
                     if !constant_beg && matches!(op, VarSelectOp::MinusColon) {

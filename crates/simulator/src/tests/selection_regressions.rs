@@ -752,6 +752,11 @@ fn check_packed_read_boundaries(wide: bool) {
                 .collect();
         }
         for (form, window) in forms {
+            // Below bit 0 for every value of a narrow unsigned index: rejected
+            // by the analyzer.
+            if form == "minus" && !signed && window as u128 > 1u128 << bits {
+                continue;
+            }
             let select = match form {
                 "bit" => "[index]".to_string(),
                 "plus" => format!("[index+:{window}]"),
@@ -859,7 +864,12 @@ fn check_packed_read_boundaries(wide: bool) {
 fn constant_packed_read_uses_selected_width() {
     for width in [129usize, 512] {
         for window in [1usize, 8, 65, 128, 129] {
-            let starts = [0, 63, width - 1, width];
+            // A start that puts the window past the variable is rejected by
+            // the analyzer, like the same select written with a constant.
+            let starts: Vec<_> = [0, 63, width - 1, width]
+                .into_iter()
+                .filter(|start| start + window <= width)
+                .collect();
             let mut ports = String::new();
             let mut assignments = String::new();
             for (i, start) in starts.iter().enumerate() {

@@ -30480,3 +30480,101 @@ fn dynamic_write_on_struct_typed_member_is_one_driver() {
     let errors = analyze(code);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn part_select_out_of_range() {
+    let header = r#"
+    module ModuleA #(
+        param K: u32 = 8,
+    ) (
+        k: input  logic<2> ,
+        n: input  logic<4> ,
+        w: input  logic<60>,
+        i: input  logic<10>,
+        o: output logic<4> ,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        assign p = i;
+    "#;
+    let cases = [
+        ("assign o = p.word[8+:2];", Some("out of range [9:8] > 9")),
+        ("assign o = p.word[K+:2];", Some("out of range [9:8] > 9")),
+        ("assign o = p.word[0-:2];", Some("out of range [0:-1] < 0")),
+        ("assign o = i[0-:2];", Some("out of range [0:-1] < 0")),
+        ("assign o = i[1'sb1+:2];", Some("out of range [0:-1] < 0")),
+        (
+            "assign o = p.word[1'sb1+:2];",
+            Some("out of range [0:-1] < 0"),
+        ),
+        ("assign o = i[2'sb01+:2];", None),
+        (
+            "assign o = i[(w * 64'd3) * (w * 64'd3) * (w * 64'd3)+:2];",
+            None,
+        ),
+        (
+            "assign o = i[k + 9+:2];",
+            Some("out of range [10:9] > 10 for every index value"),
+        ),
+        (
+            "assign o = p.word[k + 8+:2];",
+            Some("out of range [9:8] > 9 for every index value"),
+        ),
+        (
+            "assign o = i[k-:5];",
+            Some("out of range [3:-1] < 0 for every index value"),
+        ),
+        ("assign o = i[n+:2];", None),
+        ("assign o = p.word[n+:2];", None),
+        ("assign o = i[k + 1-:2];", None),
+        (
+            "always_comb { o = 0; for j in 0..4 { o[j+:1] = i[j * 2+:2] == 0; } }",
+            None,
+        ),
+        (
+            "always_comb { o = 0; for j in 8..8 { o[j+:2] = 0; } }",
+            None,
+        ),
+        (
+            "always_comb { o = 0; for j in 0..4 { o[j + 4+:1] = 0; } }",
+            Some("out of range [4] > 4 for every index value"),
+        ),
+    ];
+    for (body, expected) in cases {
+        let code = format!("{header}{body}\n}}");
+        let errors = analyze(&code);
+        let found: Vec<_> = errors
+            .iter()
+            .filter_map(|e| match e {
+                AnalyzerError::InvalidSelect { kind, .. } => Some(kind.to_string()),
+                _ => None,
+            })
+            .collect();
+        match expected {
+            Some(message) => assert_eq!(found, [message], "{body}\n{errors:#?}"),
+            None => assert!(errors.is_empty(), "{body}\n{errors:#?}"),
+        }
+    }
+
+    // A generate branch that is not taken is not checked.
+    let code = r#"
+    module ModuleA #(
+        param W: u32 = 4,
+    ) (
+        k: input  logic<2>,
+        i: input  logic<9>,
+        o: output logic<2>,
+    ) {
+        if W >: 8 :g {
+            assign o = i[k + 8+:2];
+        } else {
+            assign o = 0;
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:#?}");
+}

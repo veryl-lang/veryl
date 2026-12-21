@@ -4323,7 +4323,7 @@ fn array_slice_negative_index_does_not_alias_a_large_array() {
 #[test]
 fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
     let code = r#"
-    module Top(clk: input clock, rst: input reset, seed: input logic<8>, o: output logic<8>) {
+    module Top(clk: input clock, rst: input reset, index: input logic, seed: input logic<8>, o: output logic<8>) {
         var data: logic<8>[2];
         var selected: logic<8>[2];
         always_ff {
@@ -4332,7 +4332,7 @@ fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
                 selected = '{0, 0};
             } else {
                 data = '{seed, seed + 1};
-                selected = data[0-:2];
+                selected = data[index-:2];
             }
         }
         assign o = selected[1];
@@ -4342,6 +4342,7 @@ fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
         let mut sim = Simulator::new(analyze(code, &config), None);
         let clk = sim.get_clock("clk").unwrap();
         let rst = sim.get_reset("rst").unwrap();
+        sim.set("index", Value::new(0, 1, false));
         sim.step_reset(&clk, &rst);
         let mut expected = 0;
         for seed in [10, 50, 100] {
@@ -4493,11 +4494,11 @@ fn array_slice_narrow_index_agrees_in_constants_and_at_runtime() {
                constant: output {kind}<16>, called: output {kind}<16>,
                runtime: output {kind}<16>) {{
         const TABLE: {kind}<8>[64] = '{{42 repeat 64}};
-        const PAIR: {kind}<8>[2] = TABLE[1'b0-:2];
+        const PAIR: {kind}<8>[2] = TABLE[1'b1-:2];
         function pair(x: input {kind}<8>[2]) -> {kind}<16> {{
             return {{x[1], x[0]}};
         }}
-        const CALLED: {kind}<16> = pair(TABLE[1'b0-:2]);
+        const CALLED: {kind}<16> = pair(TABLE[1'b1-:2]);
         assign constant = {{PAIR[1], PAIR[0]}};
         assign called = CALLED;
         var data: {kind}<8>[64];
@@ -4520,10 +4521,12 @@ fn array_slice_narrow_index_agrees_in_constants_and_at_runtime() {
                     sim.set("seed", Value::new(seed, 8, false));
                     sim.set("index", Value::new(index, 1, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
+                    // A constant slice below element 0 is rejected, so the
+                    // constant side only covers the in-range slice.
                     for port in ["constant", "called"] {
                         assert_eq!(
                             sim.get(port).unwrap(),
-                            Value::from_u128(42 << 8, invalid_mask, 16, false),
+                            Value::from_u128(42 * 0x101, 0, 16, false),
                             "{kind}, {config:?}, port={port}"
                         );
                     }

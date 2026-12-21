@@ -1522,10 +1522,12 @@ fn hier_ref_runtime_select_past_the_variable() {
         inst clk: $tb::clock_gen;
         inst rst: $tb::reset_gen(clk);
 
-        var din: logic<4>;
-        var idx: logic<2>;
-        var g  : logic<24> [8];
-        var e  : logic<24> [4];
+        var din : logic<4>;
+        var idx : logic<2>;
+        #[allow(unused_variable)]
+        var past: logic<3>;
+        var g   : logic<24> [8];
+        var e   : logic<24> [4];
 
         inst dut: Top (clk, rst, din);
 
@@ -1536,6 +1538,7 @@ fn hier_ref_runtime_select_past_the_variable() {
             // Read out of the DUT so the index is not comptime: that is what
             // puts the select on the runtime-index build site.
             idx = dut.u_sub.sel;
+            past = 0;
             for i in 0..8 {{
                 g[i] = dut.u_sub.wide[24 * i+:24];
             }}
@@ -1557,11 +1560,15 @@ fn hier_ref_runtime_select_past_the_variable() {
 
     // Compared straight out of the read: a stored copy would already have
     // dropped the x that tells a clipped read from an unbounded one.
+    // A runtime index: a loop index past the variable is rejected by the
+    // analyzer as out of range for every value.
     let exact = r#"for i in 4..8 {
-                $assert(dut.u_sub.wide[24 * i+:24] == 24'h0, "wholly past");
+                past = i;
+                $assert(dut.u_sub.wide[24 * past+:24] == 24'h0, "wholly past");
             }
             for i in 2..4 {
-                $assert(dut.u_sub.arr[idx][24 * i+:24] == 24'h0, "element wholly past");
+                past = i;
+                $assert(dut.u_sub.arr[idx][24 * past+:24] == 24'h0, "element wholly past");
             }"#;
 
     let mut ran = (0, 0);
