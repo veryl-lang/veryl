@@ -8755,6 +8755,11 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
     // `Guarded` is the shape an exact namespace comparison misses: the
     // `#[ifdef]` puts a define context on the parameter's namespace that the
     // component's own namespace does not carry.
+    // `Generic`, `GenericWrap` and `GenericPass` type the parameter with a
+    // generic package parameter's type, which is only known once `PKG` is
+    // bound; `GenericPass` hands its own overridden one down a level.
+    // `TypeParam` and `TypeEnum` type it with a type parameter overridden
+    // alongside it; `TypeEnum`'s default is an enum.
     let code = r#"
     package Pkg {
         struct info_t {
@@ -8762,6 +8767,56 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
             tag : logic<4>,
         }
         const InfoDefault: info_t = info_t'{size: 8, tag: 0};
+        enum kind_t: logic<2> { A, B }
+    }
+
+    proto package DataProto {
+        type data_t;
+    }
+
+    package DataPkg::<W: u32> for DataProto {
+        type data_t = logic<W>;
+    }
+
+    module Generic::<PKG: DataProto> #(
+        param V: PKG::data_t = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
+    }
+
+    module GenericWrap::<PKG: DataProto> (
+        o: output logic<8>,
+    ) {
+        const C: PKG::data_t = 8'h3c;
+        inst u: Generic::<PKG> #( V: C ) ( o );
+    }
+
+    module GenericPass::<PKG: DataProto> #(
+        param V: PKG::data_t = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        inst u: Generic::<PKG> #( V ) ( o );
+    }
+
+    module TypeParam #(
+        param T: type = logic<2>,
+        param V: T    = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
+    }
+
+    module TypeEnum #(
+        param T: type = Pkg::kind_t,
+        param V: T    = Pkg::kind_t::A,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
     }
 
     module Direct #(
@@ -8807,10 +8862,20 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
         out_indirect: output logic<8>,
         out_member:   output logic<32>,
         out_guarded:  output logic<8>,
+        out_generic:  output logic<8>,
+        out_gen_wrap: output logic<8>,
+        out_gen_pass: output logic<8>,
+        out_type:     output logic<8>,
+        out_type_enum: output logic<8>,
     ) {
         inst u_direct: Direct #( W: 5, V: 16 ) ( o: out_direct );
         inst u_indirect: Indirect #( A: 4, V: 255 ) ( o: out_indirect );
         inst u_guarded: Guarded #( W: 6, V: 31 ) ( o: out_guarded );
+        inst u_generic: Generic::<DataPkg::<8>> #( V: 8'h5a ) ( o: out_generic );
+        inst u_gen_wrap: GenericWrap::<DataPkg::<8>> ( o: out_gen_wrap );
+        inst u_gen_pass: GenericPass::<DataPkg::<8>> #( V: 8'ha5 ) ( o: out_gen_pass );
+        inst u_type: TypeParam #( T: logic<8>, V: 8'h96 ) ( o: out_type );
+        inst u_type_enum: TypeEnum #( T: logic<8>, V: 8'h96 ) ( o: out_type_enum );
         inst u_member: Member #(
             Info: Pkg::info_t'{ size: 16, tag: 1 },
             D: 32'h00012345,
@@ -8830,12 +8895,22 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
                 sim.get("out_indirect").unwrap(),
                 sim.get("out_member").unwrap(),
                 sim.get("out_guarded").unwrap(),
+                sim.get("out_generic").unwrap(),
+                sim.get("out_gen_wrap").unwrap(),
+                sim.get("out_gen_pass").unwrap(),
+                sim.get("out_type").unwrap(),
+                sim.get("out_type_enum").unwrap(),
             ),
             (
                 Value::new(16, 8, false),
                 Value::new(255, 8, false),
                 Value::new(0x00012345, 32, false),
                 Value::new(31, 8, false),
+                Value::new(0x5a, 8, false),
+                Value::new(0x3c, 8, false),
+                Value::new(0xa5, 8, false),
+                Value::new(0x96, 8, false),
+                Value::new(0x96, 8, false),
             )
         );
     }

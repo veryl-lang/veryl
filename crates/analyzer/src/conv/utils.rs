@@ -1202,6 +1202,8 @@ pub fn eval_const_assign(
     let mut comptime = comptime.clone();
     let path = &dst.path;
     let r#type = &dst.comptime.r#type;
+    // Typed by the declaration: an override's type was sized by the caller.
+    comptime.r#type = r#type.clone();
     let token = expr.token_range();
 
     // As with scalar overrides above, an unresolved conditional array still
@@ -1851,22 +1853,30 @@ pub fn eval_type(
                 },
                 SymbolKind::Parameter(x) if !x.is_proto => {
                     if x.r#type.kind.is_type() {
-                        if let Some(expr) = &x.value {
+                        let overridden = context
+                            .get_override(
+                                &symbol.found.namespace,
+                                &VarPath::new(symbol.found.token.text),
+                            )
+                            .map(|(x, _)| x.value.clone());
+                        let value = if overridden.is_some() {
+                            overridden
+                        } else if let Some(expr) = &x.value {
                             context.push_generic_map(map.clone());
 
                             let expr = context.block(|c| eval_expr(c, None, expr, false));
 
                             context.pop_generic_map();
 
-                            let (comptime, _) = expr?;
-                            if let ValueVariant::Type(mut r#type) = comptime.value {
-                                width.append(r#type.width_mut());
-                                array.append(&mut r#type.array);
-                                signed = r#type.signed;
-                                r#type.kind
-                            } else {
-                                ir::TypeKind::Unknown
-                            }
+                            Some(expr?.0.value)
+                        } else {
+                            None
+                        };
+                        if let Some(ValueVariant::Type(mut r#type)) = value {
+                            width.append(r#type.width_mut());
+                            array.append(&mut r#type.array);
+                            signed = r#type.signed;
+                            r#type.kind
                         } else {
                             ir::TypeKind::Unknown
                         }
@@ -4698,14 +4708,18 @@ fn resolve_array_value(
 /// module's variables must not be in reach: they resolve first, and a parameter
 /// the two modules happen to give the same name would answer with the caller's
 /// value. With none, resolution goes through the symbol route, where this
-/// instantiation's overrides are what a parameter stands for.
+/// instantiation's overrides are what a parameter stands for. `generic_map`
+/// binds this instantiation's generic arguments.
 fn size_in_component_scope(
     context: &mut Context,
+    generic_map: &[GenericMap],
     r#type: &crate::symbol::Type,
 ) -> IrResult<ir::Type> {
     let mut external = Context::default();
     external.inherit(context);
+    external.push_generic_map(generic_map.to_vec());
     let ret = external.block(|c| r#type.to_ir_type(c, TypePosition::Variable));
+    external.pop_generic_map();
     context.inherit(&mut external);
     ret
 }
@@ -4737,6 +4751,7 @@ fn resolve_alias_target(symbol: &Rc<Symbol>) -> Rc<Symbol> {
 pub fn get_overridden_params(
     context: &mut Context,
     arg: &ComponentInstantiation,
+    generic_map: &[GenericMap],
 ) -> IrResult<HashMap<VarPath, (Comptime, ir::Expression)>> {
     let token: TokenRange = arg.scoped_identifier.as_ref().into();
     let path = context.resolve_path(arg.scoped_identifier.as_ref().into());
@@ -4798,7 +4813,7 @@ pub fn get_overridden_params(
             let target_type = target
                 .kind
                 .get_type()
-                .and_then(|x| size_in_component_scope(context, x).ok());
+                .and_then(|x| size_in_component_scope(context, generic_map, x).ok());
 
             let mut expr = if let Some(x) = &param.inst_parameter_item_opt {
                 eval_expr(context, target_type.clone(), &x.expression, false)?

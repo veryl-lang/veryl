@@ -1707,7 +1707,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
         let symbol = symbol_table::get(sig.symbol).unwrap();
 
         let parameters = symbol.kind.get_parameters();
-        let overridden_params = get_overridden_params(context, value)?;
+        let overridden_params = get_overridden_params(context, value, &sig.to_generic_map())?;
         for x in parameters {
             let path = VarPath::new(x.name);
             if let Some(value) = overridden_params.get(&path) {
