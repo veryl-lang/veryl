@@ -156,7 +156,7 @@ impl PartSelectPath {
             path: self.path.clone(),
             part_select: self.part_select[..containing_part].to_vec(),
         };
-        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None);
+        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
         let (high, low) = prefix_path
             .to_base_select(context, &prefix_select)?
             .eval_value(context, &self.base, false)?;
@@ -388,6 +388,15 @@ impl PartSelectPath {
         }
 
         if let Some((pos, width, range_width)) = pos_width {
+            let limit = range_select
+                .as_ref()
+                .and_then(|_| {
+                    let mut pos = pos.clone();
+                    pos.eval_comptime(context, None);
+                    pos.eval_value(context)?.to_usize()
+                })
+                .and_then(|pos| pos.checked_add(width))
+                .filter(|limit| Some(*limit) < self.base.total_width());
             let single = width == 1;
             // `low +: select_width` keeps a dynamic base's width; `[beg:end]`
             // loses it in the simulator's dynamic-select folding.
@@ -477,13 +486,17 @@ impl PartSelectPath {
             end.eval_comptime(context, None);
 
             if single {
-                Some(VarSelect(vec![beg], None))
+                Some(VarSelect(vec![beg], None, None))
             } else if let Some(w) = select_width {
                 let w = Expression::create_value(Value::new(w as u64, 32, false), token);
-                Some(VarSelect(vec![end], Some((VarSelectOp::PlusColon, w))))
+                Some(VarSelect(
+                    vec![end],
+                    Some((VarSelectOp::PlusColon, w)),
+                    limit,
+                ))
             } else {
                 // Colon fallback: width unavailable, so constant bounds only.
-                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end))))
+                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end)), None))
             }
         } else {
             None
@@ -1977,7 +1990,7 @@ mod tests {
                 Expression::create_value(Value::new(end as u64, 32, false), token),
             )
         });
-        let select = VarSelect(expr, end);
+        let select = VarSelect(expr, end, None);
 
         let mut context = Context::default();
         let expr = path.to_base_select(&mut context, &select);

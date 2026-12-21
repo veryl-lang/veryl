@@ -1392,6 +1392,7 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 4,
+                limit: None,
             })),
             width: 1,
             var_full_width: 4,
