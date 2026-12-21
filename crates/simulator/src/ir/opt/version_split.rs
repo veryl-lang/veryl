@@ -198,8 +198,8 @@ fn expr_nodes_capped(root: &ProtoExpression, cap: usize) -> usize {
                     stack.push(&d.index_expr);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     stack.push(x);
                 }
             }
@@ -1377,7 +1377,7 @@ fn sel_width(e: &ProtoExpression) -> Option<usize> {
         | PE::Concatenation { width, .. }
         | PE::Ternary { width, .. }
         | PE::DynamicVariable { width, .. } => *width,
-        PE::HierVariable(_) | PE::StringBytes { .. } | PE::StringConcat { .. } => return None,
+        PE::HierVariable(_) | PE::StringBytes { .. } | PE::String { .. } => return None,
     })
 }
 
@@ -1716,8 +1716,8 @@ fn replace_dst_reads(e: &mut ProtoExpression, dst: i64, base: &IMap) -> Option<(
             }
             Some(())
         }
-        PE::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        PE::String { op, .. } => {
+            for x in op.children_mut() {
                 replace_dst_reads(x, dst, base)?;
             }
             Some(())

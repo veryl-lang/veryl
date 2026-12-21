@@ -16,7 +16,7 @@ use veryl_analyzer::definition_table::{self, Definition};
 use veryl_analyzer::generic_inference_table::{self, InferredApply};
 use veryl_analyzer::ir::{self, IrResult};
 use veryl_analyzer::literal::{Literal, TypeLiteral};
-use veryl_analyzer::msb_table;
+use veryl_analyzer::msb_table::{self, MsbDimension};
 use veryl_analyzer::namespace::{DefineContext, Namespace};
 use veryl_analyzer::reset_value_table;
 use veryl_analyzer::resolved_type_table;
@@ -2590,6 +2590,7 @@ impl Emitter {
                 scope::intern_namespace(&symbol.namespace),
                 &symbol.namespace.define_context,
                 Some(&map),
+                None,
             );
             type_symbol.ok().map(|x| {
                 (
@@ -3065,7 +3066,7 @@ impl Emitter {
         for source in base.kind.get_mixin_sources() {
             let (scope, define_context) = scope::token_scope(source.paths[0].base.id)?;
             let (Ok(source_symbol), source_path) =
-                resolve_generic_path(source, scope, &define_context, Some(&maps))
+                resolve_generic_path(source, scope, &define_context, Some(&maps), None)
             else {
                 continue;
             };
@@ -3478,21 +3479,14 @@ impl Emitter {
     ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
         let path: GenericSymbolPath = arg.into();
 
-        let (result, mapped_path) = self.resolve_generic_path(&path, None);
-        // GenericParameter resolved in the function namespace takes priority over the caller,
-        // so fall through to the bound_namespace lookup to find the actual generic argument.
-        let is_generic_param = result
-            .as_ref()
-            .ok()
-            .is_some_and(|r| matches!(r.found.kind, SymbolKind::GenericParameter(_)));
-        if (result.is_ok() && !is_generic_param) || self.bound_namespace.is_none() {
-            return (result, mapped_path);
-        }
-
-        // For unbound function, resolved generic params are in the binding (caller) namespace.
-        // Substituting the mapped path again would replace an argument that shares its
-        // name with a generic parameter.
-        self.resolve_generic_path(&path, self.bound_namespace.as_ref())
+        // Generic arguments are seen from the caller namespace, other names from
+        // where they are written.
+        let is_generic_arg = self.generic_map.last().is_some_and(|maps| {
+            maps.iter()
+                .any(|x| x.argument(&path.paths[0].base).is_some())
+        });
+        let namespace = self.bound_namespace.as_ref().filter(|_| is_generic_arg);
+        self.resolve_generic_path(&path, namespace)
     }
 
     fn resolve_generic_path(
@@ -3507,10 +3501,17 @@ impl Emitter {
                 scope::intern_namespace(namespace),
                 &namespace.define_context,
                 generic_map,
+                self.bound_namespace.as_ref(),
             )
         } else {
             let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
-            resolve_generic_path(path, scope, &define_context, generic_map)
+            resolve_generic_path(
+                path,
+                scope,
+                &define_context,
+                generic_map,
+                self.bound_namespace.as_ref(),
+            )
         }
     }
 
@@ -3797,12 +3798,12 @@ impl VerylWalker for Emitter {
     /// Semantic action for non-terminal 'Msb'
     fn msb(&mut self, arg: &Msb) {
         let identifier = self.resolved_identifier.last().unwrap();
-        let demension_number = msb_table::get(arg.msb_token.token.id).unwrap();
-
-        let text = if demension_number == 0 {
-            format!("($bits({identifier}) - 1)")
-        } else {
-            format!("($size({identifier}, {demension_number}) - 1)")
+        let text = match msb_table::get(arg.msb_token.token.id).unwrap() {
+            MsbDimension::Bits(selects) => {
+                let selects = "[0]".repeat(selects);
+                format!("($bits({identifier}{selects}) - 1)")
+            }
+            MsbDimension::Size(number) => format!("($size({identifier}, {number}) - 1)"),
         };
         self.token(&arg.msb_token.replace(&text));
     }
@@ -4064,6 +4065,11 @@ impl VerylWalker for Emitter {
             self.push_resolved_identifier("[0]");
         } else {
             self.scoped_identifier(&arg.scoped_identifier);
+            // Only a type has a width here.
+            if let Some(ref x) = arg.expression_identifier_opt {
+                self.space(1);
+                self.width(&x.width);
+            }
             for x in &arg.expression_identifier_list {
                 self.select(&x.select);
             }
@@ -7825,15 +7831,21 @@ fn emitting_identifier_token(
     identifier_token_with_prefix_suffix(token, &prefix, &suffix)
 }
 
+/// `caller` is the namespace which the global function containing `path` is
+/// emitted into.
 pub fn resolve_generic_path(
     path: &GenericSymbolPath,
     scope: scope::ScopeId,
     define_context: &DefineContext,
     generic_maps: Option<&Vec<GenericMap>>,
+    caller: Option<&Namespace>,
 ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
     let mut path = path.clone();
 
     path.resolve_imported(scope, define_context, generic_maps);
+    if let Some(caller) = caller {
+        path.qualify_global_function_arguments(&scope::namespace(scope, define_context), caller);
+    }
     if let Some(maps) = generic_maps {
         // Expanding aliases first exposes the generic parameters inside alias targets, so
         // that a single substitution reaches them too. Substituting a second time instead
@@ -7872,12 +7884,21 @@ pub fn resolve_generic_path(
             let params = symbol.generic_parameters();
             let n_args = path.paths[*i].arguments.len();
 
+            // The argument namespace expansion below needs the query namespace;
+            // build it only on this generic branch rather than on every call.
+            let namespace = scope::namespace(scope, define_context);
+
             // Apply default value
             for param in params.iter().skip(n_args) {
                 let Some(default) = param.1.default_value.as_ref() else {
                     break;
                 };
                 let mut arg = default.clone();
+                let reference = match caller {
+                    Some(caller) if symbol.is_global_function() => caller,
+                    _ => &namespace,
+                };
+                arg.qualify_default_argument(symbol, reference);
                 arg.unalias(None);
                 if let Some(maps) = generic_maps {
                     arg.apply_map(maps);
@@ -7885,9 +7906,6 @@ pub fn resolve_generic_path(
                 path.paths[*i].arguments.push(arg);
             }
 
-            // The argument namespace expansion below needs the query namespace;
-            // build it only on this generic branch rather than on every call.
-            let namespace = scope::namespace(scope, define_context);
             for arg in path.paths[*i].arguments.iter_mut() {
                 arg.unalias(None);
                 if !symbol.is_global_function() {
@@ -7909,9 +7927,9 @@ pub fn resolve_generic_path(
             // Alias target may be a generic parameter if it is defined in a generic package.
             // Need to apply parent's generic map to resolve a generic parameter.
             let map = parent.generic_maps();
-            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map));
+            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map), caller);
         }
-        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps);
+        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps, caller);
     }
 
     (result, path)

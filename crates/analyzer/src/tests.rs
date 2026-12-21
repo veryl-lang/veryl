@@ -5037,6 +5037,56 @@ fn mismatch_attribute_args() {
         errors[0],
         AnalyzerError::MismatchAttributeArgs { .. }
     ));
+
+    let code = r#"
+    module ModuleA {
+        #[nodump(foo)]
+        var a: logic;
+        assign a = 1;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}
+
+#[test]
+fn nodump_attribute() {
+    let code = r#"
+    interface InterfaceA {
+        var a: logic;
+    }
+    module ModuleB (
+        i: input  logic,
+        o: output logic,
+    ) {
+        assign o = i;
+    }
+    module ModuleA (
+        i: input  logic,
+        o: output logic,
+    ) {
+        #[nodump]
+        var a: logic;
+        #[nodump]
+        let b: logic = a;
+        #[nodump]
+        inst u_if: InterfaceA;
+        #[nodump]
+        inst u_b: ModuleB (
+            i: b    ,
+            o: u_if.a,
+        );
+        assign a = i;
+        assign o = u_if.a;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -6255,6 +6305,13 @@ fn mismatch_type() {
         ),
         ("concatenation of strings", "s = {t, \"a\"};", false),
         ("concatenation with bits", "s = {t, x};", true),
+        ("formatted text", "s = $sformatf(\"%0d\", x);", false),
+        ("formatted text output", "$sformat(s, \"%0d\", x);", false),
+        (
+            "formatted text read as bits",
+            "x = $sformatf(\"%0d\", x);",
+            false,
+        ),
         ("read as bits", "x = s;", false),
         ("string output port", "inst u: SubStr (o: x);", false),
         ("string function output", "f_str(x);", false),
@@ -6624,6 +6681,64 @@ fn mismatch_type() {
             module M { inst u: Sub #(P: 0); }
             "#,
             true,
+        ),
+        (
+            "param override of a generic package type from integer",
+            r#"
+            proto package Proto { type data_t; }
+            package Pkg { enum E: logic<2> { A, B } }
+            package DPkg for Proto { type data_t = Pkg::E; }
+            module Sub::<PKG: Proto> #(param P: PKG::data_t = Pkg::E::A) {}
+            module M { inst u: Sub::<DPkg> #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override of a generic package type from its enum",
+            r#"
+            proto package Proto { type data_t; }
+            package Pkg { enum E: logic<2> { A, B } }
+            package DPkg for Proto { type data_t = Pkg::E; }
+            module Sub::<PKG: Proto> #(param P: PKG::data_t = Pkg::E::A) {}
+            module M { inst u: Sub::<DPkg> #(P: Pkg::E::B); }
+            "#,
+            false,
+        ),
+        (
+            "param override of a generic type argument from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub::<T: type> #(param P: T = 0) {}
+            module M { inst u: Sub::<Pkg::E> #(P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override typed by an overridden type parameter from integer",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = logic<2>, param P: T = 0) {}
+            module M { inst u: Sub #(T: Pkg::E, P: 0); }
+            "#,
+            true,
+        ),
+        (
+            "param override typed by an overridden type parameter from its enum",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = logic<2>, param P: T = 0) {}
+            module M { inst u: Sub #(T: Pkg::E, P: Pkg::E::B); }
+            "#,
+            false,
+        ),
+        (
+            "param override typed by a type parameter overridden from an enum to logic",
+            r#"
+            package Pkg { enum E: logic<2> { A, B } }
+            module Sub #(param T: type = Pkg::E, param P: T = Pkg::E::A) {}
+            module M { inst u: Sub #(T: logic<2>, P: 1); }
+            "#,
+            false,
         ),
         (
             "port default from integer",
@@ -12994,6 +13109,73 @@ fn unknown_member() {
 }
 
 #[test]
+fn unknown_msb_through_type_parameter() {
+    // A type parameter naming itself, directly or through another, has no msb.
+    let code = r#"
+    module ModuleA #(
+        const P: type = P,
+    ) (
+        p: input P,
+        o: output logic,
+    ) {
+        assign o = p[msb];
+    }
+    "#;
+
+    let errors = analyze_with_large_stack(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+
+    let code = r#"
+    module ModuleA #(
+        const A: type = B,
+        const B: type = A,
+    ) (
+        a: input A,
+        o: output logic,
+    ) {
+        assign o = a[msb];
+    }
+    "#;
+
+    let errors = analyze_with_large_stack(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+
+    // A `param` can be overridden, so its default doesn't give the msb.
+    let code = r#"
+    module ModuleA #(
+        param P: type = S,
+    ) (
+        p: input P,
+        o: output logic<32>,
+    ) {
+        struct S {
+            a: logic<8>,
+            b: logic<4>,
+        }
+        assign o = p[msb];
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::UnknownMsb { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn unknown_msb() {
     let code = r#"
     module ModuleA {
@@ -14302,6 +14484,93 @@ fn non_constant_output_select() {
         !errors
             .iter()
             .any(|e| matches!(e, AnalyzerError::NonConstantOutputSelect { .. }))
+    );
+}
+
+#[test]
+fn unassignable_function_output_argument() {
+    for dir in ["output", "inout"] {
+        for (call, ok) in [
+            ("d = f(a + 1);", false),
+            ("d = f(1);", false),
+            ("d = f({c repeat 2});", false),
+            ("d = f(_);", false),
+            ("d = f(x: a + 1);", false),
+            ("f(a + 1);", false),
+            ("d = f(g);", true),
+            ("d = f((g));", true),
+            ("d = f(e[1:0]);", true),
+            ("d = f({c, (e[0])});", true),
+            ("d = f(x: g);", true),
+        ] {
+            let code = format!(
+                r#"
+            module ModuleA (
+                a: input  logic<2>,
+                d: output logic<2>,
+                q: output logic<7>,
+            ) {{
+                function f (
+                    x: {dir} logic<2>,
+                ) -> logic<2> {{
+                    x = 1;
+                    return 2;
+                }}
+                var c: logic   ;
+                var e: logic<4>;
+                var g: logic<2>;
+                always_comb {{
+                    c = 0;
+                    e = 0;
+                    g = 0;
+                    d = 0;
+                    {call}
+                    q = {{c, e, g}};
+                }}
+            }}
+            "#
+            );
+            let errors = analyze(&code);
+            let unassignable = errors
+                .iter()
+                .filter(|e| matches!(e, AnalyzerError::UnassignableOutput { .. }))
+                .count();
+            if ok {
+                assert!(errors.is_empty(), "{dir} {call}: {errors:?}");
+            } else {
+                assert_eq!(unassignable, 1, "{dir} {call}: {errors:?}");
+            }
+        }
+    }
+
+    let code = r#"
+    interface InterfaceA {
+        var a: logic<2>;
+        modport mp {
+            a: output,
+        }
+    }
+    module ModuleA (
+        d: output logic<2>,
+    ) {
+        inst u: InterfaceA;
+        function f (
+            x: modport InterfaceA::mp,
+        ) -> logic<2> {
+            x.a = 1;
+            return 2;
+        }
+        always_comb {
+            d = f(u.a + 1);
+        }
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::UnassignableOutput { .. })),
+        "{errors:?}"
     );
 }
 
@@ -16654,6 +16923,84 @@ fn invalid_logical_operand() {
 
     let errors = analyze(code);
     assert!(errors.is_empty());
+}
+
+#[test]
+fn function_without_return_value_in_expression() {
+    let code = |body: &str| {
+        format!(
+            r#"
+    package PackageA {{
+        function pf (a: input logic<8>) {{ $display("%0d", a); }}
+        function pg::<N: u32> (a: input logic<8>) {{ $display("%0d", a + N); }}
+    }}
+    interface InterfaceA {{
+        function h () {{ $display("h"); }}
+        function r () -> logic<8> {{ return 1; }}
+        modport mp {{ h: import, r: import }}
+    }}
+    module ModuleB (
+        i: input logic<8>,
+    ) {{
+        always_comb {{ $display("%0d", i); }}
+    }}
+    module ModuleA (
+        i_a: input   logic<8>       ,
+        o_a: output  logic<8>       ,
+        m  : modport InterfaceA::mp,
+    ) {{
+        function f (a: input logic<8>) {{ $display("%0d", a); }}
+        function g (a: input logic<8>) -> logic<8> {{ return a; }}
+        {body}
+    }}
+    "#
+        )
+    };
+
+    for (name, body) in [
+        ("f", "assign o_a = f(i_a);"),
+        ("f", "assign o_a = 1 + f(i_a);"),
+        ("f", "assign o_a = g(f(i_a));"),
+        ("f", "assign o_a = if f(i_a) ? 1 : 0;"),
+        (
+            "f",
+            "always_comb { if f(i_a) { o_a = 0; } else { o_a = 1; } }",
+        ),
+        ("f", "let a: logic<8> = f(i_a); assign o_a = a;"),
+        ("f", "assign o_a = i_a; inst u: ModuleB (i: f(i_a));"),
+        ("pf", "assign o_a = PackageA::pf(i_a);"),
+        ("pg", "assign o_a = PackageA::pg::<1>(i_a);"),
+        ("h", "assign o_a = m.h();"),
+        ("$display", "assign o_a = $display(\"%0d\", i_a);"),
+        ("$fwrite", "assign o_a = $fwrite(1);"),
+        ("$finish", "always_comb { o_a = $finish(); }"),
+    ] {
+        let errors = analyze_with_ir(&code(body));
+        let found: Vec<_> = errors
+            .iter()
+            .filter(|x| {
+                matches!(x, AnalyzerError::InvalidFactor { identifier: Some(x), .. } if x == name)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{body}: {errors:?}");
+    }
+
+    // With a return value, unknown to have none, or called as a statement.
+    for body in [
+        "assign o_a = g(i_a) + m.r();",
+        "assign o_a = $sv::f(i_a);",
+        "assign o_a = $fopen(1);",
+        "always_comb { o_a = i_a; f(i_a); m.h(); $display(\"%0d\", i_a); }",
+        "always_comb { o_a = i_a; PackageA::pf(i_a); PackageA::pg::<1>(i_a); }",
+    ] {
+        let errors = analyze_with_ir(&code(body));
+        assert!(
+            !errors
+                .iter()
+                .any(|x| matches!(x, AnalyzerError::InvalidFactor { .. })),
+            "{body}: {errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -23423,7 +23770,9 @@ fn mismatch_function_arity_system_function() {
 
     let code = r#"
     module ModuleA {
-        let _a: u32 = $readmemh("file.hex");
+        initial {
+            $readmemh("file.hex");
+        }
     }
     "#;
 
@@ -29778,6 +30127,353 @@ fn tb_component_in_inactive_ifdef_of_test_module() {
         initial {
             $finish();
         }
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn interface_body_is_checked_in_the_instantiating_module() {
+    let code = |body: &str| {
+        format!(
+            r#"
+    interface InterfaceA {{
+        var a: logic<8>;
+        var b: logic<8>;
+        assign b = a + 1;
+    }}
+    module ModuleA (
+        x: input  logic<8>,
+        o: output logic<8>,
+    ) {{
+        inst u: InterfaceA;
+        {body}
+        assign o = u.b;
+    }}
+    "#
+        )
+    };
+
+    // `u.b` is driven, by the interface.
+    let errors = analyze(&code("assign u.a = x;"));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Driven there and here.
+    let errors = analyze(&code("assign u.a = x; assign u.b = x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::MultipleAssignment { .. })),
+        "{errors:?}"
+    );
+
+    // Closed into a loop here.
+    let errors = analyze(&code("assign u.a = u.b ^ x;"));
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::CombinationalLoop { .. })),
+        "{errors:?}"
+    );
+}
+
+#[track_caller]
+fn analyze_projects(inputs: &[(&str, &str)]) -> Vec<AnalyzerError> {
+    symbol_table::clear();
+    attribute_table::clear();
+    doc_comment_table::clear();
+
+    let mut errors = vec![];
+    let mut parsed = vec![];
+    for (i, (prj, code)) in inputs.iter().enumerate() {
+        let metadata = Metadata::create_default(prj).unwrap();
+        let parser = Parser::parse(code, &format!("test_{i}.veryl")).unwrap();
+        let analyzer = Analyzer::new(&metadata);
+        errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));
+        parsed.push((parser, analyzer));
+    }
+    errors.append(&mut Analyzer::analyze_post_pass1());
+
+    let mut context = Context::default();
+    let mut ir = Ir::default();
+    for (parser, analyzer) in &parsed {
+        errors.append(&mut analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
+    }
+    errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+
+    errors
+}
+
+/// Names of the instances registered for the generic components in `bases`.
+fn generic_instance_names(bases: &[&str]) -> Vec<String> {
+    let mut ret: Vec<_> = symbol_table::get_all()
+        .into_iter()
+        .filter(|x| match &x.kind {
+            crate::symbol::SymbolKind::GenericInstance(inst) => {
+                let base = symbol_table::get(inst.base).unwrap();
+                bases.contains(&base.token.text.to_string().as_str())
+            }
+            _ => false,
+        })
+        .map(|x| x.token.text.to_string())
+        .collect();
+    ret.sort();
+    ret
+}
+
+#[test]
+fn global_function_instance_argument_is_seen_from_caller() {
+    // `cfg_pkg` named in a function of `libx` is not the one seen from the
+    // module which the function is copied into.
+    let dependency = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+    }
+    pub function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+        return x + W;
+    }
+    pub function relay::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    pub function plain (x: input logic<32>) -> logic<32> {
+        return relay::<cfg_pkg::W>(x);
+    }
+    "#;
+    let root = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+    }
+    module ModuleA (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+    ) {
+        assign a = libx::relay::<cfg_pkg::W>(x);
+        assign b = libx::plain(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("libx", dependency), ("prj", root)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "relay"]),
+        [
+            "__inner__cfg_pkg_W",
+            "__inner__libx_cfg_pkg_W",
+            "__relay__cfg_pkg_W",
+            "__relay__libx_cfg_pkg_W",
+        ]
+    );
+
+    // https://github.com/veryl-lang/veryl/issues/3885
+    let dependency = r#"
+    pub function inner::<T: type> (x: input T) -> T {
+        return x;
+    }
+    pub function outer::<T: type> (x: input T) -> T {
+        return inner::<T>(x);
+    }
+    "#;
+    let root = r#"
+    package repro_pkg {
+        type data_t = logic<8>;
+    }
+    module ModuleA (
+        x: input  repro_pkg::data_t,
+        a: output repro_pkg::data_t,
+    ) {
+        assign a = libx::outer::<repro_pkg::data_t>(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("libx", dependency), ("prj", root)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "outer"]),
+        ["__inner__repro_pkg_data_t", "__outer__repro_pkg_data_t"]
+    );
+
+    // The functions are copied into the package declaring `W`.
+    let code = r#"
+    function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+        return x + W;
+    }
+    function outer::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    package Pkg::<N: u32> {
+        const W: u32 = N;
+        function func (x: input logic<32>) -> logic<32> {
+            return outer::<W>(x);
+        }
+    }
+    module ModuleA (
+        x: input  logic<32>,
+        a: output logic<32>,
+    ) {
+        assign a = Pkg::<4>::func(x);
+    }
+    "#;
+    let errors = analyze_projects(&[("prj", code)]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        generic_instance_names(&["inner", "outer"]),
+        ["__inner__W", "__outer__W"]
+    );
+}
+
+#[test]
+fn other_project_generic_default_argument() {
+    let dependency = r#"
+    pub package lib_pkg {
+        const WIDTH: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub package gen_pkg::<V: u32 = 8> {
+        const W: u32 = V;
+    }
+    pub module gen_module::<
+        W: u32 = lib_pkg::WIDTH,
+        T: type = lib_pkg::data_t,
+        Y: u32 = gen_pkg::<lib_pkg::WIDTH>::W,
+    > (
+        i_a: input  T       ,
+        o_y: output logic<W>,
+        o_z: output logic<Y>,
+    ) {
+        assign o_y = i_a as W;
+        assign o_z = i_a as Y;
+    }
+    "#;
+    let module = r#"
+    module top (
+        i_a: input  logic<8>,
+        o_y: output logic<8>,
+        o_z: output logic<8>,
+    ) {
+        inst u: libx::gen_module::<> (i_a, o_y, o_z);
+    }
+    "#;
+
+    let errors = analyze_projects(&[("libx", dependency), ("prj", module)]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // A package of the same name in the referring project is not what the
+    // default value names.
+    let shadow = format!(
+        "{module}
+    package lib_pkg {{
+        const WIDTH: u32 = 4;
+        type data_t = logic<4>;
+    }}
+    "
+    );
+    let errors = analyze_projects(&[("libx", dependency), ("prj", &shadow)]);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn package_local_generic_default_argument() {
+    let code = r#"
+    package PackageA {
+        const W: u32 = 8;
+        struct StructA::<N: u32 = W> {
+            a: logic<N>,
+        }
+    }
+    module ModuleA (
+        i: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var s: PackageA::StructA::<>;
+        assign s.a = i;
+        assign o   = s.a;
+    }
+    "#;
+
+    let errors = analyze_with_ir(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn invalid_select_wider_than_64_bits() {
+    // A select past a narrow value's width can be wider than 64 bits; it is
+    // reported, not an internal error in the evaluation of the condition.
+    let code = r#"
+    module ModuleA (
+        i_sel: input  logic     ,
+        i_n  : input  logic<32> ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        assign o_d = if i_sel ? i_n[127:0] : i_q;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[..],
+        [AnalyzerError::InvalidSelect {
+            kind: crate::analyzer_error::InvalidSelectKind::OutOfRange { .. },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn dynamic_select_on_struct_typed_member_is_not_a_loop() {
+    let code = r#"
+    package PackageA {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct d_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+    }
+    module ModuleA (
+        i: input  logic<10>       ,
+        k: input  logic<4>        ,
+        o: output PackageA::d_t   ,
+    ) {
+        var lq: PackageA::d_t;
+        assign lq.wr   = lq.flit[k];
+        assign lq.flit = i[8:0];
+        assign o       = lq;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn dynamic_write_on_struct_typed_member_is_one_driver() {
+    let code = r#"
+    package PackageA {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct d_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+    }
+    module ModuleA (
+        i: input  logic<10>       ,
+        k: input  logic<4>        ,
+        o: output PackageA::d_t   ,
+    ) {
+        var x: PackageA::d_t;
+        assign x.wr = i[9];
+        always_comb {
+            x.flit    = 0;
+            x.flit[k] = 1;
+        }
+        assign o = x;
     }
     "#;
 

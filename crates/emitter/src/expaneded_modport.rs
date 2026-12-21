@@ -579,6 +579,7 @@ fn resolve_interface(
         veryl_analyzer::scope::intern_namespace(namespace),
         &namespace.define_context,
         Some(&generic_map.to_vec()),
+        None,
     );
     result.ok().map(|x| {
         (

@@ -31,7 +31,7 @@ use crate::ir::statement::ProtoAssignStatement;
 use crate::ir::variable::{
     ModuleVariableMeta, ModuleVariables, VarOffset, Variable, VariableMeta, align_up_64,
     collect_string_widths, create_variable_meta, ff_cacheline_pad_enabled, native_bytes,
-    value_size, write_native_value,
+    test_module_storage, value_size, write_native_value,
 };
 use crate::ir::{
     CompiledBatchStmt, Event, Op, ProtoCaseArm, ProtoCaseStatement, ProtoDeclaration,
@@ -47,6 +47,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
+use veryl_analyzer::ir::peel::is_test_module;
 use veryl_parser::resource_table::StrId;
 
 pub struct Module {
@@ -505,8 +506,10 @@ impl ProtoModule {
                 &ModuleVariableMeta {
                     name: self.name,
                     hierarchy: vec![],
+                    is_test: false,
                     variable_meta: self.tb_variables.clone(),
                     children: Default::default(),
+                    nodump: false,
                 },
                 ff_base,
                 comb_base,
@@ -1713,10 +1716,11 @@ fn run_comb_pipeline(
     // settle resolves it) or duplicate ProtoStatements from an IR
     // assembly bug.  Under the positional metric the settled kind
     // always leaves a counted backward edge, so SCC + single-pass can
-    // only be the duplicate bug.  Exact-hint paths are exempt (a
-    // strict block-aware schedule legitimately settles a false SCC in
-    // one pass); the test-local `nontrivial_comb_scc == 0` assertions
-    // cover the historical duplicate scenarios there.
+    // only be the duplicate bug.  Exact-hint paths and linearized orders are
+    // exempt: either honours every edge at a finer grain than this view, so
+    // it legitimately settles a false SCC in one pass; the test-local
+    // `nontrivial_comb_scc == 0` assertions cover the historical duplicate
+    // scenarios there.
     //
     // Skip the (heavy: Tarjan + per-stmt I/O scan) computation in
     // release-without-tests since the assert is a no-op there and the
@@ -1727,7 +1731,7 @@ fn run_comb_pipeline(
         0
     };
     debug_assert!(
-        nontrivial_comb_scc == 0 || passes_hint.is_some() || required_comb_passes > 1,
+        nontrivial_comb_scc == 0 || passes_hint.is_some() || linearized || required_comb_passes > 1,
         "ProtoModule {:?}: {} nontrivial SCC(s) in unified_sorted but a \
          single-pass schedule — this indicates duplicate ProtoStatements \
          in the simulator IR.",
@@ -2118,10 +2122,10 @@ fn analyze_dependency_at(
         // boundaries, so the dependency survives as an edge between
         // distinct atoms.
         let atoms = self_referenced_bit_atoms(table);
-        // A runtime-indexed write names its first and last element only,
-        // so nothing here would order a reader of a MIDDLE element after
-        // the loop that fills it. See `ReadOffsets`.
-        let read_offsets = ReadOffsets::collect(table.iter().copied());
+        // A runtime-indexed access names its first and last element only,
+        // so nothing here would order the accesses of a MIDDLE element.
+        // See `AccessOffsets`.
+        let accesses = AccessOffsets::collect(table.iter().copied());
 
         let mut dag = Dag::<Node, ()>::new();
         let mut dag_nodes: HashMap<Node, _> = HashMap::default();
@@ -2139,7 +2143,9 @@ fn analyze_dependency_at(
             let mut outputs = vec![];
             x.gather_variable_offsets(&mut inputs, &mut outputs);
             let interior_from = outputs.len();
-            read_offsets.interior_writes(x, &mut outputs);
+            accesses.interior_writes(x, &mut outputs);
+            let interior_read_from = inputs.len();
+            accesses.interior_reads(x, &mut inputs);
             let stmt_node = Node::Statement(id);
             let stmt = dag.add_node(stmt_node);
             dag_nodes.insert(stmt_node, stmt);
@@ -2157,6 +2163,7 @@ fn analyze_dependency_at(
                 // An interior element is written whole; `gather_bit_aware_outputs`
                 // keeps the base+last encoding and would leave it out.
                 bit_writes.extend(outputs[interior_from..].iter().map(|off| (*off, None)));
+                bit_reads.extend(inputs[interior_read_from..].iter().map(|off| (*off, None)));
             }
 
             edges.clear();
@@ -2764,7 +2771,7 @@ fn entries_on_cycle(table: &[&ProtoStatement]) -> Vec<bool> {
     use daggy::petgraph::algo::tarjan_scc;
 
     let n = table.len();
-    let read_offsets = ReadOffsets::collect(table.iter().copied());
+    let accesses = AccessOffsets::collect(table.iter().copied());
     let mut graph: Graph<(), ()> = Graph::new();
     let stmt_nodes: Vec<_> = (0..n).map(|_| graph.add_node(())).collect();
     let mut var_nodes: HashMap<VarOffset, daggy::petgraph::graph::NodeIndex> = HashMap::default();
@@ -2774,7 +2781,8 @@ fn entries_on_cycle(table: &[&ProtoStatement]) -> Vec<bool> {
         ins.clear();
         outs.clear();
         stmt.gather_variable_offsets(&mut ins, &mut outs);
-        read_offsets.interior_writes(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut outs);
+        accesses.interior_reads(stmt, &mut ins);
         let out_set: HashSet<VarOffset> = outs.iter().copied().collect();
         let in_set: HashSet<VarOffset> = ins
             .iter()
@@ -4417,59 +4425,49 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
     }
 }
 
-/// The offsets some statement in a scope reads, indexed for span lookup.
+/// The offsets some statement in a scope reads, and those it writes,
+/// indexed for span lookup.
 ///
-/// A runtime-indexed write reports only its FIRST and LAST element
+/// A runtime-indexed access reports only its FIRST and LAST element
 /// (`gather_variable_offsets`), so an ordering pass that binds readers to
-/// writers by exact offset never binds a reader of a middle element. That
-/// reader is then free to run BEFORE the loop that fills it, which reads as
-/// "the array kept only its endpoints".
+/// writers by exact offset never binds an access to a middle element: a
+/// reader of one runs BEFORE the loop that fills it, and a runtime-indexed
+/// read runs before the constant-indexed write of one.
 ///
 /// Materializing every element would be the O(N²) expansion the base+last
-/// encoding exists to avoid, so only offsets something actually READS are
-/// materialized: a memory written by a loop and read by another runtime
-/// index costs nothing here.
-pub(crate) struct ReadOffsets {
+/// encoding exists to avoid, so only the middle elements the other side
+/// names exactly are materialized: a memory written by a loop and read by
+/// another runtime index costs nothing here.
+pub(crate) struct AccessOffsets {
+    reads: SortedOffsets,
+    writes: SortedOffsets,
+}
+
+#[derive(Default)]
+struct SortedOffsets {
     comb: Vec<isize>,
     ff: Vec<isize>,
 }
 
-impl ReadOffsets {
-    pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a ProtoStatement>) -> Self {
-        let mut comb = Vec::new();
-        let mut ff = Vec::new();
-        let mut ins = Vec::new();
-        let mut outs = Vec::new();
-        let mut reads = Vec::new();
-        for s in statements {
-            ins.clear();
-            outs.clear();
-            s.gather_variable_offsets(&mut ins, &mut outs);
-            reads.clear();
-            s.gather_reads_with_ranges(&mut reads);
-            for off in ins.iter().copied().chain(reads.iter().map(|(o, _)| *o)) {
-                if off.is_ff() { &mut ff } else { &mut comb }.push(off.raw());
-            }
+impl SortedOffsets {
+    fn push(&mut self, off: VarOffset) {
+        if off.is_ff() {
+            &mut self.ff
+        } else {
+            &mut self.comb
         }
-        for v in [&mut comb, &mut ff] {
+        .push(off.raw());
+    }
+
+    fn finish(&mut self) {
+        for v in [&mut self.comb, &mut self.ff] {
             v.sort_unstable();
             v.dedup();
         }
-        Self { comb, ff }
     }
 
-    /// Every interior element `stmt` writes through a runtime index that
-    /// something reads. Appends; the caller clears.
-    pub(crate) fn interior_writes(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
-        let mut spans = Vec::new();
-        stmt.gather_dynamic_write_spans(&mut spans);
-        for (base, stride, num) in spans {
-            self.interior_of(base, stride, num, out);
-        }
-    }
-
-    /// The elements of `(base, stride, num)` BETWEEN its endpoints that
-    /// something reads. The endpoints themselves are already reported by
+    /// The elements of `(base, stride, num)` BETWEEN its endpoints that are
+    /// in the set. The endpoints themselves are already reported by
     /// `gather_variable_offsets`.
     fn interior_of(&self, base: VarOffset, stride: isize, num: usize, out: &mut Vec<VarOffset>) {
         if num <= 2 || stride == 0 {
@@ -4486,6 +4484,53 @@ impl ReadOffsets {
                 continue;
             }
             out.push(VarOffset::new(base.is_ff(), o));
+        }
+    }
+}
+
+impl AccessOffsets {
+    pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a ProtoStatement>) -> Self {
+        let mut reads = SortedOffsets::default();
+        let mut writes = SortedOffsets::default();
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        let mut ranged = Vec::new();
+        for s in statements {
+            ins.clear();
+            outs.clear();
+            s.gather_variable_offsets(&mut ins, &mut outs);
+            ranged.clear();
+            s.gather_reads_with_ranges(&mut ranged);
+            for off in ins.iter().copied().chain(ranged.iter().map(|(o, _)| *o)) {
+                reads.push(off);
+            }
+            for &off in &outs {
+                writes.push(off);
+            }
+        }
+        reads.finish();
+        writes.finish();
+        Self { reads, writes }
+    }
+
+    /// Every interior element `stmt` writes through a runtime index that
+    /// something reads. Appends; the caller clears.
+    pub(crate) fn interior_writes(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
+        let mut spans = Vec::new();
+        stmt.gather_dynamic_write_spans(&mut spans);
+        for (base, stride, num) in spans {
+            self.reads.interior_of(base, stride, num, out);
+        }
+    }
+
+    /// Every interior element `stmt` reads through a runtime index that
+    /// something writes. Appends; the caller clears.
+    pub(crate) fn interior_reads(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
+        let mut ranges = Vec::new();
+        stmt.gather_dynamic_read_ranges(&mut ranges);
+        for (is_ff, base, stride, num) in ranges {
+            let base = VarOffset::new(is_ff, base);
+            self.writes.interior_of(base, stride, num, out);
         }
     }
 }
@@ -4528,6 +4573,7 @@ pub(crate) fn gather_bit_aware_outputs(
             }
         }
         ProtoStatement::For(x) => {
+            out.push((x.var_offset, None));
             for s in &x.body {
                 gather_bit_aware_outputs(s, out);
             }
@@ -4642,8 +4688,8 @@ fn gather_bit_aware_expr_reads(expr: &ProtoExpression, out: &mut Vec<(VarOffset,
                 gather_bit_aware_expr_reads(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 gather_bit_aware_expr_reads(x, out);
             }
         }
@@ -5010,7 +5056,7 @@ fn compute_scc_stats(sorted: &[ProtoStatement]) -> (usize, usize, usize) {
 pub(crate) fn build_offset_path_map(meta: &ModuleVariableMeta) -> HashMap<VarOffset, String> {
     let mut map = HashMap::default();
     fn walk(meta: &ModuleVariableMeta, prefix: &str, out: &mut HashMap<VarOffset, String>) {
-        let name = meta.name.to_string();
+        let name = meta.qualified_name();
         let mod_prefix = if prefix.is_empty() {
             name.clone()
         } else {
@@ -5336,11 +5382,18 @@ struct PassEdges {
 }
 
 fn pass_edges(sorted: &[ProtoStatement]) -> PassEdges {
+    // The sort binds the middle elements of runtime-indexed accesses, so the
+    // count it is checked against has to see them too. See `AccessOffsets`.
+    let accesses = AccessOffsets::collect(sorted);
+    let mut interior = vec![];
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     let mut full_writers: HashMap<VarOffset, Vec<usize>> = HashMap::default();
     for (pos, stmt) in sorted.iter().enumerate() {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        interior.clear();
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.iter().map(|off| (*off, None)));
         for (key, br) in outs {
             writer_ranges.entry(key).or_default().push((pos, br));
         }
@@ -5369,10 +5422,14 @@ fn pass_edges(sorted: &[ProtoStatement]) -> PassEdges {
             ins.clear();
             outs.clear();
             stmt.gather_variable_offsets(&mut ins, &mut outs);
+            accesses.interior_writes(stmt, &mut outs);
             output_set.clear();
             output_set.extend(outs.iter().cloned());
             reads.clear();
             stmt.gather_reads_with_ranges(&mut reads);
+            interior.clear();
+            accesses.interior_reads(stmt, &mut interior);
+            reads.extend(interior.iter().map(|off| (*off, None)));
 
             for (key, rr) in &reads {
                 if output_set.contains(key) {
@@ -5852,10 +5909,11 @@ pub(crate) fn reorder_by_level(sorted: Vec<ProtoStatement>) -> Vec<ProtoStatemen
     let mut var_last_use: HashMap<VarOffset, usize> = HashMap::default();
     let mut levels: Vec<usize> = Vec::with_capacity(sorted.len());
 
-    // The sort this pass reorders binds a runtime-indexed write to readers of
-    // its interior elements; leveling has to see the same writes or it hoists
-    // those readers straight back above the write. See `ReadOffsets`.
-    let read_offsets = ReadOffsets::collect(&sorted);
+    // The sort this pass reorders binds a runtime-indexed access to the other
+    // accesses of its interior elements; leveling has to see the same edges
+    // or it hoists the reader straight back above the write. See
+    // `AccessOffsets`.
+    let accesses = AccessOffsets::collect(&sorted);
 
     for stmt in &sorted {
         let mut inputs = vec![];
@@ -5876,7 +5934,8 @@ pub(crate) fn reorder_by_level(sorted: Vec<ProtoStatement>) -> Vec<ProtoStatemen
                 stmt.gather_variable_offsets(&mut inputs, &mut outputs);
             }
         }
-        read_offsets.interior_writes(stmt, &mut outputs);
+        accesses.interior_writes(stmt, &mut outputs);
+        accesses.interior_reads(stmt, &mut inputs);
 
         let raw_level = inputs
             .iter()
@@ -6162,7 +6221,7 @@ pub(crate) fn lower_function_loops(
     src: &air::Module,
     analyzer_context: &mut veryl_analyzer::conv::Context,
 ) -> bool {
-    if veryl_analyzer::ir::peel::is_test_module(src) {
+    if is_test_module(src) {
         return false;
     }
     let mut functions = analyzer_context.functions.clone();
@@ -6211,7 +6270,8 @@ pub(crate) fn peeled_declarations(
 /// is what `peeled_declarations` returns for `src`. Comb-side `let` writes
 /// are moved into the FF block consuming them, so everything downstream
 /// classifies and runs this form, while the analyzer's own checks and the
-/// emitted SystemVerilog keep the declarations as converted.
+/// emitted SystemVerilog keep the declarations as converted.  A test module
+/// keeps them too: a moved write would store only on the clock edge.
 pub(crate) fn simulated_declarations(
     src: &air::Module,
     analyzer_context: &mut veryl_analyzer::conv::Context,
@@ -6258,6 +6318,10 @@ pub(crate) fn simulated_declarations(
             (src.declarations.clone(), table)
         }
     };
+
+    if is_test_module(src) {
+        return (declarations, ff_table);
+    }
 
     let plans =
         veryl_analyzer::ir::comb_to_ff_hoist::plan_hoists(&declarations, &ff_table, &src.variables);
@@ -6401,6 +6465,9 @@ impl Conv<&air::Module> for ProtoModule {
 
         context.scope_contexts.pop();
 
+        let is_test = is_test_module(src);
+        let test_storage = test_module_storage(is_test, &variable_meta, &all_child_modules);
+
         // Build unified comb list: execution-side only.
         // Merged-JIT children contribute their comb-only CB via `post_comb_fns`;
         // the originals are preserved inside each CB's `original_stmts` and
@@ -6480,6 +6547,7 @@ impl Conv<&air::Module> for ProtoModule {
             for o in component_comb_offsets(&all_external_components) {
                 blocklist.insert(o.raw());
             }
+            blocklist.extend(test_storage.iter().filter(|x| !x.is_ff()).map(|x| x.raw()));
             blocklist
         } else {
             HashSet::default()
@@ -6535,6 +6603,7 @@ impl Conv<&air::Module> for ProtoModule {
             // Component input connections read these offsets but appear in no
             // statement list.
             protect.extend(component_comb_offsets(&all_external_components));
+            protect.extend(test_storage.iter().copied());
             protect
         } else {
             HashSet::default()
@@ -6542,10 +6611,11 @@ impl Conv<&air::Module> for ProtoModule {
 
         // Comb relayout / fusion inputs: the offsets referenced outside any
         // statement list (external-component connects, nested derived-clock
-        // candidates) — the relayout must not treat them as dead space, and
-        // the fusion must not inline the defs they read.  Gathered while the
-        // meta structures still hold the plain bump layout.  Folded into the
-        // pipeline key below so a cache hit implies the same transforms.
+        // candidates, test-module variables) — the relayout must not treat
+        // them as dead space, and the fusion must not inline the defs they
+        // read.  Gathered while the meta structures still hold the plain bump
+        // layout.  Folded into the pipeline key below so a cache hit implies
+        // the same transforms.
         // The unfused field defs join on the miss path, once the pass has run.
         let aux_extra_base: Option<Vec<VarOffset>> =
             if comb_layout::enabled(context.config.use_4state)
@@ -6557,6 +6627,10 @@ impl Conv<&air::Module> for ProtoModule {
                     extra_offsets.push(*off);
                 }
                 extra_offsets.extend(component_comb_offsets(&all_external_components));
+                let from = extra_offsets.len();
+                extra_offsets.extend(test_storage);
+                // The pipeline key hashes the list.
+                extra_offsets[from..].sort_unstable_by_key(|x| (x.is_ff(), x.raw()));
                 Some(extra_offsets)
             } else {
                 None
@@ -6690,8 +6764,10 @@ impl Conv<&air::Module> for ProtoModule {
                         build_offset_path_map(&ModuleVariableMeta {
                             name: src.name,
                             hierarchy: Vec::new(),
+                            is_test,
                             variable_meta: variable_meta.clone(),
                             children: Arc::new(all_child_modules.clone()),
+                            nodump: false,
                         })
                     });
                 crate::ir::hier::inject(
@@ -7066,6 +7142,12 @@ impl Conv<&air::Module> for ProtoModule {
             }
             // A component reads its input connections from comb_values too.
             block_vo.extend(component_comb_offsets(&all_external_components));
+            // Taken again: the relayout moved the storage.
+            block_vo.extend(test_module_storage(
+                is_test,
+                &variable_meta,
+                &all_child_modules,
+            ));
             let mut block: HashSet<isize> = HashSet::default();
             for vo in &block_vo {
                 if !vo.is_ff() {
@@ -7299,7 +7381,16 @@ impl Conv<&air::Module> for ProtoModule {
         let event_access_of = |flat: &[ProtoStatement]| collect_event_access(flat, use_4state);
         for (e, stmts) in &all_event_statements {
             let flat = crate::ir::statement::flat_stmts(stmts);
-            event_comb_writes.insert(e.clone(), event_comb_write_offsets(&flat));
+            // An initial or final block stores into FF slots directly
+            // (`make_ff_stores_direct`), so no log commit marks the readers.
+            let direct_ff_store = (e.is_initial() || *e == Event::Final)
+                && flat.iter().any(ProtoStatement::writes_ff);
+            let writes = if direct_ff_store {
+                None
+            } else {
+                event_comb_write_offsets(&flat)
+            };
+            event_comb_writes.insert(e.clone(), writes);
             if track_access {
                 event_access.insert(e.clone(), event_access_of(&flat));
             }
@@ -7464,8 +7555,10 @@ impl Conv<&air::Module> for ProtoModule {
         let module_variable_meta = ModuleVariableMeta {
             name: src.name,
             hierarchy: vec![],
+            is_test,
             variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: false,
         };
 
         let inst_layout = InstLayout::build_from_top(&module_variable_meta);
@@ -8912,8 +9005,8 @@ fn collect_dynamic_bases(stmt: &ProtoStatement, out: &mut HashSet<VarOffset>) {
                     expr(&d.index_expr, out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     expr(x, out);
                 }
             }

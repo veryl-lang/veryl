@@ -1604,6 +1604,464 @@ fn multidimensional_union_array_member_write() {
 }
 
 #[test]
+fn dynamic_part_select_compared_with_zero_or_one() {
+    // A dynamic part-select is `window` bits wide, not `elem_width`: taking it
+    // for 1 bit wide lowered `x != 0` to `x` and left its upper bits in the
+    // 1-bit result on the 2-state Cranelift backend.
+    let selects = [
+        "flat[index step 4]",
+        "flat[index * 4 +: 4]",
+        "rows[index][3:0]",
+        "rows[index][3:2]",
+    ];
+    let mut ports = vec![];
+    let mut assigns = vec![];
+    for (s, select) in selects.iter().enumerate() {
+        for k in 0..3 {
+            for (o, op) in ["==", "!="].iter().enumerate() {
+                ports.push(format!(
+                    "o_{s}_{k}_{o}: output logic, r_{s}_{k}_{o}: output logic,"
+                ));
+                assigns.push(format!("assign o_{s}_{k}_{o} = {select} {op} {k};"));
+                assigns.push(format!("assign r_{s}_{k}_{o} = {k} {op} {select};"));
+            }
+        }
+    }
+    let code = format!(
+        r#"
+        module Top (
+            flat: input logic<16>, rows: input logic<4, 4>, index: input logic<2>,
+            {}
+        ) {{
+            {}
+        }}
+        "#,
+        ports.join("\n"),
+        assigns.join("\n")
+    );
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(&code, &config), None);
+        for data in [0x0f00u64, 0x1234, 0x0100, 0xffff] {
+            sim.set("flat", Value::new(data, 16, false));
+            sim.set("rows", Value::new(data, 16, false));
+            for index in 0..4 {
+                sim.set("index", Value::new(index, 2, false));
+                let nibble = (data >> (index * 4)) & 0xf;
+                let values = [nibble, nibble, nibble, nibble >> 2];
+                for (s, value) in values.into_iter().enumerate() {
+                    for k in 0..3 {
+                        for o in 0..2 {
+                            let expected =
+                                Value::new(u64::from((value == k) == (o == 0)), 1, false);
+                            for side in ["o", "r"] {
+                                assert_eq!(
+                                    sim.get(&format!("{side}_{s}_{k}_{o}")),
+                                    Some(expected.clone()),
+                                    "{side} select={} k={k} op={o} data={data:#x} index={index} config={config:?}",
+                                    selects[s]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn select_range_on_struct_typed_member_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<4>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+        var b: c_t;
+        assign b = i;
+        assign o = b.flit[3:0];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0xb, 4, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_dynamic_bit_on_struct_typed_member_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        k: input  logic<4>,
+        o: output logic,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+        var b: c_t;
+        assign b = i;
+        assign o = b.flit[k];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.set("k", Value::new(4, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("o").unwrap(), Value::new(0, 1, false), "{config:?}");
+    }
+}
+
+#[test]
+fn select_range_on_struct_typed_member_write() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<10>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+        var w: c_t;
+        always_comb {
+            w = i;
+            w.flit[3:0] = 4'ha;
+        }
+        assign o = w;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x3aa, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_bit_on_struct_typed_member_write() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<10>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+        var w: c_t;
+        always_comb {
+            w = i;
+            w.flit[8] = 0;
+        }
+        assign o = w;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x2ab, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_enum_typed_member_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<4>,
+        o: output logic<2>,
+    ) {
+        enum e_t: logic<3> {
+            A = 3'd5,
+            B = 3'd2,
+        }
+        struct c_t {
+            wr: logic,
+            e : e_t  ,
+        }
+        var b: c_t;
+        assign b = i;
+        assign o = b.e[1:0];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0xd, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0b01, 2, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_struct_array_typed_member_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<19>,
+        o: output logic<4>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic ,
+            flit: f_t<2>,
+        }
+        var b: c_t;
+        assign b = i;
+        assign o = b.flit[1][3:0];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x0356cd, 19, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0xb, 4, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_struct_array_typed_member_write() {
+    let code = r#"
+    module Top (
+        o: output logic<19>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic ,
+            flit: f_t<2>,
+        }
+        var r: c_t;
+        always_comb {
+            r = '0;
+            r.flit[1][3:0] = 4'h5;
+        }
+        assign o = r;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x00a00, 19, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_bit_on_struct_array_typed_member_write() {
+    let code = r#"
+    module Top (
+        o: output logic<19>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic ,
+            flit: f_t<2>,
+        }
+        var s: c_t;
+        always_comb {
+            s = '0;
+            s.flit[1][3] = 1;
+        }
+        assign o = s;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x01000, 19, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_struct_array_variable_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<18>,
+        o: output logic<4>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        assign a = i;
+        assign o = a[1][3:0];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x356cd, 18, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0xb, 4, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_union_typed_member_read() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<4>,
+    ) {
+        union u_t {
+            x: logic<9>,
+            y: logic<9>,
+        }
+        struct c_t {
+            wr: logic,
+            u : u_t  ,
+        }
+        var b: c_t;
+        assign b = i;
+        assign o = b.u[3:0];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0xb, 4, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_range_on_union_typed_member_write() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<10>,
+    ) {
+        union u_t {
+            x: logic<9>,
+            y: logic<9>,
+        }
+        struct c_t {
+            wr: logic,
+            u : u_t  ,
+        }
+        var w: c_t;
+        always_comb {
+            w = i;
+            w.u[3:0] = 4'ha;
+        }
+        assign o = w;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x3aa, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn select_bit_on_union_typed_member_write() {
+    let code = r#"
+    module Top (
+        i: input  logic<10>,
+        o: output logic<10>,
+    ) {
+        union u_t {
+            x: logic<9>,
+            y: logic<9>,
+        }
+        struct c_t {
+            wr: logic,
+            u : u_t  ,
+        }
+        var w: c_t;
+        always_comb {
+            w = i;
+            w.u[8] = 0;
+        }
+        assign o = w;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("i", Value::new(0x3ab, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x2ab, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
 fn dynamic_part_select_write_on_member_stays_in_member() {
     let code = r#"
     module Top (

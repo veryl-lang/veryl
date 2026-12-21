@@ -5,7 +5,7 @@ use veryl_analyzer::ir::{self as air, Statement};
 use crate::conv::arith;
 use crate::conv::expression::{
     emit_cube, emit_sop_bit, minimize_sop_cubes, reduce_and, reduce_or, synth_function_call_stmt,
-    synthesize_expr, try_constant,
+    synthesize_assigned_expr, synthesize_expr, try_constant,
 };
 use crate::conv::ram;
 use crate::conv::{CondTerm, ConvContext};
@@ -67,7 +67,8 @@ fn process_statement(
             if slice_width == 0 {
                 return Ok(());
             }
-            let src = synthesize_expr(ctx, &a.expr, current, slice_width)?;
+            let unpacked_dims = dst.comptime.r#type.array.dims();
+            let src = synthesize_assigned_expr(ctx, &a.expr, current, slice_width, unpacked_dims)?;
             write_to_dst(ctx, dst, &src, current)?;
             Ok(())
         }

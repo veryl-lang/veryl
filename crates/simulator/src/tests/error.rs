@@ -714,8 +714,8 @@ fn string_operation_the_simulator_cannot_perform() {
     // A `string` stores a handle of its text, read as bits at the width of
     // its longest text. That width is not known for a text from outside the
     // module (a port, a function argument, a hierarchical reference, a
-    // runtime argument) or from a concatenation of strings, and a
-    // concatenation destination has no window for a text.
+    // runtime argument) or from a concatenation of strings or `$sformatf`,
+    // and a concatenation destination has no window for a text.
     let cases = [
         (
             "concatenation destination",
@@ -760,6 +760,36 @@ fn string_operation_the_simulator_cannot_perform() {
                     t = "a";
                     s = {t, "b"};
                     x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a formatted text",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = $sformatf("%0d", 8'd1);
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "formatted text read as bits",
+            r#"
+            #[test(Top)]
+            module Top {
+                var x: logic<8>;
+                initial {
+                    x = $sformatf("%0d", 8'd1);
                     $display("%h", x);
                 }
             }
@@ -821,6 +851,167 @@ fn string_operation_the_simulator_cannot_perform() {
                     Err(SimulatorError::UnsupportedStringOperation { .. })
                 ),
                 "{name}: expected UnsupportedStringOperation, got {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_input_is_an_error_not_a_panic() {
+    // The array literals are valid Veryl the simulator cannot shape yet; the
+    // rest leave a value the simulator needs unknown.
+    let cases = [
+        (
+            "array literal in a ternary arm",
+            "Top",
+            r#"
+            module Top (
+                s: input  logic,
+                a: input  logic<2>,
+                o: output logic<4>,
+            ) {
+                var t: logic<2, 2>;
+                assign t = if s ? '{a, 2'd1} : '{2'd1, a};
+                assign o = t;
+            }
+            "#,
+        ),
+        (
+            "array literal on an instance port",
+            "Top",
+            r#"
+            module Sub (
+                p: input  logic<2, 4>,
+                o: output logic<8>,
+            ) {
+                assign o = p;
+            }
+            module Top (
+                a: input  logic<4>,
+                o: output logic<8>,
+            ) {
+                inst u: Sub (
+                    p: '{a, 4'h2},
+                    o   ,
+                );
+            }
+            "#,
+        ),
+        (
+            "instance array indexed by a SystemVerilog constant",
+            "Top",
+            r#"
+            package Pkg {
+                const N: u32 = $sv::pkg::N;
+            }
+            interface Bus {
+                var d: logic;
+                modport mp {
+                    d: output,
+                }
+            }
+            module Leaf (
+                b: modport Bus::mp,
+            ) {
+                assign b.d = 1;
+            }
+            module Top {
+                inst buses: Bus [Pkg::N + 1];
+                inst u: Leaf (
+                    b: buses[Pkg::N].mp,
+                );
+            }
+            "#,
+        ),
+        (
+            "generic module as the top",
+            "Generic",
+            r#"
+            proto package Proto {
+                const N: u32;
+            }
+            package Impl for Proto {
+                const N: u32 = 2;
+            }
+            module Generic::<P: Proto> (
+                i: input  logic [P::N],
+                o: output logic [P::N],
+            ) {
+                assign o = i;
+            }
+            module Top (
+                i: input  logic [2],
+                o: output logic [2],
+            ) {
+                inst u: Generic::<Impl> (i, o);
+            }
+            "#,
+        ),
+        (
+            "dynamic select on a string parameter",
+            "Top",
+            r#"
+            module Top #(
+                param S: string = "ab",
+            ) (
+                i: input  logic<3>,
+                o: output logic   ,
+            ) {
+                assign o = S[i];
+            }
+            "#,
+        ),
+        (
+            "array dimension from a SystemVerilog constant",
+            "Top",
+            r#"
+            package Pkg {
+                const N: u32 = $sv::pkg::N;
+            }
+            module Top (
+                o: output logic<4>,
+            ) {
+                var t: logic<4> [Pkg::N + 1];
+                always_comb {
+                    t[Pkg::N] = 1;
+                }
+                assign o = t[0];
+            }
+            "#,
+        ),
+        (
+            "function of a generic package parameter at the top",
+            "Generic",
+            r#"
+            proto package Proto {
+                function f (
+                    x: input logic,
+                ) -> logic ;
+            }
+            module Generic::<P: Proto> (
+                i: input  logic,
+                o: output logic,
+            ) {
+                assign o = P::f(i);
+            }
+            "#,
+        ),
+    ];
+
+    for (name, top, code) in cases {
+        for config in [
+            Config::default(),
+            Config {
+                use_jit: true,
+                use_4state: true,
+                ..Default::default()
+            },
+        ] {
+            let result = analyze_top(code, &config, top);
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedDescription { .. })),
+                "{name}: expected UnsupportedDescription, got {:?}",
                 result.err()
             );
         }

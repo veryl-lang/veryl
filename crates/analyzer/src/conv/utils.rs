@@ -448,6 +448,7 @@ pub fn eval_array_literal(
     context: &mut Context,
     context_array: Option<&ShapeRef>,
     context_width: Option<&ShapeRef>,
+    kind_width: usize,
     expr: &mut ir::Expression,
 ) -> IrResult<Option<Vec<ArrayLiteralExpression>>> {
     let token = expr.token_range();
@@ -501,14 +502,16 @@ pub fn eval_array_literal(
                     };
 
                     let exprs = if let Some(x) =
-                        eval_array_literal(context, next_array, next_width, expr)?
+                        eval_array_literal(context, next_array, next_width, kind_width, expr)?
                     {
                         x
                     } else {
+                        let mut expr = expr.as_ref().clone();
+                        apply_element_width(context, &mut expr, next_array, next_width, kind_width);
                         vec![ArrayLiteralExpression {
                             index: vec![],
                             select: vec![],
-                            expr: expr.as_ref().clone(),
+                            expr,
                         }]
                     };
 
@@ -529,14 +532,16 @@ pub fn eval_array_literal(
                 }
                 ir::ArrayLiteralItem::Defaul(expr) => {
                     let exprs = if let Some(x) =
-                        eval_array_literal(context, next_array, next_width, expr)?
+                        eval_array_literal(context, next_array, next_width, kind_width, expr)?
                     {
                         x
                     } else {
+                        let mut expr = expr.as_ref().clone();
+                        apply_element_width(context, &mut expr, next_array, next_width, kind_width);
                         vec![ArrayLiteralExpression {
                             index: vec![],
                             select: vec![],
-                            expr: expr.as_ref().clone(),
+                            expr,
                         }]
                     };
 
@@ -590,6 +595,13 @@ pub fn eval_array_literal(
                 ));
                 return Err(ir_error!(token));
             }
+
+            // A packed dimension is `[N-1:0]`, so the first item is its highest index.
+            if !is_array {
+                for expr in &mut ret {
+                    expr.select[0] = target_len - 1 - expr.select[0];
+                }
+            }
         } else {
             // TODO target_len is unknown
             return Err(ir_error!(token));
@@ -600,6 +612,32 @@ pub fn eval_array_literal(
     }
 
     Ok(Some(ret))
+}
+
+/// An element of an array literal is assigned to its element, so it is
+/// sized in that element's width (IEEE 1800-2023 10.9.1), not its own.
+fn apply_element_width(
+    context: &mut Context,
+    expr: &mut ir::Expression,
+    element_array: Option<&ShapeRef>,
+    element_width: Option<&ShapeRef>,
+    kind_width: usize,
+) {
+    if element_array.is_some_and(|x| !x.is_empty()) {
+        return;
+    }
+    let Some(width) = element_width
+        .and_then(|x| x.total())
+        .and_then(|x| x.checked_mul(kind_width))
+    else {
+        return;
+    };
+    let mut expr_context = expr.comptime().expr_context;
+    if expr_context.width >= width {
+        return;
+    }
+    expr_context.width = width;
+    context.without_errors(|context| expr.apply_context(context, expr_context));
 }
 
 pub fn eval_repeat(context: &mut Context, expr: &mut ir::Expression) -> Option<Value> {
@@ -739,10 +777,21 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
+    // A literal assigned to a packed element (`n[1] = '{..}`) fills that
+    // element, so it is shaped by the dimensions after the select.
+    let full_width = dst.comptime.r#type.width();
+    let preselected = dst.select.dimension();
+    let preselected = if dst.select.is_range() || preselected >= full_width.dims() {
+        0
+    } else {
+        preselected
+    };
+    let element_width: &ShapeRef = full_width[preselected..].into();
     let array_exprs = eval_array_literal(
         context,
         Some(&dst.comptime.r#type.array),
-        Some(dst.comptime.r#type.width()),
+        Some(element_width),
+        dst.comptime.r#type.kind.width().unwrap_or(1),
         expr,
     )?;
     if let Some(exprs) = array_exprs {
@@ -758,7 +807,11 @@ pub fn eval_assign_statement(
             // dimensions not consumed by this lowering; explicit LHS indices
             // have already been removed from the destination type.
             dst.comptime.r#type.array.drain(0..index.dimension());
-            dst.select = select;
+            if preselected == 0 {
+                dst.select = select;
+            } else {
+                dst.select.append(select);
+            }
 
             let statement = ir::Statement::Assign(ir::AssignStatement {
                 hier_dst: None,
@@ -1042,7 +1095,13 @@ fn eval_array_literal_values(
                 .collect(),
         ));
     }
-    let Some(exprs) = eval_array_literal(context, Some(&r#type.array), Some(r#type.width()), expr)?
+    let Some(exprs) = eval_array_literal(
+        context,
+        Some(&r#type.array),
+        Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
+        expr,
+    )?
     else {
         return Ok(None);
     };
@@ -1143,6 +1202,8 @@ pub fn eval_const_assign(
     let mut comptime = comptime.clone();
     let path = &dst.path;
     let r#type = &dst.comptime.r#type;
+    // Typed by the declaration: an override's type was sized by the caller.
+    comptime.r#type = r#type.clone();
     let token = expr.token_range();
 
     // As with scalar overrides above, an unresolved conditional array still
@@ -1792,22 +1853,30 @@ pub fn eval_type(
                 },
                 SymbolKind::Parameter(x) if !x.is_proto => {
                     if x.r#type.kind.is_type() {
-                        if let Some(expr) = &x.value {
+                        let overridden = context
+                            .get_override(
+                                &symbol.found.namespace,
+                                &VarPath::new(symbol.found.token.text),
+                            )
+                            .map(|(x, _)| x.value.clone());
+                        let value = if overridden.is_some() {
+                            overridden
+                        } else if let Some(expr) = &x.value {
                             context.push_generic_map(map.clone());
 
                             let expr = context.block(|c| eval_expr(c, None, expr, false));
 
                             context.pop_generic_map();
 
-                            let (comptime, _) = expr?;
-                            if let ValueVariant::Type(mut r#type) = comptime.value {
-                                width.append(r#type.width_mut());
-                                array.append(&mut r#type.array);
-                                signed = r#type.signed;
-                                r#type.kind
-                            } else {
-                                ir::TypeKind::Unknown
-                            }
+                            Some(expr?.0.value)
+                        } else {
+                            None
+                        };
+                        if let Some(ValueVariant::Type(mut r#type)) = value {
+                            width.append(r#type.width_mut());
+                            array.append(&mut r#type.array);
+                            signed = r#type.signed;
+                            r#type.kind
                         } else {
                             ir::TypeKind::Unknown
                         }
@@ -2372,6 +2441,19 @@ pub fn build_for_statement(
     ))]))
 }
 
+/// Whether a call of `symbol` has a value.  What is not known to have none, as
+/// a SystemVerilog function, is taken to have one.
+fn has_return_value(symbol: &Symbol) -> bool {
+    match &symbol.kind {
+        SymbolKind::SystemFunction(x) => !x.is_task,
+        SymbolKind::Function(x) => x.ret.is_some(),
+        SymbolKind::ModportFunctionMember(x) => {
+            symbol_table::get(x.function).is_none_or(|x| has_return_value(&x))
+        }
+        _ => true,
+    }
+}
+
 pub fn eval_function_call(
     context: &mut Context,
     value: &IdentifierFactor,
@@ -2416,6 +2498,16 @@ pub fn eval_function_call(
 
         let resolved_path = context.resolve_path(value.expression_identifier.as_ref().into());
         let symbol = symbol_table::resolve(&resolved_path).map_err(|_| ir_error!(token))?;
+
+        if !has_return_value(&symbol.found) {
+            context.insert_error(AnalyzerError::invalid_factor(
+                Some(&symbol.found.token.text.to_string()),
+                "function without return value",
+                &token,
+                &[],
+            ));
+            return Err(ir_error!(token));
+        }
 
         match &symbol.found.kind {
             SymbolKind::SystemFunction(_) => {
@@ -4616,14 +4708,18 @@ fn resolve_array_value(
 /// module's variables must not be in reach: they resolve first, and a parameter
 /// the two modules happen to give the same name would answer with the caller's
 /// value. With none, resolution goes through the symbol route, where this
-/// instantiation's overrides are what a parameter stands for.
+/// instantiation's overrides are what a parameter stands for. `generic_map`
+/// binds this instantiation's generic arguments.
 fn size_in_component_scope(
     context: &mut Context,
+    generic_map: &[GenericMap],
     r#type: &crate::symbol::Type,
 ) -> IrResult<ir::Type> {
     let mut external = Context::default();
     external.inherit(context);
+    external.push_generic_map(generic_map.to_vec());
     let ret = external.block(|c| r#type.to_ir_type(c, TypePosition::Variable));
+    external.pop_generic_map();
     context.inherit(&mut external);
     ret
 }
@@ -4655,6 +4751,7 @@ fn resolve_alias_target(symbol: &Rc<Symbol>) -> Rc<Symbol> {
 pub fn get_overridden_params(
     context: &mut Context,
     arg: &ComponentInstantiation,
+    generic_map: &[GenericMap],
 ) -> IrResult<HashMap<VarPath, (Comptime, ir::Expression)>> {
     let token: TokenRange = arg.scoped_identifier.as_ref().into();
     let path = context.resolve_path(arg.scoped_identifier.as_ref().into());
@@ -4716,7 +4813,7 @@ pub fn get_overridden_params(
             let target_type = target
                 .kind
                 .get_type()
-                .and_then(|x| size_in_component_scope(context, x).ok());
+                .and_then(|x| size_in_component_scope(context, generic_map, x).ok());
 
             let mut expr = if let Some(x) = &param.inst_parameter_item_opt {
                 eval_expr(context, target_type.clone(), &x.expression, false)?
@@ -5033,8 +5130,10 @@ pub fn expand_connect(
                 } else if rhs_direction.is_output() && lhs_direction.is_input() {
                     (rhs, lhs)
                 } else {
-                    // TODO direction error
-                    return Ok(ret);
+                    // Leave out only this member, as the emitted SystemVerilog does
+                    // (e.g. a clock which is input in both modports).
+                    // TODO inout pairs are emitted as `tran`, but are not connected here.
+                    continue;
                 };
 
                 if let Some((_, mut dst_comptime)) = context.find_path(&dst.0)

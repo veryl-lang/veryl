@@ -22,7 +22,7 @@ use crate::FuncPtr;
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain, same_var_read};
 use crate::ir::opt::event_gate::{
     EVENT_GATE_AUTO_OFF_STREAK, EVENT_GATE_REARM_CAP, EVENT_GATE_REARM_FIRES, EventGate,
-    GATE_COUNT, GATE_HELD, GATE_IDLE, GATE_OFF, GATE_PERIOD,
+    GATE_COUNT, GATE_HELD, GATE_IDLE, GATE_OFF, GATE_PERIOD, GATE_WRONG_SKIP,
 };
 use crate::ir::write_log::static_field_byte_span;
 use crate::ir::{
@@ -156,16 +156,16 @@ VW_FN int64_t vw_scmp_asym(const uint8_t* a,const uint8_t* b,uint32_t ap,uint32_
   for(unsigned i=words;i-->0;){ uint64_t av=vw_sext_word(a,i,aw,as), bv=vw_sext_word(b,i,bw,bs);
     if(av<bv) return -1; if(av>bv) return 1; } return 0; }
 VW_FN void vw_shl(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
-  unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
+  unsigned n=VW_NW(nb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
   for(unsigned i=n;i-->0;){ int64_t si=(int64_t)i-(int64_t)ws;
     uint64_t lo = si>=0 ? VW_RD(a,(unsigned)si) : 0;
     uint64_t hi = si>0 ? VW_RD(a,(unsigned)si-1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo<<bs)|(hi>>(64-bs))); } }
 VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
-  unsigned n=VW_NW(nb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
+  unsigned n=VW_NW(nb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
   if(ws>=n){ for(unsigned i=0;i<n;i++) VW_WR(d,i,0); return; }
-  for(unsigned i=0;i<n;i++){ unsigned si=i+ws;
+  for(unsigned i=0;i<n;i++){ uint64_t si=i+ws;
     uint64_t lo = si<n ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<n ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
@@ -173,8 +173,8 @@ VW_FN void vw_lshr(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t nb){
    bit-select needs only its own result window, not the whole shifted
    source. */
 VW_FN void vw_lshr_win(uint8_t* d,const uint8_t* a,uint64_t amount,uint32_t dnb,uint32_t anb){
-  unsigned dn=VW_NW(dnb), an=VW_NW(anb); unsigned ws=(unsigned)(amount/64); uint32_t bs=(uint32_t)(amount%64);
-  for(unsigned i=0;i<dn;i++){ unsigned si=i+ws;
+  unsigned dn=VW_NW(dnb), an=VW_NW(anb); uint64_t ws=amount/64; uint32_t bs=(uint32_t)(amount%64);
+  for(unsigned i=0;i<dn;i++){ uint64_t si=i+ws;
     uint64_t lo = si<an ? VW_RD(a,si) : 0;
     uint64_t hi = si+1<an ? VW_RD(a,si+1) : 0;
     VW_WR(d,i, bs==0 ? lo : (lo>>bs)|(hi<<(64-bs))); } }
@@ -476,8 +476,8 @@ impl LocalAnalysis {
                     self.walk_reads(&d.index_expr, i);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     self.walk_reads(x, i);
                 }
             }
@@ -622,8 +622,8 @@ impl LocalAnalysis {
                     self.poison_expr(&d.index_expr);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     self.poison_expr(x);
                 }
             }
@@ -852,9 +852,10 @@ impl RangeIndex {
 /// Pack `nb` (byte count) into the low 16 bits and `width` (bit count) into
 /// the high 16 bits — the irregular ABI of `wide_ashr`/`wide_scmp`/
 /// `wide_apply_mask`/`wide_fill_ones`/`wide_is_all_ones`.  Mirrors
-/// `wide_ops::pack_nb_width`.
-fn wpack(nb: usize, width: usize) -> u32 {
-    (nb as u32 & 0xFFFF) | ((width as u32) << 16)
+/// `wide_ops::pack_nb_width`; `None` when they do not fit.
+fn wpack(nb: usize, width: usize) -> Option<u32> {
+    let limit = crate::wide_ops::MAX_PACKED_WIDTH;
+    (nb <= limit && width <= limit).then_some(nb as u32 | ((width as u32) << 16))
 }
 
 /// A wide (>128-bit) value materialized for the AOT-C path.  `addr` is a C
@@ -932,7 +933,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
     match expr {
         ProtoExpression::HierVariable(_)
         | ProtoExpression::StringBytes { .. }
-        | ProtoExpression::StringConcat { .. } => None,
+        | ProtoExpression::String { .. } => None,
         ProtoExpression::Value {
             value,
             width,
@@ -995,7 +996,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                         {g0}vw_lshr_win((uint8_t*)_w{t}, (const uint8_t*)({buf} + {off:#x}), _di * {ew}ull, {res_nb}u, {src_nb}u);{g1} }} \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {mask}u); ",
                     ew = dyn_sel.elem_width,
-                    mask = wpack(res_nb, dyn_sel.window),
+                    mask = wpack(res_nb, dyn_sel.window)?,
                 ));
                 return Some(WideRef {
                     addr: format!("((uint8_t*)_w{t})"),
@@ -1021,7 +1022,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                     "uint64_t _w{t}[{res_nw}]; \
                      vw_lshr_win((uint8_t*)_w{t}, (const uint8_t*)({buf} + {off:#x}), {lo}ull, {res_nb}u, {src_nb}u); \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {mask}u); ",
-                    mask = wpack(res_nb, nbits),
+                    mask = wpack(res_nb, nbits)?,
                 ));
                 return Some(WideRef {
                     addr: format!("((uint8_t*)_w{t})"),
@@ -1145,7 +1146,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                  vw_lshr_win((uint8_t*)_w{w}, (const uint8_t*){elem}, {lo}ull, {res_nb}u, {src_nb}u); \
                  vw_apply_mask((uint8_t*)_w{w}, (const uint8_t*)0, {mask}u); ",
                 src_nb = *element_native_bytes,
-                mask = wpack(res_nb, nbits),
+                mask = wpack(res_nb, nbits)?,
             ));
             Some(WideRef {
                 addr: format!("((uint8_t*)_w{w})"),
@@ -1265,8 +1266,8 @@ fn emit_wide_rhs_field(
          vw_lshr((uint8_t*)_w{fld}, (const uint8_t*)_w{fld}, {rhs_lo}ull, {src_nb}u); \
          vw_apply_mask((uint8_t*)_w{fld}, (const uint8_t*)0, {pkf}u); ",
         src = r.addr,
-        pks = wpack(src_nb, src_w),
-        pkf = wpack(src_nb, nbits),
+        pks = wpack(src_nb, src_w)?,
+        pkf = wpack(src_nb, nbits)?,
     ));
     Some(WideRef {
         addr: format!("((uint8_t*)_w{fld})"),
@@ -1498,6 +1499,47 @@ fn wide_shift_amount(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     }
 }
 
+/// The count of a shift as a C `uint64_t`; see `load_shift_count` in the
+/// Cranelift backend.
+fn wide_shift_count(y: &ProtoExpression, pre: &mut String) -> Option<String> {
+    let w = y.width();
+    if w <= 64 {
+        return wide_shift_amount(y, pre);
+    }
+    let t = next_wide_tmp();
+    if !y.builds_wide_pointer() {
+        let c = emit_expr(y)?;
+        let c = if w < 128 {
+            mask_u128(&format!("(__uint128_t)({c})"), w)
+        } else {
+            format!("(__uint128_t)({c})")
+        };
+        return Some(format!(
+            "({{ __uint128_t _sc{t} = {c}; (_sc{t} >> 64) ? ~(uint64_t)0 : (uint64_t)_sc{t}; }})"
+        ));
+    }
+    let r = emit_wide_expr(y, pre)?;
+    let words = w.div_ceil(64);
+    let top = if w.is_multiple_of(64) {
+        format!("_sp{t}[{last}]", last = words - 1)
+    } else {
+        format!(
+            "(_sp{t}[{last}] & 0x{m:x}ULL)",
+            last = words - 1,
+            m = (1u64 << (w % 64)) - 1
+        )
+    };
+    let mut high = top;
+    for i in 1..words - 1 {
+        high = format!("{high} | _sp{t}[{i}]");
+    }
+    Some(format!(
+        "({{ const veryl_u64_ua* _sp{t} = (const veryl_u64_ua*)({addr}); \
+            ({high}) ? ~(uint64_t)0 : _sp{t}[0]; }})",
+        addr = r.addr,
+    ))
+}
+
 /// Emit a scalar read-modify-write for a `<=64`-bit wide bit-select store
 /// `dst[hi:lo] <= src`, where `word_addr(k)` yields the C `veryl_u64_ua*`
 /// address of the destination's 64-bit word `k`.  Such a field spans one or
@@ -1607,7 +1649,7 @@ fn emit_wide_binary(
     let result_nb = native_bytes(width);
     let op_nb = native_bytes(width.max(x.width()).max(y.width()));
     let nw = wide_words(op_nb);
-    let mask_pack = wpack(op_nb, width);
+    let mask_pack = wpack(op_nb, width)?;
     match op {
         Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitXnor | Op::Add | Op::Sub | Op::Mul => {
             let x_ref = emit_wide_operand_signed(x, op_nb, expr_context.signed, pre)?;
@@ -1656,11 +1698,11 @@ fn emit_wide_binary(
                     "uint64_t _w{t}[{nw}]; vw_copy((uint8_t*)_w{t}, {x}, {op_nb}u); \
                      vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
                     x = x_ref.addr,
-                    pack = wpack(op_nb, shift_width),
+                    pack = wpack(op_nb, shift_width)?,
                 ));
                 x_ref.addr = format!("((uint8_t*)_w{t})");
             }
-            let amount = wide_shift_amount(y, pre)?;
+            let amount = wide_shift_count(y, pre)?;
             let fname = match op {
                 Op::LogicShiftL | Op::ArithShiftL => "shl",
                 Op::LogicShiftR => "lshr",
@@ -1670,7 +1712,7 @@ fn emit_wide_binary(
             };
             // shl/lshr take plain nb; ashr packs the buffer width.
             let last = if is_ashr {
-                format!("{}u", wpack(op_nb, op_nb * 8))
+                format!("{}u", wpack(op_nb, op_nb * 8)?)
             } else {
                 format!("{op_nb}u")
             };
@@ -1726,7 +1768,7 @@ fn emit_wide_resize(
     let mask_width = if extends { width } else { width.min(src_width) };
     pre.push_str(&format!(
         "vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {pack}u); ",
-        pack = wpack(nb, mask_width),
+        pack = wpack(nb, mask_width)?,
     ));
     Some(WideRef {
         addr: format!("((uint8_t*)_w{t})"),
@@ -1760,7 +1802,7 @@ fn emit_wide_unary(
                 "uint64_t _w{t}[{nw}]; vw_{fname}((uint8_t*)_w{t}, {x}, {nb}u); \
                  vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {p}u); ",
                 x = x_ref.addr,
-                p = wpack(nb, width),
+                p = wpack(nb, width)?,
             ));
             Some(WideRef {
                 addr: format!("((uint8_t*)_w{t})"),
@@ -1849,7 +1891,7 @@ fn emit_wide_ternary(
         // invariantly masked.
         pre.push_str(&format!(
             "vw_apply_mask((uint8_t*)_w{t}, (const uint8_t*)0, {p}u); ",
-            p = wpack(nb, width),
+            p = wpack(nb, width)?,
         ));
     }
     Some(WideRef {
@@ -2024,7 +2066,7 @@ fn emit_wide_concat_body(
 
     pre.push_str(&format!(
         "vw_apply_mask({bytes}, (const uint8_t*)0, {p}u); ",
-        p = wpack(nb, width),
+        p = wpack(nb, width)?,
     ));
     Some(())
 }
@@ -2057,8 +2099,8 @@ fn emit_wide_cmp_binary(
                 // mislocates a narrower operand's sign.
                 format!(
                     "vw_scmp_asym({a}, {b}, {ap}u, {bp}u)",
-                    ap = wpack(op_nb, x.width()),
-                    bp = wpack(op_nb, y.width())
+                    ap = wpack(op_nb, x.width())?,
+                    bp = wpack(op_nb, y.width())?
                 )
             } else {
                 format!("vw_ucmp({a}, {b}, {op_nb}u)")
@@ -2092,7 +2134,7 @@ fn emit_wide_reduce_unary(op: Op, x: &ProtoExpression) -> Option<String> {
     let x_nb = native_bytes(x.width());
     let x_ref = emit_wide_operand(x, x_nb, &mut pre)?;
     let a = x_ref.addr;
-    let packed = wpack(x_nb, x.width());
+    let packed = wpack(x_nb, x.width())?;
     let result = match op {
         Op::BitAnd => format!("(uint64_t)vw_is_all_ones({a}, {packed}u)"),
         Op::BitNand => format!("(uint64_t)(vw_is_all_ones({a}, {packed}u) ^ 1)"),
@@ -2806,7 +2848,7 @@ fn diag_expr_kind(e: &ProtoExpression) -> &'static str {
     match e {
         ProtoExpression::HierVariable(_) => "HierVar",
         ProtoExpression::StringBytes { .. } => "StrConv",
-        ProtoExpression::StringConcat { .. } => "StrCat",
+        ProtoExpression::String { .. } => "Str",
         ProtoExpression::Variable { .. } => "Var",
         ProtoExpression::Value { .. } => "Val",
         ProtoExpression::Unary { .. } => "Un",
@@ -2828,7 +2870,7 @@ fn classify_uncovered_expr(e: &ProtoExpression) -> String {
     match e {
         ProtoExpression::HierVariable(_) => "hier_variable".to_string(),
         ProtoExpression::StringBytes { .. } => "string_conv".to_string(),
-        ProtoExpression::StringConcat { .. } => "string_concat".to_string(),
+        ProtoExpression::String { .. } => "string".to_string(),
         ProtoExpression::Variable {
             var_full_width,
             select,
@@ -3126,7 +3168,7 @@ fn expr_emits_clean(e: &ProtoExpression) -> bool {
     }
     match e {
         // Only the interpreter converts strings.
-        ProtoExpression::StringBytes { .. } | ProtoExpression::StringConcat { .. } => false,
+        ProtoExpression::StringBytes { .. } | ProtoExpression::String { .. } => false,
         // emit_value masks the payload to the node width.
         ProtoExpression::Value { .. } => true,
         ProtoExpression::Variable {
@@ -3333,7 +3375,7 @@ fn emit_event_ff_assign_wide(a: &ProtoAssignStatement, se_from: Option<usize>) -
         "uint64_t _w{d}[{nw}]; vw_copy((uint8_t*)_w{d}, {src}, {nb}u); \
          vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
         src = r.addr,
-        p = wpack(nb, eff_width),
+        p = wpack(nb, eff_width)?,
     ));
     // Dual-slot FF: mirror the narrow path by writing the next physical slot
     // directly (vestigial — ff_commit applies the log — but kept for parity).
@@ -3657,13 +3699,13 @@ fn emit_wide_dynsel_merge(
     dst_width: usize,
     nb: usize,
     nw: usize,
-) -> String {
+) -> Option<String> {
     let wmsk = next_wide_tmp(); // mask_range = fill_ones(win) << _sh
     let keep = next_wide_tmp(); // widthmask & ~mask_range
     let widm = next_wide_tmp(); // fill_ones(dst_width)
     let srcsh = next_wide_tmp();
     let newv = next_wide_tmp();
-    format!(
+    Some(format!(
         "{{ uint64_t _w{wmsk}[{nw}]; \
             vw_fill_ones((uint8_t*)_w{wmsk}, (const uint8_t*)0, {pkw}u); \
             vw_shl((uint8_t*)_w{wmsk}, (const uint8_t*)_w{wmsk}, {sh}, {nb}u); \
@@ -3681,9 +3723,9 @@ fn emit_wide_dynsel_merge(
             vw_band((uint8_t*)_w{newv}, {dst}, (const uint8_t*)_w{keep}, {nb}u); \
             vw_bor((uint8_t*)_w{newv}, (const uint8_t*)_w{newv}, (const uint8_t*)_w{srcsh}, {nb}u); \
             vw_copy({dst}, (const uint8_t*)_w{newv}, {nb}u); }}",
-        pkw = wpack(nb, win),
-        pkd = wpack(nb, dst_width),
-    )
+        pkw = wpack(nb, win)?,
+        pkd = wpack(nb, dst_width)?,
+    ))
 }
 
 /// Event-path wide FF write through a RUNTIME-indexed field narrower than a
@@ -3799,7 +3841,7 @@ fn emit_event_ff_assign_wide_dynsel_general(
         a.dst_width,
         nb,
         nw,
-    ));
+    )?);
     // Runtime index: the touched span is not known at emit time.
     inner.push_str(&emit_wide_ff_rmw_tail(
         &reg, nb, packed, dst_raw, cur_off, None,
@@ -3854,7 +3896,7 @@ fn emit_event_ff_assign_wide_dynsel(
          vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
         max = ne - 1,
         src = r.addr,
-        p = wpack(nb, ew),
+        p = wpack(nb, ew)?,
     ));
     let store = if packed {
         String::new()
@@ -4239,13 +4281,13 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
                 a.dst_width,
                 nb,
                 nw,
-            ));
+            )?);
         }
         (None, None) => pre.push_str(&format!(
             "uint64_t _w{d}[{nw}]; vw_copy((uint8_t*)_w{d}, {src}, {nb}u); \
              vw_apply_mask((uint8_t*)_w{d}, (const uint8_t*)0, {p}u); ",
             src = r.addr,
-            p = wpack(nb, a.dst_width),
+            p = wpack(nb, a.dst_width)?,
         )),
         // A field leaves the rest of the element standing, so the whole
         // element has to be read back and merged before the log push (which
@@ -5616,8 +5658,6 @@ fn dataflow_event_covered(stmts: &[ProtoStatement], marks: &DataflowMarks) -> bo
     let mut outs: Vec<VarOffset> = Vec::new();
     for st in stmts {
         st.gather_variable_offsets(&mut ins, &mut outs);
-        // `emit_for` stores the loop variable without a mark.
-        crate::ir::opt::dataflow::loop_vars(st, &mut outs);
     }
     outs.iter().all(|o| match o {
         VarOffset::Comb(off) if *off >= 0 => {
@@ -5863,11 +5903,11 @@ static __attribute__((noinline, unused)) int veryl_gt_held(const uint8_t *comb_v
                  \x20       unsigned int ck_n0 = *(unsigned int*)(ck_lb + {ncnt}), ck_w0 = *(unsigned int*)(ck_lb + {wcnt});\n\
                  {osnap}{calls}\
                  \x20       if (!(veryl_evg_unchanged(ff_values, write_log, ck_n0, ck_w0){ocmp})) {{\n\
-                 \x20         static int ck_said; if (!ck_said) {{ ck_said = 1; __builtin_printf(\"[event_gate] WRONG SKIP gate {k} {cone}\\n\"); }}\n\
+                 \x20         eg[{wrong}] = 1;\n\
                  \x20       }} }}\n",
                 ncnt = WRITE_LOG_NARROW_OFFSET_COUNT,
                 wcnt = WRITE_LOG_WIDE_OFFSET_COUNT,
-                cone = g.cone,
+                wrong = GATE_WRONG_SKIP,
             )
         } else {
             String::new()
@@ -9292,7 +9332,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                     // rhs value (masked to `win` below) as an nb-byte buffer.
                     let r = emit_wide_operand(eff_expr, nb, &mut pre)?;
                     let merge =
-                        emit_wide_dynsel_merge(&dst, &r.addr, "_sh", win, a.dst_width, nb, nw);
+                        emit_wide_dynsel_merge(&dst, &r.addr, "_sh", win, a.dst_width, nb, nw)?;
                     let (g0, g1) = oob_guard("_di_raw", dyn_sel.index_expr.width(), ne);
                     return Some(format!(
                         "{{ {pre}uint64_t _di_raw = (uint64_t)({idx}); \
@@ -9328,7 +9368,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nb = native_bytes(a.dst_width);
                 let nw = wide_words(nb);
                 let dst = format!("(uint8_t*)({dst_buf} + {store_off:#x})");
-                let dmask = wpack(nb, a.dst_width);
+                let dmask = wpack(nb, a.dst_width)?;
                 // Non-foldable rhs_select (rhs isn't a plain variable):
                 // extract `value.select(rhs_hi, rhs_lo)` from the wide RHS,
                 // then store the field — plain, or RMW into a dst bit-select.
@@ -9936,7 +9976,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nw = wide_words(nb);
                 let max_idx = a.dst_num_elements.saturating_sub(1);
                 let idx_str = emit_expr(&a.dst_index_expr)?;
-                let dmask = wpack(nb, a.dst_width);
+                let dmask = wpack(nb, a.dst_width)?;
                 // `_pa` is the element byte-address; declared in the block below
                 // before the wide ops reference it.  `pre` (the RHS scratch)
                 // does not reference `_pa`/`_idx`, so the ordering is sound.
@@ -9976,7 +10016,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                              vw_bor((uint8_t*)_w{newv}, (const uint8_t*)_w{newv}, (const uint8_t*)_w{srcsh}, {nb}u); \
                              vw_copy(_pa, (const uint8_t*)_w{newv}, {nb}u); \
                              vw_apply_mask(_pa, (const uint8_t*)0, {dmask}u);",
-                            pkn = wpack(nb, nbits),
+                            pkn = wpack(nb, nbits)?,
                             src = r.addr,
                         )
                     }
@@ -10983,7 +11023,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
     match expr {
         ProtoExpression::HierVariable(_)
         | ProtoExpression::StringBytes { .. }
-        | ProtoExpression::StringConcat { .. } => None,
+        | ProtoExpression::String { .. } => None,
         ProtoExpression::Value {
             value,
             width,
@@ -11776,9 +11816,17 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                         && matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR)
                     {
                         let w = expr_context.width;
-                        return Some(format!(
+                        let shifted = format!(
                             "(((__uint128_t)({ys})) >= {w} ? (__uint128_t)0 : (({xs}) {c_op} ({ys})))"
-                        ));
+                        );
+                        // A left shift moves bits past the width, where an
+                        // inlined comparison still sees them.
+                        let left = matches!(op, Op::LogicShiftL | Op::ArithShiftL);
+                        return Some(if needs_clean && left && w < 128 {
+                            mask_u128(&shifted, w)
+                        } else {
+                            shifted
+                        });
                     }
                     // Operand-derived overflow predicate, computable in parallel
                     // with the op. When it proves no carry past `width` the mask is
@@ -11959,7 +12007,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             let src_nw = wide_words(src_nb);
                             let mut pre = String::new();
                             let xr = emit_wide_operand(x, src_nb, &mut pre)?;
-                            let count = emit_expr(y)?;
+                            let count = wide_shift_count(y, &mut pre)?;
                             let shift_fn = if expr_context.signed {
                                 "vw_ashr"
                             } else {
@@ -11984,7 +12032,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                 read_raw
                             };
                             let shift_arg = if expr_context.signed {
-                                format!("{pk}u", pk = wpack(src_nb, x_w))
+                                format!("{pk}u", pk = wpack(src_nb, x_w)?)
                             } else {
                                 format!("{src_nb}u")
                             };
@@ -20869,6 +20917,11 @@ mod tests {
             eprintln!("emit_event_gate_skips_an_idle_subtree_and_reruns_on_a_changed_read: no cc");
             return;
         }
+        // Check mode runs every skip, which these tests prove by disturbing
+        // what a run would rewrite.
+        if crate::ir::opt::event_gate::check() {
+            return;
+        }
         let a = ProtoAssignStatement {
             dst: VarOffset::Ff(32),
             dst_width: 200,
@@ -20985,6 +21038,11 @@ mod tests {
         // already holds.
         if !cc_available() {
             eprintln!("emit_event_gate_judges_a_narrow_write_by_the_entry_it_pushed: no cc");
+            return;
+        }
+        // Check mode runs every skip, which these tests prove by disturbing
+        // what a run would rewrite.
+        if crate::ir::opt::event_gate::check() {
             return;
         }
         let a = ProtoAssignStatement {

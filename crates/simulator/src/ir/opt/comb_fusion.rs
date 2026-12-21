@@ -143,8 +143,8 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
                 collect_reads_expr(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 collect_reads_expr(x, out);
             }
         }
@@ -298,8 +298,8 @@ fn replace_sel_read(
                 replace_sel_read(&mut d.index_expr, off, sel, repl);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
                 replace_sel_read(x, off, sel, repl);
             }
         }
@@ -491,8 +491,8 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 count_reads(x, off, full, other);
             }
         }
@@ -608,8 +608,8 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
                 replace_read(x, off, repl);
             }
         }
@@ -817,8 +817,8 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
                 nrep += replace_all_reads(x, off, template);
             }
         }
