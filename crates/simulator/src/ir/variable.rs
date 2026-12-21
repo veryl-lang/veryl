@@ -253,7 +253,7 @@ pub struct Variable {
     /// simulation starts. Only the wave dumper reads it, to declare the
     /// variable as its text.
     pub string_width: Option<usize>,
-    /// Left out of a dumped waveform (`#[nodump]`).
+    /// Left out of a dumped waveform (`#[nodump]`, or local to a function).
     pub nodump: bool,
 }
 

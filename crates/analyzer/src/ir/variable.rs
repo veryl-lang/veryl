@@ -1483,8 +1483,10 @@ pub struct Variable {
     pub assigned: Vec<BigUint>,
     pub affiliation: Affiliation,
     pub token: TokenRange,
-    /// Left out of the native simulator's waveform (`#[nodump]`). Resolved
-    /// here, while the attribute table is at hand, rather than by the
+    /// Left out of the native simulator's waveform: marked `#[nodump]`, or
+    /// belonging to a function, whose variables are shared by all its calls.
+    /// Resolved here, while the attribute table is at hand and before an
+    /// interface instance overrides the affiliation, rather than by the
     /// simulator.
     pub nodump: bool,
 }
@@ -1551,7 +1553,8 @@ impl Variable {
             assigned,
             affiliation,
             token: *token,
-            nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
+            nodump: affiliation == Affiliation::Function
+                || attribute_table::contains(&token.beg, Attribute::NoDump),
         }
     }
 

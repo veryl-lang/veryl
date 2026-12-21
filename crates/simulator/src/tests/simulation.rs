@@ -5405,10 +5405,7 @@ fn dump_vcd_generic_function() {
 
         assert!(!dump.contains("::<"), "VCD should not contain '::<'");
         assert!(!dump.contains('>'), "VCD should not contain '>'");
-        assert!(
-            dump.contains("Add1_32"),
-            "VCD should contain sanitized generic function name 'Add1_32'"
-        );
+        assert!(!dump.contains("Add1"), "{dump}");
     }
 }
 
@@ -5466,6 +5463,82 @@ fn dump_vcd_nodump_variable() {
         assert!(dump.contains(" b $end"), "{dump}");
         // Only the waveform changes: the design computes as before.
         assert_eq!(values[0], Value::new((5 + 2) ^ (5 + 1), 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_leaves_out_functions() {
+    let code = r#"
+    package Pkg {
+        function pkg_func (
+            pkg_arg: input logic<8>,
+        ) -> logic<8> {
+            var pkg_local: logic<8>;
+            pkg_local = pkg_arg + 1;
+            return pkg_local;
+        }
+    }
+
+    interface Bus {
+        var data: logic<8>;
+
+        function bus_func (
+            bus_arg: input logic<8>,
+        ) -> logic<8> {
+            var bus_local: logic<8>;
+            bus_local = bus_arg + data;
+            return bus_local;
+        }
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+        d: output logic<8>,
+    ) {
+        inst bus: Bus;
+
+        function mod_func (
+            mod_arg: input logic<8>,
+        ) -> logic<8> {
+            var mod_local: logic<8>;
+            mod_local = 0;
+            for mod_index in 0..2 {
+                mod_local += mod_arg + mod_index as 8;
+            }
+            return mod_local;
+        }
+
+        assign bus.data = a;
+        assign b        = mod_func(a);
+        assign c        = Pkg::pkg_func(a);
+        always_comb {
+            var comb_local: logic<8>;
+            comb_local = bus.bus_func(a);
+            d          = comb_local;
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 5, &["b", "c", "d"]);
+        for hidden in ["_func", "_arg", "_local", "_index", "return"] {
+            let shown = dump.replace("comb_local", "");
+            assert!(!shown.contains(hidden), "{hidden} is dumped:\n{dump}");
+        }
+        for shown in ["a", "b", "c", "d", "data", "comb_local"] {
+            assert!(
+                dump.contains(&format!(" {shown} $end")),
+                "{shown} is missing:\n{dump}"
+            );
+        }
+        // Only the waveform changes: the design computes as before.
+        assert_eq!(values[0], Value::new(11, 8, false));
+        assert_eq!(values[1], Value::new(6, 8, false));
+        assert_eq!(values[2], Value::new(10, 8, false));
     }
 }
 
