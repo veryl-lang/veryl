@@ -518,18 +518,6 @@ impl ProtoExpression {
         if !crate::wide_ops::fits_packed_width(self.width()) {
             return false;
         }
-        if let ProtoExpression::Variable {
-            dynamic_select: Some(dyn_sel),
-            ..
-        }
-        | ProtoExpression::DynamicVariable {
-            dynamic_select: Some(dyn_sel),
-            ..
-        } = self
-            && dyn_sel.limit.is_some()
-        {
-            return false;
-        }
         if let Some(ds) = super::selection::selected(self) {
             return ds.window > 0
                 && ds.index_expr.width() <= 64

@@ -2330,3 +2330,192 @@ fn dynamic_part_select_ff_write_on_member_stays_in_member() {
         );
     }
 }
+
+#[test]
+fn dynamic_part_select_on_struct_typed_member_stays_in_member() {
+    let code = r#"
+    package PackageA {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr  : logic,
+            flit: f_t  ,
+        }
+    }
+    module Top (
+        k: input  logic<4> ,
+        i: input  logic<10>,
+        o: output logic<10>,
+        r: output logic<2> ,
+    ) {
+        var b: PackageA::c_t;
+        var c: PackageA::c_t;
+        always_comb {
+            b            = 0;
+            b.flit[k+:2] = 2'b11;
+        }
+        assign o = b;
+        assign c = i;
+        assign r = c.flit[k+:2];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(8, 4, false));
+        sim.set("i", Value::new(0x200, 10, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x100, 10, false),
+            "{config:?}"
+        );
+        let expected = if config.use_4state { "2'bx0" } else { "2'b00" };
+        assert_eq!(
+            sim.get("r").unwrap(),
+            Value::from_str(expected).unwrap(),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_part_select_on_member_is_compiled() {
+    // `k` can reach past `word`, so its select is clipped; `n` cannot.
+    let code = r#"
+    module Top (
+        k: input  logic<4> ,
+        n: input  logic<3> ,
+        i: input  logic<10>,
+        o: output logic<2> ,
+        r: output logic<2> ,
+    ) {
+        struct Packet {
+            sibling: logic   ,
+            word   : logic<9>,
+        }
+        var p: Packet;
+        assign p = i;
+        assign o = p.word[k+:2];
+        assign r = p.word[n+:2];
+    }
+    "#;
+    let config = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let ir = analyze(code, &config);
+    assert!(ir.comb_statements.iter().all(|s| s.is_compiled()));
+}
+
+// The clipping below covers a window that reaches past the top of a member at
+// a constant position. These cases still reach the neighbouring bits.
+
+#[test]
+#[ignore = "a part-select below the low end of a member is not clipped"]
+fn minus_part_select_below_member_stays_in_member() {
+    let code = r#"
+    module Top (
+        k: input  logic<4> ,
+        o: output logic<10>,
+    ) {
+        struct Packet {
+            word: logic<9>,
+            low : logic   ,
+        }
+        var p: Packet;
+        always_comb {
+            p            = 0;
+            p.word[k-:2] = 2'b11;
+        }
+        assign o = p;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(0, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x002, 10, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "a part-select under a runtime outer coordinate of a member is not clipped"]
+fn part_select_under_dynamic_member_row_stays_in_row() {
+    let code = r#"
+    module Top (
+        j: input  logic    ,
+        k: input  logic<4> ,
+        o: output logic<19>,
+    ) {
+        struct Packet {
+            sibling: logic      ,
+            word   : logic<2, 9>,
+        }
+        var p: Packet;
+        always_comb {
+            p               = 0;
+            p.word[j][k+:2] = 2'b11;
+        }
+        assign o = p;
+    }
+    "#;
+    for config in Config::all() {
+        for (j, expected) in [(0, 0x00100), (1, 0x20000)] {
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            sim.set("j", Value::new(j, 1, false));
+            sim.set("k", Value::new(8, 4, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("o").unwrap(),
+                Value::new(expected, 19, false),
+                "j={j} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "a part-select under a runtime element of a struct-array member is not clipped"]
+fn part_select_under_dynamic_struct_array_element_stays_in_element() {
+    let code = r#"
+    package PackageA {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        struct c_t {
+            wr   : logic   ,
+            flits: f_t<2>  ,
+        }
+    }
+    module Top (
+        j: input  logic    ,
+        k: input  logic<4> ,
+        o: output logic<19>,
+    ) {
+        var b: PackageA::c_t;
+        always_comb {
+            b                = 0;
+            b.flits[j][k+:2] = 2'b11;
+        }
+        assign o = b;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("j", Value::new(1, 1, false));
+        sim.set("k", Value::new(8, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x20000, 19, false),
+            "{config:?}"
+        );
+    }
+}

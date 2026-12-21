@@ -139,7 +139,10 @@ impl PartSelectPath {
             .chain(self.part_select.iter().map(|part| &part.r#type))
             .enumerate()
         {
-            consumed_dims += if part == last && (r#type.is_struct_union() || r#type.is_enum()) {
+            let selects_below_member = part == last
+                && select.0.len().saturating_sub(consumed_dims) > r#type.width.dims()
+                && (r#type.is_struct_union() || r#type.is_enum());
+            consumed_dims += if selects_below_member {
                 member_select_type(r#type).width.dims()
             } else {
                 r#type.width.dims()

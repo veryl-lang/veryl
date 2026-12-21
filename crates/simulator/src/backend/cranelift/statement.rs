@@ -224,18 +224,11 @@ impl ProtoAssignDynamicStatement {
         if !crate::wide_ops::fits_packed_width(self.dst_width) {
             return false;
         }
-        if self
-            .dynamic_select
-            .as_ref()
-            .is_some_and(|d| d.limit.is_some())
-        {
-            return false;
-        }
-        if let Some(ds) = self
-            .dynamic_select
-            .as_ref()
-            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
-        {
+        if let Some(ds) = self.dynamic_select.as_ref().filter(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 64)
+        }) {
             return ds.index_expr.width() <= 64
                 && ds.index_expr.can_build_binary()
                 && self.dst_index_expr.width() <= 64
@@ -293,11 +286,11 @@ impl ProtoAssignDynamicStatement {
         context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
-        if self
-            .dynamic_select
-            .as_ref()
-            .is_some_and(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
-        {
+        if self.dynamic_select.as_ref().is_some_and(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 64)
+        }) {
             return super::selection::assign_dynamic(self, context, builder);
         }
         // The narrow path below assumes a native (≤8-byte) dst; route the
@@ -1421,18 +1414,11 @@ impl ProtoAssignStatement {
         if !crate::wide_ops::fits_packed_width(self.dst_width) {
             return false;
         }
-        if self
-            .dynamic_select
-            .as_ref()
-            .is_some_and(|d| d.limit.is_some())
-        {
-            return false;
-        }
-        if let Some(ds) = self
-            .dynamic_select
-            .as_ref()
-            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128))
-        {
+        if let Some(ds) = self.dynamic_select.as_ref().filter(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 128)
+        }) {
             return ds.index_expr.width() <= 64
                 && ds.index_expr.can_build_binary()
                 && self.expr.can_build_binary();
@@ -1492,7 +1478,9 @@ impl ProtoAssignStatement {
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
         if self.dynamic_select.as_ref().is_some_and(|d| {
-            d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128)
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 128)
         }) {
             return super::selection::assign(self, context, builder);
         }

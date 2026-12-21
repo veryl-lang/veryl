@@ -14,6 +14,7 @@ pub(super) fn selected(expr: &ProtoExpression) -> Option<&ProtoDynamicBitSelect>
         | ProtoExpression::DynamicVariable { dynamic_select, .. } => {
             dynamic_select.as_deref().filter(|d| {
                 d.row_elements.is_some()
+                    || d.limit.is_some()
                     || (d.low_adjust != 0
                         && (d.window > 64
                             || matches!(expr, ProtoExpression::DynamicVariable { .. })
@@ -123,7 +124,18 @@ fn bounds(
     valid = builder.ins().band(valid, has_bits);
     let local = builder.ins().imul_imm_s(low, ds.elem_width as i64);
     let start = builder.ins().iadd(row, local);
-    let end = builder.ins().iconst(I64, (elements * ds.elem_width) as i64);
+    let end = match ds.limit.filter(|_| ds.row_elements.is_none()) {
+        Some(limit) => {
+            let end = (elements * ds.elem_width).min(limit as usize);
+            let below = builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, local, end as i64);
+            valid = builder.ins().band(valid, below);
+            end
+        }
+        None => elements * ds.elem_width,
+    };
+    let end = builder.ins().iconst(I64, end as i64);
     let available = builder.ins().isub(end, local);
     let window = builder.ins().iconst(I64, ds.window as i64);
     let count = builder.ins().isub(window, skip);
