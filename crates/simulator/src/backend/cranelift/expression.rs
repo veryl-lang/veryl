@@ -515,6 +515,9 @@ fn place_concat_element(
 
 impl ProtoExpression {
     pub fn can_build_binary(&self) -> bool {
+        if !crate::wide_ops::fits_packed_width(self.width()) {
+            return false;
+        }
         if let Some(ds) = super::selection::selected(self) {
             return ds.window > 0
                 && ds.index_expr.width() <= 64
