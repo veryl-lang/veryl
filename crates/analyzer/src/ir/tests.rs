@@ -2276,6 +2276,37 @@ fn struct_constructor() {
 }
 
 #[test]
+fn width_on_type_parameter() {
+    let code = r#"
+    module ModuleA #(
+        const A: type = logic<8>,
+        const B: type = A<4>,
+        const C: type = B<2, 3>,
+    ) (
+        a: input A,
+        b: input B,
+        c: input C,
+    ) {
+        let _b: logic = b[3][7];
+    }
+    "#;
+
+    let exp = r#"module ModuleA {
+  input var3(a): logic<8> = 8'hxx;
+  input var4(b): logic<4, 8> = 32'hxxxxxxxx;
+  input var5(c): logic<2, 3, 4, 8> = 192'hxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+  let var6(_b): logic = 1'hx;
+
+  comb {
+    var6 = var4[32'sh00000003][32'sh00000007];
+  }
+}
+"#;
+
+    check_ir(code, exp);
+}
+
+#[test]
 fn struct_port() {
     let code = r#"
     module ModuleA #(
