@@ -221,6 +221,9 @@ impl ProtoAssignDynamicStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if !crate::wide_ops::fits_packed_width(self.dst_width) {
+            return false;
+        }
         if let Some(ds) = self
             .dynamic_select
             .as_ref()
@@ -1408,6 +1411,9 @@ impl ProtoAssignStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
+        if !crate::wide_ops::fits_packed_width(self.dst_width) {
+            return false;
+        }
         if let Some(ds) = self
             .dynamic_select
             .as_ref()
