@@ -32306,8 +32306,7 @@ fn a_constant_index_write_after_a_dynamic_one_does_not_erase_it() {
 fn an_array_literal_wired_to_a_port_reaches_every_element() {
     // An array literal takes its shape from the destination, which for a port
     // connection is the child's port.  Without that it reaches the generic
-    // expression conversion, which has no `ArrayLiteral` arm and panics —
-    // `build` and `check` stay clean, only the native simulator dies.
+    // expression conversion, which cannot shape it and rejects the design.
     let code = r#"
     module Sub (
         a: input  logic<8> [4],

@@ -3328,11 +3328,15 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     parent_index_is_absolute_bits,
                 ) = {
                     let parent_scope = context.scope();
-                    let parent_meta = parent_scope.variable_meta.get(&parent_dst.id).unwrap();
+                    let unsupported = || SimulatorError::unsupported_description(&parent_dst.token);
+                    let parent_meta = parent_scope
+                        .variable_meta
+                        .get(&parent_dst.id)
+                        .ok_or_else(unsupported)?;
                     let parent_index = parent_dst
                         .index
                         .eval_value(&mut parent_scope.analyzer_context)
-                        .unwrap();
+                        .ok_or_else(unsupported)?;
 
                     let select = if !parent_dst.select.is_empty() {
                         parent_dst.select.eval_value(
