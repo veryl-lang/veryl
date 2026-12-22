@@ -30748,3 +30748,35 @@ fn bit_write_beyond_a_struct_variable() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn out_of_range_index_on_a_struct_array_variable_is_reported_once() {
+    let code = r#"
+    module ModuleA (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a       = '0;
+            a[2][3] = 1;
+        }
+        assign y = a;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(
+        matches!(
+            errors[..],
+            [AnalyzerError::InvalidSelect {
+                kind: crate::analyzer_error::InvalidSelectKind::OutOfRange { .. },
+                ..
+            }]
+        ),
+        "{errors:?}"
+    );
+}

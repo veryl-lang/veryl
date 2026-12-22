@@ -100,14 +100,15 @@ impl VarPathSelect {
                 // bounds-checks it against the member instead.
                 let mut r#type = comptime.r#type.clone();
                 if r#type.is_struct_union()
+                    && r#type.width().is_empty()
                     && let Some(element) = r#type.kind.width()
                 {
-                    let mut shape: Vec<Option<usize>> = r#type.width().iter().copied().collect();
-                    shape.push(Some(element));
                     r#type.flatten_struct_union_enum();
-                    r#type.set_concrete_width(Shape::new(shape));
+                    r#type.set_concrete_width(Shape::new(vec![Some(element)]));
                 }
-                width_select.eval_comptime(context, &r#type, false);
+                if !r#type.is_struct_union() || r#type.width().is_empty() {
+                    width_select.eval_comptime(context, &r#type, false);
+                }
             }
             comptime.r#type.array.drain(0..array_select.dimension());
 
