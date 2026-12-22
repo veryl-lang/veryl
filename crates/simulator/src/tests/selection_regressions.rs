@@ -2529,3 +2529,174 @@ fn part_select_under_dynamic_struct_array_element_stays_in_element() {
         );
     }
 }
+
+#[test]
+fn concat_destination_carry_is_read_before_the_assignment() {
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<9>,
+    ) {
+        var c: logic   ;
+        var a: logic<8>;
+        always_comb {
+            c      = 1;
+            {c, a} = {1'b0, x} + c;
+            o      = {c, a};
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("x", Value::new(0x12, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x013, 9, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_swaps_parts_of_one_variable() {
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var a: logic<8>;
+        always_comb {
+            a                = x;
+            {a[3:0], a[7:4]} = a;
+            o                = a;
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("x", Value::new(0x12, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x21, 8, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_swaps_two_variables() {
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<16>,
+    ) {
+        var a: logic<8>;
+        var b: logic<8>;
+        always_comb {
+            a      = x;
+            b      = 8'h34;
+            {a, b} = {b, a};
+            o      = {a, b};
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("x", Value::new(0x12, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x3412, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_with_a_dynamic_index_is_read_before_the_assignment() {
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<16>,
+    ) {
+        var m: logic<8> [2];
+        var b: logic<8>;
+        always_comb {
+            m[0]         = 8'h34;
+            m[1]         = 8'h56;
+            b            = x;
+            {m[x[0]], b} = {b, m[1]};
+            o            = {m[1], b};
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("x", Value::new(0x13, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x1356, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_swaps_two_registers() {
+    let code = r#"
+    module Top (
+        clk: input  clock    ,
+        rst: input  reset    ,
+        o  : output logic<16>,
+    ) {
+        var a: logic<8>;
+        var b: logic<8>;
+        always_ff {
+            if_reset {
+                a = 8'h12;
+                b = 8'h34;
+            } else {
+                {a, b} = {b, a};
+            }
+        }
+        assign o = {a, b};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clock = sim.get_clock("clk").unwrap();
+        let reset = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clock, &reset);
+        sim.step(&clock);
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x3412, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_swaps_two_variables_in_initial() {
+    let code = r#"
+    module Top {
+        initial {
+            var a: logic<8>;
+            var b: logic<8>;
+            a      = 8'h12;
+            b      = 8'h34;
+            {a, b} = {b, a};
+            $assert(a == 8'h34);
+            $assert(b == 8'h12);
+        }
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::Initial);
+        assert!(!sim.status.has_fatal(), "{config:?}");
+    }
+}
