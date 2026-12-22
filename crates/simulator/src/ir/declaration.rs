@@ -1507,6 +1507,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 let mut comb_statements = vec![];
                 let prev_in_comb = context.in_comb;
                 context.in_comb = true;
+                context.continuous_assign = x.continuous;
                 let mut conv_err = None;
                 for stmt in &x.statements {
                     match Conv::conv(context, stmt) {
@@ -1521,6 +1522,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     }
                 }
                 context.in_comb = prev_in_comb;
+                context.continuous_assign = false;
                 if let Some(e) = conv_err {
                     return Err(e);
                 }

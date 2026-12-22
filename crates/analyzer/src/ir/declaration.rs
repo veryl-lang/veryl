@@ -52,7 +52,10 @@ pub enum Declaration {
 
 impl Declaration {
     pub fn new_comb(statements: Vec<Statement>) -> Self {
-        Self::Comb(CombDeclaration { statements })
+        Self::Comb(CombDeclaration {
+            statements,
+            continuous: false,
+        })
     }
 
     pub fn new_ff(clock: FfClock, reset: Option<FfReset>, statements: Vec<Statement>) -> Self {
@@ -271,6 +274,7 @@ impl fmt::Display for ExternalDeclaration {
 #[derive(Clone)]
 pub struct CombDeclaration {
     pub statements: Vec<Statement>,
+    pub continuous: bool,
 }
 
 impl CombDeclaration {

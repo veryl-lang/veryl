@@ -5063,6 +5063,7 @@ fn conv_assign_statements_inner(
     {
         let in_initial = context.in_initial;
         let in_comb = context.in_comb;
+        let continuous = std::mem::take(&mut context.continuous_assign);
 
         // Array-shaped assignment (`assign out = arr;`, `s[0] = arr;`), which
         // the single-stmt conv path below can't address.
@@ -5470,13 +5471,15 @@ fn conv_assign_statements_inner(
                 )));
             }
         }
-        sample_overwritten_sources(context, &mut result);
+        if !continuous {
+            sample_overwritten_sources(context, &mut result);
+        }
         Ok(result)
     }
 }
 
 fn sample_overwritten_sources(context: &mut Context, stmts: &mut [ProtoStatement]) {
-    let mut written = vec![];
+    let mut written: HashMap<VarOffset, Vec<BitRange>> = HashMap::default();
     for stmt in stmts {
         let expr = match stmt {
             ProtoStatement::Assign(x) => &mut x.expr,
@@ -5486,20 +5489,26 @@ fn sample_overwritten_sources(context: &mut Context, stmts: &mut [ProtoStatement
         let mut reads = vec![];
         gather_bit_aware_expr_reads(expr, &mut reads);
         if reads.iter().any(|(read, read_range)| {
-            written.iter().any(|(write, write_range)| {
-                read == write && ranges_overlap(*read_range, *write_range)
+            written.get(read).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|range| ranges_overlap(*read_range, *range))
             })
         }) {
             *expr = crate::ir::expression::snapshot_expression(context, expr.clone());
         }
+        let mut writes = vec![];
         match stmt {
             ProtoStatement::AssignDynamic(x) => {
-                written.extend((0..x.dst_num_elements).map(|i| {
+                writes.extend((0..x.dst_num_elements).map(|i| {
                     let offset = x.dst_base.raw() + x.dst_stride * i as isize;
                     (VarOffset::new(x.dst_base.is_ff(), offset), None)
                 }));
             }
-            _ => gather_bit_aware_outputs(stmt, &mut written),
+            _ => gather_bit_aware_outputs(stmt, &mut writes),
+        }
+        for (write, range) in writes {
+            written.entry(write).or_default().push(range);
         }
     }
 }

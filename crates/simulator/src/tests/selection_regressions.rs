@@ -2700,3 +2700,67 @@ fn concat_destination_swaps_two_variables_in_initial() {
         assert!(!sim.status.has_fatal(), "{config:?}");
     }
 }
+
+#[test]
+fn concat_destination_of_a_continuous_assign_settles() {
+    let code = r#"
+    module Top (
+        x: input  logic<8> ,
+        o: output logic<24>,
+    ) {
+        var a: logic<8>;
+        var b: logic<8>;
+        var c: logic<8>;
+        assign {a, b, c} = {x, a + 8'd1, b + 8'd1};
+        assign o         = {a, b, c};
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze_top_allowing_unassign_variable(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x12, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x121314, 24, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_destination_in_a_function_called_by_a_continuous_assign() {
+    let code = r#"
+    module Top (
+        x: input  logic<8> ,
+        o: output logic<8> ,
+        p: output logic<8> ,
+    ) {
+        function swap (
+            i: input logic<16>,
+        ) -> logic<16> {
+            var a: logic<8>;
+            var b: logic<8>;
+            {a, b} = i;
+            {a, b} = {b, a};
+            return {a, b};
+        }
+        assign {o, p} = swap({x, 8'h34});
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("x", Value::new(0x12, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x34, 8, false),
+            "{config:?}"
+        );
+        assert_eq!(
+            sim.get("p").unwrap(),
+            Value::new(0x12, 8, false),
+            "{config:?}"
+        );
+    }
+}
