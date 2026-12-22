@@ -2621,24 +2621,26 @@ fn concat_destination_with_a_dynamic_index_is_read_before_the_assignment() {
         x: input  logic<8>,
         o: output logic<16>,
     ) {
-        var m: logic<8> [2];
+        var m: logic<8> [4];
         var b: logic<8>;
         always_comb {
-            m[0]         = 8'h34;
-            m[1]         = 8'h56;
-            b            = x;
-            {m[x[0]], b} = {b, m[1]};
-            o            = {m[1], b};
+            m[0]           = 8'h34;
+            m[1]           = 8'h45;
+            m[2]           = 8'h56;
+            m[3]           = 8'h67;
+            b              = x;
+            {m[x[1:0]], b} = {b, m[2]};
+            o              = {m[2], b};
         }
     }
     "#;
     for config in Config::all() {
         let mut sim = Simulator::new(analyze(code, &config), None);
-        sim.set("x", Value::new(0x13, 8, false));
+        sim.set("x", Value::new(0x12, 8, false));
         sim.step(&Event::clock(VarId::SYNTHETIC));
         assert_eq!(
             sim.get("o").unwrap(),
-            Value::new(0x1356, 16, false),
+            Value::new(0x1256, 16, false),
             "{config:?}"
         );
     }

@@ -7,9 +7,7 @@ use crate::ir::expression::{
     DynamicBitSelect, ExpressionContext, ProtoDynamicBitSelect, build_dynamic_write_select,
     build_linear_index_expr, inline_function_call,
 };
-use crate::ir::module::{
-    BitRange, gather_bit_aware_expr_reads, gather_bit_aware_outputs, ranges_overlap,
-};
+use crate::ir::module::{BitRange, gather_bit_aware_expr_reads, ranges_overlap};
 use crate::ir::partial_index::partial_index_base;
 use crate::ir::string_type_utils::{self, ProtoText, Text};
 use crate::ir::variable::{
@@ -5502,7 +5500,8 @@ fn sample_overwritten_sources(context: &mut Context, stmts: &mut [ProtoStatement
                     (VarOffset::new(x.dst_base.is_ff(), offset), None)
                 }));
             }
-            _ => gather_bit_aware_outputs(stmt, &mut writes),
+            ProtoStatement::Assign(x) => writes.push((x.dst, x.select)),
+            _ => {}
         }
         for (write, range) in writes {
             written.entry(write).or_default().push(range);
