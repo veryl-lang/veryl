@@ -35494,8 +35494,16 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
     // in SILENCE: no diagnostic, and the child ran at its default.
     //
     // The direct instantiation is the control; both must read 31.
+    //
+    // An alias of a generic package can name the package's generic parameter,
+    // so its target is known only with the generic arguments applied.
     let code = r#"
-    module Leaf #(
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
         param V: u32 = 0,
     ) (
         o: output logic<8>,
@@ -35516,14 +35524,27 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assign o = M as 16;
     }
     alias module WideAlias = Wide;
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
     module Top (
         direct: output logic<8> ,
         viaal : output logic<8> ,
+        viapkg: output logic<8> ,
         wdir  : output logic<16>,
         walias: output logic<16>,
     ) {
         inst ud: Leaf      #( V: 31 ) ( o: direct );
         inst ua: LeafAlias #( V: 31 ) ( o: viaal  );
+        inst up: Sub::<LeafPkg::<Leaf>> ( o: viapkg );
         inst uw: Wide      #( M: 16'habc, W: 16 ) ( o: wdir   );
         inst uv: WideAlias #( M: 16'habc, W: 16 ) ( o: walias );
     }
@@ -35538,6 +35559,72 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assert_eq!(sim.get("viaal").unwrap(), Value::new(31, 8, false));
         assert_eq!(sim.get("wdir").unwrap(), Value::new(0xabc, 16, false));
         assert_eq!(sim.get("walias").unwrap(), Value::new(0xabc, 16, false));
+        assert_eq!(sim.get("viapkg").unwrap(), Value::new(31, 8, false));
+    }
+}
+
+#[test]
+fn an_alias_module_resolves_through_a_default_generic_argument() {
+    // `given` is the control: the same package with its argument written out.
+    let code = r#"
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 1;
+    }
+    module Other for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 2;
+    }
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    package PartialPkg::<M: LeafProto, N: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = N;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
+    module Top (
+        given    : output logic<8>,
+        defaulted: output logic<8>,
+        partial  : output logic<8>,
+        direct   : output logic<8>,
+    ) {
+        inst ug: Sub::<LeafPkg::<Leaf>>     ( o: given     );
+        inst ud: Sub::<LeafPkg::<>>         ( o: defaulted );
+        inst up: Sub::<PartialPkg::<Other>> ( o: partial   );
+        inst ux: LeafPkg::<>::LEAF #( V: 31 ) ( o: direct  );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["given", "defaulted", "partial", "direct"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(32, 8, false),
+                "{name}, config={config:?}"
+            );
+        }
     }
 }
 
