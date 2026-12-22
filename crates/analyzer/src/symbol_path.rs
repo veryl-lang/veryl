@@ -6,11 +6,12 @@ use crate::scope;
 use crate::symbol::{
     DocComment, GenericInstanceProperty, GenericMap, Symbol, SymbolId, SymbolKind,
 };
-use crate::symbol_table;
+use crate::symbol_table::{self, ResolveResult};
 use crate::{SVec, svec};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
+use std::rc::Rc;
 use veryl_parser::resource_table::{self, PathId, StrId, TokenId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait as syntax_tree;
@@ -507,11 +508,35 @@ impl GenericSymbolPath {
         };
 
         let mut generic_maps = generic_maps.cloned().unwrap_or_default();
+        // `self` with the omitted generic arguments filled in, for lookup only:
+        // what is written in the path is left as it is.
+        let mut lookup = self.clone();
         for i in 0..self.len() {
             let symbol = symbol_table::resolve_generic_structural(
-                &self.slice(i),
+                &lookup.slice(i),
                 (scope, define_context.clone()),
             );
+
+            // An alias member is declared in terms of the generic parameters, so
+            // the ones left to their defaults have to be bound too.
+            let may_omit = match &symbol {
+                Ok(x) => x.found.kind.is_generic(),
+                Err(_) => !lookup.paths[i].arguments.is_empty(),
+            };
+            let (symbol, filled) = if (i + 1) < self.len()
+                && may_omit
+                && let Some((arguments, instance)) = lookup.resolve_default_arguments(
+                    i,
+                    scope,
+                    &define_context,
+                    &generic_maps,
+                    visited,
+                ) {
+                lookup.paths[i].arguments = arguments;
+                (Ok(instance), true)
+            } else {
+                (symbol, false)
+            };
 
             if let Ok(ref symbol) = symbol
                 && let Some(mut alias_target) = symbol.found.alias_target(false)
@@ -572,7 +597,10 @@ impl GenericSymbolPath {
 
             if let Some(path) = self.paths.get_mut(i) {
                 for arg in path.arguments.iter_mut() {
-                    arg.unalias(Some(&generic_maps));
+                    arg.unalias_inner(Some(&generic_maps), &mut visited.clone());
+                }
+                if !filled {
+                    lookup.paths[i].arguments.clone_from(&path.arguments);
                 }
 
                 if let Ok(ref symbol) = symbol
@@ -581,11 +609,58 @@ impl GenericSymbolPath {
                 {
                     let map = symbol
                         .found
-                        .generic_map(Some(symbol.found.id), &path.arguments);
+                        .generic_map(Some(symbol.found.id), &lookup.paths[i].arguments);
                     generic_maps.push(map);
                 }
             }
         }
+    }
+
+    /// The generic arguments of segment `i` with the omitted ones filled by their
+    /// defaults, and the generic instance they name. `None` if nothing is omitted
+    /// or there is no such instance.
+    fn resolve_default_arguments(
+        &self,
+        i: usize,
+        scope: scope::ScopeId,
+        define_context: &DefineContext,
+        generic_maps: &Vec<GenericMap>,
+        visited: &[SymbolId],
+    ) -> Option<(Vec<GenericSymbolPath>, Rc<ResolveResult>)> {
+        let root = (scope, define_context.clone());
+        let base = symbol_table::resolve_base_path(self, i, root.clone()).ok()?;
+        let base = &base.found;
+        // A default can refer to the component it belongs to.
+        if !base.kind.is_generic() || visited.contains(&base.id) {
+            return None;
+        }
+
+        let params = base.generic_parameters();
+        let omitted = params.get(self.paths[i].arguments.len()..)?;
+        if omitted.is_empty() {
+            return None;
+        }
+
+        let mut visited = visited.to_vec();
+        visited.push(base.id);
+
+        // Spelled the way the generic instance was registered.
+        let namespace = scope::namespace(scope, define_context);
+        let mut path = self.slice(i);
+        for (_, param) in omitted {
+            let mut arg = param.default_value.clone()?;
+            arg.qualify_default_argument(base, &namespace);
+            path.paths[i].arguments.push(arg);
+        }
+        for arg in &mut path.paths[i].arguments {
+            arg.unalias_inner(Some(generic_maps), &mut visited.clone());
+            if !base.is_global_function() {
+                arg.append_namespace_path(&namespace, &base.namespace);
+            }
+        }
+
+        let instance = symbol_table::resolve_generic_structural(&path, root).ok()?;
+        Some((path.paths.pop()?.arguments, instance))
     }
 
     pub fn to_literal(&self) -> Option<Literal> {
