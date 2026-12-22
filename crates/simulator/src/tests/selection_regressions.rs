@@ -2702,34 +2702,7 @@ fn concat_destination_swaps_two_variables_in_initial() {
 }
 
 #[test]
-fn concat_destination_of_a_continuous_assign_settles() {
-    let code = r#"
-    module Top (
-        x: input  logic<8> ,
-        o: output logic<24>,
-    ) {
-        var a: logic<8>;
-        var b: logic<8>;
-        var c: logic<8>;
-        assign {a, b, c} = {x, a + 8'd1, b + 8'd1};
-        assign o         = {a, b, c};
-    }
-    "#;
-    for config in Config::all() {
-        let ir = analyze_top_allowing_unassign_variable(code, &config, "Top").unwrap();
-        let mut sim = Simulator::new(ir, None);
-        sim.set("x", Value::new(0x12, 8, false));
-        sim.step(&Event::clock(VarId::SYNTHETIC));
-        assert_eq!(
-            sim.get("o").unwrap(),
-            Value::new(0x121314, 24, false),
-            "{config:?}"
-        );
-    }
-}
-
-#[test]
-fn concat_destination_in_a_function_called_by_a_continuous_assign() {
+fn concat_destination_swaps_two_variables_in_a_function() {
     let code = r#"
     module Top (
         x: input  logic<8> ,

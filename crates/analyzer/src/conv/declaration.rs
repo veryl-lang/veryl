@@ -1076,7 +1076,6 @@ impl Conv<&AssignDeclaration> for ir::Declaration {
                 });
                 Ok(ir::Declaration::Comb(ir::CombDeclaration {
                     statements: vec![statement],
-                    continuous: true,
                 }))
             }
         }
@@ -2880,10 +2879,7 @@ impl Conv<&ConnectDeclaration> for ir::DeclarationBlock {
             expand_connect(context, lhs, rhs, token)?
         };
 
-        let ret = ir::CombDeclaration {
-            statements,
-            continuous: false,
-        };
+        let ret = ir::CombDeclaration { statements };
         let ret = ir::Declaration::Comb(ret);
         Ok(ir::DeclarationBlock(vec![ret]))
     }

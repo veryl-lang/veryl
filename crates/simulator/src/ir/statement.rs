@@ -5063,7 +5063,6 @@ fn conv_assign_statements_inner(
     {
         let in_initial = context.in_initial;
         let in_comb = context.in_comb;
-        let continuous = std::mem::take(&mut context.continuous_assign);
 
         // Array-shaped assignment (`assign out = arr;`, `s[0] = arr;`), which
         // the single-stmt conv path below can't address.
@@ -5471,9 +5470,7 @@ fn conv_assign_statements_inner(
                 )));
             }
         }
-        if !continuous {
-            sample_overwritten_sources(context, &mut result);
-        }
+        sample_overwritten_sources(context, &mut result);
         Ok(result)
     }
 }

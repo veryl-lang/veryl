@@ -125,7 +125,6 @@ pub struct Context {
     /// into the current slot and pushes no write-log entry; see
     /// `ProtoAssignStatement::comb_direct`.
     pub in_comb: bool,
-    pub continuous_assign: bool,
     /// Next-slot mirrors of `comb_direct` writes, drained by the
     /// `Vec<ProtoStatement>` conversion that wraps the statement.
     pub comb_ff_mirror: Vec<ProtoStatement>,
