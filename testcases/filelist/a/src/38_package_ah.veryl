@@ -1,0 +1,3 @@
+package PackageAH for ProtoPackageAF {
+    alias module MODULE = ModuleAI;
+}

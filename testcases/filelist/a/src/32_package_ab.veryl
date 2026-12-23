@@ -1,0 +1,9 @@
+package PackageAB::<PKG: ProtoPackageV> {
+    alias package W = PKG::W_PKG;
+
+    function func_ab (
+        ab: input W::type_w,
+    ) -> W::type_w {
+        return ab;
+    }
+}

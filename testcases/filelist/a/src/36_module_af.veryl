@@ -1,0 +1,10 @@
+proto module ProtoModuleAF;
+
+proto package ProtoPackageAF {
+    alias module MODULE: ProtoModuleAF;
+}
+
+module ModuleAF::<PKG: ProtoPackageAF> {
+    alias module M = PKG::MODULE;
+    inst u: M;
+}
