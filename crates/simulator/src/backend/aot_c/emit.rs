@@ -1103,7 +1103,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                 VarOffset::Ff(_) => "ff_values",
                 VarOffset::Comb(_) => "comb_values",
             };
-            let idx = emit_expr(index_expr)?;
+            let idx = emit_index(index_expr)?;
             let max_idx = num_elements.saturating_sub(1);
             let t = next_wide_tmp();
             // Clamp the index once; the address below references `_wi{t}`,
@@ -1498,7 +1498,7 @@ fn wide_shift_amount(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     }
 }
 
-/// The count of a shift as a C `uint64_t`; see `load_shift_count` in the
+/// The count of a shift as a C `uint64_t`; see `load_saturated` in the
 /// Cranelift backend.
 fn wide_shift_count(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     let w = y.width();
@@ -3051,6 +3051,19 @@ fn width_mask(width: usize) -> u64 {
     }
 }
 
+/// An index expression as one word: a value past 64 bits becomes all ones,
+/// which every bounds check takes as out of range.
+fn emit_index(expr: &ProtoExpression) -> Option<String> {
+    let index = emit_expr(expr)?;
+    match expr.width() {
+        ..=64 => Some(index),
+        65..=128 => Some(format!(
+            "({{ unsigned __int128 _ix = {index}; (_ix >> 64) ? ~0ull : (uint64_t)_ix; }})"
+        )),
+        _ => None,
+    }
+}
+
 /// C test that a runtime index is inside its array, or `None` where the
 /// index's own width cannot reach past the last element.
 ///
@@ -4114,7 +4127,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
         return None;
     }
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
     // `eval_step` takes the dynamic select over `select`.  The width mask on
@@ -4231,7 +4244,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     let nb = native_bytes(a.dst_width);
     let nw = wide_words(nb);
     let max_idx = a.dst_num_elements.saturating_sub(1);
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let mut pre = String::new();
     // Mask into a fresh scratch — the source may alias a flat read, and the FF
     // slot must not be clobbered before commit.
@@ -9955,7 +9968,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nb = native_bytes(a.dst_width);
                 let nw = wide_words(nb);
                 let max_idx = a.dst_num_elements.saturating_sub(1);
-                let idx_str = emit_expr(&a.dst_index_expr)?;
+                let idx_str = emit_index(&a.dst_index_expr)?;
                 let dmask = wpack(nb, a.dst_width)?;
                 // `_pa` is the element byte-address; declared in the block below
                 // before the wide ops reference it.  `pre` (the RHS scratch)
@@ -10033,7 +10046,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 VarOffset::Ff(_) => unreachable!(),
             };
             let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-            let idx_str = emit_expr(&a.dst_index_expr)?;
+            let idx_str = emit_index(&a.dst_index_expr)?;
             let max_idx = a.dst_num_elements.saturating_sub(1);
             let addr = format!(
                 "(comb_values + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)",
@@ -12531,7 +12544,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let sel_str = emit_expr(&dyn_sel.index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let max_sel = dyn_sel.num_elements.saturating_sub(1);
@@ -12583,7 +12596,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             VarOffset::Ff(o) => ("ff_values", *o),
                             VarOffset::Comb(o) => ("comb_values", *o),
                         };
-                        let idx = emit_expr(index_expr)?;
+                        let idx = emit_index(index_expr)?;
                         let max_idx = num_elements.saturating_sub(1);
                         let addr = format!(
                             "({buf} + {base_off:#x} + (intptr_t){stride} * (intptr_t)_idx)"
@@ -12614,7 +12627,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12654,7 +12667,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12706,7 +12719,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 VarOffset::Ff(o) => ("ff_values", *o),
                 VarOffset::Comb(o) => ("comb_values", *o),
             };
-            let idx_str = emit_expr(index_expr)?;
+            let idx_str = emit_index(index_expr)?;
             // Clamp at the C level — interpreter uses
             // `min(num_elements-1)`.  We materialize the idx into a
             // GCC statement expression so the index_expr is evaluated

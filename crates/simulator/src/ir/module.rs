@@ -6117,8 +6117,9 @@ fn cond_hoist_transform(stmts: &mut Vec<ProtoStatement>, context: &mut Context) 
             ProtoStatement::If(if_stmt) => {
                 let body_jit = if_stmt.true_side.iter().all(|s| s.can_build_binary())
                     && if_stmt.false_side.iter().all(|s| s.can_build_binary());
+                // The temp holds one bit, so a wider condition would lose the rest.
                 let cond_jit = match &if_stmt.cond {
-                    Some(c) => c.can_build_binary(),
+                    Some(c) => c.width() == 1 && c.can_build_binary(),
                     None => false,
                 };
                 if !cond_jit {

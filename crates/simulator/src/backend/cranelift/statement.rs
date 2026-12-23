@@ -349,7 +349,7 @@ impl ProtoAssignDynamicStatement {
         }
 
         // Compute dynamic address
-        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let (idx_payload, idx_mask_xz) = build_index(&self.dst_index_expr, context, builder)?;
         let mut in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
 
         let max_idx = builder
@@ -620,7 +620,7 @@ impl ProtoAssignDynamicStatement {
         builder: &mut FunctionBuilder,
         guard: &mut Option<Block>,
     ) -> Option<cranelift::prelude::Value> {
-        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let (idx_payload, idx_mask_xz) = build_index(&self.dst_index_expr, context, builder)?;
         let in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
         let max_idx = builder
             .ins()
@@ -796,7 +796,7 @@ impl ProtoAssignDynamicStatement {
 
         let (payload, _mask_xz) = self.expr.build_binary(context, builder)?;
 
-        let (idx_payload, idx_mask_xz) = self.dst_index_expr.build_binary(context, builder)?;
+        let (idx_payload, idx_mask_xz) = build_index(&self.dst_index_expr, context, builder)?;
         let mut in_range = self.dst_in_range(idx_payload, idx_mask_xz, context, builder);
         let max_idx = builder
             .ins()

@@ -1243,8 +1243,7 @@ impl SystemFunctionCall {
                 format_str,
                 args,
             } => {
-                let val = condition.eval(mask_cache);
-                if val.payload_u64() == 0 {
+                if !condition.eval(mask_cache).is_true() {
                     let msg = format_assert_message(format_str, args, mask_cache);
                     match kind {
                         AssertKind::Fatal => status.record_fatal(msg),
@@ -3869,7 +3868,7 @@ impl AssignStatement {
 impl AssignDynamicStatement {
     pub fn eval_step(&self, mask_cache: &mut MaskCache) {
         let idx_val = self.dst_index_expr.eval(mask_cache);
-        let Some(idx) = idx_val.to_usize() else {
+        let Some(idx) = idx_val.to_usize_saturating() else {
             return;
         };
         // IEEE 1800-2023 11.5.1: a write through an out-of-range index has

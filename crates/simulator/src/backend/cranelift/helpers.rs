@@ -1,6 +1,7 @@
 //! Cranelift codegen helpers shared by `expression.rs` / `statement.rs`:
 //! wide 128-bit constants, masking, comparisons, wide-op helper calls.
 
+use super::expression::load_saturated;
 use super::runtime::{
     Context as CraneliftContext, HelperSig, alloc_wide_slot, call_helper_ret, call_helper_void,
 };
@@ -1275,6 +1276,26 @@ pub(crate) fn wide_any_xz(
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
+}
+
+/// An index expression as one word: a value past 64 bits becomes all ones,
+/// which every bounds check takes as out of range.  The mask stays as built.
+pub(crate) fn build_index(
+    expr: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
+    let (payload, mask_xz) = expr.build_binary(context, builder)?;
+    let index = if returns_wide_pointer(expr) {
+        load_saturated(builder, payload, expr.materialized_width())
+    } else if builder.func.dfg.value_type(payload) == I128 {
+        let (low, high) = builder.ins().isplit(payload);
+        let saturated = builder.ins().iconst(I64, -1);
+        builder.ins().select(high, saturated, low)
+    } else {
+        payload
+    };
+    Some((index, mask_xz))
 }
 
 /// Cranelift-side refinement of `ProtoExpression::builds_wide_pointer`:

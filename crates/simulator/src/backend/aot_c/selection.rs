@@ -108,7 +108,7 @@ pub(super) fn read(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> 
             num_elements,
             ..
         } => {
-            let index = emit_expr(index_expr)?;
+            let index = emit_index(index_expr)?;
             let base = pointer(*base_offset)?;
             (
                 format!("({base} + _array * {stride}ll)"),
@@ -256,7 +256,7 @@ pub(super) fn assign(a: &ProtoAssignStatement) -> Option<String> {
 }
 
 pub(super) fn assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<String> {
-    let index = emit_expr(&a.dst_index_expr)?;
+    let index = emit_index(&a.dst_index_expr)?;
     let base = pointer(a.dst_base)?;
     let outer = format!(
         "uint64_t _array = (uint64_t)({index}); if (_array >= {}ull) {{ }} else",
