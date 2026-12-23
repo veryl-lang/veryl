@@ -179,6 +179,8 @@ pub enum Expression {
         op: Op,
         y: Box<Expression>,
         operand_context: ExpressionContext,
+        /// Zero in place of an undefined result, for a two-state run.
+        two_state: bool,
     },
     Resize {
         x: Box<Expression>,
@@ -394,16 +396,21 @@ impl Expression {
                 op,
                 y,
                 operand_context,
+                two_state,
             } => {
                 let x = x.eval(mask_cache);
                 let y = y.eval(mask_cache);
-                op.eval_value_binary(
+                let mut value = op.eval_value_binary(
                     &x,
                     &y,
                     operand_context.width,
                     operand_context.signed,
                     mask_cache,
-                )
+                );
+                if *two_state {
+                    value.clear_xz();
+                }
+                value
             }
             Expression::Resize {
                 x,
@@ -2520,9 +2527,13 @@ impl ProtoExpression {
                         signed: expr_context.signed,
                     }
                 }
-                ProtoExpression::Value { value, .. } => Expression::Value {
-                    value: value.clone(),
-                },
+                ProtoExpression::Value { value, .. } => {
+                    let mut value = value.clone();
+                    if !use_4state {
+                        value.clear_xz();
+                    }
+                    Expression::Value { value }
+                }
                 ProtoExpression::Unary {
                     op,
                     x,
@@ -2576,6 +2587,7 @@ impl ProtoExpression {
                         op: *op,
                         y: Box::new(y),
                         operand_context,
+                        two_state: !use_4state && matches!(op, Op::Div | Op::Rem | Op::Pow),
                     }
                 }
                 ProtoExpression::Resize {
@@ -4973,6 +4985,13 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                 let x_kind = x.comptime().r#type.kind.clone();
                 let y_kind = y.comptime().r#type.kind.clone();
+                // What a wildcard match compares with, if it is a constant with
+                // x or z bits.
+                let pattern = (matches!(op, Op::EqWildcard | Op::NeWildcard)
+                    && y.comptime().is_const)
+                    .then(|| y.eval_value(&mut context.scope().analyzer_context))
+                    .flatten()
+                    .filter(Value::is_xz);
                 // Strings compared for equality compare their handles, each
                 // operand converted for its peer; any other operation reads a
                 // runtime `string` as bits.
@@ -5073,18 +5092,13 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                 if matches!(op, Op::EqWildcard | Op::NeWildcard)
                     && !context.config.use_4state
-                    && let ProtoExpression::Value {
-                        value: yv,
-                        width: y_width,
-                        ..
-                    } = &y
-                    && yv.is_xz()
+                    && let Some(pattern) = &pattern
                 {
                     return Ok(lower_wildcard_const_compare(
                         x,
                         *op,
-                        yv,
-                        *y_width,
+                        pattern,
+                        y.width(),
                         width,
                         expr_context,
                     ));
