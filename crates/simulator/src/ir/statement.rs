@@ -7,7 +7,7 @@ use crate::ir::expression::{
     DynamicBitSelect, ExpressionContext, ProtoDynamicBitSelect, build_dynamic_write_select,
     build_linear_index_expr, inline_function_call,
 };
-use crate::ir::module::BitRange;
+use crate::ir::module::{BitRange, gather_bit_aware_expr_reads, ranges_overlap};
 use crate::ir::partial_index::partial_index_base;
 use crate::ir::string_type_utils::{self, ProtoText, Text};
 use crate::ir::variable::{
@@ -5468,7 +5468,44 @@ fn conv_assign_statements_inner(
                 )));
             }
         }
+        sample_overwritten_sources(context, &mut result);
         Ok(result)
+    }
+}
+
+fn sample_overwritten_sources(context: &mut Context, stmts: &mut [ProtoStatement]) {
+    let mut written: HashMap<VarOffset, Vec<BitRange>> = HashMap::default();
+    for stmt in stmts {
+        let expr = match stmt {
+            ProtoStatement::Assign(x) => &mut x.expr,
+            ProtoStatement::AssignDynamic(x) => &mut x.expr,
+            _ => continue,
+        };
+        let mut reads = vec![];
+        gather_bit_aware_expr_reads(expr, &mut reads);
+        if reads.iter().any(|(read, read_range)| {
+            written.get(read).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|range| ranges_overlap(*read_range, *range))
+            })
+        }) {
+            *expr = crate::ir::expression::snapshot_expression(context, expr.clone());
+        }
+        let mut writes = vec![];
+        match stmt {
+            ProtoStatement::AssignDynamic(x) => {
+                writes.extend((0..x.dst_num_elements).map(|i| {
+                    let offset = x.dst_base.raw() + x.dst_stride * i as isize;
+                    (VarOffset::new(x.dst_base.is_ff(), offset), None)
+                }));
+            }
+            ProtoStatement::Assign(x) => writes.push((x.dst, x.select)),
+            _ => {}
+        }
+        for (write, range) in writes {
+            written.entry(write).or_default().push(range);
+        }
     }
 }
 
