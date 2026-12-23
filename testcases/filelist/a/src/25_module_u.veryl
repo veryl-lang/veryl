@@ -1,0 +1,6 @@
+module ModuleU::<PKG: ProtoPackageV> {
+    let _u: logic<8> = PackageT::<PKG>::func_t(0);
+}
+
+alias package V = PackageV::<8>;
+alias module U = ModuleU::<V>;

@@ -1,0 +1,9 @@
+package PackageX {
+    const X: u32 = 8;
+}
+
+function FuncX::<PKG: ProtoPackageV> (
+    x: input PKG::W_PKG::type_w,
+) -> PKG::W_PKG::type_w {
+    return x;
+}

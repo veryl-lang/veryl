@@ -1,0 +1,7 @@
+package PackageT::<PKG: ProtoPackageV> {
+    function func_t (
+        t: input PKG::W_PKG::type_w,
+    ) -> PKG::W_PKG::type_w {
+        return t;
+    }
+}

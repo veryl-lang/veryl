@@ -1,7 +1,7 @@
 use crate::AnalyzerError;
 use crate::namespace::Namespace;
 use crate::post_pass1_scope::{self, PostPass1Scope};
-use crate::symbol::{ParameterKind, Symbol, SymbolId, SymbolKind};
+use crate::symbol::{GenericMap, ParameterKind, Symbol, SymbolId, SymbolKind};
 use crate::symbol_path::{GenericSymbolPath, GenericSymbolPathNamespace, SymbolPath};
 use crate::symbol_table;
 use crate::{HashMap, HashSet};
@@ -191,12 +191,78 @@ impl TypeDag {
                 parent,
             } = cand
             {
+                if let Some(parent) = parent {
+                    self.insert_generic_path(&path, parent);
+                }
                 self.insert_path(*path, &namespace, &parent);
             }
         }
 
         symbol_table::resume_cache_clear();
         self.errors.drain(..).map(|x| x.into()).collect()
+    }
+
+    /// Insert edges for a path starting with a generic parameter, like
+    /// `PKG::ALIAS::x`. The alias is resolved to what the output refers to only
+    /// after the given arguments are applied.
+    fn insert_generic_path(&mut self, path: &GenericSymbolPath, parent: (SymbolId, Context)) {
+        // Most paths are not related to generic parameters. Return before cloning.
+        match symbol_table::resolve(&path.paths[0].base) {
+            Ok(x) if matches!(x.found.kind, SymbolKind::GenericParameter(_)) => {}
+            Ok(x) if x.found.alias_target(false).is_some() => {}
+            _ => return,
+        }
+
+        let mut path = path.clone();
+        path.unalias(None);
+
+        let Ok(head) = symbol_table::resolve(&path.paths[0].base) else {
+            return;
+        };
+        // A path of the generic parameter alone is skipped: it refers to the given
+        // argument itself, whose edge has already been inserted from `generic_maps`.
+        if path.len() < 2 || !matches!(head.found.kind, SymbolKind::GenericParameter(_)) {
+            return;
+        }
+        let Some(owner) = head.found.get_parent() else {
+            return;
+        };
+
+        for map in owner.generic_maps() {
+            let mut path = path.clone();
+            path.apply_map(std::slice::from_ref(&map));
+            let Some(namespace) = Namespace::from_token(path.paths[0].base) else {
+                continue;
+            };
+            path.unalias(None);
+
+            // A global function is emitted into its callers.
+            let parents = if owner.is_global_function() {
+                Self::get_callers(&map)
+            } else {
+                vec![parent.0]
+            };
+            for id in parents {
+                self.insert_path(path.clone(), &namespace, &Some((id, parent.1)));
+            }
+        }
+    }
+
+    fn get_callers(map: &GenericMap) -> Vec<SymbolId> {
+        let base = |id: SymbolId| match symbol_table::get_rc(id)?.kind {
+            SymbolKind::GenericInstance(ref x) => Some(x.base),
+            _ => Some(id),
+        };
+        match map
+            .id
+            .and_then(symbol_table::get_rc)
+            .map(|x| x.kind.clone())
+        {
+            Some(SymbolKind::GenericInstance(x)) => {
+                x.affiliation_symbols.into_iter().filter_map(base).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn is_written_in(symbol: &Symbol, path: &GenericSymbolPath) -> bool {

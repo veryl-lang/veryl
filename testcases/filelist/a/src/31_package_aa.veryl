@@ -1,0 +1,3 @@
+package PackageAA for ProtoPackageW {
+    type type_w = logic<8>;
+}

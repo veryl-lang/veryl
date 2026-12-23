@@ -1,0 +1,3 @@
+package PackageAD for ProtoPackageV {
+    alias package W_PKG = PackageAE;
+}
