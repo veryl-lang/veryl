@@ -2852,23 +2852,38 @@ fn emit_switch_via_br_table(
         return None;
     }
 
-    // Strip mask_xz so xz bits don't perturb the table index.
+    // A selector past 128 bits arrives as an address, not as a value.
+    if returns_wide_pointer(chain.selector) {
+        return None;
+    }
     let (sel_payload, sel_mask_xz) = chain.selector.build_binary(context, builder)?;
-    let sel_clean = if let Some(mask) = sel_mask_xz {
-        builder.ins().band_not(sel_payload, mask)
-    } else {
-        sel_payload
-    };
+    let sel_ty = builder.func.dfg.value_type(sel_payload);
+    let wide = sel_ty == I128;
+    // No arm matches a selector with x or z bits, or one past the table that
+    // the narrowing below could bring back into it.
+    let unknown = sel_mask_xz.map(|mask| icmp_const(builder, IntCC::NotEqual, mask, 0, wide));
+    let past = (chain.selector.width() > 32).then(|| {
+        icmp_const(
+            builder,
+            IntCC::UnsignedGreaterThan,
+            sel_payload,
+            max as u128,
+            wide,
+        )
+    });
     // `br_table` requires an I32 selector. Inputs may arrive as I64 (the
     // default scalar size) or I128 (wide selector); coerce.
-    let sel_ty = builder.func.dfg.value_type(sel_clean);
-    let sel_clean = if sel_ty == I32 {
-        sel_clean
+    let mut index = if sel_ty == I32 {
+        sel_payload
     } else if sel_ty.bits() > 32 {
-        builder.ins().ireduce(I32, sel_clean)
+        builder.ins().ireduce(I32, sel_payload)
     } else {
-        builder.ins().uextend(I32, sel_clean)
+        builder.ins().uextend(I32, sel_payload)
     };
+    for unmatched in [unknown, past].into_iter().flatten() {
+        let outside = builder.ins().iconst(I32, SWITCH_LOWER_LIMIT as i64);
+        index = builder.ins().select(unmatched, outside, index);
+    }
 
     let arm_blocks: Vec<_> = chain.arms.iter().map(|_| builder.create_block()).collect();
     let default_block = builder.create_block();
@@ -2886,7 +2901,7 @@ fn emit_switch_via_br_table(
     let default_call = builder.func.dfg.block_call(default_block, &[]);
     let jt_data = JumpTableData::new(default_call, &entries);
     let jt = builder.func.create_jump_table(jt_data);
-    builder.ins().br_table(sel_clean, jt);
+    builder.ins().br_table(index, jt);
 
     // load_cache is cleared at block boundaries, so an elided store
     // would leak a stale value into a sibling arm.
