@@ -29,6 +29,14 @@ pub(crate) fn comb_is_aot_native(ir: &Ir) -> bool {
             .is_some_and(|r| r.cell.get().is_some())
 }
 
+/// Whether `ir` runs its clocked events and comb as code of their own, which
+/// `Ir::detailed_stats` does not count.
+pub(crate) fn runs_whole(ir: &Ir) -> bool {
+    ir.whole_events
+        .iter()
+        .any(|(e, w)| !e.is_initial() && w.ready())
+}
+
 pub(crate) fn dataflow_on() -> bool {
     crate::ir::opt::dataflow::enabled()
 }
@@ -435,9 +443,11 @@ impl DualSimulator {
         // arms transform their storage independently (the JIT arm's
         // compiled-block structure keys a different schedule / different
         // defs disappear), so byte-identical buffers are no longer expected
-        // — compare per-variable through each arm's own meta instead.
+        // — compare per-variable through each arm's own meta instead.  Nor
+        // do dataflow cells store what they alone read.
         if crate::ir::comb_layout::enabled(self.jit.ir.use_4state)
             || crate::ir::opt::comb_fusion::enabled(self.jit.ir.use_4state)
+            || self.jit.ir.dataflow.is_some()
         {
             self.compare_vars_recursive(
                 &self.jit.ir.module_variables,
@@ -472,17 +482,24 @@ impl DualSimulator {
         // arms retire different defs (only the interp arm is CompiledBlock
         // free), so skip any element whose pointer lands in either arm's
         // fused set.
+        // Dataflow cells may keep cell-local values out of the buffer.
         let fused = |ir: &crate::ir::Ir, ptr: *mut u8| -> bool {
-            if ir.fused_comb_offsets.is_empty() {
-                return false;
-            }
             let base = ir.comb_values.as_ptr() as usize;
             let addr = ptr as usize;
             if addr < base || addr >= base + ir.comb_values.len() {
                 return false;
             }
             let off = (addr - base) as isize;
-            ir.fused_comb_offsets.contains(&off)
+            let localized = ir
+                .dataflow
+                .as_ref()
+                .and_then(|d| d.root_set())
+                .is_some_and(|d| {
+                    d.localized
+                        .iter()
+                        .any(|&(o, n)| o <= off && off < o + n as isize)
+                });
+            localized || ir.fused_comb_offsets.contains(&off)
         };
         let mut ids: Vec<_> = jit.variables.keys().collect();
         ids.sort();
@@ -618,6 +635,7 @@ mod interface_body;
 mod simulation;
 mod test_module_storage;
 mod testbench;
+mod wide_window;
 
 mod selection_regressions;
 

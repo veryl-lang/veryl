@@ -213,7 +213,7 @@ fn dynamic_array_write_rejects_unknown_index() {
                     ..Default::default()
                 };
                 let ir = analyze(&code, &config);
-                if use_jit {
+                if use_jit && !crate::tests::runs_whole(&ir) {
                     let (_, _, compiled, interpreted) = ir.detailed_stats();
                     assert!(compiled > 0);
                     assert_eq!(interpreted, 0);
@@ -312,7 +312,7 @@ fn packed_select_write_rejects_unknown_index() {
                 ..Default::default()
             };
             let ir = analyze(&code, &config);
-            if use_jit {
+            if use_jit && !crate::tests::runs_whole(&ir) {
                 let (_, _, compiled, interpreted) = ir.detailed_stats();
                 if (!array && width <= 128) || (array && width <= 64) {
                     assert!(compiled > 0 && interpreted == 0);

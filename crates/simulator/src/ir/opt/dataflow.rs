@@ -71,13 +71,21 @@ pub(crate) fn decline_reason(
         Some("no compiled backend".into())
     } else if config.aot_c && !crate::component::loader::native_loading_supported() {
         Some("native loading unsupported".into())
-    } else if config.use_4state {
+    } else if config.use_4state && !cells_take_4state(config) {
         Some("4-state".into())
     } else if required_comb_passes > 1 {
         Some(format!("{required_comb_passes} comb passes required"))
     } else {
         None
     }
+}
+
+/// Whether the compiled cells carry x and z bits.
+pub(crate) fn cells_take_4state(_config: &crate::ir::Config) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return !_config.aot_c && crate::backend::lir::events_enabled();
+    #[cfg(target_family = "wasm")]
+    false
 }
 
 /// Statements a cell may hold before it stops absorbing co-active nodes.
@@ -1077,8 +1085,7 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
     }
     // Storage no variable owns, such as an operand a selected write evaluates
     // once, gets a span of its own over the bytes its writers store, so it
-    // joins the plan as a variable would.  Plans are 2-state, so there is no
-    // X/Z half to cover.
+    // joins the plan as a variable would.
     untracked.sort_unstable();
     let starts: Vec<usize> = untracked.iter().map(|&(off, _, _)| off).collect();
     // Per writing statement, the widest store to each comb offset, gathered
@@ -1124,7 +1131,8 @@ fn stmt_io(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Vec<StmtIo>
         let writer = group.iter().find(|&&(_, _, w)| w).map(|&(_, i, _)| i);
         let span = match (writer, width) {
             (Some(i), Some(w)) => {
-                let span = (off, off + calc_native_bytes(w));
+                let nb = calc_native_bytes(w);
+                let span = (off, off + crate::ir::value_size(nb, inputs.use_4state));
                 if span.1 > next {
                     return bail(format_args!(
                         "statement {i} writes untracked comb {off:#x} over a claimed byte"
@@ -1737,10 +1745,77 @@ pub struct DataflowRt {
 #[cfg(not(target_family = "wasm"))]
 pub struct DataflowJit {
     /// `None` for a cell Cranelift could not compile; `interp` holds it.
+    /// Called through `call_cell`, not directly.
     pub funcs: Vec<Option<crate::FuncPtr>>,
     /// The cells the dispatcher interprets, with their statements.
     pub interp: Vec<(usize, Vec<ProtoStatement>)>,
+    /// `(offset, bytes)` the cells keep in registers, never stored.
+    pub localized: Vec<(isize, usize)>,
+    /// The whole settle loop over `table`, when every cell compiled.
+    pub dispatch: Option<crate::FuncPtr>,
+    whole: WholeSettle,
+    _table: Box<[crate::FuncPtr]>,
     _keepalive: Vec<memmap2::Mmap>,
+}
+
+/// All cells one after another for the whole-settle mode, compiled when
+/// something first asks for them.
+#[cfg(not(target_family = "wasm"))]
+struct WholeSettle {
+    stmts: std::sync::Arc<Vec<ProtoStatement>>,
+    config: crate::ir::Config,
+    /// Per cell, the ranges it keeps in registers.
+    locals: Vec<Vec<(isize, usize)>>,
+    code: std::sync::OnceLock<Option<WholeCode>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct WholeCode {
+    funcs: Vec<crate::FuncPtr>,
+    _keepalive: Vec<memmap2::Mmap>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl DataflowJit {
+    /// The functions that run every cell of `plan` in order, without marks.
+    pub fn whole(&self, plan: &DataflowPlan) -> Option<&[crate::FuncPtr]> {
+        let code = self.whole.code.get_or_init(|| self.whole.compile(plan));
+        code.as_ref().map(|c| &c.funcs[..])
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl WholeSettle {
+    fn compile(&self, plan: &DataflowPlan) -> Option<WholeCode> {
+        if !crate::backend::lir::events_enabled() {
+            return None;
+        }
+        // Whole cells only: what a cell leaves to others has to be stored.
+        type Part = (Vec<ProtoStatement>, Vec<(isize, usize)>);
+        let mut parts: Vec<Part> = Vec::new();
+        let most = crate::ir::module::jit_chunk_size();
+        for (cell, locals) in plan.cells.iter().zip(&self.locals) {
+            let fits = |p: &Part| p.0.len() + cell.len() <= most;
+            if !parts.last().is_some_and(fits) {
+                parts.push(Default::default());
+            }
+            let (body, dead) = parts.last_mut()?;
+            body.extend(cell.iter().map(|&i| self.stmts[i as usize].clone()));
+            dead.extend(locals);
+        }
+        let mut code = WholeCode {
+            funcs: Vec::new(),
+            _keepalive: Vec::new(),
+        };
+        for (body, dead) in parts.iter().filter(|p| !p.0.is_empty()) {
+            let four = self.config.use_4state;
+            let (f, keep) =
+                crate::backend::cranelift::runtime::build_word_settle(body, dead, four)?;
+            code.funcs.push(f);
+            code._keepalive.extend(keep);
+        }
+        Some(code)
+    }
 }
 
 /// Compile every cell with Cranelift, in parallel, to run until the `.so`
@@ -1748,12 +1823,38 @@ pub struct DataflowJit {
 #[cfg(not(target_family = "wasm"))]
 pub fn compile_jit(
     config: &crate::ir::Config,
-    stmts: &[ProtoStatement],
+    all: &std::sync::Arc<Vec<ProtoStatement>>,
     plan: &DataflowPlan,
+    localize: Option<&crate::backend::LocalizeInfo>,
 ) -> Option<DataflowJit> {
+    let stmts = &all[..];
     use crate::backend::cranelift::runtime::{CellWatch, build_cell_binary};
     let t = std::time::Instant::now();
     let n = plan.cells.len();
+    let locals: Vec<Vec<(isize, usize)>> = match localize {
+        Some(info) if crate::backend::native::cell_locals() => {
+            crate::backend::aot_c::emit::dataflow_cell_locals(stmts, plan, info)
+        }
+        _ => vec![Vec::new(); n],
+    };
+    let locals = &locals;
+    // Where each comparing cell's range shadows start, as the AOT-C settle
+    // lays them out past the dirty words.
+    let shadows: Vec<Option<u32>> = {
+        let mut at = (plan.words() * 8) as u32;
+        (0..n)
+            .map(|k| {
+                let b = &plan.boundary[k];
+                if b.is_empty() || plan.mark_always[k] {
+                    return None;
+                }
+                let here = at;
+                at += b.iter().map(|&(a, e)| e - a).sum::<u32>();
+                Some(here)
+            })
+            .collect()
+    };
+    let shadows = &shadows;
     let body = |k: usize| -> Vec<ProtoStatement> {
         plan.cells[k]
             .iter()
@@ -1778,8 +1879,25 @@ pub fn compile_jit(
                                     boundary: &plan.boundary[k],
                                     consumers: &plan.consumers[k],
                                     always: plan.mark_always[k],
+                                    shadow: shadows[k]
+                                        .filter(|_| crate::backend::native::enabled())
+                                        .map(|at| {
+                                            let r = plan.range_consumers.get(k);
+                                            (r.map_or(&[][..], |v| v.as_slice()), at)
+                                        }),
+                                    own: crate::backend::cranelift::runtime::cells_return_marks()
+                                        .then_some((k / 64) as u32),
                                 };
-                                build_cell_binary(config, body(k), &watch)
+                                crate::backend::native::census::record(
+                                    &format!("k{k}of{n}"),
+                                    &body(k),
+                                );
+                                crate::backend::cranelift::runtime::PERFMAP_CELL
+                                    .with(|c| c.set(Some((k, n))));
+                                let r = build_cell_binary(config, body(k), &watch, &locals[k]);
+                                crate::backend::cranelift::runtime::PERFMAP_CELL
+                                    .with(|c| c.set(None));
+                                r
                             })
                             .collect::<Vec<Compiled>>()
                     })
@@ -1815,9 +1933,44 @@ pub fn compile_jit(
             interp.len()
         );
     }
+    // An interpreted cell stores everything.
+    let mut localized: Vec<(isize, usize)> = locals
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| funcs[*k].is_some())
+        .flat_map(|(_, l)| l)
+        .map(|&(at, nb)| (at, crate::ir::value_size(nb, config.use_4state)))
+        .collect();
+    localized.sort_unstable();
+    let table: Box<[crate::FuncPtr]> = if interp.is_empty() && n > 0 {
+        funcs.iter().flatten().copied().collect()
+    } else {
+        Box::new([])
+    };
+    let dispatch = if table.is_empty() {
+        None
+    } else {
+        crate::backend::cranelift::runtime::build_cell_dispatcher(&table).map(|(f, m)| {
+            keep.extend(m);
+            f
+        })
+    };
     Some(DataflowJit {
         funcs,
         interp,
+        localized,
+        dispatch,
+        whole: WholeSettle {
+            stmts: all.clone(),
+            config: config.clone(),
+            // An interpreted cell reads what the others leave it.
+            locals: match table.is_empty() {
+                true => vec![Vec::new(); n],
+                false => locals.clone(),
+            },
+            code: Default::default(),
+        },
+        _table: table,
         _keepalive: keep,
     })
 }
@@ -2253,6 +2406,7 @@ mod tests {
         OwnerInputs {
             node_parent: vec![u32::MAX],
             node_path: vec![String::new()],
+            use_4state: false,
             comb_owner: (0..vars).map(|i| (i * 8, i * 8 + 1, 0)).collect(),
             ff_owner: FfOwner::default(),
             ff_node: Vec::new(),

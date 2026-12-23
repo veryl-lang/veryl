@@ -2,7 +2,7 @@
 //!
 //! `ProtoModule::conv` runs the top module's merged comb list through
 //! `analyze_dependency` → `reorder_by_level` → `dce_aggressive` → dead-var DCE
-//! → `try_jit_no_cache`. For a `veryl test` suite that instantiates one shared
+//! → chunk JIT. For a `veryl test` suite that instantiates one shared
 //! DUT per test, that whole chain is redundant work: every test tops out with a
 //! byte-identical comb list (same statements, same absolute offsets — cross-test
 //! relocation delta is zero) and identical event statements. The lower-level
@@ -12,7 +12,7 @@
 //! This cache memoises the entire chain, keyed by a structural fingerprint of
 //! the comb list plus a digest of the event statements and DCE protect set (the
 //! two inputs, besides the comb list, that dead-var DCE depends on). A hit
-//! returns the pre-JIT stmts, the pass count, the compiled `ProtoStatements`,
+//! returns the pre-JIT stmts, the pass count, the chunked settle's code,
 //! and the DCE dead-offset set, so the caller reproduces the exact miss-path
 //! result — including the in-place dead-var drop on the event statements.
 //!
@@ -24,7 +24,8 @@
 //! identify equivalent work within that session; the session fixes the IR and
 //! configuration, including the backend selection the content does not encode.
 
-use super::statement::{ProtoStatement, ProtoStatements};
+use super::comb_code::CombCode;
+use super::statement::ProtoStatement;
 use super::variable::VarOffset;
 use crate::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,16 +49,15 @@ pub struct CombPipeline {
     pub required_comb_passes: usize,
     /// Set when `required_comb_passes` is above one.
     pub multi_pass: Option<MultiPass>,
-    /// Compiled comb (`try_jit_no_cache` output). Its chunk artifacts bake in
+    /// The chunked settle of `pre_jit_stmts`. Its chunk artifacts bake in
     /// absolute offsets, valid verbatim because a key match implies an
-    /// identical comb layout (delta = 0). Mostly `Compiled(Arc)` blocks, so a
-    /// hit's clone is a handful of `Arc::clone`s, not a deep copy.
-    pub comb_statements: ProtoStatements,
+    /// identical comb layout (delta = 0).
+    pub comb_code: Arc<CombCode>,
     /// Dead offsets dropped by dead-var DCE. Re-applied to the caller's event
     /// statements on a hit so they match the miss path exactly.
     pub dead_offsets: Vec<VarOffset>,
     /// Comb relayout schedule (`VERYL_COMB_LAYOUT`): the memoised
-    /// `comb_statements`/`pre_jit_stmts` are already rewritten through it, so
+    /// `comb_code`/`pre_jit_stmts` are already rewritten through it, so
     /// the caller must replay it — like `dead_offsets` — on every structure
     /// the pipeline does not own (its event statements, the variable meta
     /// tree, external connects, derived-clock candidates).  The layout inputs

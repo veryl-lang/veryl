@@ -636,6 +636,7 @@ impl CmdTest {
                                     #[cfg(feature = "profile")]
                                     let t_build = std::time::Instant::now();
                                     let t0 = std::time::Instant::now();
+                                    veryl_simulator::timeline(format_args!("build_start {}", pending.test_name));
                                     let build_result = prepare_native_test(
                                         &pending.test_name,
                                         &pending.top,
@@ -672,6 +673,7 @@ impl CmdTest {
                                             // amortized by the cross-test chunk cache, so
                                             // run time is the stable per-test cost that
                                             // longest-first scheduling sorts on.
+                                            veryl_simulator::timeline(format_args!("run_start"));
                                             let t_run_sched = std::time::Instant::now();
                                             let timed = run_native_testbench_timed(
                                                 job.sim_ir,
@@ -679,6 +681,7 @@ impl CmdTest {
                                                 job.module_name,
                                             );
                                             run_secs = Some(t_run_sched.elapsed().as_secs_f64());
+                                            veryl_simulator::timeline(format_args!("run_end"));
                                             let result = timed.map(|(r, derive)| {
                                                 derive_secs = derive.as_secs_f64();
                                                 r

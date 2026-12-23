@@ -841,6 +841,9 @@ pub(crate) fn emit_wide_window_store(
     let flags = (u64::from(in_place) << 32) as i64;
     let (log_buf, log_and_flags) = match log {
         Some(off) => {
+            if let Some(r) = &mut context.log_reserve {
+                r.unbounded = true;
+            }
             let off = builder.ins().uextend(I64, off);
             let flags = builder.ins().iconst(I64, flags);
             (context.log_buf, builder.ins().bor(off, flags))
@@ -1143,6 +1146,97 @@ pub(crate) fn emit_wide_select_rmw(
     emit_wide_select_rmw_at(context, builder, old_ptr, src_ptr, amount, width, nb)
 }
 
+/// Largest buffer [`emit_wide_select_rmw_at_inline`] handles: its cost is
+/// a copy of every limb plus a fixed blend of the window's limbs.
+const WIDE_RMW_AT_INLINE_NB: usize = 256;
+
+/// [`emit_wide_select_rmw_at`] as limb code: copy `old`, then blend the
+/// window into the `ceil(width / 64) + 1` limbs it can touch, found from
+/// the runtime amount.  A limb past the buffer is redirected to a scratch
+/// word, so an out-of-range window changes nothing, as the helper's shift
+/// of the range mask out of the buffer does.
+fn emit_wide_select_rmw_at_inline(
+    builder: &mut FunctionBuilder,
+    old_ptr: CraneliftValue,
+    src_ptr: CraneliftValue,
+    amount: CraneliftValue,
+    width: usize,
+    nb: usize,
+) -> CraneliftValue {
+    let flags = MemFlagsData::trusted();
+    let n = nb / 8;
+    let dst = alloc_wide_slot(builder, nb);
+    for i in 0..n {
+        let off = (i * 8) as i32;
+        let v = builder.ins().load(I64, flags, old_ptr, off);
+        builder.ins().store(flags, v, dst, off);
+    }
+    let spill = alloc_wide_slot(builder, 8);
+    let ws = builder.ins().ushr_imm_u(amount, 6);
+    let bs = builder.ins().band_imm_u(amount, 63);
+    let c63 = builder.ins().iconst(I64, 63);
+    // `x >> 1 >> (63 - bs)` is `x >> (64 - bs)`, and 0 when `bs` is 0.
+    let inv = builder.ins().isub(c63, bs);
+    let k = width.div_ceil(64).min(n);
+    let limb_mask = |j: usize| -> u64 {
+        if j >= k {
+            0
+        } else if (j + 1) * 64 <= width {
+            u64::MAX
+        } else {
+            (1u64 << (width - j * 64)) - 1
+        }
+    };
+    let mut prev: Option<(CraneliftValue, u64)> = None;
+    for j in 0..=k {
+        let (lo, m_lo) = if j < k {
+            let v = builder.ins().load(I64, flags, src_ptr, (j * 8) as i32);
+            (Some(v), limb_mask(j))
+        } else {
+            (None, 0)
+        };
+        let carry = |builder: &mut FunctionBuilder, x: CraneliftValue| {
+            let x = builder.ins().ushr_imm_u(x, 1);
+            builder.ins().ushr(x, inv)
+        };
+        let mut part = lo.map(|v| builder.ins().ishl(v, bs));
+        let mut mask = (m_lo != 0).then(|| {
+            let c = builder.ins().iconst(I64, m_lo as i64);
+            builder.ins().ishl(c, bs)
+        });
+        if let Some((h, m_hi)) = prev {
+            let p = carry(builder, h);
+            part = Some(match part {
+                Some(q) => builder.ins().bor(q, p),
+                None => p,
+            });
+            let c = builder.ins().iconst(I64, m_hi as i64);
+            let mh = carry(builder, c);
+            mask = Some(match mask {
+                Some(q) => builder.ins().bor(q, mh),
+                None => mh,
+            });
+        }
+        prev = lo.map(|v| (v, m_lo));
+        let (Some(part), Some(mask)) = (part, mask) else {
+            continue;
+        };
+        let t = builder.ins().iadd_imm_u(ws, j as i64);
+        let inb = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, t, n as i64);
+        let byte = builder.ins().ishl_imm_u(t, 3);
+        let at = builder.ins().iadd(dst, byte);
+        let addr = builder.ins().select(inb, at, spill);
+        let old = builder.ins().load(I64, flags, addr, 0);
+        let keep = builder.ins().band_not(old, mask);
+        let put = builder.ins().band(part, mask);
+        let v = builder.ins().bor(keep, put);
+        builder.ins().store(flags, v, addr, 0);
+    }
+    dst
+}
+
 /// [`emit_wide_select_rmw`] with a runtime low bit: `dst[amount +: width] =
 /// src`.  A runtime offset rules out the constant-folded limb form, so this
 /// is always the wide-helper sequence.
@@ -1155,6 +1249,9 @@ pub(crate) fn emit_wide_select_rmw_at(
     width: usize,
     nb: usize,
 ) -> CraneliftValue {
+    if crate::backend::native::enabled() && nb.is_multiple_of(8) && nb <= WIDE_RMW_AT_INLINE_NB {
+        return emit_wide_select_rmw_at_inline(builder, old_ptr, src_ptr, amount, width, nb);
+    }
     let nb_val = builder.ins().iconst(I32, nb as i64);
     let rmask = emit_wide_fill_ones(context, builder, nb, width);
     call_helper_void(

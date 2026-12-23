@@ -20,10 +20,16 @@ use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 pub mod aot_c;
 #[cfg(not(target_family = "wasm"))]
+mod code_memory;
+#[cfg(not(target_family = "wasm"))]
 pub mod cranelift;
 #[cfg(not(target_family = "wasm"))]
 pub mod eq_chain;
 pub mod inst;
+#[cfg(not(target_family = "wasm"))]
+pub mod lir;
+#[cfg(not(target_family = "wasm"))]
+pub mod native;
 pub mod registry;
 
 /// Comb offsets the AOT-C emitter must not localize + runtime-indexed array

@@ -113,6 +113,13 @@ pub struct LayoutInputs {
     pub extra_offsets: Vec<VarOffset>,
 }
 
+/// Whether the parent compiles the statements of its instances, not code
+/// each of them built.
+pub fn expands(config: &crate::ir::Config) -> bool {
+    enabled(config.use_4state)
+        || config.use_4state && crate::ir::opt::dataflow::cells_take_4state(config)
+}
+
 /// Default-on for 2-state storage; `VERYL_COMB_LAYOUT=0` opts out.  Off on
 /// wasm, which has no AOT-C backend to profit from the reordering.
 pub fn enabled(use_4state: bool) -> bool {
@@ -170,7 +177,7 @@ pub fn collect_meta_units_tree(
 ///
 /// A CB's baked artifact freezes its entire touched span into one rigid
 /// unit.  The expanded originals remap freely; the normal chunk compilation
-/// downstream (the pipeline's `try_jit_no_cache` for comb, the caller's
+/// downstream (the pipeline's chunks for comb, the caller's
 /// `try_jit` for events) rebuilds artifacts from the remapped statements,
 /// trading one redundant inst-chunk compile per process for a
 /// variable-granular schedule.

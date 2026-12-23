@@ -12896,6 +12896,55 @@ fn local_sets_of(units: &[&[&ProtoStatement]]) -> Vec<HashSet<(isize, usize)>> {
     sets
 }
 
+/// The unit of skipping is the cell, but a large cell is emitted as parts of
+/// at most this many statements, each a function with its own locals: one
+/// function holding thousands of locals spills most of them.
+const DATAFLOW_PART_LEN: usize = 128;
+
+/// `(cell, statements)` per part, in cell order.
+fn dataflow_parts<'a>(
+    cells: &'a [Vec<&'a ProtoStatement>],
+) -> Vec<(usize, &'a [&'a ProtoStatement])> {
+    cells
+        .iter()
+        .enumerate()
+        .flat_map(|(k, c)| {
+            if c.is_empty() {
+                vec![(k, &c[..])]
+            } else {
+                c.chunks(DATAFLOW_PART_LEN).map(|p| (k, p)).collect()
+            }
+        })
+        .collect()
+}
+
+/// Per dataflow cell, the comb ranges `(offset, bytes)` the AOT-C settle
+/// keeps in locals: the same analysis as `emit_dataflow_function`, so a
+/// backend that keeps them in registers leaves the same bytes stale.
+pub fn dataflow_cell_locals(
+    stmts: &[ProtoStatement],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+    info: &crate::backend::LocalizeInfo,
+) -> Vec<Vec<(isize, usize)>> {
+    let cells: Vec<Vec<&ProtoStatement>> = plan
+        .cells
+        .iter()
+        .map(|c| c.iter().map(|&i| &stmts[i as usize]).collect())
+        .collect();
+    let parts = dataflow_parts(&cells);
+    set_localize_blocklist(info.0.clone(), info.1.clone());
+    let sets = local_sets_of(&parts.iter().map(|p| p.1).collect::<Vec<_>>());
+    clear_localize_blocklist();
+    let mut out = vec![Vec::new(); cells.len()];
+    for ((k, _), set) in parts.iter().zip(sets) {
+        out[*k].extend(set);
+    }
+    for v in &mut out {
+        v.sort_unstable();
+    }
+    out
+}
+
 /// Compares the watched range `[a, a + len)` with its shadow copy and sets
 /// `marks` when they differ. For a short range whose readers are all in the
 /// current dirty word, merge the mask into the register returned by the cell.
@@ -12958,22 +13007,7 @@ fn emit_dataflow_cells(
         .iter()
         .map(|c| c.iter().map(|&i| &stmts[i as usize]).collect())
         .collect();
-    // The unit of skipping is the cell, but a large cell is emitted as parts
-    // of at most this many statements, each a function with its own locals:
-    // one function holding thousands of locals spills most of them.
-    const PART_LEN: usize = 128;
-    // `(cell, statements)` per part, in cell order.
-    let parts: Vec<(usize, &[&ProtoStatement])> = cells
-        .iter()
-        .enumerate()
-        .flat_map(|(k, c)| {
-            if c.is_empty() {
-                vec![(k, &c[..])]
-            } else {
-                c.chunks(PART_LEN).map(|p| (k, p)).collect()
-            }
-        })
-        .collect();
+    let parts = dataflow_parts(&cells);
     // A small comb also gets a whole-settle entry that runs every statement
     // with no per-cell test, compare or mark, for the runtime to pick when
     // most cells run anyway.  Its parts cut the cells' concatenated order.
@@ -12989,7 +13023,7 @@ fn emit_dataflow_cells(
     } else {
         Vec::new()
     };
-    let coarse_parts: Vec<&[&ProtoStatement]> = all.chunks(PART_LEN).collect();
+    let coarse_parts: Vec<&[&ProtoStatement]> = all.chunks(DATAFLOW_PART_LEN).collect();
     let local_sets = local_sets_of(&parts.iter().map(|p| p.1).collect::<Vec<_>>());
     // A whole-settle part keeps in locals only what a cell's part does too:
     // a byte crossing cells must reach the buffer, because a settle that

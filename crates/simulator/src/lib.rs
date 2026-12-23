@@ -44,3 +44,37 @@ mod tests;
 
 type HashMap<K, V> = fxhash::FxHashMap<K, V>;
 type HashSet<V> = fxhash::FxHashSet<V>;
+
+/// Local diagnostic: `VERYL_TIMELINE=1` prints `TL <unix_s> <event>` to stderr.
+#[cfg(not(target_family = "wasm"))]
+pub fn timeline(ev: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VERYL_TIMELINE").is_ok()) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        eprintln!("TL {t:.3} {ev}");
+    }
+    // Local diagnostic: `VERYL_PERF_CTL=<ctl fifo>:<ack fifo>` drives
+    // `perf stat/record --delay=-1 --control fifo:...` so the counters
+    // cover the simulation only.
+    let ev = ev.to_string();
+    let cmd = match ev.as_str() {
+        "run_start" => "enable",
+        "run_end" => "disable",
+        _ => return,
+    };
+    if let Ok(v) = std::env::var("VERYL_PERF_CTL") {
+        use std::io::{Read, Write};
+        if let Some((ctl, ack)) = v.split_once(':') {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(ctl) {
+                let _ = writeln!(f, "{cmd}");
+            }
+            if let Ok(mut f) = std::fs::File::open(ack) {
+                let mut buf = [0u8; 5];
+                let _ = f.read(&mut buf);
+            }
+        }
+    }
+}

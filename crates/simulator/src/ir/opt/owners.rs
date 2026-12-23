@@ -99,6 +99,7 @@ impl Tour {
 /// prepared by the caller (`ProtoModule::conv`) from `ModuleVariableMeta`.
 #[derive(Clone)]
 pub struct OwnerInputs {
+    pub use_4state: bool,
     /// Parent per node; the root's parent is `u32::MAX`.
     pub node_parent: Vec<u32>,
     /// Hierarchical path per node (diagnostics).
@@ -512,6 +513,7 @@ pub fn build_inputs(
     merge_ranges(&mut event_written_comb);
     ff_next_alias.sort_unstable();
     OwnerInputs {
+        use_4state,
         node_parent,
         node_path,
         comb_owner,
@@ -659,6 +661,7 @@ mod tests {
         // moves to [0, 8).  The dead temp at [8, 16), adopted by node 3, is
         // placed nowhere and must not claim node 1's new bytes.
         let mut ci = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0, 0],
             node_path: vec![String::new(); 4],
             comb_owner: vec![(0, 8, 1), (8, 16, 3), (16, 24, 2)],

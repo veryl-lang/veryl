@@ -4,7 +4,8 @@
 use super::helpers::*;
 use super::runtime::{
     Context as CraneliftContext, MARK_COMPARE_MAX_BYTES, emit_inline_write_log_push,
-    emit_inline_write_log_push_wide, load_pieces, scratch_mark, scratch_release,
+    emit_inline_write_log_push_wide, load_pieces, load_word, scratch_mark, scratch_release,
+    words_differ,
 };
 use crate::backend::eq_chain::{EqChain, case_as_eq_chain, collect_eq_chain};
 use crate::ir::variable::native_bytes as calc_native_bytes;
@@ -1104,8 +1105,14 @@ impl ProtoForStatement {
         Self::store_counter(context, builder, i_cur, base_addr, var_mem_offset, nb);
         context.load_cache.clear();
 
+        if let Some(r) = &mut context.log_reserve {
+            r.loop_depth += 1;
+        }
         for s in &self.body {
             s.build_binary(context, builder, false)?;
+        }
+        if let Some(r) = &mut context.log_reserve {
+            r.loop_depth -= 1;
         }
 
         let step_c = builder.ins().iconst(I64, step_val as i64);
@@ -1320,31 +1327,65 @@ impl ProtoStatement {
         is_last: bool,
         (a, b, words): crate::ir::opt::dataflow::MarkSpan,
     ) -> Option<()> {
-        let flags = MemFlagsData::trusted();
+        // Whole words of the store, so the new value is the one stored.
+        let stored = match self {
+            ProtoStatement::Assign(x) if !context.use_4state && x.dst.raw() >= 0 => {
+                let lo = x.dst.raw() as u32;
+                Some((lo, lo + calc_native_bytes(x.dst_width) as u32))
+            }
+            _ => None,
+        };
+        let (a, b) = stored.map_or((a, b), |(lo, hi)| (a.max(lo), b.min(hi)));
         let compare = b - a <= MARK_COMPARE_MAX_BYTES;
-        let pieces = if compare {
-            load_pieces(a, b)
-        } else {
-            Vec::new()
+        let pieces: Vec<(u32, cranelift::prelude::Type, u64)> = match stored {
+            _ if !compare => Vec::new(),
+            None => load_pieces(a, b)
+                .into_iter()
+                .map(|(o, ty)| (o, ty, u64::MAX))
+                .collect(),
+            Some((lo, hi)) => load_pieces(lo, hi)
+                .into_iter()
+                .filter(|&(o, ty)| o < b && a < o + ty.bytes())
+                .map(|(o, ty)| {
+                    let read = |k: &u32| (a..b).contains(&(o + k));
+                    let m = if (0..ty.bytes()).all(|k| read(&k)) {
+                        u64::MAX
+                    } else {
+                        (0..ty.bytes())
+                            .filter(read)
+                            .fold(0, |m, k| m | 0xff << (8 * k))
+                    };
+                    (o, ty, m)
+                })
+                .collect(),
         };
         let before: Vec<CraneliftValue> = pieces
             .iter()
-            .map(|&(o, ty)| builder.ins().load(ty, flags, context.comb_values, o as i32))
+            .map(|&(o, ty, _)| load_word(builder, ty, context.comb_values, o as i32))
             .collect();
         self.build_binary_body(context, builder, is_last)?;
         let changed = compare.then(|| {
-            let mut acc = builder.ins().iconst(I64, 0);
-            for (&(o, ty), &old) in pieces.iter().zip(&before) {
-                let new = builder.ins().load(ty, flags, context.comb_values, o as i32);
-                let x = builder.ins().bxor(old, new);
-                let x = if ty == I64 {
-                    x
-                } else {
-                    builder.ins().uextend(I64, x)
-                };
-                acc = builder.ins().bor(acc, x);
-            }
-            builder.ins().icmp_imm_u(IntCC::NotEqual, acc, 0)
+            // A store that fills its slot keeps whatever the value has above
+            // it; the cached copy is the value as it reads back.
+            let cached = match self {
+                ProtoStatement::Assign(x)
+                    if stored.is_some_and(|(lo, hi)| hi - lo <= 8)
+                        && !context.disable_load_cache =>
+                {
+                    context.load_cache.get(&x.dst).map(|c| c.0)
+                }
+                _ => None,
+            };
+            let words: Vec<(CraneliftValue, CraneliftValue, u64)> = pieces
+                .iter()
+                .zip(&before)
+                .map(|(&(o, ty, m), &old)| {
+                    let new = cached
+                        .unwrap_or_else(|| load_word(builder, ty, context.comb_values, o as i32));
+                    (old, new, m)
+                })
+                .collect();
+            words_differ(builder, &words)
         });
         emit_set_dirty(context, builder, changed, &words);
         Some(())
@@ -1869,10 +1910,17 @@ impl ProtoAssignStatement {
             // — the FF current slot is owned by ff_commit_from_log
             // replay, and an intra-cycle write would corrupt OLD-value
             // reads (NBA violation).
+            let local = match cache_key {
+                crate::ir::VarOffset::Comb(o) if !emit_log && !wide => {
+                    context.locals.get(&o).copied()
+                }
+                _ => None,
+            };
             let skip_store = (context.store_elim_enabled
                 && !context.disable_load_cache
                 && context.store_elim_offsets.contains(&cache_key))
-                || is_packed_ff;
+                || is_packed_ff
+                || local.is_some();
 
             // Writer-side mask is redundant when the post-rhs_select
             // payload is provably narrow-clean.  Two cases:
@@ -2011,6 +2059,9 @@ impl ProtoAssignStatement {
             };
             if !is_packed_ff {
                 context.load_cache.insert(cache_key, (fwd_p, fwd_m));
+            }
+            if let Some(var) = local {
+                builder.def_var(var, fwd_p);
             }
 
             // Write-log push (dual-write for unpacked FFs).  fwd_p is
@@ -2541,7 +2592,7 @@ impl ProtoIfStatement {
             x.build_binary(context, builder, is_last)?;
         }
         if is_last {
-            builder.ins().return_(&[]);
+            emit_return(context, builder);
         } else {
             builder.ins().jump(final_block, &[]);
         }
@@ -2555,7 +2606,7 @@ impl ProtoIfStatement {
             x.build_binary(context, builder, is_last)?;
         }
         if is_last {
-            builder.ins().return_(&[]);
+            emit_return(context, builder);
         } else {
             builder.ins().jump(final_block, &[]);
         }
@@ -2898,7 +2949,7 @@ fn emit_switch_via_br_table(
             s.build_binary(context, builder, last)?;
         }
         if is_last {
-            builder.ins().return_(&[]);
+            emit_return(context, builder);
         } else {
             builder.ins().jump(final_block, &[]);
         }
@@ -2912,7 +2963,7 @@ fn emit_switch_via_br_table(
         s.build_binary(context, builder, last)?;
     }
     if is_last {
-        builder.ins().return_(&[]);
+        emit_return(context, builder);
     } else {
         builder.ins().jump(final_block, &[]);
     }
@@ -2975,7 +3026,7 @@ impl ProtoCaseStatement {
                 s.build_binary(context, builder, last)?;
             }
             if is_last {
-                builder.ins().return_(&[]);
+                emit_return(context, builder);
             } else {
                 builder.ins().jump(final_block, &[]);
             }
@@ -2990,7 +3041,7 @@ impl ProtoCaseStatement {
             s.build_binary(context, builder, last)?;
         }
         if is_last {
-            builder.ins().return_(&[]);
+            emit_return(context, builder);
         } else {
             builder.ins().jump(final_block, &[]);
         }
@@ -3034,7 +3085,7 @@ pub(super) fn emit_ff_mark_readers(
 /// The dirty words of the cells reading FF bytes `span`.  An unknown span
 /// takes every FF reader: the event still counts as marking its pushes, so
 /// nothing compares them at commit.
-fn ff_reader_words(
+pub(crate) fn ff_reader_words(
     context: &CraneliftContext,
     span: Option<(u32, u32)>,
 ) -> Option<Vec<(u32, u64)>> {
@@ -3049,22 +3100,67 @@ fn ff_static_span(offset: i32, nb: usize) -> Option<(u32, u32)> {
     Some((lo, lo.checked_add(u32::try_from(nb).ok()?)?))
 }
 
-/// ORs `words` into the dirty words the write log header points at when
-/// `cond` holds.  A null pointer (no dataflow settle at run time) skips them.
 fn emit_set_dirty(
-    context: &CraneliftContext,
+    context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
     cond: Option<CraneliftValue>,
     words: &[(u32, u64)],
 ) {
+    emit_set_dirty_storing(context, builder, cond, words, |_| {});
+}
+
+/// ORs `words` into the dirty words the write log header points at when
+/// `cond` holds, and runs `store` at least then.  A null pointer (no
+/// dataflow settle at run time) skips the words.
+pub(crate) fn emit_set_dirty_storing(
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+    cond: Option<CraneliftValue>,
+    words: &[(u32, u64)],
+    store: impl FnOnce(&mut FunctionBuilder),
+) {
     use crate::ir::write_log::WRITE_LOG_OFFSET_DF_DIRTY;
+    if let Some(dirty) = context.dirty_ptr
+        && words.iter().all(|&(w, _)| (w as usize) < DIRTY_SINK_WORDS)
+    {
+        let flags = MemFlagsData::trusted();
+        let mark = builder.create_block();
+        let done = builder.create_block();
+        match cond {
+            Some(c) => {
+                builder.ins().brif(c, mark, &[], done, &[]);
+            }
+            None => {
+                builder.ins().jump(mark, &[]);
+            }
+        }
+        builder.switch_to_block(mark);
+        store(builder);
+        for &(w, m) in words {
+            let woff = (w * 8) as i32;
+            let v = builder.ins().load(I64, flags, dirty, woff);
+            let v = builder.ins().bor_imm_u(v, m as i64);
+            builder.ins().store(flags, v, dirty, woff);
+        }
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        return;
+    }
+    store(builder);
     let flags = MemFlagsData::trusted();
     let dirty = builder
         .ins()
         .load(I64, flags, context.log_buf, WRITE_LOG_OFFSET_DF_DIRTY);
     let live = builder.ins().icmp_imm_u(IntCC::NotEqual, dirty, 0);
     let take = match cond {
-        Some(c) => builder.ins().band(c, live),
+        Some(c) => {
+            let c = if builder.func.dfg.value_type(c) == I64 {
+                builder.ins().icmp_imm_u(IntCC::NotEqual, c, 0)
+            } else {
+                c
+            };
+            builder.ins().band(c, live)
+        }
         None => live,
     };
     let mark = builder.create_block();
@@ -3079,6 +3175,20 @@ fn emit_set_dirty(
     }
     builder.ins().jump(done, &[]);
     builder.switch_to_block(done);
+}
+
+pub(super) fn emit_return(_context: &mut CraneliftContext, builder: &mut FunctionBuilder) {
+    builder.ins().return_(&[]);
+}
+
+pub(crate) const DIRTY_SINK_WORDS: usize = 1 << 16;
+
+/// Where event code marks when no dataflow settle runs: written, never read.
+pub(crate) fn dirty_sink() -> *mut u64 {
+    static SINK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SINK.get_or_init(|| {
+        Box::leak(vec![0u64; DIRTY_SINK_WORDS].into_boxed_slice()).as_mut_ptr() as usize
+    }) as *mut u64
 }
 
 /// The bytes an FF log push carries: an integer, low byte first, or memory.
@@ -3106,13 +3216,11 @@ fn emit_ff_push_mark(
     let Some(words) = ff_reader_words(context, span) else {
         return;
     };
-    let flags = MemFlagsData::trusted();
     let off = builder.ins().iadd(offset, context.ff_delta);
     let off = builder.ins().uextend(I64, off);
     let addr = builder.ins().iadd(context.ff_values, off);
-    let mut acc = builder.ins().iconst(I64, 0);
+    let mut pairs = Vec::new();
     for (o, ty) in load_pieces(0, nb as u32) {
-        let cur = builder.ins().load(ty, flags, addr, o as i32);
         let new = match bytes {
             PushedBytes::Value(v) => {
                 let v = if o == 0 {
@@ -3120,23 +3228,24 @@ fn emit_ff_push_mark(
                 } else {
                     builder.ins().ushr_imm_u(v, (o * 8) as i64)
                 };
-                if builder.func.dfg.value_type(v) == ty {
+                let v = if builder.func.dfg.value_type(v) == I128 {
+                    builder.ins().ireduce(I64, v)
+                } else {
+                    v
+                };
+                if ty == I64 {
                     v
                 } else {
-                    builder.ins().ireduce(ty, v)
+                    let m = (1i64 << ty.bits()) - 1;
+                    builder.ins().band_imm_u(v, m)
                 }
             }
-            PushedBytes::Ptr(p) => builder.ins().load(ty, flags, p, o as i32),
+            PushedBytes::Ptr(p) => load_word(builder, ty, p, o as i32),
         };
-        let x = builder.ins().bxor(cur, new);
-        let x = if ty == I64 {
-            x
-        } else {
-            builder.ins().uextend(I64, x)
-        };
-        acc = builder.ins().bor(acc, x);
+        let cur = load_word(builder, ty, addr, o as i32);
+        pairs.push((cur, new, u64::MAX));
     }
-    let changed = builder.ins().icmp_imm_u(IntCC::NotEqual, acc, 0);
+    let changed = words_differ(builder, &pairs);
     emit_set_dirty(context, builder, Some(changed), &words);
 }
 
@@ -3206,28 +3315,32 @@ mod tests {
         };
         use veryl_parser::token_range::TokenRange;
 
-        fn cvar(off: isize) -> ProtoExpression {
+        fn cvar(off: isize, width: usize) -> ProtoExpression {
             ProtoExpression::Variable {
                 var_offset: VarOffset::Comb(off),
                 select: None,
                 dynamic_select: None,
-                width: 8,
-                var_full_width: 8,
+                width,
+                var_full_width: width,
                 expr_context: ExpressionContext {
-                    width: 8,
+                    width,
                     signed: false,
                 },
             }
         }
 
         fn assign(dst: VarOffset, src: isize) -> ProtoStatement {
+            copy(dst, src, 8)
+        }
+
+        fn copy(dst: VarOffset, src: isize, width: usize) -> ProtoStatement {
             ProtoStatement::Assign(ProtoAssignStatement {
                 dst,
-                dst_width: 8,
+                dst_width: width,
                 select: None,
                 dynamic_select: None,
                 rhs_select: None,
-                expr: cvar(src),
+                expr: cvar(src, width),
                 dst_ff_current_offset: dst.raw(),
                 comb_direct: false,
                 token: TokenRange::default(),
@@ -3244,9 +3357,11 @@ mod tests {
                     boundary: &[(8, 9)],
                     consumers: &consumers,
                     always,
+                    shadow: None,
+                    own: None,
                 };
                 let stmt = assign(VarOffset::Comb(8), 0);
-                let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch)
+                let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch, &[])
                     .expect("the cell must compile");
                 let mut comb = [0u8; 16];
                 comb[0] = src;
@@ -3268,6 +3383,52 @@ mod tests {
             assert_eq!(run(false, 5, 0), [0b100, 0b1], "a change must mark");
             assert_eq!(run(false, 5, 5), [0, 0], "no change marks nothing");
             assert_eq!(run(true, 5, 5), [0b100, 0b1], "`always` marks every run");
+        }
+
+        /// A cell returns the marks of its own dirty word and stores the
+        /// others, whether it compares with what memory held or a shadow.
+        #[test]
+        fn a_cell_returns_the_marks_of_its_own_word() {
+            let consumers = [(0u32, 0b100u64), (1, 0b1)];
+            let readers = [consumers.to_vec()];
+            let run = |shadow: bool, always: bool, src: u8, old: u8| -> (u64, [u64; 3]) {
+                let watch = CellWatch {
+                    boundary: &[(8, 9)],
+                    consumers: &consumers,
+                    always,
+                    shadow: shadow.then_some((&readers[..], 16)),
+                    own: Some(0),
+                };
+                let stmt = assign(VarOffset::Comb(8), 0);
+                let (f, _keep) = build_cell_binary(&Config::default(), vec![stmt], &watch, &[])
+                    .expect("the cell must compile");
+                let mut comb = [0u8; 16];
+                comb[0] = src;
+                comb[8] = old;
+                let ff = [0u8; 8];
+                let mut log = WriteLogBuffer::with_capacity(4, 4);
+                let mut dirty = [0b1000, 0, if shadow { old as u64 } else { 0 }];
+                let (ff, comb) = (ff.as_ptr(), comb.as_mut_ptr());
+                let log = &mut log as *mut _ as *mut u8;
+                let bits = dirty.as_mut_ptr() as isize;
+                // SAFETY: a cell with its own word returns its marks, called
+                // the way the settle loop does if that is the native one.
+                let own = unsafe {
+                    if crate::backend::cranelift::runtime::cells_return_marks() {
+                        crate::backend::cranelift::runtime::call_cell(f, ff, comb, log, bits)
+                    } else {
+                        let f: crate::ReportFuncPtr = std::mem::transmute(f);
+                        f(ff, comb, log, bits)
+                    }
+                };
+                (own, dirty)
+            };
+            for shadow in [false, true] {
+                let kept = |v: u64| if shadow { v } else { 0 };
+                assert_eq!(run(shadow, false, 5, 0), (0b100, [0b1000, 1, kept(5)]));
+                assert_eq!(run(shadow, false, 5, 5), (0, [0b1000, 0, kept(5)]));
+            }
+            assert_eq!(run(false, true, 5, 5), (0b100, [0b1000, 1, 0]));
         }
 
         /// A reporting cell copying comb byte 0 to byte 8 returns nonzero
@@ -3351,6 +3512,27 @@ mod tests {
             comb[0] = 9;
             let (dirty, _) = run_event(stmt(), marks(), &mut comb, &mut ff, false);
             assert_eq!((comb[12], dirty), (9, [0, 0]), "no dirty words, no marks");
+        }
+
+        /// Of a store reaching past the watched bytes, only a change of
+        /// those marks.
+        #[test]
+        fn an_event_comb_store_marks_only_for_the_bytes_read() {
+            for nb in [1usize, 2, 4, 8, 16, 24] {
+                for read in 1..=nb {
+                    let marks = event_marks(vec![(32, 32 + read as u32, vec![(0, 1)])], Vec::new());
+                    for changed in 0..nb {
+                        let mut comb: Vec<u8> = (0..64).map(|x| x % 32 + 1).collect();
+                        comb[32 + changed] ^= 0x90;
+                        let stmt = copy(VarOffset::Comb(32), 0, nb * 8);
+                        let (dirty, _) =
+                            run_event(stmt, marks.clone(), &mut comb, &mut [0u8; 8], true);
+                        assert_eq!(comb[..nb], comb[32..32 + nb]);
+                        let want = [(changed < read) as u64, 0];
+                        assert_eq!(dirty, want, "{nb} bytes, {read} read, {changed} changed");
+                    }
+                }
+            }
         }
 
         /// A logged FF write marks the FF readers when the pushed value

@@ -12,17 +12,19 @@ use crate::backend::{Backend, ChunkArtifact, CompileCtx};
 use crate::ir::ProtoStatement;
 use std::sync::Arc;
 
-pub struct CraneliftBackend;
-
-impl CraneliftBackend {
-    pub fn new() -> Self {
-        Self
-    }
+#[derive(Default)]
+pub struct CraneliftBackend {
+    /// Chunks go through the low-level IR.
+    lir_chunks: bool,
+    four: bool,
 }
 
-impl Default for CraneliftBackend {
-    fn default() -> Self {
-        Self::new()
+impl CraneliftBackend {
+    pub fn new(use_4state: bool) -> Self {
+        Self {
+            lir_chunks: crate::backend::lir::events_enabled(),
+            four: use_4state,
+        }
     }
 }
 
@@ -37,6 +39,7 @@ impl Backend for CraneliftBackend {
 
     fn supports_stmt(&self, stmt: &ProtoStatement) -> bool {
         stmt.can_build_binary()
+            || self.four && self.lir_chunks && crate::backend::lir::may_convert(stmt, false)
     }
 
     fn compile_chunk(
@@ -46,12 +49,22 @@ impl Backend for CraneliftBackend {
     ) -> Option<Arc<ChunkArtifact>> {
         // Disable load-cache CSE when the chunk may contain nested
         // CompiledBlock helpers that mutate comb storage.
-        let result = runtime::build_binary_marked(
-            ctx.config,
-            stmts.to_vec(),
-            ctx.contains_compiled_block,
-            ctx.df_marks.map(|m| m.0.clone()),
-        );
+        let marks = || ctx.df_marks.map(|m| m.0.clone());
+        let through_lir = self.lir_chunks && !runtime::proto_contains_compiled_block(stmts);
+        let result = through_lir
+            .then(|| runtime::build_word_event(stmts, &[], marks(), ctx.config.use_4state, true))
+            .flatten()
+            .or_else(|| {
+                if !stmts.iter().all(ProtoStatement::can_build_binary) {
+                    return None;
+                }
+                runtime::build_binary_marked(
+                    ctx.config,
+                    stmts.to_vec(),
+                    ctx.contains_compiled_block,
+                    marks(),
+                )
+            });
         let (func, mmap) = result?;
         Some(Arc::new(ChunkArtifact {
             func,
@@ -60,5 +73,151 @@ impl Backend for CraneliftBackend {
             keepalive: mmap.map(|m| Box::new(m) as Box<dyn Send + Sync>),
             content_fp: None,
         }))
+    }
+}
+
+/// Whether events compile to one native function each
+/// (`VERYL_NATIVE_WHOLE=0` keeps the per-statement chunks).
+pub fn native_whole_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::backend::native::enabled()
+        && *ON.get_or_init(|| std::env::var("VERYL_NATIVE_WHOLE").as_deref() != Ok("0"))
+}
+
+/// The whole event as one function through the native backend: the same
+/// statements and marks the per-statement chunks would get, without their
+/// dispatch.  Declines what the chunks would interpret.
+pub fn compile_native_whole(
+    config: &crate::ir::Config,
+    event: &crate::ir::Event,
+    stmts: &[ProtoStatement],
+    gates: &[crate::ir::opt::event_gate::EventGate],
+    marks: Option<&(crate::ir::opt::dataflow::StoreMarks, u128)>,
+) -> Option<Arc<dyn crate::backend::CompiledWhole>> {
+    let four = config.use_4state;
+    let lir = crate::backend::lir::events_enabled();
+    let plain = stmts.iter().all(ProtoStatement::can_build_binary);
+    if (four && !lir)
+        || stmts.is_empty()
+        || event.is_initial()
+        || *event == crate::ir::Event::Final
+        || !stmts
+            .iter()
+            .all(|s| s.can_build_binary() || lir && crate::backend::lir::may_convert(s, true))
+    {
+        return None;
+    }
+    let compiled_block = runtime::proto_contains_compiled_block(stmts);
+    // The gates keep their rules in `RtEventGate`, which the function calls
+    // at each gated range, on the state bytes the other paths share.
+    let gates = Box::new(crate::ir::opt::event_gate::RtEventGates::new(
+        gates.iter().map(|g| (g, (g.lo, g.hi))),
+    ));
+    let regions: Vec<(usize, usize, i64)> = gates
+        .gates
+        .iter()
+        .map(|g| (g.lo, g.hi, g as *const _ as i64))
+        .collect();
+    static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tag = format!(
+        "ev{}",
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    crate::backend::native::census::record(&tag, stmts);
+    runtime::PERFMAP_TAG.with(|t| *t.borrow_mut() = Some(tag));
+    let marked = || marks.map(|m| m.0.clone());
+    let built = (crate::backend::lir::events_enabled() && !compiled_block)
+        .then(|| runtime::build_word_event(stmts, &regions, marked(), four, false))
+        .flatten()
+        .or_else(|| {
+            // Its chunks leave to the interpreter only what they must.
+            if four || !plain {
+                return None;
+            }
+            runtime::WHOLE_GATES.with(|g| *g.borrow_mut() = regions.clone());
+            runtime::build_binary_marked(config, stmts.to_vec(), compiled_block, marked())
+        });
+    runtime::WHOLE_GATES.with(|g| g.borrow_mut().clear());
+    runtime::PERFMAP_TAG.with(|t| *t.borrow_mut() = None);
+    let (func, mmap) = built?;
+    let comb_marked =
+        marks.is_some_and(|(m, _)| crate::ir::opt::dataflow::stores_all_marked(stmts, m));
+    let ff_marked = marks.is_some() && crate::ir::opt::dataflow::ff_pushes_all_marked(stmts);
+    let marks_nothing = marks.is_none() || !crate::backend::lir::events_enabled() || compiled_block;
+    let unmarked = (!marks_nothing).then(|| Unmarked {
+        stmts: stmts.to_vec(),
+        regions,
+        four,
+        code: Default::default(),
+    });
+    Some(Arc::new(NativeWhole {
+        func,
+        unmarked,
+        _gates: gates,
+        _keepalive: mmap,
+        comb_marked,
+        ff_marked,
+    }))
+}
+
+/// The event without its marks, compiled when it first runs where nothing
+/// reads them.
+struct Unmarked {
+    stmts: Vec<ProtoStatement>,
+    /// Gate ranges with the addresses of their state.
+    regions: Vec<(usize, usize, i64)>,
+    four: bool,
+    code: std::sync::OnceLock<Option<(crate::FuncPtr, Option<memmap2::Mmap>)>>,
+}
+
+impl Unmarked {
+    fn func(&self) -> Option<crate::FuncPtr> {
+        let build =
+            || runtime::build_word_event(&self.stmts, &self.regions, None, self.four, false);
+        self.code.get_or_init(build).as_ref().map(|c| c.0)
+    }
+}
+
+struct NativeWhole {
+    func: crate::FuncPtr,
+    unmarked: Option<Unmarked>,
+    _gates: Box<crate::ir::opt::event_gate::RtEventGates>,
+    _keepalive: Option<memmap2::Mmap>,
+    comb_marked: bool,
+    ff_marked: bool,
+}
+
+// SAFETY: the code is immutable once built.
+unsafe impl Send for NativeWhole {}
+unsafe impl Sync for NativeWhole {}
+
+impl crate::backend::CompiledWhole for NativeWhole {
+    fn try_dispatch(
+        &self,
+        ff: *const u8,
+        comb: *mut u8,
+        log: *mut u8,
+    ) -> crate::backend::DispatchOutcome {
+        // SAFETY: the caller passes the simulation's log.
+        let marks = unsafe { (*(log as *const crate::ir::write_log::WriteLogBuffer)).df_dirty };
+        let own = self.unmarked.as_ref().filter(|_| marks.is_null());
+        let func = own.and_then(Unmarked::func).unwrap_or(self.func);
+        // SAFETY: the caller passes the buffers the statements address; the
+        // marks are read from the log header, so the fourth argument is the
+        // (zero) FF relocation of event code.
+        unsafe { func(ff, comb as *const u8, log, 0) };
+        crate::backend::DispatchOutcome::Done
+    }
+
+    fn dataflow_marked(&self) -> bool {
+        self.comb_marked
+    }
+
+    fn dataflow_ff_marked(&self) -> bool {
+        self.ff_marked
+    }
+
+    fn ready(&self) -> bool {
+        true
     }
 }

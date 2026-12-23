@@ -39,7 +39,7 @@ fn wide_four_state_bitwise_results_are_canonical() {
                 ..Default::default()
             };
             let ir = analyze(&code, &config);
-            if use_jit {
+            if use_jit && !crate::tests::runs_whole(&ir) {
                 let (_, _, compiled, interpreted) = ir.detailed_stats();
                 assert!(compiled > 0);
                 assert_eq!(interpreted, 0);

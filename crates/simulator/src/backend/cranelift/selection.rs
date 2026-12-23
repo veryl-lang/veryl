@@ -299,6 +299,9 @@ fn store(a: Store<'_>, context: &mut Context, builder: &mut FunctionBuilder) -> 
         .ins()
         .iconst(I64, (u64::from(a.in_place) << 32) as i64);
     let log_buf = if a.log.is_some() {
+        if let Some(r) = &mut context.log_reserve {
+            r.unbounded = true;
+        }
         context.log_buf
     } else {
         zero

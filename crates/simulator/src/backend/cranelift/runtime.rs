@@ -1,8 +1,11 @@
+use crate::backend::code_memory::publish;
 use crate::ir::opt::load_cache_lookahead::{FutureReads, compute_read_positions};
 use crate::ir::{Config, ProtoStatement, VarOffset};
 use crate::{HashMap, HashSet};
 use cranelift::codegen::control::ControlPlane;
-use cranelift::codegen::ir::{AbiParam, Function, SigRef, Signature, StackSlotData, UserFuncName};
+use cranelift::codegen::ir::{
+    AbiParam, Function, Inst, SigRef, Signature, StackSlotData, UserFuncName,
+};
 use cranelift::codegen::isa::CallConv;
 use cranelift::codegen::{self, settings};
 use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -32,6 +35,8 @@ pub enum HelperSig {
     WriteLogGrowPushNarrow,
     /// `(buf, offset, src_ptr, nb) -> ()` — write-log grow+push (wide).
     WriteLogGrowPushWide,
+    /// `(buf, narrow, wide) -> ()`: bulk reserve.
+    WriteLogReserve,
     /// `(log_buf, dst, src, amount, width | dst_width << 32, log_offset |
     /// in_place << 32) -> ()`: wide window store.
     WideWindowStore,
@@ -52,6 +57,8 @@ pub struct Context {
     pub zero_128: Value,
     /// Load CSE cache: VarOffset → (payload, mask_xz).
     pub load_cache: HashMap<VarOffset, (Value, Option<Value>)>,
+    /// Comb offsets held in SSA variables instead of the buffer.
+    pub locals: HashMap<isize, Variable>,
     /// Offsets where stores can be skipped (forwarded via load_cache only).
     pub store_elim_offsets: HashSet<VarOffset>,
     /// Disabled inside If blocks.
@@ -70,6 +77,145 @@ pub struct Context {
     /// Event code: comb stores into these ranges mark the dataflow cells
     /// reading them.
     pub df_marks: Option<crate::ir::opt::dataflow::StoreMarks>,
+    /// Event code: the dirty words, loaded once on entry, or a sink when
+    /// there are none, so a mark needs no null check.
+    pub dirty_ptr: Option<Value>,
+    /// Native backend: one reserve on entry for the pushes outside loops.
+    pub log_reserve: Option<LogReserve>,
+}
+
+/// The entry reserve and the per-push capacity checks it makes redundant.
+/// Counts are known only once the body is built, so the reserve's operands
+/// are placeholders patched afterwards; a push in a loop or a helper that
+/// pushes by itself leaves every check in place.
+pub struct LogReserve {
+    narrow: Inst,
+    wide: Inst,
+    check: (Inst, Block),
+    sites: Vec<(Inst, Block)>,
+    n_narrow: u32,
+    n_wide: u32,
+    pub loop_depth: u32,
+    pub unbounded: bool,
+}
+
+impl LogReserve {
+    fn site(&mut self, br: Inst, fast: Block, wide: bool) {
+        if self.loop_depth > 0 {
+            self.unbounded = true;
+        } else if wide {
+            self.n_wide += 1;
+        } else {
+            self.n_narrow += 1;
+        }
+        self.sites.push((br, fast));
+    }
+}
+
+fn emit_log_reserve(context: &mut Context, builder: &mut FunctionBuilder) -> LogReserve {
+    use crate::ir::write_log::{
+        WRITE_LOG_NARROW_OFFSET_CAPACITY, WRITE_LOG_NARROW_OFFSET_COUNT, WRITE_LOG_OFFSET_RESERVE,
+        WRITE_LOG_WIDE_OFFSET_CAPACITY, WRITE_LOG_WIDE_OFFSET_COUNT,
+    };
+    let log_buf = context.log_buf;
+    let flags = MemFlagsData::trusted();
+    let n = builder.ins().iconst(I32, 0);
+    let w = builder.ins().iconst(I32, 0);
+    let mut short = |cnt, cap, need| {
+        let c = builder.ins().load(I32, flags, log_buf, cnt);
+        let k = builder.ins().load(I32, flags, log_buf, cap);
+        let free = builder.ins().isub(k, c);
+        builder.ins().icmp(IntCC::UnsignedLessThan, free, need)
+    };
+    let a = short(
+        WRITE_LOG_NARROW_OFFSET_COUNT,
+        WRITE_LOG_NARROW_OFFSET_CAPACITY,
+        n,
+    );
+    let b = short(
+        WRITE_LOG_WIDE_OFFSET_COUNT,
+        WRITE_LOG_WIDE_OFFSET_CAPACITY,
+        w,
+    );
+    let cond = builder.ins().bor(a, b);
+    let slow = builder.create_block();
+    let cont = builder.create_block();
+    builder.set_cold_block(slow);
+    let br = builder.ins().brif(cond, slow, &[], cont, &[]);
+    builder.switch_to_block(slow);
+    let f = builder
+        .ins()
+        .load(I64, flags, log_buf, WRITE_LOG_OFFSET_RESERVE);
+    let sig = get_or_create_sig(context, builder, HelperSig::WriteLogReserve);
+    builder.ins().call_indirect(sig, f, &[log_buf, n, w]);
+    builder.ins().jump(cont, &[]);
+    builder.switch_to_block(cont);
+    let def = |v| builder.func.dfg.value_def(v).unwrap_inst();
+    LogReserve {
+        narrow: def(n),
+        wide: def(w),
+        check: (br, cont),
+        sites: Vec::new(),
+        n_narrow: 0,
+        n_wide: 0,
+        loop_depth: 0,
+        unbounded: false,
+    }
+}
+
+/// Settles the reserve once the body is built: either the counts go in and
+/// every covered push branches straight to its fast path, or the entry check
+/// is skipped.  The slow paths left unreachable are removed.
+fn finish_log_reserve(func: &mut Function, r: LogReserve) {
+    if std::env::var("VERYL_NATIVE_RESERVE_DIAG").is_ok() {
+        eprintln!(
+            "[reserve] unbounded={} narrow={} wide={} sites={}",
+            r.unbounded,
+            r.n_narrow,
+            r.n_wide,
+            r.sites.len()
+        );
+    }
+    if r.unbounded || r.n_narrow + r.n_wide == 0 {
+        let (br, cont) = r.check;
+        func.replace(br).jump(cont, &[]);
+    } else {
+        func.replace(r.narrow).iconst(I32, r.n_narrow as i64);
+        func.replace(r.wide).iconst(I32, r.n_wide as i64);
+        for (br, fast) in r.sites {
+            func.replace(br).jump(fast, &[]);
+        }
+    }
+    prune_unreachable(func);
+}
+
+fn prune_unreachable(func: &mut Function) {
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let mut seen = HashSet::default();
+    let mut work = vec![entry];
+    seen.insert(entry);
+    while let Some(b) = work.pop() {
+        let Some(t) = func.layout.last_inst(b) else {
+            continue;
+        };
+        for bc in
+            func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
+            let s = bc.block(&func.dfg.value_lists);
+            if seen.insert(s) {
+                work.push(s);
+            }
+        }
+    }
+    let dead: Vec<Block> = func.layout.blocks().filter(|b| !seen.contains(b)).collect();
+    for b in dead {
+        while let Some(i) = func.layout.first_inst(b) {
+            func.layout.remove_inst(i);
+        }
+        func.layout.remove_block(b);
+    }
 }
 
 pub fn get_or_create_sig(
@@ -122,6 +268,11 @@ pub fn get_or_create_sig(
             sig.params.push(AbiParam::new(I32)); // offset
             sig.params.push(AbiParam::new(I64)); // payload
             sig.params.push(AbiParam::new(I32)); // width_class
+        }
+        HelperSig::WriteLogReserve => {
+            sig.params.push(AbiParam::new(I64)); // buf
+            sig.params.push(AbiParam::new(I32)); // narrow
+            sig.params.push(AbiParam::new(I32)); // wide
         }
         HelperSig::WriteLogGrowPushWide => {
             sig.params.push(AbiParam::new(I64)); // buf
@@ -209,7 +360,10 @@ pub fn emit_inline_write_log_push(
     let fast_block = builder.create_block();
     let merge_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.ins().brif(full, slow_block, &[], fast_block, &[]);
+    let br = builder.ins().brif(full, slow_block, &[], fast_block, &[]);
+    if let Some(r) = &mut context.log_reserve {
+        r.site(br, fast_block, false);
+    }
 
     builder.switch_to_block(slow_block);
     let grow_push = builder
@@ -299,7 +453,10 @@ pub fn emit_inline_write_log_push_wide(
     let fast_block = builder.create_block();
     let merge_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.ins().brif(full, slow_block, &[], fast_block, &[]);
+    let br = builder.ins().brif(full, slow_block, &[], fast_block, &[]);
+    if let Some(r) = &mut context.log_reserve {
+        r.site(br, fast_block, true);
+    }
 
     builder.switch_to_block(slow_block);
     let grow_push = builder
@@ -355,11 +512,11 @@ pub fn emit_inline_write_log_push_wide(
         } else {
             1
         };
-        let v = builder.ins().load(I32, flags, payload_ptr, i as i32);
+        let v = builder.ins().uload32(flags, payload_ptr, i as i32);
         match chunk {
             4 => builder
                 .ins()
-                .store(flags, v, entry_slot, payload_dst_base + i as i32),
+                .istore32(flags, v, entry_slot, payload_dst_base + i as i32),
             2 => builder
                 .ins()
                 .istore16(flags, v, entry_slot, payload_dst_base + i as i32),
@@ -510,11 +667,22 @@ pub struct CellWatch<'a> {
     pub consumers: &'a [(u32, u64)],
     /// Mark the consumers on every run, without comparing.
     pub always: bool,
+    /// Per boundary range, its readers, and the byte offset from the dirty
+    /// words of the range shadows: each range is compared with the value it
+    /// had at this cell's last run and marks only its own readers.
+    pub shadow: Option<(&'a [Vec<(u32, u64)>], u32)>,
+    /// The cell's own dirty word, whose marks it returns instead of storing.
+    pub own: Option<u32>,
+}
+
+/// Whether compiled cells return the marks of their own dirty word.
+pub fn cells_return_marks() -> bool {
+    crate::backend::native::enabled()
 }
 
 /// Above this many bytes, a dataflow cell's boundary or an event's comb store
 /// marks its readers whenever it runs instead of comparing.
-pub(super) const MARK_COMPARE_MAX_BYTES: u32 = 64;
+pub(crate) const MARK_COMPARE_MAX_BYTES: u32 = 64;
 
 /// A dataflow cell: `proto`, then its consumers' bits OR-ed into the `u64`
 /// words the fourth argument points to when a boundary range changed.
@@ -522,23 +690,279 @@ pub fn build_cell_binary(
     config: &Config,
     proto: Vec<ProtoStatement>,
     watch: &CellWatch,
+    locals: &[(isize, usize)],
 ) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    let no_cache = proto_contains_compiled_block(&proto);
+    if let Some(own) = watch.own
+        && crate::backend::lir::enabled()
+        && !no_cache
+        && let Some(cell) = build_word_cell(&proto, watch, own, locals, config.use_4state)
+    {
+        return Some(cell);
+    }
     // The emitter does not re-check what `can_build_binary` turns away (a
     // wide `comb_direct` write would be logged instead of stored), so such a
     // cell is left to the interpreter like any other chunk.
     if !proto.iter().all(|s| s.can_build_binary()) {
         return None;
     }
-    let no_cache = proto_contains_compiled_block(&proto);
-    build_binary_inner(
-        config,
+    let mut locals = match config.use_4state {
+        true => Vec::new(),
+        false => locals.to_vec(),
+    };
+    if std::env::var("VERYL_NATIVE_LOCALS_DIAG").is_ok() {
+        eprintln!("[locals] given {} stmts {}", locals.len(), proto.len());
+    }
+    loop {
+        CELL_LOCALS.with(|c| *c.borrow_mut() = locals.clone());
+        let r = build_binary_inner(
+            config,
+            proto.clone(),
+            HashSet::default(),
+            no_cache,
+            Some(watch),
+            false,
+            None,
+        );
+        let clash = CELL_LOCAL_CLASH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        if clash.is_empty() {
+            if !locals.is_empty() && std::env::var("VERYL_NATIVE_LOCALS_DIAG").is_ok() {
+                eprintln!(
+                    "[locals] kept {} ok {} stmts {}",
+                    locals.len(),
+                    r.is_some(),
+                    proto.len()
+                );
+            }
+            return r;
+        }
+        if std::env::var("VERYL_NATIVE_LOCALS_DIAG").is_ok() {
+            eprintln!(
+                "[locals] clash {} of {} stmts {}",
+                clash.len(),
+                locals.len(),
+                proto.len()
+            );
+        }
+        // Some access the variables do not cover touches these bytes: keep
+        // them in the buffer and lower again.
+        locals.retain(|l| !clash.contains(&l.0));
+    }
+}
+
+/// Every plane of the comb ranges `locals`.
+fn dead_ranges(locals: &[(isize, usize)], four: bool) -> Vec<crate::backend::lir::Loc> {
+    let planes = |&(o, nb): &(isize, usize)| {
+        (0..1 + four as usize).map(move |k| crate::backend::lir::Loc {
+            ff: false,
+            off: (o as usize + k * nb) as u32,
+            nb: nb as u32,
+        })
+    };
+    locals.iter().flat_map(planes).collect()
+}
+
+/// A cell compiled through the low-level IR.
+fn build_word_cell(
+    proto: &[ProtoStatement],
+    watch: &CellWatch,
+    own: u32,
+    locals: &[(isize, usize)],
+    four: bool,
+) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    use crate::backend::{lir, native};
+    let dead = dead_ranges(locals, four);
+    let declined = |what: &str, why: &str| {
+        if lir::diag() {
+            eprintln!("[lir] {what} decline {why}");
+        }
+    };
+    let body = match lir::convert(proto, four) {
+        Ok(mut f) => {
+            f.finish(&dead);
+            lir::Body::Merged(Box::new(f))
+        }
+        Err(why) => {
+            declined("merged", why);
+            let parts = lir::convert_code(proto, &dead, four).and_then(|p| {
+                let quiet = lir::logs_nothing(&p);
+                quiet.then_some(p).ok_or("logs")
+            });
+            lir::Body::Code(parts.map_err(|why| declined("cell", why)).ok()?)
+        }
+    };
+    build_words(lir::cell(&body, watch, own), native::Abi::Cell, proto)
+}
+
+/// Whole dataflow cells one after another, without their marks: `locals` are
+/// the comb ranges the cells keep to themselves.
+pub fn build_word_settle(
+    proto: &[ProtoStatement],
+    locals: &[(isize, usize)],
+    four: bool,
+) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    use crate::backend::lir::{self, Step};
+    let parts = lir::convert_code(proto, &dead_ranges(locals, four), four).ok()?;
+    if !lir::logs_nothing(&parts) {
+        return None;
+    }
+    let steps: Vec<Step> = parts.into_iter().map(|f| Step::Code(Box::new(f))).collect();
+    let words = lir::event(&steps, None, false)?;
+    build_words(words, crate::backend::native::Abi::Outer, proto)
+}
+
+/// An event compiled through the low-level IR as one function, `gates` as
+/// for `WHOLE_GATES`. One that is `movable` finds its registers in the log
+/// the distance in its fourth argument away.
+pub fn build_word_event(
+    proto: &[ProtoStatement],
+    gates: &[(usize, usize, i64)],
+    marks: Option<crate::ir::opt::dataflow::StoreMarks>,
+    four: bool,
+    movable: bool,
+) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    use crate::backend::lir::{self, Step};
+    let mut cuts: Vec<usize> = gates.iter().flat_map(|g| [g.0, g.1]).collect();
+    cuts.extend([0, proto.len()]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut steps = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for w in cuts.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        for g in gates.iter().filter(|g| g.0 == lo) {
+            steps.push(Step::Open(g.2 as usize));
+            open.push(g.1);
+        }
+        match lir::convert_event(&proto[lo..hi], four, !movable) {
+            Ok(parts) => steps.extend(parts.into_iter().map(|f| Step::Code(Box::new(f)))),
+            Err(why) => {
+                if lir::diag() {
+                    eprintln!("[lir] event decline {why}");
+                }
+                return None;
+            }
+        }
+        while open.last() == Some(&hi) {
+            open.pop();
+            steps.push(Step::Close);
+        }
+    }
+    build_words(
+        lir::event(&steps, marks, movable)?,
+        crate::backend::native::Abi::Outer,
         proto,
-        HashSet::default(),
-        no_cache,
-        Some(watch),
-        false,
-        None,
     )
+}
+
+fn build_words(
+    words: crate::backend::native::wir::Func,
+    abi: crate::backend::native::Abi,
+    proto: &[ProtoStatement],
+) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    let frame: u64 = words.slots.iter().map(|s| s.0 as u64).sum();
+    if frame > MAX_CHUNK_FRAME_BYTES {
+        return None;
+    }
+    let dir = std::env::var("VERYL_DIAG_CODE_DIR").ok();
+    let text = dir.is_some().then(|| words.to_string());
+    let code = crate::backend::native::generate(words, abi)?;
+    let (at, keep) = publish(&code)?;
+    emit_jit_perfmap(at, code.len(), proto);
+    if let (Some(dir), Some(text)) = (dir, text) {
+        let _ = std::fs::write(format!("{dir}/{:x}.bin", at as usize), &code);
+        let _ = std::fs::write(format!("{dir}/{:x}.wir", at as usize), text);
+    }
+    Some((
+        // SAFETY: the code is a complete function of this signature.
+        unsafe { std::mem::transmute::<*const u8, FuncPtr>(at) },
+        keep,
+    ))
+}
+
+thread_local! {
+    /// The comb ranges the next `build_binary_inner` keeps in variables.
+    static CELL_LOCALS: std::cell::RefCell<Vec<(isize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The ones it found accessed in the buffer, so it compiled nothing.
+    static CELL_LOCAL_CLASH: std::cell::RefCell<Vec<isize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The local ranges some instruction reaches in the comb buffer `comb`
+/// directly: a load or store overlapping one, or the buffer pointer escaping
+/// into anything else (then all of them).
+fn local_clashes(func: &Function, comb: Value, locals: &[(isize, usize)]) -> Vec<isize> {
+    use cranelift::codegen::ir::{InstructionData as D, Opcode};
+    let hit = |lo: i64, n: i64, out: &mut Vec<isize>| {
+        for &(o, nb) in locals {
+            if lo < (o as i64) + (nb as i64) && (o as i64) < lo + n {
+                out.push(o);
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let data = &func.dfg.insts[i];
+            let args = func.dfg.inst_args(i);
+            if !args.iter().any(|&a| func.dfg.resolve_aliases(a) == comb) {
+                continue;
+            }
+            match *data {
+                D::Load {
+                    arg,
+                    offset,
+                    opcode,
+                    ..
+                } if func.dfg.resolve_aliases(arg) == comb => {
+                    let n = match opcode {
+                        Opcode::Uload8 | Opcode::Sload8 => 1,
+                        Opcode::Uload16 | Opcode::Sload16 => 2,
+                        Opcode::Uload32 | Opcode::Sload32 => 4,
+                        _ => func.dfg.value_type(func.dfg.first_result(i)).bytes() as i64,
+                    };
+                    hit(i64::from(i32::from(offset)), n, &mut out);
+                }
+                D::Store {
+                    args: [v, p],
+                    offset,
+                    opcode,
+                    ..
+                } if func.dfg.resolve_aliases(p) == comb && func.dfg.resolve_aliases(v) != comb => {
+                    let n = match opcode {
+                        Opcode::Istore8 => 1,
+                        Opcode::Istore16 => 2,
+                        Opcode::Istore32 => 4,
+                        _ => func.dfg.value_type(v).bytes() as i64,
+                    };
+                    hit(i64::from(i32::from(offset)), n, &mut out);
+                }
+                _ => {
+                    // A constant displacement names one variable's start;
+                    // anything else may reach any byte.
+                    let k = args.iter().find_map(|&a| {
+                        let a = func.dfg.resolve_aliases(a);
+                        let d = func.dfg.value_def(a).inst()?;
+                        match func.dfg.insts[d] {
+                            D::UnaryImm {
+                                opcode: Opcode::Iconst,
+                                imm,
+                            } => Some(imm.bits()),
+                            _ => None,
+                        }
+                    });
+                    match (data.opcode(), k) {
+                        (Opcode::Iadd, Some(k)) => hit(k, 1, &mut out),
+                        _ => out.extend(locals.iter().map(|l| l.0)),
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// A chunk that returns nonzero when any `boundary` range of the comb changed
@@ -559,6 +983,8 @@ pub fn build_reporting_binary(
         boundary,
         consumers: &[],
         always: false,
+        shadow: None,
+        own: None,
     };
     let (f, keep) = build_binary_inner(
         config,
@@ -577,7 +1003,85 @@ pub fn build_reporting_binary(
 }
 
 /// The load widths covering `[a, b)`, widest first.
-pub(super) fn load_pieces(a: u32, b: u32) -> Vec<(u32, Type)> {
+/// The loads covering the watched byte ranges, each with the mask of its
+/// watched bytes.  Ranges a few bytes apart share loads: the bytes between
+/// them are masked off, so a change there marks nothing.
+pub(crate) fn watch_pieces(boundary: &[(u32, u32)]) -> Vec<(u32, Type, u64)> {
+    if !crate::backend::native::enabled() {
+        return boundary
+            .iter()
+            .flat_map(|&(a, b)| load_pieces(a, b))
+            .map(|(o, ty)| (o, ty, u64::MAX))
+            .collect();
+    }
+    let mut r: Vec<(u32, u32)> = boundary.to_vec();
+    r.sort_unstable();
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in r {
+        match spans.last_mut() {
+            Some(l) if a <= l.1 + 8 => l.1 = l.1.max(b),
+            _ => spans.push((a, b)),
+        }
+    }
+    let inside = |x: u32| boundary.iter().any(|&(a, b)| a <= x && x < b);
+    let mut out = Vec::new();
+    for (a, b) in spans {
+        for (o, ty) in load_pieces(a, b) {
+            let mut m = 0u64;
+            for k in 0..ty.bytes() {
+                if inside(o + k) {
+                    m |= 0xffu64 << (8 * k);
+                }
+            }
+            let full = if ty.bytes() == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * ty.bytes())) - 1
+            };
+            out.push((o, ty, if m == full { u64::MAX } else { m }));
+        }
+    }
+    out
+}
+
+/// A load of `ty` as 64 bits.
+pub(crate) fn load_word(
+    builder: &mut FunctionBuilder,
+    ty: Type,
+    base: Value,
+    offset: i32,
+) -> Value {
+    let flags = MemFlagsData::trusted();
+    match ty {
+        types::I8 => builder.ins().uload8(I64, flags, base, offset),
+        types::I16 => builder.ins().uload16(I64, flags, base, offset),
+        types::I32 => builder.ins().uload32(flags, base, offset),
+        _ => builder.ins().load(I64, flags, base, offset),
+    }
+}
+
+/// Nonzero when some pair of words differs in the bits of its mask.
+pub(crate) fn words_differ(builder: &mut FunctionBuilder, words: &[(Value, Value, u64)]) -> Value {
+    if let [(a, b, u64::MAX)] = *words {
+        return builder.ins().icmp(IntCC::NotEqual, a, b);
+    }
+    let mut acc = None;
+    for &(a, b, m) in words {
+        let x = builder.ins().bxor(a, b);
+        let x = if m == u64::MAX {
+            x
+        } else {
+            builder.ins().band_imm_u(x, m as i64)
+        };
+        acc = Some(match acc {
+            Some(y) => builder.ins().bor(y, x),
+            None => x,
+        });
+    }
+    acc.unwrap_or_else(|| builder.ins().iconst(I64, 0))
+}
+
+pub(crate) fn load_pieces(a: u32, b: u32) -> Vec<(u32, Type)> {
     let mut out = Vec::new();
     let mut o = a;
     while o < b {
@@ -669,6 +1173,17 @@ fn first_dst(stmts: &[ProtoStatement]) -> Option<VarOffset> {
     None
 }
 
+thread_local! {
+    /// The event gates of a whole-event function being compiled:
+    /// `(lo, hi, gate)` over its top-level statements, outer gates first.
+    pub static WHOLE_GATES: std::cell::RefCell<Vec<(usize, usize, i64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// A whole-event function being compiled, named in the perf map.
+    pub static PERFMAP_TAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The dataflow cell being compiled, named in the perf map.
+    pub static PERFMAP_CELL: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Append a `/tmp/perf-<pid>.map` entry so `perf` can symbolize this JIT'd chunk
 /// (which otherwise samples as an anonymous-mmap address). Gated by
 /// `VERYL_JIT_PERFMAP=1`. The destination offset in the name joins to a
@@ -676,10 +1191,8 @@ fn first_dst(stmts: &[ProtoStatement]) -> Option<VarOffset> {
 /// serial keeps identically shaped chunks from sharing one symbol.
 /// Best-effort — a failed diagnostic write never aborts a compile.
 fn emit_jit_perfmap(addr: *const u8, size: usize, proto: &[ProtoStatement]) {
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("VERYL_JIT_PERFMAP").as_deref() == Ok("1")) {
+    if !perfmap_enabled() {
         return;
     }
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -690,10 +1203,27 @@ fn emit_jit_perfmap(addr: *const u8, size: usize, proto: &[ProtoStatement]) {
         Some(VarOffset::Comb(o)) => format!("_cb{o:x}"),
         None => String::new(),
     };
-    let line = format!(
-        "{:x} {:x} veryl_jit_c{serial}_{count}s_w{max_w}{anchor}\n",
-        addr as usize, size
-    );
+    let anchor = match PERFMAP_CELL.with(|c| c.get()) {
+        Some((k, n)) => format!("{anchor}_k{k}of{n}"),
+        None => match PERFMAP_TAG.with(|t| t.borrow().clone()) {
+            Some(t) => format!("{anchor}_{t}"),
+            None => anchor,
+        },
+    };
+    let name = format!("veryl_jit_c{serial}_{count}s_w{max_w}{anchor}");
+    emit_perfmap_named(addr, size, &name);
+}
+
+fn perfmap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VERYL_JIT_PERFMAP").as_deref() == Ok("1"))
+}
+
+fn emit_perfmap_named(addr: *const u8, size: usize, name: &str) {
+    if !perfmap_enabled() {
+        return;
+    }
+    let line = format!("{:x} {size:x} {name}\n", addr as usize);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -702,6 +1232,151 @@ fn emit_jit_perfmap(addr: *const u8, size: usize, proto: &[ProtoStatement]) {
         use std::io::Write;
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+struct GateRegion {
+    hi: usize,
+    gate: i64,
+    code: Value,
+    n0: Value,
+    w0: Value,
+    join: Block,
+    store_elim: bool,
+}
+
+/// `RtEventGate::enter` as a code: 0 runs unjudged, 1 skips, 2 and 3 run
+/// and are judged, 3 when every read held.
+pub(crate) extern "system" fn gate_enter(
+    gate: i64,
+    ff: *const u8,
+    comb: *mut u8,
+    log: *const u8,
+) -> i64 {
+    use crate::ir::opt::event_gate::{GateEntry, RtEventGate};
+    // SAFETY: `gate` is a gate the whole-event function owns; the buffers
+    // are the ones its statements address.
+    let (g, log) = unsafe {
+        (
+            &*(gate as *const RtEventGate),
+            &*(log as *const crate::ir::write_log::WriteLogBuffer),
+        )
+    };
+    match unsafe { g.enter(ff, comb, log) } {
+        GateEntry::Plain => 0,
+        GateEntry::Skip => 1,
+        GateEntry::Run { matched, .. } => 2 + i64::from(matched),
+    }
+}
+
+/// `RtEventGate::exit` after a judged run (code 2 or 3).
+pub(crate) extern "system" fn gate_exit(
+    gate: i64,
+    ff: *const u8,
+    comb: *mut u8,
+    log: *const u8,
+    n0: i64,
+    w0: i64,
+    code: i64,
+) {
+    if code < 2 {
+        return;
+    }
+    // SAFETY: as `gate_enter`.
+    unsafe {
+        let g = &*(gate as *const crate::ir::opt::event_gate::RtEventGate);
+        let log = &*(log as *const crate::ir::write_log::WriteLogBuffer);
+        g.exit(ff, comb, log, n0 as u32, w0 as u32, code == 3);
+    }
+}
+
+fn call_gate_helper(
+    builder: &mut FunctionBuilder,
+    f: i64,
+    args: &[Value],
+    ret: bool,
+) -> Option<Value> {
+    let mut sig = Signature::new(CallConv::triple_default(&Triple::host()));
+    for _ in args {
+        sig.params.push(AbiParam::new(I64));
+    }
+    if ret {
+        sig.returns.push(AbiParam::new(I64));
+    }
+    let sr = builder.import_signature(sig);
+    let fp = builder.ins().iconst(I64, f);
+    let call = builder.ins().call_indirect(sr, fp, args);
+    builder.inst_results(call).first().copied()
+}
+
+fn open_gate(
+    context: &mut Context,
+    builder: &mut FunctionBuilder,
+    _lo: usize,
+    hi: usize,
+    gate: i64,
+) -> GateRegion {
+    use crate::ir::write_log::WriteLogBuffer;
+    let flags = MemFlagsData::trusted();
+    let log = context.log_buf;
+    let n0 = builder.ins().uload32(
+        flags,
+        log,
+        std::mem::offset_of!(WriteLogBuffer, narrow_count) as i32,
+    );
+    let w0 = builder.ins().uload32(
+        flags,
+        log,
+        std::mem::offset_of!(WriteLogBuffer, wide_count) as i32,
+    );
+    let g = builder.ins().iconst(I64, gate);
+    let args = [g, context.ff_values, context.comb_values, log];
+    let code = call_gate_helper(
+        builder,
+        gate_enter as *const () as usize as i64,
+        &args,
+        true,
+    )
+    .unwrap();
+    let skip = builder.ins().icmp_imm_s(IntCC::Equal, code, 1);
+    let body = builder.create_block();
+    let join = builder.create_block();
+    builder.ins().brif(skip, join, &[], body, &[]);
+    builder.switch_to_block(body);
+    context.load_cache.clear();
+    let store_elim = context.store_elim_enabled;
+    context.store_elim_enabled = false;
+    GateRegion {
+        hi,
+        gate,
+        code,
+        n0,
+        w0,
+        join,
+        store_elim,
+    }
+}
+
+fn close_gate(context: &mut Context, builder: &mut FunctionBuilder, g: GateRegion) {
+    let gp = builder.ins().iconst(I64, g.gate);
+    let args = [
+        gp,
+        context.ff_values,
+        context.comb_values,
+        context.log_buf,
+        g.n0,
+        g.w0,
+        g.code,
+    ];
+    call_gate_helper(
+        builder,
+        gate_exit as *const () as usize as i64,
+        &args,
+        false,
+    );
+    builder.ins().jump(g.join, &[]);
+    builder.switch_to_block(g.join);
+    context.load_cache.clear();
+    context.store_elim_enabled = g.store_elim;
 }
 
 fn build_binary_inner(
@@ -754,7 +1429,8 @@ fn build_binary_inner(
     sig.params.push(AbiParam::new(ptr_type)); // *const u8 (comb base)
     sig.params.push(AbiParam::new(ptr_type)); // *mut u8 (write_log buffer)
     sig.params.push(AbiParam::new(ptr_type)); // isize ff_delta, or a cell's *mut u64 dirty words
-    if report {
+    let own = watch.and_then(|w| w.own.filter(|_| !report));
+    if report || own.is_some() {
         sig.returns.push(AbiParam::new(I64));
     }
 
@@ -792,6 +1468,7 @@ fn build_binary_inner(
         zero,
         zero_128,
         load_cache: HashMap::default(),
+        locals: HashMap::default(),
         store_elim_offsets: store_elim,
         store_elim_enabled: true,
         helper_sigs: HashMap::default(),
@@ -799,8 +1476,32 @@ fn build_binary_inner(
         disable_load_cache: effective_disable_load_cache,
         future_reads: None,
         lookahead_capacity: 0,
+        dirty_ptr: None,
         df_marks,
+        log_reserve: None,
     };
+    let local_ranges = CELL_LOCALS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if !effective_disable_load_cache && !config.use_4state {
+        for &(o, _) in &local_ranges {
+            let v = builder.declare_var(I64);
+            cranelift_context.locals.insert(o, v);
+        }
+    }
+    if crate::backend::native::enabled() && crate::backend::native::log_reserve() {
+        cranelift_context.log_reserve =
+            Some(emit_log_reserve(&mut cranelift_context, &mut builder));
+    }
+    if crate::backend::native::enabled() && cranelift_context.df_marks.is_some() {
+        use crate::ir::write_log::WRITE_LOG_OFFSET_DF_DIRTY;
+        let flags = MemFlagsData::trusted();
+        let d = builder
+            .ins()
+            .load(I64, flags, log_buf, WRITE_LOG_OFFSET_DF_DIRTY);
+        let sink = builder
+            .ins()
+            .iconst(I64, super::statement::dirty_sink() as i64);
+        cranelift_context.dirty_ptr = Some(builder.ins().select(d, d, sink));
+    }
 
     // Belady-optimal load_cache eviction (opt-out via VERYL_STAGE7_LOOKAHEAD=0).
     // Caps resident entries to bound SSA live ranges and prevent regalloc
@@ -819,24 +1520,35 @@ fn build_binary_inner(
     // are what memory holds.
     let wflags = MemFlagsData::trusted();
     let watch_bytes: u32 = watch.map_or(0, |w| w.boundary.iter().map(|&(a, b)| b - a).sum());
-    let compare = watch_bytes <= MARK_COMPARE_MAX_BYTES && !watch.is_some_and(|w| w.always);
-    let mut before: Vec<(u32, Type, Value)> = Vec::new();
+    let shadowed = watch.and_then(|w| w.shadow.filter(|_| !w.always && !report));
+    let compare = watch_bytes <= MARK_COMPARE_MAX_BYTES
+        && !watch.is_some_and(|w| w.always)
+        && shadowed.is_none();
+    let mut before: Vec<(u32, Type, Value, u64)> = Vec::new();
     if let Some(w) = watch
         && compare
     {
-        for &(a, b) in w.boundary {
-            for (o, ty) in load_pieces(a, b) {
-                let v = builder.ins().load(ty, wflags, comb_values, o as i32);
-                before.push((o, ty, v));
-            }
+        for (o, ty, m) in watch_pieces(w.boundary) {
+            let v = load_word(&mut builder, ty, comb_values, o as i32);
+            before.push((o, ty, v, m));
         }
     }
 
     let len = proto.len();
+    let gates = WHOLE_GATES.with(|g| g.borrow().clone());
+    let mut open: Vec<GateRegion> = Vec::new();
     for (i, x) in proto.iter().enumerate() {
+        while open.last().is_some_and(|g| g.hi == i) {
+            let g = open.pop().unwrap();
+            close_gate(&mut cranelift_context, &mut builder, g);
+        }
+        for &(lo, hi, gate) in gates.iter().filter(|g| g.0 == i) {
+            let g = open_gate(&mut cranelift_context, &mut builder, lo, hi, gate);
+            open.push(g);
+        }
         // `is_last` lets the final statement return directly; a watched
         // cell still has its compare to run.
-        let is_last = (i + 1) == len && watch.is_none();
+        let is_last = (i + 1) == len && watch.is_none() && gates.is_empty();
         x.build_binary(&mut cranelift_context, &mut builder, is_last)?;
 
         // Belady: while over capacity, evict the entry whose next read
@@ -865,56 +1577,129 @@ fn build_binary_inner(
         }
     }
 
+    while let Some(g) = open.pop() {
+        close_gate(&mut cranelift_context, &mut builder, g);
+    }
+
+    let mut own_marks = builder.ins().iconst(I64, 0);
     if report {
-        let mut acc = builder.ins().iconst(I64, 0);
-        for &(o, ty, old) in &before {
-            let new = builder.ins().load(ty, wflags, comb_values, o as i32);
-            let x = builder.ins().bxor(old, new);
-            let x = if ty == I64 {
-                x
-            } else {
-                builder.ins().uextend(I64, x)
-            };
-            acc = builder.ins().bor(acc, x);
-        }
+        let words: Vec<(Value, Value, u64)> = before
+            .iter()
+            .map(|&(o, ty, old, m)| (old, load_word(&mut builder, ty, comb_values, o as i32), m))
+            .collect();
+        let acc = words_differ(&mut builder, &words);
+        let acc = if builder.func.dfg.value_type(acc) == I64 {
+            acc
+        } else {
+            builder.ins().uextend(I64, acc)
+        };
         builder.ins().return_(&[acc]);
+    } else if let (Some(w), Some((readers, base))) = (watch, shadowed) {
+        let dirty = ff_delta_raw;
+        let mut at = base;
+        for (r, &(a, b)) in w.boundary.iter().enumerate() {
+            let sh = at;
+            at += b - a;
+            let marks: &[(u32, u64)] = readers.get(r).map_or(w.consumers, |v| v.as_slice());
+            if marks.is_empty() {
+                continue;
+            }
+            let pieces: Vec<(i32, Type, Value, Value)> = load_pieces(a, b)
+                .into_iter()
+                .map(|(o, ty)| {
+                    let s = (sh + o - a) as i32;
+                    let new = load_word(&mut builder, ty, comb_values, o as i32);
+                    let old = load_word(&mut builder, ty, dirty, s);
+                    (s, ty, new, old)
+                })
+                .collect();
+            let words: Vec<(Value, Value, u64)> = pieces
+                .iter()
+                .map(|&(_, _, new, old)| (new, old, u64::MAX))
+                .collect();
+            let acc = words_differ(&mut builder, &words);
+            let mark = builder.create_block();
+            let next = builder.create_block();
+            let after = builder.append_block_param(next, I64);
+            builder
+                .ins()
+                .brif(acc, mark, &[], next, &[own_marks.into()]);
+            builder.switch_to_block(mark);
+            for &(s, ty, new, _) in &pieces {
+                match ty {
+                    types::I8 => builder.ins().istore8(wflags, new, dirty, s),
+                    types::I16 => builder.ins().istore16(wflags, new, dirty, s),
+                    types::I32 => builder.ins().istore32(wflags, new, dirty, s),
+                    _ => builder.ins().store(wflags, new, dirty, s),
+                };
+            }
+            for &(word, m) in marks {
+                if own == Some(word) {
+                    own_marks = builder.ins().bor_imm_u(own_marks, m as i64);
+                    continue;
+                }
+                let off = (word * 8) as i32;
+                let v = builder.ins().load(I64, wflags, dirty, off);
+                let v = builder.ins().bor_imm_u(v, m as i64);
+                builder.ins().store(wflags, v, dirty, off);
+            }
+            builder.ins().jump(next, &[own_marks.into()]);
+            builder.switch_to_block(next);
+            own_marks = after;
+        }
     } else if let Some(w) = watch
         && !w.consumers.is_empty()
     {
         let dirty = ff_delta_raw;
         let mark = builder.create_block();
         let done = builder.create_block();
+        let after = builder.append_block_param(done, I64);
         if compare {
-            let mut acc = builder.ins().iconst(I64, 0);
-            for &(o, ty, old) in &before {
-                let new = builder.ins().load(ty, wflags, comb_values, o as i32);
-                let x = builder.ins().bxor(old, new);
-                let x = if ty == I64 {
-                    x
-                } else {
-                    builder.ins().uextend(I64, x)
-                };
-                acc = builder.ins().bor(acc, x);
-            }
-            builder.ins().brif(acc, mark, &[], done, &[]);
+            let words: Vec<(Value, Value, u64)> = before
+                .iter()
+                .map(|&(o, ty, old, m)| {
+                    (old, load_word(&mut builder, ty, comb_values, o as i32), m)
+                })
+                .collect();
+            let acc = words_differ(&mut builder, &words);
+            builder
+                .ins()
+                .brif(acc, mark, &[], done, &[own_marks.into()]);
         } else {
             builder.ins().jump(mark, &[]);
         }
         builder.switch_to_block(mark);
         for &(word, m) in w.consumers {
+            if own == Some(word) {
+                own_marks = builder.ins().bor_imm_u(own_marks, m as i64);
+                continue;
+            }
             let off = (word * 8) as i32;
             let v = builder.ins().load(I64, wflags, dirty, off);
             let v = builder.ins().bor_imm_u(v, m as i64);
             builder.ins().store(wflags, v, dirty, off);
         }
-        builder.ins().jump(done, &[]);
+        builder.ins().jump(done, &[own_marks.into()]);
         builder.switch_to_block(done);
+        own_marks = after;
     }
-    if !report {
-        builder.ins().return_(&[]);
+    if own.is_some() {
+        builder.ins().return_(&[own_marks]);
+    } else if !report {
+        super::statement::emit_return(&mut cranelift_context, &mut builder);
     }
     builder.seal_all_blocks();
     builder.finalize(isa.frontend_config());
+    if let Some(r) = cranelift_context.log_reserve.take() {
+        finish_log_reserve(&mut func, r);
+    }
+    if !cranelift_context.locals.is_empty() {
+        let clash = local_clashes(&func, comb_values, &local_ranges);
+        if !clash.is_empty() {
+            CELL_LOCAL_CLASH.with(|c| *c.borrow_mut() = clash);
+            return None;
+        }
+    }
 
     // A single statement is still user-authored: over budget, hand the
     // chunk back rather than let the prologue walk off the stack.
@@ -949,6 +1734,27 @@ fn build_binary_inner(
         println!("{}", indent_all_by(2, func.display().to_string()));
     }
 
+    if crate::backend::native::enabled() {
+        let bytes = if own.is_some() {
+            crate::backend::native::compile_cell(&func)
+        } else {
+            crate::backend::native::compile(&func)
+        };
+        if let Some(bytes) = bytes {
+            let (code_ptr, keepalive) = publish(&bytes)?;
+            emit_jit_perfmap(code_ptr, bytes.len(), &proto);
+            if let Ok(dir) = std::env::var("VERYL_DIAG_CODE_DIR") {
+                let _ = std::fs::write(format!("{dir}/{:x}.bin", code_ptr as usize), &bytes);
+                let _ = std::fs::write(
+                    format!("{dir}/{:x}.clif", code_ptr as usize),
+                    func.display().to_string(),
+                );
+            }
+            let func_ptr: FuncPtr = unsafe { std::mem::transmute(code_ptr) };
+            return Some((func_ptr, keepalive));
+        }
+    }
+
     let mut ctx = codegen::Context::for_function(func);
     if config.dump_asm {
         ctx.set_disasm(true);
@@ -970,108 +1776,144 @@ fn build_binary_inner(
         println!("{}", indent_all_by(2, disasm.to_string()));
     }
 
-    // Chunk code is packed tightly, in compile (≈ schedule) order, into a
-    // shared executable arena: one page-per-chunk mmap scatters thousands
-    // of small chunks across the address space, and the settle loop —
-    // whose per-run cost is dominated by L1-icache misses — then gets no
-    // spatial locality between consecutively dispatched chunks.  Falls
-    // back to a private mapping if the arena is unavailable (e.g. W^X
-    // policy).
-    let (code_ptr, keepalive) = match code_arena::alloc(code.code_buffer()) {
-        Some(p) => (p as *const u8, None),
-        None => {
-            let mut buffer = memmap2::MmapOptions::new()
-                .len(code.code_buffer().len())
-                .map_anon()
-                .unwrap();
-            buffer.copy_from_slice(code.code_buffer());
-            let buffer = buffer.make_exec().unwrap();
-            let p = buffer.as_ptr();
-            (p, Some(buffer))
-        }
-    };
-
+    let (code_ptr, keepalive) = publish(code.code_buffer())?;
     let func_ptr: FuncPtr = unsafe { std::mem::transmute(code_ptr) };
 
     emit_jit_perfmap(code_ptr, code.code_buffer().len(), &proto);
+    // Local diagnostic: keep each chunk's machine code, named by its load
+    // address, so sampled IPs can be disassembled after the run.
+    if let Ok(dir) = std::env::var("VERYL_DIAG_CODE_DIR") {
+        let _ = std::fs::write(
+            format!("{dir}/{:x}.bin", code_ptr as usize),
+            code.code_buffer(),
+        );
+        if crate::backend::native::enabled() {
+            let _ = std::fs::write(
+                format!("{dir}/{:x}.refused.clif", code_ptr as usize),
+                ctx.func.display().to_string(),
+            );
+        }
+    }
+
+    if own.is_some() && cells_return_marks() {
+        // The settle loop calls every cell its own way.
+        let (cell, more) = publish(&crate::backend::native::cell::adapter(
+            code_ptr,
+            crate::backend::native::host(),
+        ))?;
+        // The arena is never unmapped; without it neither mapping can be
+        // dropped, and one keepalive is all the caller takes.
+        std::mem::forget(keepalive);
+        return Some((
+            unsafe { std::mem::transmute::<*const u8, FuncPtr>(cell) },
+            more,
+        ));
+    }
 
     Some((func_ptr, keepalive))
 }
 
-/// Shared executable code arena (see the comment at the allocation site).
-/// Blocks are never unmapped: artifacts cached across tests may outlive
-/// any single simulator, and the whole arena stays far smaller than the
-/// page-per-chunk scheme it replaces.
-mod code_arena {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    mod imp {
-        use std::sync::Mutex;
-
-        struct Arena {
-            cur: *mut u8,
-            remaining: usize,
-        }
-        // SAFETY: the raw pointer is only touched under the mutex.
-        unsafe impl Send for Arena {}
-
-        static ARENA: Mutex<Arena> = Mutex::new(Arena {
-            cur: std::ptr::null_mut(),
-            remaining: 0,
-        });
-
-        const BLOCK: usize = 8 << 20;
-
-        pub fn alloc(code: &[u8]) -> Option<*mut u8> {
-            let need = code.len().checked_add(15)? & !15;
-            let mut a = ARENA.lock().unwrap();
-            if a.remaining < need {
-                let size = BLOCK.max(need.next_multiple_of(4096));
-                // SAFETY: fresh anonymous mapping, error-checked below.
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        size,
-                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED {
-                    return None;
-                }
-                // Huge pages keep the call-heavy settle loop off iTLB
-                // walks; best-effort.
-                unsafe {
-                    libc::madvise(p, size, libc::MADV_HUGEPAGE);
-                }
-                a.cur = p as *mut u8;
-                a.remaining = size;
-            }
-            let dst = a.cur;
-            // SAFETY: dst..dst+need is inside the current block (checked
-            // above) and nothing has been published there yet; x86 keeps
-            // icache coherent with these stores once the pointer is
-            // published through the artifact.
-            unsafe {
-                std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-                a.cur = dst.add(need);
-            }
-            a.remaining -= need;
-            Some(dst)
-        }
+/// Runs one compiled cell, returning the marks of its own dirty word when
+/// `cells_return_marks`.
+///
+/// # Safety
+/// `f` is a cell from `build_cell_binary`, the others its arguments.
+// On its own it would save every register around each call.
+#[inline(always)]
+pub unsafe fn call_cell(
+    f: FuncPtr,
+    ff: *const u8,
+    comb: *const u8,
+    log: *mut u8,
+    dirty: isize,
+) -> u64 {
+    type Caller = unsafe extern "system" fn(*const u8, *const u8, *mut u8, isize, FuncPtr) -> u64;
+    static CALLER: std::sync::OnceLock<(Caller, Option<memmap2::Mmap>)> =
+        std::sync::OnceLock::new();
+    if !cells_return_marks() {
+        // SAFETY: an ordinary function without the native backend.
+        unsafe { f(ff, comb, log, dirty) };
+        return 0;
     }
+    let (call, _) = CALLER.get_or_init(|| {
+        let (p, keep) = publish(&crate::backend::native::cell::caller(
+            crate::backend::native::host(),
+        ))
+        .expect("no executable memory");
+        // SAFETY: generated for this signature.
+        (unsafe { std::mem::transmute::<*const u8, Caller>(p) }, keep)
+    });
+    // SAFETY: the caller's contract.
+    unsafe { call(ff, comb, log, dirty, f) }
+}
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    mod imp {
-        /// The arena is Linux/x86_64-only: it relies on `MADV_HUGEPAGE`
-        /// (Linux-specific) and a persistent RWX mapping (macOS enforces
-        /// W^X, non-x86 needs an icache flush). Everything else keeps the
-        /// per-chunk mapping path.
-        pub fn alloc(_code: &[u8]) -> Option<*mut u8> {
-            None
-        }
+/// The settle loop over compiled cells: each dirty word is drained lowest
+/// bit first, clearing the bit before the cell runs, and reread after each
+/// call because a cell marks only later cells, possibly in the same word.
+/// `table` holds one entry per cell and must outlive the returned code.
+pub fn build_cell_dispatcher(table: &[FuncPtr]) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    let bytes = if cells_return_marks() {
+        crate::backend::native::cell::dispatcher(table, crate::backend::native::host())?
+    } else {
+        outer_dispatcher(table)?
+    };
+    let (code, keepalive) = publish(&bytes)?;
+    emit_perfmap_named(code, bytes.len(), "veryl_jit_dispatcher");
+    Some((
+        unsafe { std::mem::transmute::<*const u8, FuncPtr>(code) },
+        keepalive,
+    ))
+}
+
+/// The settle loop over cells following the platform's ABI.
+fn outer_dispatcher(table: &[FuncPtr]) -> Option<Vec<u8>> {
+    let mut settings_builder = settings::builder();
+    settings_builder.set("opt_level", "speed").unwrap();
+    settings_builder.set("enable_verifier", "false").unwrap();
+    let flags = settings::Flags::new(settings_builder);
+    let isa = cranelift_native::builder().ok()?.finish(flags).ok()?;
+    let ptr = isa.pointer_type();
+    let mut sig = Signature::new(CallConv::triple_default(&Triple::host()));
+    for _ in 0..4 {
+        sig.params.push(AbiParam::new(ptr));
     }
-
-    pub use imp::alloc;
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig.clone());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+    let callee = b.import_signature(sig);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let args: Vec<Value> = b.block_params(entry).to_vec();
+    let dirty = args[3];
+    let base = b.ins().iconst(ptr, table.as_ptr() as i64);
+    let flags = MemFlagsData::trusted();
+    let mut head = b.create_block();
+    b.ins().jump(head, &[]);
+    for w in 0..table.len().div_ceil(64) {
+        let body = b.create_block();
+        let next = b.create_block();
+        b.switch_to_block(head);
+        let off = (w * 8) as i32;
+        let bits = b.ins().load(I64, flags, dirty, off);
+        b.ins().brif(bits, body, &[], next, &[]);
+        b.switch_to_block(body);
+        let low = b.ins().iadd_imm_s(bits, -1);
+        let rest = b.ins().band(bits, low);
+        b.ins().store(flags, rest, dirty, off);
+        let k = b.ins().ctz(bits);
+        let at = b.ins().ishl_imm_u(k, 3);
+        let at = b.ins().iadd(base, at);
+        let f = b.ins().load(ptr, flags, at, (w * 64 * 8) as i32);
+        b.ins().call_indirect(callee, f, &args);
+        b.ins().jump(head, &[]);
+        head = next;
+    }
+    b.switch_to_block(head);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(isa.frontend_config());
+    let mut ctx = codegen::Context::for_function(func);
+    let code = ctx.compile(&*isa, &mut ControlPlane::default()).ok()?;
+    Some(code.code_buffer().to_vec())
 }

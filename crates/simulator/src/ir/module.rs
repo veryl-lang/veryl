@@ -1,8 +1,10 @@
+use crate::backend::registry::BackendRegistry;
 use crate::backend::{
     ChunkOutput, ChunkPlan, CompileCtx, CompiledWhole, compile_plans_budgeted,
     compile_plans_parallel,
 };
 use crate::ir::big_array::BigArrayFold;
+use crate::ir::comb_code::{CombCode, ProtoComb};
 use crate::ir::comb_layout;
 use crate::ir::comb_pipeline_cache;
 use crate::ir::context::{Context, Conv, ScopeContext};
@@ -34,7 +36,7 @@ use crate::ir::variable::{
     test_module_storage, value_size, write_native_value,
 };
 use crate::ir::{
-    CompiledBatchStmt, Event, Op, ProtoCaseArm, ProtoCaseStatement, ProtoDeclaration,
+    CompiledBatchStmt, Config, Event, Op, ProtoCaseArm, ProtoCaseStatement, ProtoDeclaration,
     ProtoExpression, ProtoIfStatement, ProtoStatement, ProtoStatementBlock, ProtoStatements,
     Statement, VarId, VarPath,
 };
@@ -69,7 +71,7 @@ pub struct Module {
     pub event_jit_ff_marked: HashSet<Event>,
     /// Unified comb statements: all port connections, child comb, and internal
     /// comb combined into a single dependency-sorted list.
-    pub comb_statements: Vec<Statement>,
+    pub comb_statements: crate::ir::comb_code::CombStatements,
     /// Number of eval_comb passes needed for full convergence.
     /// Pre-computed from backward edges in the sorted comb statement list.
     pub required_comb_passes: usize,
@@ -164,7 +166,7 @@ pub struct ProtoModule {
     pub event_jit_ff_marked: HashSet<Event>,
     /// Unified comb statements: all port connections, child comb, and internal
     /// comb combined into a single dependency-sorted list.
-    pub comb_statements: ProtoStatements,
+    pub comb_statements: ProtoComb,
     /// Number of eval_comb passes needed for full convergence.
     pub required_comb_passes: usize,
     /// See `Module::site_table`.
@@ -370,8 +372,9 @@ impl ProtoModule {
             let mut hist: HashMap<String, usize> = HashMap::default();
             let interp = self
                 .comb_statements
-                .0
-                .iter()
+                .built()
+                .into_iter()
+                .flat_map(|b| &b.0)
                 .filter_map(|b| match b {
                     crate::ir::statement::ProtoStatementBlock::Interpreted(v) => Some(v),
                     _ => None,
@@ -420,10 +423,9 @@ impl ProtoModule {
             }
         }
 
-        let comb_flat =
+        let comb_statements =
             self.comb_statements
-                .to_statements(ff_ptr, ff_len, comb_ptr, comb_len, self.use_4state);
-        let comb_statements = batch_compiled_statements(comb_flat);
+                .bind((ff_ptr, ff_len), (comb_ptr, comb_len), self.use_4state);
 
         #[cfg(debug_assertions)]
         self.validate_offsets();
@@ -575,7 +577,9 @@ impl ProtoModule {
         for (event, stmts) in &self.event_statements {
             validate_stmts(stmts, &format!("event {event:?}"));
         }
-        validate_stmts(&self.comb_statements, "comb");
+        if let Some(blocks) = self.comb_statements.built() {
+            validate_stmts(blocks, "comb");
+        }
 
         // Validate variable metadata offsets
         validate_meta_offsets(&self.module_variable_meta, ff_bytes, comb_bytes, use_4state);
@@ -666,7 +670,7 @@ fn try_jit(context: &mut Context, proto: Vec<ProtoStatement>) -> ProtoStatements
         }
         return ProtoStatements(blocks);
     }
-    let mut pieces = jit_pieces(context, vec![proto], false, false);
+    let mut pieces = jit_pieces(context, vec![proto]);
     ProtoStatements(pieces.pop().unwrap_or_default())
 }
 
@@ -937,18 +941,6 @@ fn precompile_tb_bodies(
         .collect()
 }
 
-/// Unified-comb JIT path: nested CompiledBlocks may mutate comb storage
-/// between loads, so load_cache CSE is disabled in the emitted chunks.
-/// `helpers` as in `jit_pieces`.
-fn try_jit_no_cache(
-    context: &mut Context,
-    proto: Vec<ProtoStatement>,
-    helpers: bool,
-) -> ProtoStatements {
-    let mut pieces = jit_pieces(context, vec![proto], true, helpers);
-    ProtoStatements(pieces.pop().unwrap_or_default())
-}
-
 /// An async reset event fires on assertion only, while its body is every
 /// block the net resets, laid out per instance: past this mass, compiling it
 /// costs far more than interpreting its few fires.
@@ -969,19 +961,36 @@ fn interprets_reset_event(event: &Event, stmts: &[ProtoStatement]) -> bool {
 /// workers compiling at once share the cores rather than each taking them all.
 const PARALLEL_JIT_MIN_MASS: usize = 1 << 15;
 
+/// `compile_pieces` for event lists.
+fn jit_pieces(
+    context: &mut Context,
+    pieces: Vec<Vec<ProtoStatement>>,
+) -> Vec<Vec<ProtoStatementBlock>> {
+    compile_pieces(
+        &mut context.backends,
+        &context.config,
+        context.df_event_marks.as_ref(),
+        pieces,
+        false,
+        false,
+    )
+}
+
 /// Chunks every piece and compiles the lot.  Planning is per piece, so a
 /// piece maps to whole blocks; the compiles pool across pieces.
 /// `contains_compiled_block` as in `CompileCtx`.  `helpers` asks for
 /// `compile_plans_parallel`, which only a caller holding a comb-pipeline
 /// claim may do (see it for why), unless the plans are big enough to repay
 /// the helpers anyway.
-fn jit_pieces(
-    context: &mut Context,
+pub(crate) fn compile_pieces(
+    backends: &mut BackendRegistry,
+    config: &Config,
+    df_marks: Option<&(Arc<crate::ir::opt::dataflow::EventMarks>, u128)>,
     pieces: Vec<Vec<ProtoStatement>>,
     contains_compiled_block: bool,
     helpers: bool,
 ) -> Vec<Vec<ProtoStatementBlock>> {
-    if context.backends.is_empty() {
+    if backends.is_empty() {
         return pieces
             .into_iter()
             .map(|p| {
@@ -998,16 +1007,16 @@ fn jit_pieces(
     // Plans per piece, so the flat output list can be cut back apart.
     let mut counts: Vec<usize> = Vec::with_capacity(pieces.len());
     for piece in pieces {
-        let planned = context.backends.plan_chunked(piece, max_chunk_size);
+        let planned = backends.plan_chunked(piece, max_chunk_size);
         counts.push(planned.len());
         plans.extend(planned);
     }
     let outputs = {
         let ctx = CompileCtx {
-            config: &context.config,
-            use_4state: context.config.use_4state,
+            config,
+            use_4state: config.use_4state,
             contains_compiled_block,
-            df_marks: context.df_event_marks.as_ref(),
+            df_marks,
         };
         let compile_mass = || {
             plans
@@ -1021,11 +1030,11 @@ fn jit_pieces(
                 .sum::<usize>()
         };
         if helpers {
-            compile_plans_parallel(&mut context.backends, &ctx, plans)
+            compile_plans_parallel(backends, &ctx, plans)
         } else if compile_mass() >= PARALLEL_JIT_MIN_MASS {
-            compile_plans_budgeted(&mut context.backends, &ctx, plans)
+            compile_plans_budgeted(backends, &ctx, plans)
         } else {
-            context.backends.compile_plans(&ctx, plans)
+            backends.compile_plans(&ctx, plans)
         }
     };
     let mut outputs = outputs.into_iter();
@@ -1072,10 +1081,7 @@ fn try_jit_with_boundaries(
     }
     tails.reverse();
     let (starts, bodies): (Vec<usize>, Vec<Vec<ProtoStatement>>) = tails.into_iter().unzip();
-    for (start, piece_blocks) in starts
-        .into_iter()
-        .zip(jit_pieces(context, bodies, false, false))
-    {
+    for (start, piece_blocks) in starts.into_iter().zip(jit_pieces(context, bodies)) {
         let lo = blocks.len();
         blocks.extend(piece_blocks);
         pieces.push((start, lo, blocks.len()));
@@ -1166,7 +1172,7 @@ fn comb_pipeline_key(
 }
 
 /// Run the comb pipeline: `analyze_dependency` → `reorder_by_level` →
-/// `dce_aggressive` → dead-var DCE → `try_jit_no_cache`. Mutates
+/// `dce_aggressive` → dead-var DCE → `snapshot. Mutates
 /// Temporary diagnostic (VERYL_STMT_ORDER_DUMP=1): dump the stmt
 /// order at a pipeline stage to localize run-to-run nondeterminism.
 pub(crate) fn dump_stmt_order(tag: &str, module_name: StrId, stmts: &[ProtoStatement]) {
@@ -1480,7 +1486,7 @@ pub struct EventAccess {
 
 /// `None` when an access cannot be bounded (`$readmemh` stores in place).
 fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<EventAccess> {
-    fn walk(s: &ProtoStatement, out: &mut EventAccess) -> bool {
+    fn walk(s: &ProtoStatement, four: bool, out: &mut EventAccess) -> bool {
         match s {
             // The log names the current slot, which the destination may not
             // be; a direct store bypasses the log.
@@ -1491,7 +1497,7 @@ fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<Ev
                 if a.comb_direct || a.dst_ff_current_offset < 0 {
                     return false;
                 }
-                let w = native_bytes(a.dst_width).max(1) as isize;
+                let w = value_size(native_bytes(a.dst_width).max(1), four) as isize;
                 for at in [a.dst.raw(), a.dst_ff_current_offset] {
                     out.ff_writes.push((at, at + w - 1));
                 }
@@ -1507,7 +1513,7 @@ fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<Ev
                     return false;
                 }
                 let last = a.dst_num_elements.saturating_sub(1) as isize;
-                let w = native_bytes(a.dst_width).max(1) as isize;
+                let w = value_size(native_bytes(a.dst_width).max(1), four) as isize;
                 for base in [a.dst_base.raw(), a.dst_ff_current_base_offset] {
                     let end = base + a.dst_stride * last;
                     out.ff_writes.push((base.min(end), base.max(end) + w - 1));
@@ -1518,17 +1524,19 @@ fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<Ev
                 .true_side
                 .iter()
                 .chain(x.false_side.iter())
-                .all(|s| walk(s, out)),
+                .all(|s| walk(s, four, out)),
             ProtoStatement::Case(x) => x
                 .arms
                 .iter()
                 .flat_map(|a| a.body.iter())
                 .chain(x.default.iter())
-                .all(|s| walk(s, out)),
-            ProtoStatement::For(f) => !f.var_offset.is_ff() && f.body.iter().all(|s| walk(s, out)),
-            ProtoStatement::SequentialBlock(b) => b.iter().all(|s| walk(s, out)),
+                .all(|s| walk(s, four, out)),
+            ProtoStatement::For(f) => {
+                !f.var_offset.is_ff() && f.body.iter().all(|s| walk(s, four, out))
+            }
+            ProtoStatement::SequentialBlock(b) => b.iter().all(|s| walk(s, four, out)),
             ProtoStatement::CompiledBlock(cb) => {
-                cb.has_originals() && cb.originals().iter().all(|s| walk(s, out))
+                cb.has_originals() && cb.originals().iter().all(|s| walk(s, four, out))
             }
             ProtoStatement::SystemFunctionCall(c) => {
                 use crate::ir::ProtoSystemFunctionCall as F;
@@ -1555,7 +1563,7 @@ fn collect_event_access(stmts: &[ProtoStatement], use_4state: bool) -> Option<Ev
     }
     let mut out = EventAccess::default();
     for s in stmts {
-        if !walk(s, &mut out) {
+        if !walk(s, use_4state, &mut out) {
             return None;
         }
         let mut deps = crate::ir::deps::StmtDeps::default();
@@ -1977,9 +1985,7 @@ fn run_comb_pipeline(
 
     stage.mark("cone_order+layout");
 
-    // Snapshot before JIT consumes it: the dataflow plan needs the
-    // pre-JIT stmts (JIT CompiledBlocks hide stmt-level I/O).
-    let pre_jit_stmts = Arc::new(unified_sorted.clone());
+    let pre_jit_stmts = Arc::new(unified_sorted);
     let comb_touched_offsets = Arc::new(collect_comb_touched_offsets(&pre_jit_stmts));
     #[cfg(target_family = "wasm")]
     let localize_comb_ranges = Vec::new();
@@ -1989,8 +1995,12 @@ fn run_comb_pipeline(
     } else {
         Vec::new()
     };
-    let comb_statements = try_jit_no_cache(context, unified_sorted, helpers);
-    stage.mark("jit+aot_c");
+    let comb_code = Arc::new(CombCode::new(
+        Arc::clone(&pre_jit_stmts),
+        context.config.clone(),
+        Arc::clone(&context.backends.chunk_cache),
+        helpers,
+    ));
     Ok(comb_pipeline_cache::CombPipeline {
         cone_inputs: cone_inputs.map(|ci| {
             let mut ci = ci.clone();
@@ -2007,7 +2017,7 @@ fn run_comb_pipeline(
         pre_jit_stmts,
         required_comb_passes,
         multi_pass: pass_witness,
-        comb_statements,
+        comb_code,
         dead_offsets: dead_union.into_iter().collect(),
         // Fused (retired) offsets in the FINAL storage space: the checker
         // compares element addresses derived from the replayed meta, so a
@@ -6126,7 +6136,7 @@ fn cond_hoist_transform(stmts: &mut Vec<ProtoStatement>, context: &mut Context) 
 }
 
 /// Merge consecutive Compiled statements with the same artifact into CompiledBatch.
-fn batch_compiled_statements(stmts: Vec<Statement>) -> Vec<Statement> {
+pub(crate) fn batch_compiled_statements(stmts: Vec<Statement>) -> Vec<Statement> {
     let mut result: Vec<Statement> = Vec::with_capacity(stmts.len());
 
     for stmt in stmts {
@@ -6435,7 +6445,7 @@ impl Conv<&air::Module> for ProtoModule {
         // units (see `expand_compiled_blocks`) — expand them BEFORE the key
         // so the memoised pipeline and every hit see the same statements.
         // `unified` is expanded on the miss path only: a hit drops it unread.
-        if comb_layout::enabled(context.config.use_4state) {
+        if comb_layout::expands(&context.config) {
             for stmts in all_event_statements.values_mut() {
                 comb_layout::expand_compiled_blocks(stmts);
             }
@@ -6700,7 +6710,7 @@ impl Conv<&air::Module> for ProtoModule {
             // in place) and publish.
             other => {
                 let mut unified = unified_parts.into_vec();
-                if comb_layout::enabled(context.config.use_4state) {
+                if comb_layout::expands(&context.config) {
                     comb_layout::expand_compiled_blocks(&mut unified);
                 }
                 let hier_names =
@@ -6856,9 +6866,7 @@ impl Conv<&air::Module> for ProtoModule {
         // past it mutates as bookkeeping, which the event validator excludes
         // from its comparison.
         let gate_state_base = context.comb_total_bytes as u32;
-        // `pre_jit_stmts` is shared read-only downstream (Arc, no deep clone);
-        // `comb_statements` is cloned into the ProtoModule (mostly `Arc::clone`s
-        // of compiled chunks).
+        // `pre_jit_stmts` is shared read-only downstream (Arc, no deep clone).
         // Checked on every build, not when the pipeline ran: a cached
         // pipeline may have been built under another configuration.
         if let Some(multi) = &cached.multi_pass {
@@ -6866,17 +6874,25 @@ impl Conv<&air::Module> for ProtoModule {
         }
         let pre_jit_stmts = Arc::clone(&cached.pre_jit_stmts);
         let required_comb_passes = cached.required_comb_passes;
-        let mut comb_statements = cached.comb_statements.clone();
-        // Every template instance is a partition of the dataflow dirty buffer.
-        // A wasm build has no dataflow settle to give the partitions to.
-        #[cfg_attr(target_family = "wasm", allow(unused_variables))]
-        let (hier_partitions, hier_partition_index) =
-            crate::ir::hier_cells::assign_partitions(&mut comb_statements);
-        let nontrivial_comb_scc = cached.nontrivial_comb_scc;
         let hier_shared_blocks = pre_jit_stmts
             .iter()
             .filter(|s| matches!(s, ProtoStatement::CompiledBlock(cb) if cb.shared))
             .count();
+        let has_hier_cells = pre_jit_stmts
+            .iter()
+            .any(|s| matches!(s, ProtoStatement::CompiledBlock(cb) if cb.hier.is_some()));
+        // Numbering the partitions below writes them into the blocks.
+        let mut hier_blocks = if has_hier_cells {
+            cached.comb_code.blocks().clone()
+        } else {
+            ProtoStatements(Vec::new())
+        };
+        // Every template instance is a partition of the dataflow dirty buffer.
+        // A wasm build has no dataflow settle to give the partitions to.
+        #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+        let (hier_partitions, hier_partition_index) =
+            crate::ir::hier_cells::assign_partitions(&mut hier_blocks);
+        let nontrivial_comb_scc = cached.nontrivial_comb_scc;
 
         // Fusion-design census (`VERYL_FUSION_CENSUS=1`, diagnostic only):
         // per-comb-def reader-count distribution over the post-DCE statements,
@@ -7875,6 +7891,20 @@ impl Conv<&air::Module> for ProtoModule {
         #[cfg(not(target_family = "wasm"))]
         let compile_batch = (dataflow_plan.is_some() && context.config.aot_c)
             .then(crate::backend::aot_c::emit::CompileBatch::begin);
+        // Cranelift event code marks the dataflow readers of its comb stores
+        // the way the AOT-C event code does.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            context.df_event_marks = dataflow_layout.as_ref().map(|l| {
+                let marks = crate::ir::opt::dataflow::EventMarks {
+                    comb: l.store_marks(),
+                    ff: l.ff_store_marks(),
+                };
+                let mut h = crate::backend::registry::Fp128::new();
+                std::hash::Hash::hash(&marks, &mut h);
+                (Arc::new(marks), h.finish_128())
+            });
+        }
         let whole_events: HashMap<Event, Arc<dyn CompiledWhole>> = if !size_ok {
             HashMap::default()
         } else {
@@ -7922,6 +7952,37 @@ impl Conv<&air::Module> for ProtoModule {
                         event_gates.get(event).map_or(&[][..], |v| v.as_slice()),
                     ),
                 };
+                #[cfg(not(target_family = "wasm"))]
+                if !context.config.aot_c && crate::backend::cranelift::native_whole_enabled() {
+                    let orig = all_event_statements
+                        .get(event)
+                        .map_or(&[][..], |v| v.as_slice());
+                    let whole_gates = event_gates.get(event).map_or(&[][..], |v| v.as_slice());
+                    let gated = false;
+                    if std::env::var("VERYL_NATIVE_PROTO_DIAG").is_ok() {
+                        let bad = orig.iter().filter(|s| !s.can_build_binary()).count();
+                        for s in orig.iter().filter(|s| !s.can_build_binary()).take(3) {
+                            let d = format!("{s:?}");
+                            eprintln!("[native-whole]   declines {}", &d[..d.len().min(300)]);
+                        }
+                        eprintln!(
+                            "[native-whole] {event:?}: {} stmts, gated={gated}, not compilable={bad}",
+                            orig.len()
+                        );
+                    }
+                    if !gated
+                        && let Some(whole) = crate::backend::cranelift::compile_native_whole(
+                            &context.config,
+                            event,
+                            orig,
+                            whole_gates,
+                            context.df_event_marks.as_ref(),
+                        )
+                    {
+                        map.insert(event.clone(), whole);
+                        continue;
+                    }
+                }
                 if let Some(whole) = context
                     .backends
                     .try_compile_whole_event(&ctx, event, stmts, gates)
@@ -7994,20 +8055,6 @@ impl Conv<&air::Module> for ProtoModule {
         // for sequential writes to the same variable.
         let mut event_gate_chunks: HashMap<Event, Vec<crate::ir::opt::event_gate::ChunkedGate>> =
             HashMap::default();
-        // Cranelift event code marks the dataflow readers of its comb stores
-        // the way the AOT-C event code does.
-        #[cfg(not(target_family = "wasm"))]
-        {
-            context.df_event_marks = dataflow_layout.as_ref().map(|l| {
-                let marks = crate::ir::opt::dataflow::EventMarks {
-                    comb: l.store_marks(),
-                    ff: l.ff_store_marks(),
-                };
-                let mut h = crate::backend::registry::Fp128::new();
-                std::hash::Hash::hash(&marks, &mut h);
-                (Arc::new(marks), h.finish_128())
-            });
-        }
         stage.mark("event aot_c");
         let mut event_jit_marked: HashSet<Event> = HashSet::default();
         let mut event_jit_ff_marked: HashSet<Event> = HashSet::default();
@@ -8045,10 +8092,10 @@ impl Conv<&air::Module> for ProtoModule {
                     let stmts = ProtoStatements(vec![ProtoStatementBlock::Interpreted(stmts)]);
                     return (event, stmts);
                 }
-                let covered = context
-                    .df_event_marks
-                    .as_ref()
-                    .is_some_and(|(m, _)| crate::ir::opt::dataflow::stores_all_marked(&stmts, m));
+                let covered = !context.config.use_4state
+                    && context.df_event_marks.as_ref().is_some_and(|(m, _)| {
+                        crate::ir::opt::dataflow::stores_all_marked(&stmts, m)
+                    });
                 let ff_covered = context.df_event_marks.is_some()
                     && !context.config.use_4state
                     && crate::ir::opt::dataflow::ff_pushes_all_marked(&stmts);
@@ -8126,11 +8173,12 @@ impl Conv<&air::Module> for ProtoModule {
                             &context.config,
                             &pre_jit_stmts,
                             &plan,
+                            localize_info.as_ref(),
                         )?;
                         let rt = Arc::new(crate::ir::opt::dataflow::DataflowRt {
                             plan,
                             cell: Default::default(),
-                            localized: Vec::new(),
+                            localized: jit.localized.clone(),
                             jit: Some(jit),
                             jit_only: true,
                         });
@@ -8179,6 +8227,7 @@ impl Conv<&air::Module> for ProtoModule {
                             &context.config,
                             &pre_jit_stmts,
                             &plan,
+                            localize_info.as_ref(),
                         )
                     };
                     let rt = Arc::new(crate::ir::opt::dataflow::DataflowRt {
@@ -8218,6 +8267,24 @@ impl Conv<&air::Module> for ProtoModule {
         }
         #[cfg(target_family = "wasm")]
         let dataflow: Option<Arc<crate::ir::opt::dataflow::CellSpace>> = None;
+
+        let comb_statements = if has_hier_cells {
+            ProtoComb::Ready(hier_blocks)
+        } else {
+            // Without cells to run from the start, the chunks settle the
+            // first cycle: compile them here, not in the simulation.
+            #[cfg(not(target_family = "wasm"))]
+            let cells_ready = dataflow
+                .as_ref()
+                .and_then(|d| d.root_set())
+                .is_some_and(|rt| rt.jit.is_some() || rt.cell.get().is_some());
+            #[cfg(target_family = "wasm")]
+            let cells_ready = false;
+            if !cells_ready {
+                cached.comb_code.blocks();
+            }
+            ProtoComb::Lazy(Arc::clone(&cached.comb_code))
+        };
 
         stage.mark("post-event");
 

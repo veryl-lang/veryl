@@ -20,7 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// offsets — compile to interchangeable code. `veryl test` lays every testbench
 /// out identically (cross-test relocation delta = 0), so a DUT chunk built for
 /// one test serves every later test verbatim, collapsing the per-test
-/// `try_jit_no_cache` that otherwise re-JITs the whole shared DUT comb each run.
+/// chunk JIT that otherwise re-JITs the whole shared DUT comb each run.
 ///
 /// Populated on miss only; a rare concurrent double-compile just overwrites an
 /// equivalent artifact. Shared by the registries and compiler helpers of one
@@ -123,7 +123,7 @@ impl BackendRegistry {
                 )));
             }
             if _config.use_jit {
-                r.register(Box::new(super::CraneliftBackend::new()));
+                r.register(Box::new(super::CraneliftBackend::new(_config.use_4state)));
             }
         }
         r

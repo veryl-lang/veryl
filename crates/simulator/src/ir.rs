@@ -1,5 +1,6 @@
 pub(crate) mod big_array;
 mod build_session;
+pub mod comb_code;
 pub(crate) mod comb_layout;
 pub(crate) mod comb_pipeline_cache;
 pub(crate) mod context;
@@ -102,7 +103,7 @@ pub struct Ir {
     pub(crate) event_jit_ff_marked: HashSet<Event>,
     /// Unified comb statements: all port connections, child comb, and internal
     /// comb combined into a single dependency-sorted list.
-    pub comb_statements: Vec<Statement>,
+    pub comb_statements: comb_code::CombStatements,
     /// Number of eval_comb passes needed for full convergence.
     /// Pre-computed from backward edges in the sorted comb statement list.
     pub required_comb_passes: usize,
@@ -386,7 +387,8 @@ impl Ir {
             // The interpreted cells come from statements numbered before the
             // partitions were, so they take theirs from the comb list's.
             let mut partitions = HashMap::default();
-            for s in &ir.comb_statements {
+            // Unbuilt chunks hold no template instance.
+            for s in ir.comb_statements.built().unwrap_or_default() {
                 collect_partitions(s, ir.comb_values.as_ptr(), &mut partitions);
             }
             let patch = HierPatch {
@@ -398,7 +400,7 @@ impl Ir {
                     as *mut u8,
                 compare_inputs: space.root_set().is_none(),
             };
-            for s in &mut ir.comb_statements {
+            for s in ir.comb_statements.built_mut() {
                 patch.apply(s);
             }
             for v in ir.dataflow_interp.values_mut() {
@@ -407,7 +409,7 @@ impl Ir {
                 }
             }
             let mut runs = Vec::new();
-            for s in &ir.comb_statements {
+            for s in ir.comb_statements.built().unwrap_or_default() {
                 collect_hier_runs(s, &mut runs);
             }
             ir.hier_runs = runs;
@@ -635,12 +637,10 @@ impl Ir {
             }
         };
         eprintln!("=== BackendDiag for {} ===", self.name);
-        report(
-            "comb",
-            &self.comb_statements,
-            "dataflow",
-            self.dataflow.is_some(),
-        );
+        match self.comb_statements.built() {
+            Some(stmts) => report("comb", stmts, "dataflow", self.dataflow.is_some()),
+            None => eprintln!("  comb: chunks not compiled yet  dataflow=true"),
+        }
         let mut events: Vec<_> = self.event_statements.iter().collect();
         events.sort_by_key(|(e, _)| format!("{e:?}"));
         for (event, stmts) in events {
@@ -669,9 +669,7 @@ impl Ir {
                 patch_stmt_log_buf(s, log_buf);
             }
         }
-        for s in &mut self.comb_statements {
-            patch_stmt_log_buf(s, log_buf);
-        }
+        self.comb_statements.set_log_buf(log_buf);
         for s in self.master_cone.iter_mut().flatten() {
             patch_stmt_log_buf(s, log_buf);
         }
@@ -929,8 +927,28 @@ impl Ir {
         if self.dataflow_mode.was_coarse.replace(coarse) && !coarse {
             self.dataflow_live.set(false);
         }
-        if coarse && !on_aot {
+        let jit_whole = coarse
+            && !on_aot
+            && space
+                .sets
+                .iter()
+                .all(|s| s.jit.as_ref().is_some_and(|j| j.whole(&s.plan).is_some()));
+        if coarse && !on_aot && !jit_whole {
             return false;
+        }
+        // Something moved and nobody watches: just run every cell.
+        if jit_whole
+            && self.dataflow_check.get() == 0
+            && !crate::ir::opt::dataflow::diag()
+            && self.dataflow_any.replace(false)
+        {
+            self.dataflow_live.set(true);
+            let mut dirty = self.dataflow_dirty.borrow_mut();
+            for (_, p, set) in layout.set_partitions() {
+                self.run_whole(&space.sets[set as usize], p);
+                dirty[p.cell_words()].fill(0);
+            }
+            return true;
         }
         static LANDED: std::sync::Once = std::sync::Once::new();
         LANDED.call_once(|| {
@@ -993,7 +1011,7 @@ impl Ir {
         // A settle the whole-settle entry would skip costs the same in either
         // mode, so the probe counts neither it nor its work.
         let mut idle = false;
-        if on_aot {
+        if on_aot || jit_whole {
             let always = self.dataflow_always_mask.get_or_init(|| {
                 let mut v = vec![0u64; layout.words];
                 for &k in &layout.always_run {
@@ -1010,7 +1028,9 @@ impl Ir {
                         .zip(&always[words])
                         .all(|(&d, &a)| d & !a == 0)
                 });
-            let whole = coarse && !idle;
+        }
+        let whole = coarse && !idle;
+        if on_aot {
             if self.has_hier_templates {
                 crate::ir::hier_cells::set_active(&self.hier_runs);
                 // The whole-settle entry runs with no marks to go by.
@@ -1047,6 +1067,7 @@ impl Ir {
                 crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(false));
             }
         } else {
+            use crate::backend::cranelift::runtime::call_cell;
             for (pi, p, set) in layout.set_partitions() {
                 let rt = &space.sets[set as usize];
                 let Some(j) = rt.jit.as_ref() else {
@@ -1055,6 +1076,16 @@ impl Ir {
                 let ff = unsafe { ff_ptr.add(p.ff_base as usize) };
                 let comb = unsafe { comb_ptr.add(p.comb_base as usize) };
                 let bits = unsafe { dirty.as_mut_ptr().add(p.word_base as usize) };
+                if whole {
+                    self.run_whole(rt, p);
+                    dirty[p.cell_words()].fill(0);
+                    continue;
+                }
+                if let Some(d) = j.dispatch.filter(|_| !count_jit) {
+                    // SAFETY: as for the cells it calls.
+                    unsafe { d(ff, comb, log_ptr, bits as isize) };
+                    continue;
+                }
                 for w in 0..p.cell_words().len() {
                     // SAFETY: `w` is inside the partition's dirty words; a
                     // cell only sets bits of later cells, through the same
@@ -1072,7 +1103,10 @@ impl Ir {
                                 counts[1] += 1;
                             }
                             match j.funcs[k] {
-                                Some(f) => f(ff, comb, log_ptr, bits as isize),
+                                Some(f) => {
+                                    let own = call_cell(f, ff, comb, log_ptr, bits as isize);
+                                    *bits.add(w) |= own;
+                                }
                                 None => self.interpret_cell(rt, pi, p.comb_base, k, bits, status),
                             }
                         }
@@ -1105,6 +1139,26 @@ impl Ir {
             self.dataflow_live.set(false);
         }
         true
+    }
+
+    /// Every cell of `rt` once on the storage of `p`, marking nothing.
+    #[cfg(not(target_family = "wasm"))]
+    fn run_whole(
+        &self,
+        rt: &crate::ir::opt::dataflow::DataflowRt,
+        p: &crate::ir::opt::dataflow::Partition,
+    ) {
+        let funcs = rt.jit.as_ref().and_then(|j| j.whole(&rt.plan));
+        let log = (&*self.write_log_buffer as *const _ as *const u8) as *mut u8;
+        for f in funcs.unwrap_or_default() {
+            // SAFETY: the cells' statements, on the storage they are planned
+            // for; they log nothing.
+            unsafe {
+                let ff = self.ff_values.as_ptr().add(p.ff_base as usize);
+                let comb = self.comb_values.as_ptr().add(p.comb_base as usize);
+                f(ff, comb, log, 0);
+            }
+        }
     }
 
     /// A cell Cranelift could not compile: its statements through the

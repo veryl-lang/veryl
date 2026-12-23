@@ -1359,6 +1359,7 @@ mod tests {
     fn a_subtree_slice_names_what_an_ancestor_test_names() {
         // top { a { p, q }, b }, one comb variable per node.
         let inputs = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 1, 1, 0],
             node_path: ["top", "top.a", "top.a.p", "top.a.q", "top.b"]
                 .iter()
@@ -1412,6 +1413,7 @@ mod tests {
         // siblings' blocks belongs to neither run: taking it would make the
         // runs overlap, and the emitter can only nest gates.
         let inputs = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0],
             node_path: ["top", "top.a", "top.b"]
                 .iter()
@@ -1489,6 +1491,7 @@ mod tests {
     fn two_leaf_inputs() -> OwnerInputs {
         // top { a, b }: `a` owns comb 0x100.. and FF 0..0x40, `b` FF 0x40..0x80.
         OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0],
             node_path: ["top", "top.a", "top.b"]
                 .iter()

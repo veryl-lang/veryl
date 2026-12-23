@@ -779,6 +779,7 @@ mod tests {
             }
         }
         let inputs = OwnerInputs {
+            use_4state: false,
             node_path: (0..node_parent.len()).map(|n| format!("n{n}")).collect(),
             node_parent,
             comb_owner,

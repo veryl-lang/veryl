@@ -765,3 +765,47 @@ fn leaving_the_chunked_settle_reruns_every_cranelift_cell() {
     sim.ir.dataflow_mode.restart_period();
     assert_eq!(sim.get("o").unwrap(), v(10));
 }
+
+#[test]
+fn the_chunked_settle_compiles_when_first_run() {
+    if !crate::tests::dataflow_on() {
+        return;
+    }
+    let config = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let v = |x: u64| Value::new(x, 8, false);
+    let mut sim = Simulator::new(analyze(TWO_CELLS, &config), None);
+    sim.set("c", v(1));
+    sim.get("q").unwrap();
+    assert!(sim.ir.comb_statements.built().is_none());
+    // Without a `.so`, the whole-settle mode is the chunked settle.
+    let mut tick = 0;
+    settle_until_mode(&mut sim, true, &mut tick);
+    // Code of its own may take the chunks' place there.
+    let own = crate::backend::lir::events_enabled();
+    assert_eq!(sim.ir.comb_statements.built().is_none(), own);
+    let mut cells = Simulator::new(analyze(TWO_CELLS, &config), None);
+    for x in [3, 0x55, 0x7f] {
+        for s in [&mut sim, &mut cells] {
+            s.set("a", v(x));
+            s.set("c", v(x ^ 0x11));
+        }
+        for port in ["o", "q"] {
+            assert_eq!(sim.get(port), cells.get(port), "{port} at {x}");
+        }
+    }
+    assert!(cells.ir.comb_statements.built().is_none());
+
+    // Nothing else can run the first settle here.
+    let four_state = Config {
+        use_4state: true,
+        ..config
+    };
+    if crate::ir::opt::dataflow::cells_take_4state(&four_state) {
+        return;
+    }
+    let ir = analyze(TWO_CELLS, &four_state);
+    assert!(ir.comb_statements.built().is_some());
+}

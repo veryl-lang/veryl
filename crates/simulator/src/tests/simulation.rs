@@ -29883,6 +29883,93 @@ fn wide_dynamic_bit_select_store_gate() {
 }
 
 #[test]
+fn a_nonnegative_literal_fills_a_wide_field() {
+    use crate::ir::{ExpressionContext, ProtoAssignStatement, ProtoExpression, VarOffset};
+    use num_bigint::BigUint;
+    use veryl_parser::token_range::TokenRange;
+
+    let assign = |value: u64| ProtoAssignStatement {
+        dst: VarOffset::Comb(0),
+        dst_width: 374,
+        select: Some((186, 0)),
+        dynamic_select: None,
+        rhs_select: None,
+        expr: ProtoExpression::Value {
+            value: Value::new(value, 32, true),
+            width: 32,
+            expr_context: ExpressionContext {
+                width: 374,
+                signed: true,
+            },
+        },
+        dst_ff_current_offset: -1,
+        comb_direct: false,
+        token: TokenRange::default(),
+    };
+    assert!(assign(0).can_build_binary());
+    assert!(assign(0x7fff_ffff).can_build_binary());
+    assert!(!assign(0x8000_0000).can_build_binary());
+
+    let code = r#"
+    module Top (
+        clk: input  clock,
+        rst: input  reset,
+        x  : input  logic<374>,
+        c  : input  logic,
+        i  : input  logic,
+        o  : output logic<374>,
+        p  : output logic<374>,
+        q  : output logic<2, 187>,
+        r  : output logic<374>,
+    ) {
+        always_ff {
+            if_reset {
+                o[186:0]   = 0;
+                o[373:187] = 5;
+            } else if c {
+                o = x;
+            }
+        }
+        always_comb {
+            p = x;
+            q = x;
+            r = x;
+            if c {
+                p[186:0]   = 0;
+                p[373:187] = 5;
+                q[i]       = 3;
+                r          = 7;
+            }
+        }
+    }
+    "#;
+    let ones = |w: usize| (BigUint::from(1u32) << w) - 1u32;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let (clk, rst) = (sim.get_clock("clk").unwrap(), sim.get_reset("rst").unwrap());
+        let wide = |x: BigUint| Value::new_biguint(x, 374, false);
+        let x = ones(374);
+        let halves = BigUint::from(5u32) << 187usize;
+        sim.set("x", wide(x.clone()));
+        sim.set("c", Value::new(1, 1, false));
+        sim.set("i", Value::new(1, 1, false));
+        sim.step(&rst);
+        assert_eq!(sim.get("o").unwrap(), wide(halves.clone()), "{config:?}");
+        assert_eq!(sim.get("p").unwrap(), wide(halves), "{config:?}");
+        let q = ones(187) | (BigUint::from(3u32) << 187usize);
+        assert_eq!(sim.get("q").unwrap(), wide(q), "{config:?}");
+        assert_eq!(
+            sim.get("r").unwrap(),
+            wide(BigUint::from(7u32)),
+            "{config:?}"
+        );
+        sim.step(&clk);
+        assert_eq!(sim.get("o").unwrap(), wide(x), "{config:?}");
+    }
+}
+
+#[test]
 fn dynamic_index_store_stays_compiled_above_64_bits() {
     // Pin the predicate: a comb-base element store is compiled above 64 bits,
     // not only above 128.  An FF base keeps its own narrower gate.

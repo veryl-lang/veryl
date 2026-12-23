@@ -2383,6 +2383,13 @@ impl ProtoExpression {
     /// must key their store paths on this identically.
     pub fn store_sign_extend_from(&self, dst_width: usize) -> Option<usize> {
         let (width, signed) = self.store_leaf()?;
+        // A constant with a clear sign bit extends with zeros either way.
+        if let ProtoExpression::Value { value, .. } = self
+            && width > 0
+            && value.select(width - 1, width - 1).to_u64() == Some(0)
+        {
+            return None;
+        }
         (signed && width > 0 && width < dst_width).then_some(width)
     }
 
