@@ -5003,14 +5003,13 @@ pub fn get_port_connects(
         } else {
             expr.is_self_determined()
         };
-        check_port_width(context, port_type, expr.comptime(), checked, &token);
+        check_port_width(context, port_type, &expr, checked, &token);
 
         let dst: Vec<VarPathSelect> = Conv::conv(context, x.expression.as_ref())?;
 
         ret.push((port_path.clone(), dst, expr));
     } else if let Some((var_id, mut comptime)) = context.find_path(port_path) {
         check_compatibility(context, port_type, &comptime, &token);
-        check_port_width(context, port_type, &comptime, true, &token);
 
         comptime.token = token;
         let expr = ir::Expression::Term(Box::new(ir::Factor::Variable(
@@ -5019,6 +5018,7 @@ pub fn get_port_connects(
             VarSelect::default(),
             comptime,
         )));
+        check_port_width(context, port_type, &expr, true, &token);
         let dst = vec![VarPathSelect(
             port_path.clone(),
             VarSelect::default(),
@@ -5649,6 +5649,74 @@ pub fn check_compatibility(
     }
 }
 
+/// Look at the declaration only for a suspected mismatch. A width like
+/// W + 1 may already be folded to a number in the IR. Follow local constants
+/// too, without mistaking a fixed localparam for an overridable parameter.
+fn member_width_depends_on_parameter(sig: &Signature, member: StrId) -> bool {
+    use veryl_parser::veryl_walker::VerylWalker;
+
+    #[derive(Default)]
+    struct Parameters(Vec<symbol::SymbolId>);
+    impl VerylWalker for Parameters {
+        fn identifier(&mut self, id: &Identifier) {
+            if let Ok(s) = symbol_table::resolve(id)
+                && matches!(s.found.kind, SymbolKind::Parameter(_))
+            {
+                self.0.push(s.found.id);
+            }
+        }
+    }
+
+    let ns = sig.namespace();
+    let Ok(symbol) = symbol_table::resolve((member, &ns)) else {
+        return false;
+    };
+    let Some(ty) = symbol.found.kind.get_type() else {
+        return false;
+    };
+    let mut refs = Parameters::default();
+    for width in &ty.width {
+        refs.expression(width);
+    }
+    let mut seen = HashSet::default();
+    while let Some(id) = refs.0.pop() {
+        if seen.insert(id)
+            && let Some(s) = symbol_table::get_rc(id)
+            && s.namespace == ns
+            && let SymbolKind::Parameter(param) = &s.kind
+        {
+            if !param.kind.is_const() {
+                return true;
+            }
+            if let Some(value) = &param.value {
+                refs.expression(value);
+            }
+        }
+    }
+    false
+}
+
+fn unbound_modport_width(context: &Context, expr: &ir::Expression) -> bool {
+    match expr {
+        ir::Expression::Term(term) => {
+            if let ir::Factor::Variable(id, _, select, _) = term.as_ref()
+                && select.is_empty()
+                && let Some(var) = context.variables.get(id)
+                && let [base, member] = var.path.0.as_slice()
+                && let Some(sig) = context.inst_signatures.get(base)
+                && sig.unbound_modport
+            {
+                return member_width_depends_on_parameter(sig, *member);
+            }
+            false
+        }
+        ir::Expression::Concatenation(parts, _) => {
+            parts.iter().any(|(x, _)| unbound_modport_width(context, x))
+        }
+        _ => false,
+    }
+}
+
 /// Report a port connected to a value of another width, which SystemVerilog
 /// truncates or extends in silence. Only a value having a width of its own is
 /// reported: an operation is evaluated at the port's width, and a constant
@@ -5656,10 +5724,11 @@ pub fn check_compatibility(
 pub fn check_port_width(
     context: &mut Context,
     port_type: &ir::Type,
-    src: &Comptime,
+    expr: &ir::Expression,
     self_determined: bool,
     token: &TokenRange,
 ) {
+    let src = expr.comptime();
     let src_type = &src.r#type;
     // A generic body is analyzed without its arguments, so an instance of a
     // generic module parameter has the proto's port widths.
@@ -5681,7 +5750,7 @@ pub fn check_port_width(
     let (Some(port), Some(connection)) = (port_type.total_width(), src_type.total_width()) else {
         return;
     };
-    if port == connection || port == 0 || connection == 0 {
+    if port == connection || port == 0 || connection == 0 || unbound_modport_width(context, expr) {
         return;
     }
     // An output port's value flows into the connection.
