@@ -1613,6 +1613,38 @@ fn multidimensional_union_array_member_write() {
     );
 }
 
+/// A window below an unknown constant is as wide as below a known one.
+#[test]
+fn a_window_below_an_unknown_constant_keeps_its_width() {
+    let code = r#"
+    module Top (
+        d: input  logic<8>,
+        c: output logic<8>,
+        n: output logic<8>,
+        a: output logic,
+        w: output logic<8>,
+    ) {
+        assign c = {3'b101, d[32'b0000000000000000000000000000000x-:3], 2'b10};
+        assign n = {~d[32'b0000000000000000000000000000000x-:3], 1'b1};
+        assign a = &d[32'b0000000000000000000000000000000x-:1];
+        assign w = d[32'b0000000000000000000000000000000x-:3];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("d", Value::new(0xff, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let got = ["c", "n", "a", "w"].map(|x| sim.get(x).unwrap());
+        if config.use_4state {
+            let want = ["8'b101xxx10", "8'b0000xxx1", "1'bx", "8'b00000xxx"];
+            assert_eq!(got.map(|x| format!("{x:b}")), want, "{config:?}");
+        } else {
+            let got = got.map(|x| x.payload_u64());
+            assert_eq!(got, [0b1011_0010, 0b0111, 1, 0b100], "{config:?}");
+        }
+    }
+}
+
 #[test]
 fn dynamic_part_select_compared_with_zero_or_one() {
     // A dynamic part-select is `window` bits wide, not `elem_width`: taking it
