@@ -42,18 +42,23 @@ pub fn run(func: &mut Func) -> usize {
     let mut total = 0;
     for _ in 0..4 {
         let cfg = Cfg::new(func);
-        let mut touched: HashSet<Block> = HashSet::default();
         let mut n = 0;
+        let mut touched: HashSet<Block> = HashSet::default();
+        let mut gone: HashSet<Block> = HashSet::default();
         for h in func.blocks().to_vec() {
             // A block taken out is touched as well.
             if touched.contains(&h) {
                 continue;
             }
-            if let Some(t) = convert(func, &cfg, h, &touched) {
-                touched.extend(t);
+            if let Some((join, arms)) = convert(func, &cfg, h, &touched) {
+                touched.extend([h, join]);
+                touched.extend(&arms);
+                gone.extend(arms);
                 n += 1;
             }
         }
+        // All at once: each removal goes over every block.
+        func.remove(&gone);
         total += n;
         if n == 0 {
             break;
@@ -122,12 +127,14 @@ fn scan_arm(func: &Func, cfg: &Cfg, head: Block, x: Block) -> Option<(Arm, Block
     ))
 }
 
+/// Converts the branch ending `head`; returns the join, and the arm blocks for
+/// the caller to take out.
 fn convert(
     func: &mut Func,
     cfg: &Cfg,
     head: Block,
     touched: &HashSet<Block>,
-) -> Option<Vec<Block>> {
+) -> Option<(Block, Vec<Block>)> {
     let term = *func.insts(head).last()?;
     // (target, equality indices selecting it; None = the fallback arm)
     let mut edges: Vec<(Edge, Option<Vec<u64>>)> = Vec::new();
@@ -311,10 +318,5 @@ fn convert(
         func.push(head, store, None);
     }
     func.push(head, Op::Jump(Edge { to: join, args }), None);
-    let mut gone = vec![head, join];
-    for x in arms.iter().filter_map(|(arm, _)| arm.block) {
-        func.remove(x);
-        gone.push(x);
-    }
-    Some(gone)
+    Some((join, arms.iter().filter_map(|(arm, _)| arm.block).collect()))
 }

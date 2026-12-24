@@ -1602,3 +1602,29 @@ fn multidimensional_union_array_member_write() {
         &[("o", "96'h4444000000000000")],
     );
 }
+
+/// A window below an unknown constant is as wide as below a known one.
+#[test]
+fn a_window_below_an_unknown_constant_keeps_its_width() {
+    let code = r#"
+    module Top (
+        d: input  logic<8>,
+        c: output logic<8>,
+        n: output logic<8>,
+        a: output logic,
+        w: output logic<8>,
+    ) {
+        assign c = {3'b101, d[32'b0000000000000000000000000000000x-:3], 2'b10};
+        assign n = {~d[32'b0000000000000000000000000000000x-:3], 1'b1};
+        assign a = &d[32'b0000000000000000000000000000000x-:1];
+        assign w = d[32'b0000000000000000000000000000000x-:3];
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("d", Value::new(0xff, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let got = ["c", "n", "a", "w"].map(|x| sim.get(x).unwrap().payload_u64());
+        assert_eq!(got, [0b1011_0010, 0b0111, 1, 0b100], "{config:?}");
+    }
+}

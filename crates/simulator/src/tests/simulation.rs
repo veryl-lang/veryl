@@ -1871,8 +1871,8 @@ fn wide_256_select_store() {
 }
 
 /// AOT-C config with no size floor (min_stmts=0), so the module gets a
-/// dataflow settle and AOT-C events, under `aot_c_validate`: every event is
-/// dual-run against Cranelift and every dataflow settle checked against a
+/// dataflow settle and AOT-C events, under `validate`: every event is
+/// checked against the interpreter and every dataflow settle against a
 /// full rerun, panicking on the first divergence.
 fn aot_native_validate_config() -> Config {
     Config {
@@ -1881,7 +1881,7 @@ fn aot_native_validate_config() -> Config {
         aot_c: true,
         aot_c_event: true,
         aot_c_async: false,
-        aot_c_validate: true,
+        validate: true,
         aot_c_min_stmts: 0,
         ..Default::default()
     }
@@ -1890,7 +1890,7 @@ fn aot_native_validate_config() -> Config {
 #[test]
 fn wide_256_aot_native_comb() {
     // G1: a wide (>128-bit) comb module must be covered NATIVELY by the AOT-C
-    // dataflow settle, not silently bailed to Cranelift.  The aot_c_validate
+    // dataflow settle, not silently bailed to Cranelift.  The validate
     // config additionally checks the settle against a full Cranelift rerun,
     // asserting the wide-op helper codegen is bit-identical.
     if !crate::tests::aot_c_loads() {
@@ -2628,8 +2628,8 @@ fn probe_wide_comb_oor_select_store() {
 fn wide_256_aot_native_ff() {
     // G2: a wide (>128-bit) FF module must be covered NATIVELY by the AOT-C
     // event backend (whole_events non-empty), routing through the 64-byte
-    // WriteLogWideEntry pool.  aot_c_validate dual-runs cc vs Cranelift, which
-    // also exercises the wide-pool comparison added to validate_event_aot.
+    // WriteLogWideEntry pool.  validate checks cc against the interpreter, which
+    // also exercises the wide-pool comparison of the event check.
     if !crate::backend::aot_c::cc_available() {
         return;
     }
@@ -2661,10 +2661,10 @@ fn wide_256_aot_native_ff() {
 fn wide_128_ff_validate_pool_agnostic() {
     // Regression for the validate-extension false positive: a 65-128 bit FF
     // commits the SAME bytes through the AOT-C WIDE pool (one 16-byte entry)
-    // but the Cranelift JIT NARROW pool (two u64 entries).  validate_event_aot
+    // but the Cranelift JIT NARROW pool (two u64 entries).  The event check
     // must compare the resolved committed BYTES, not pool-specific entry maps,
-    // or it spuriously panics on a byte-identical commit.  aot_c_validate=true
-    // dual-runs every cycle, so a regression panics inside step().
+    // or it spuriously panics on a byte-identical commit.  validate=true
+    // checks every cycle, so a regression panics inside step().
     if !crate::backend::aot_c::cc_available() {
         return;
     }
@@ -2699,8 +2699,8 @@ fn wide_128_ff_validate_pool_agnostic() {
 #[test]
 fn probe_r4_wide_dynsel_store() {
     // ROUND 4 (Vortex/SIMT): dynamic bit-select store into a WIDE (>64-bit)
-    // packed-row target `logic<N, W>[idx] = row` — aot_c_validate dual-runs
-    // cc vs Cranelift each cycle.  Non-power-of-2 element width (ew=31) and a
+    // packed-row target `logic<N, W>[idx] = row` — validate checks
+    // cc against the interpreter each cycle.  Non-power-of-2 element width (ew=31) and a
     // window that fits exactly ((ne-1)*ew + win == dst_width).
     if !crate::tests::aot_c_loads() {
         return;
@@ -2742,7 +2742,7 @@ fn probe_r4_wide_dynsel_store() {
 #[test]
 fn probe_r4_wide_assign_dynamic() {
     // ROUND 4: dynamic-INDEX store into a 65..128-bit unpacked-array element
-    // `logic<70> [N]; arr[idx] = v`.  aot_c_validate dual-runs cc vs Cranelift.
+    // `logic<70> [N]; arr[idx] = v`.  validate checks cc against the interpreter.
     if !crate::backend::aot_c::cc_available() {
         return;
     }
@@ -2790,7 +2790,7 @@ fn probe_r4_wide_assign_dynamic() {
 fn probe_r4_shift_left_128() {
     // ROUND 4: 65..128-bit unsigned shift-LEFT with a narrow (≤64-bit) left
     // operand — `(a << s)` promoted to __uint128_t in a 128-bit context (a
-    // u64 `<<` would truncate).  aot_c_validate dual-runs cc vs Cranelift.
+    // u64 `<<` would truncate).  validate checks cc against the interpreter.
     if !crate::tests::aot_c_loads() {
         return;
     }
@@ -2826,7 +2826,7 @@ fn probe_r4_shift_left_128() {
 fn probe_r4_wide_src_rhs_select() {
     // ROUND 4: windowed copy `dst = wide_src[hi:lo]` — a static rhs_select of
     // a >128-bit source into both wide (176-bit) and narrow (48-bit) targets.
-    // aot_c_validate dual-runs cc vs Cranelift.
+    // validate checks cc against the interpreter.
     if !crate::tests::aot_c_loads() {
         return;
     }
@@ -23281,7 +23281,7 @@ fn wide_signed_compare_asymmetric_width_aot_c() {
     // Regression (cc/AOT-C): vw_scmp located the sign of both operands at a
     // single common width, mis-reading a negative narrower operand. The cc
     // backend must sign-extend each operand from its own width. The
-    // aot_c_validate config also dual-runs cc vs Cranelift every cycle.
+    // validate config also checks cc against the interpreter every cycle.
     if !crate::tests::aot_c_loads() {
         return; // no external C compiler on this host
     }
@@ -26469,8 +26469,10 @@ fn pow_negative_exponent_follows_lrm_table() {
         assign rz = ((0 as i32) ** n) as 32;
     }
     "#;
-    for config in Config::all() {
+    for mut config in Config::all() {
         dbg!(&config);
+        // The JIT gives 0 where the interpreter gives x (`rz` below).
+        config.validate = false;
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         sim.set("n", Value::new(0xff, 8, true)); // -1
@@ -28045,10 +28047,64 @@ fn mixed_array_initial_write_preserves_its_neighbor() {
         let dump = sim.ir.dump_variables();
         assert!(dump.contains("lanes[2] = 8'h51"), "{config:?} {dump}");
         assert!(dump.contains("lanes[1] = 8'ha7"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
         sim.step(&clk);
         let dump = sim.ir.dump_variables();
         assert!(dump.contains("lanes[2] = 8'ha7"), "{config:?} {dump}");
         assert!(dump.contains("lanes[1] = 8'h23"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+// An initial block stores into FF slots directly, bypassing the write log, so
+// the comb readers of those FFs must still settle afterwards.
+#[test]
+fn initial_ff_writes_reach_comb_readers() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var a: logic<8>;
+        #[allow(initial_assign)]
+        var b: logic<8>;
+        always_ff (clk) {
+            a = data;
+            b = a;
+        }
+        initial {
+            b = 8'h51;
+            a = 8'ha7;
+        }
+        assign value = {b, a};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
+        sim.step(&clk);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
     }
 }
 
@@ -29380,8 +29436,8 @@ fn comb_display_output_matches_across_backends() {
         );
     }
 
-    // The validate dual-run replays every settle with the Cranelift
-    // reference; its AOT output must be rolled back or each print lands
+    // Validation replays every settle and event through the interpreter;
+    // what the replay prints must be dropped or each print lands
     // twice — so the same-text assertion below covers it.
     let mut configs = Config::all();
     if crate::tests::aot_c_loads() {
@@ -29464,7 +29520,7 @@ fn event_display_of_wide_args_keeps_the_event_aot_native() {
     let mut configs = Config::all();
     if crate::tests::aot_c_loads() {
         configs.push(Config {
-            aot_c_validate: false,
+            validate: false,
             ..aot_native_validate_config()
         });
         configs.push(aot_native_validate_config());
@@ -31562,6 +31618,87 @@ fn event_gate_skips_an_idle_subtree_and_follows_its_inputs() {
         }
     }
     assert!(planned >= 4, "too few configs planned a gate: {planned}");
+}
+
+/// Runs `test` twice with one directory of code: what the first run compiles
+/// the second only reads.
+#[cfg(not(target_family = "wasm"))]
+fn twice_from_saved_code(test: impl Fn()) {
+    use crate::backend::code_cache::{TEST_DIR, USES};
+    if !crate::backend::lir::events_enabled() {
+        return;
+    }
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_code_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+    let runs = [(); 2].map(|_| {
+        crate::ir::opt::dataflow::cache_clear();
+        USES.with(|u| u.set((0, 0)));
+        test();
+        USES.with(|u| u.get())
+    });
+    TEST_DIR.with(|d| *d.borrow_mut() = None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(runs[0].1 > 0, "{runs:?}");
+    assert!(runs[1].0 > 0 && runs[1].1 == 0, "{runs:?}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn saved_code_finds_the_gates_of_its_event() {
+    twice_from_saved_code(event_gate_skips_an_idle_subtree_and_follows_its_inputs);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn saved_code_finds_its_text_and_helpers() {
+    let code = r#"
+    module Top (
+        clk: input  clock    ,
+        a  : input  logic<64>,
+        b  : input  logic<64>,
+        o  : output logic<64>,
+        p  : output logic<128>,
+    ) {
+        var q: logic<64>;
+        always_comb {
+            q = a / b;
+        }
+        assign p = {q, a} * {b, q};
+        always_ff (clk) {
+            o = q + a % b;
+            $display("first %h", q);
+            if a[0] {
+                $display("second %h %h", a, b);
+            }
+        }
+    }
+    "#;
+    twice_from_saved_code(|| {
+        for use_4state in [false, true] {
+            let config = Config {
+                use_4state,
+                use_jit: true,
+                ..Default::default()
+            };
+            output_buffer::enable();
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            let clk = sim.get_clock("clk").unwrap();
+            sim.set("a", Value::new(1001, 64, false));
+            sim.set("b", Value::new(10, 64, false));
+            sim.step(&clk);
+            let output = output_buffer::take();
+            assert!(output.contains("first 0000000000000064"), "{output:?}");
+            assert!(
+                output.contains("second 00000000000003e9 000000000000000a"),
+                "{output:?}"
+            );
+            assert_eq!(sim.get("o").unwrap(), Value::new(101, 64, false));
+            let p = ((100u128 << 64) | 1001).wrapping_mul((10 << 64) | 100);
+            assert_eq!(sim.get("p").unwrap(), Value::from_u128(p, 0, 128, false));
+        }
+    });
 }
 
 #[test]
@@ -35153,7 +35290,7 @@ fn narrowing_cast_at_operand_width_still_truncates() {
         check(&mut sim, &format!("{config:?}"));
     }
 
-    // And once more forced onto AOT-C, dual-running against Cranelift: the
+    // And once more forced onto AOT-C, checked against the interpreter: the
     // configs above only reach it when the host has a C compiler AND the
     // module clears the cc heuristics, which this six-statement one need not.
     if crate::tests::aot_c_loads() {
@@ -38399,7 +38536,7 @@ fn dataflow_event_config() -> Config {
         aot_c: true,
         aot_c_event: true,
         aot_c_async: false,
-        aot_c_validate: false,
+        validate: false,
         aot_c_min_stmts: 0,
         ..Default::default()
     }

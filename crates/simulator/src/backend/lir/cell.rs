@@ -145,12 +145,9 @@ fn changed_only(
 
 #[cfg(all(
     test,
-    any(
-        all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-        all(
-            any(target_os = "linux", target_os = "macos", windows),
-            target_arch = "x86_64"
-        )
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod tests {
@@ -165,12 +162,7 @@ mod tests {
             // SAFETY: the cell stays within the two buffers.
             return unsafe { wir_tests::eval(f, args) }.unwrap();
         };
-        let mut m = memmap2::MmapOptions::new()
-            .len(code.len())
-            .map_anon()
-            .unwrap();
-        m.copy_from_slice(code);
-        let m = m.make_exec().unwrap();
+        let m = crate::backend::code_memory::alone(code, |_, _| ()).unwrap();
         // SAFETY: a complete function of four words within the two buffers.
         unsafe {
             let g: extern "C" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(m.as_ptr());
@@ -241,7 +233,7 @@ mod tests {
                     .map(|c| u64::from_le_bytes(c.try_into().unwrap())),
             );
 
-            let results = [None, Some(&code[..])].map(|code| {
+            let results = [None, Some(&code.bytes[..])].map(|code| {
                 let (mut comb, mut dirty) = (comb.clone(), dirty.clone());
                 let mine = run(code, &func, &mut comb, &mut dirty);
                 (comb, dirty, mine)

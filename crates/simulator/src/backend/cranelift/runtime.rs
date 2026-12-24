@@ -1,4 +1,5 @@
-use crate::backend::code_memory::publish;
+use crate::backend::code_memory::{place, publish};
+use crate::backend::native::Code;
 use crate::ir::opt::load_cache_lookahead::{FutureReads, compute_read_positions};
 use crate::ir::{Config, ProtoStatement, VarOffset};
 use crate::{HashMap, HashSet};
@@ -660,6 +661,9 @@ pub fn build_binary_marked(
     )
 }
 
+/// The dirty words, and the bits in them, of the cells reading a range.
+pub type Readers = Vec<(u32, u64)>;
+
 /// What a dataflow cell watches: the comb ranges other cells read, and the
 /// dirty bits to set when any of them changed.
 pub struct CellWatch<'a> {
@@ -670,7 +674,7 @@ pub struct CellWatch<'a> {
     /// Per boundary range, its readers, and the byte offset from the dirty
     /// words of the range shadows: each range is compared with the value it
     /// had at this cell's last run and marks only its own readers.
-    pub shadow: Option<(&'a [Vec<(u32, u64)>], u32)>,
+    pub shadow: Option<(&'a [Readers], u32)>,
     /// The cell's own dirty word, whose marks it returns instead of storing.
     pub own: Option<u32>,
 }
@@ -693,12 +697,8 @@ pub fn build_cell_binary(
     locals: &[(isize, usize)],
 ) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
     let no_cache = proto_contains_compiled_block(&proto);
-    if let Some(own) = watch.own
-        && crate::backend::lir::enabled()
-        && !no_cache
-        && let Some(cell) = build_word_cell(&proto, watch, own, locals, config.use_4state)
-    {
-        return Some(cell);
+    if let Some(cell) = word_cell(config, &proto, watch, locals) {
+        return place_words(&cell, &[], &proto);
     }
     // The emitter does not re-check what `can_build_binary` turns away (a
     // wide `comb_direct` write would be logged instead of stored), so such a
@@ -763,14 +763,18 @@ fn dead_ranges(locals: &[(isize, usize)], four: bool) -> Vec<crate::backend::lir
 }
 
 /// A cell compiled through the low-level IR.
-fn build_word_cell(
+pub fn word_cell(
+    config: &Config,
     proto: &[ProtoStatement],
     watch: &CellWatch,
-    own: u32,
     locals: &[(isize, usize)],
-    four: bool,
-) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+) -> Option<Code> {
     use crate::backend::{lir, native};
+    let own = watch.own?;
+    if !lir::enabled() || proto_contains_compiled_block(proto) {
+        return None;
+    }
+    let four = config.use_4state;
     let dead = dead_ranges(locals, four);
     let declined = |what: &str, why: &str| {
         if lir::diag() {
@@ -791,16 +795,16 @@ fn build_word_cell(
             lir::Body::Code(parts.map_err(|why| declined("cell", why)).ok()?)
         }
     };
-    build_words(lir::cell(&body, watch, own), native::Abi::Cell, proto)
+    compile_words(lir::cell(&body, watch, own), native::Abi::Cell)
 }
 
 /// Whole dataflow cells one after another, without their marks: `locals` are
 /// the comb ranges the cells keep to themselves.
-pub fn build_word_settle(
+pub fn word_settle(
     proto: &[ProtoStatement],
     locals: &[(isize, usize)],
     four: bool,
-) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+) -> Option<Code> {
     use crate::backend::lir::{self, Step};
     let parts = lir::convert_code(proto, &dead_ranges(locals, four), four).ok()?;
     if !lir::logs_nothing(&parts) {
@@ -808,19 +812,19 @@ pub fn build_word_settle(
     }
     let steps: Vec<Step> = parts.into_iter().map(|f| Step::Code(Box::new(f))).collect();
     let words = lir::event(&steps, None, false)?;
-    build_words(words, crate::backend::native::Abi::Outer, proto)
+    compile_words(words, crate::backend::native::Abi::Outer)
 }
 
-/// An event compiled through the low-level IR as one function, `gates` as
-/// for `WHOLE_GATES`. One that is `movable` finds its registers in the log
-/// the distance in its fourth argument away.
-pub fn build_word_event(
+/// An event compiled through the low-level IR as one function, `gates` the
+/// ranges of statements each gate covers. One that is `movable` finds its
+/// registers in the log the distance in its fourth argument away.
+pub fn word_event(
     proto: &[ProtoStatement],
-    gates: &[(usize, usize, i64)],
+    gates: &[(usize, usize)],
     marks: Option<crate::ir::opt::dataflow::StoreMarks>,
     four: bool,
     movable: bool,
-) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+) -> Option<Code> {
     use crate::backend::lir::{self, Step};
     let mut cuts: Vec<usize> = gates.iter().flat_map(|g| [g.0, g.1]).collect();
     cuts.extend([0, proto.len()]);
@@ -830,8 +834,8 @@ pub fn build_word_event(
     let mut open: Vec<usize> = Vec::new();
     for w in cuts.windows(2) {
         let (lo, hi) = (w[0], w[1]);
-        for g in gates.iter().filter(|g| g.0 == lo) {
-            steps.push(Step::Open(g.2 as usize));
+        for (n, g) in gates.iter().enumerate().filter(|(_, g)| g.0 == lo) {
+            steps.push(Step::Open(n as u32));
             open.push(g.1);
         }
         match lir::convert_event(&proto[lo..hi], four, !movable) {
@@ -848,29 +852,36 @@ pub fn build_word_event(
             steps.push(Step::Close);
         }
     }
-    build_words(
+    compile_words(
         lir::event(&steps, marks, movable)?,
         crate::backend::native::Abi::Outer,
-        proto,
     )
 }
 
-fn build_words(
+fn compile_words(
     words: crate::backend::native::wir::Func,
     abi: crate::backend::native::Abi,
-    proto: &[ProtoStatement],
-) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+) -> Option<Code> {
     let frame: u64 = words.slots.iter().map(|s| s.0 as u64).sum();
     if frame > MAX_CHUNK_FRAME_BYTES {
         return None;
     }
-    let dir = std::env::var("VERYL_DIAG_CODE_DIR").ok();
-    let text = dir.is_some().then(|| words.to_string());
+    let text = std::env::var_os("VERYL_DIAG_CODE_DIR").map(|_| words.to_string());
     let code = crate::backend::native::generate(words, abi)?;
-    let (at, keep) = publish(&code)?;
-    emit_jit_perfmap(at, code.len(), proto);
-    if let (Some(dir), Some(text)) = (dir, text) {
-        let _ = std::fs::write(format!("{dir}/{:x}.bin", at as usize), &code);
+    Some(Code { text, ..code })
+}
+
+/// Makes `code`, compiled from `proto`, executable; `gates` are the addresses
+/// of its gates' state.
+pub fn place_words(
+    code: &Code,
+    gates: &[u64],
+    proto: &[ProtoStatement],
+) -> Option<(FuncPtr, Option<memmap2::Mmap>)> {
+    let (at, keep) = place(code, gates)?;
+    emit_jit_perfmap(at, code.bytes.len(), proto);
+    if let (Ok(dir), Some(text)) = (std::env::var("VERYL_DIAG_CODE_DIR"), &code.text) {
+        let _ = std::fs::write(format!("{dir}/{:x}.bin", at as usize), &code.bytes);
         let _ = std::fs::write(format!("{dir}/{:x}.wir", at as usize), text);
     }
     Some((
@@ -1741,6 +1752,7 @@ fn build_binary_inner(
             crate::backend::native::compile(&func)
         };
         if let Some(bytes) = bytes {
+            let bytes = bytes.bytes;
             let (code_ptr, keepalive) = publish(&bytes)?;
             emit_jit_perfmap(code_ptr, bytes.len(), &proto);
             if let Ok(dir) = std::env::var("VERYL_DIAG_CODE_DIR") {

@@ -8,21 +8,19 @@ use super::conv::{Conv, R};
 use super::emit::Em;
 use super::eval::nw;
 use super::{At, Func, Item, Kind, Loc, Mem, Op, Print, Push, Region, V};
-use crate::backend::cranelift::runtime::{
-    MARK_COMPARE_MAX_BYTES, gate_enter, gate_exit, load_pieces,
-};
-use crate::backend::cranelift::statement::{DIRTY_SINK_WORDS, dirty_sink};
+use crate::backend::cranelift::runtime::{MARK_COMPARE_MAX_BYTES, load_pieces};
+use crate::backend::cranelift::statement::DIRTY_SINK_WORDS;
 use crate::backend::eq_chain::collect_eq_chain;
-use crate::backend::native::wir::{self, Bin, Block, Cond, Slot, Un, Value};
+use crate::backend::native::wir::{self, Bin, Block, Cond, Slot, Symbol, Un, Value};
 use crate::ir::opt::dataflow::{MarkSpan, StoreMarks, ff_push_hits, store_hits};
 use crate::ir::variable::native_bytes;
 use crate::ir::write_log::*;
 use crate::ir::{
     AOT_SYSFN_FINISH, ProtoExpression, ProtoForBound, ProtoForRange, ProtoForStatement,
-    ProtoIfStatement, ProtoStatement, ProtoSystemFunctionCall, VarOffset, veryl_aot_sysfn_print,
+    ProtoIfStatement, ProtoStatement, ProtoSystemFunctionCall, VarOffset,
 };
 use crate::{HashMap, HashSet};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Values per function: facts are dropped past it, which bounds how far a
 /// value lives.
@@ -504,7 +502,7 @@ impl Conv {
         }
         self.f.body.push(Item::Print(self.f.prints.len() as u32));
         self.f.prints.push(Print {
-            format: kept(format),
+            format: format.into(),
             args: values,
             kind,
         });
@@ -554,18 +552,6 @@ impl Conv {
         let body = std::mem::replace(&mut self.f.body, outer);
         done.map(|()| body)
     }
-}
-
-/// The text for as long as any code may refer to it.
-fn kept(text: &str) -> &'static str {
-    static ALL: std::sync::Mutex<BTreeSet<&'static str>> = std::sync::Mutex::new(BTreeSet::new());
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&s) = all.get(text) {
-        return s;
-    }
-    let s: &'static str = Box::leak(text.into());
-    all.insert(s);
-    s
 }
 
 /// The storage of a variable of `planes` times `nb` bytes.
@@ -886,8 +872,8 @@ impl Pending {
 
 /// A piece of an event's function, in the order they run.
 pub enum Step {
-    /// What follows runs unless the gate at this address skips it.
-    Open(usize),
+    /// What follows runs unless the event's gate of this number skips it.
+    Open(u32),
     Close,
     Code(Box<Func>),
 }
@@ -984,7 +970,7 @@ pub fn event(steps: &[Step], marks: Option<StoreMarks>, movable: bool) -> Option
     }
     let dirty = marks.is_some().then(|| {
         let d = b.load(8, log, WRITE_LOG_OFFSET_DF_DIRTY);
-        let sink = b.word(dirty_sink() as u64);
+        let sink = b.symbol(Symbol::DirtySink);
         b.select(d, d, sink)
     });
     let mut site = Site {
@@ -1037,18 +1023,18 @@ pub(super) fn body(parts: &[Func], [ff, comb, log, _]: [Value; 4], b: &mut Words
 }
 
 struct Gate {
-    at: usize,
+    at: u32,
     code: Value,
     /// Entries in the logs before.
     logged: [Value; 2],
     after: Block,
 }
 
-fn enter_gate(site: &Site, at: usize, b: &mut Words) -> Gate {
+fn enter_gate(site: &Site, at: u32, b: &mut Words) -> Gate {
     let logged = [WRITE_LOG_NARROW_OFFSET_COUNT, WRITE_LOG_WIDE_OFFSET_COUNT]
         .map(|off| b.load(4, site.log, off));
-    let g = b.word(at as u64);
-    let f = b.word(gate_enter as *const () as u64);
+    let g = b.symbol(Symbol::Gate(at));
+    let f = b.symbol(Symbol::GateEnter);
     let args = [g, site.ff, site.comb, site.log];
     let code = b.call_at(f, &args, true).expect("returns a code");
     let one = b.word(1);
@@ -1065,8 +1051,8 @@ fn enter_gate(site: &Site, at: usize, b: &mut Words) -> Gate {
 }
 
 fn leave_gate(site: &Site, g: Gate, b: &mut Words) {
-    let at = b.word(g.at as u64);
-    let f = b.word(gate_exit as *const () as u64);
+    let at = b.symbol(Symbol::Gate(g.at));
+    let f = b.symbol(Symbol::GateExit);
     let [n, w] = g.logged;
     let args = [at, site.ff, site.comb, site.log, n, w, g.code];
     b.call_at(f, &args, false);
@@ -1132,8 +1118,14 @@ fn emit(f: &Func, site: &mut Site, b: &mut Words) {
             }
         }
     }
+    let mut e = Em::new(f, site.ff, site.comb, b);
+    let lists = std::iter::once(&f.body).chain(f.regions.iter().flat_map(|r| &r.sides));
+    for v in lists.flatten().flat_map(|it| f.needs(it)) {
+        e.root(v);
+    }
+    e.find_users();
     let mut ev = Ev {
-        e: Em::new(f, site.ff, site.comb, b),
+        e,
         site,
         last,
         pos: 0,
@@ -1233,14 +1225,14 @@ impl Ev<'_, '_> {
             }
         }
         let args = [
-            b.word(p.format.as_ptr() as u64),
+            b.text(&p.format),
             b.word(p.format.len() as u64),
             at,
             kinds,
             b.word(n as u64),
             b.word32(p.kind),
         ];
-        let f = b.word(veryl_aot_sysfn_print as *const () as u64);
+        let f = b.symbol(Symbol::Print);
         b.call_at(f, &args, false);
     }
 

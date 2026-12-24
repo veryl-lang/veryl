@@ -1,6 +1,6 @@
 //! Writes functions of the word IR.
 
-use crate::backend::native::wir::{self, Bin, Cond, Edge, Op, Slot, Ty, Un, Value};
+use crate::backend::native::wir::{self, Bin, Cond, Edge, Op, Slot, Symbol, Ty, Un, Value};
 
 /// A function being written, one block at a time. Values are 64 bits wide,
 /// except the result of `cmp`, which is a byte, and what is named otherwise.
@@ -108,10 +108,21 @@ impl Words {
         self.make(Op::SlotAddr(s, 0), Ty::I64)
     }
 
-    /// Calls the function at address `f` on `args` and the 32-bit `n`.
-    pub fn call(&mut self, f: usize, args: &[Value], n: u32, ret: bool) -> Option<Value> {
+    pub fn symbol(&mut self, s: Symbol) -> Value {
+        self.make(Op::Symbol(s), Ty::I64)
+    }
+
+    /// Text kept with the code.
+    pub fn text(&mut self, s: &str) -> Value {
+        let at = self.f.data.len() as u32;
+        self.f.data.extend(s.as_bytes());
+        self.symbol(Symbol::Data(at))
+    }
+
+    /// Calls `f` on `args` and the 32-bit `n`.
+    pub fn call(&mut self, f: Symbol, args: &[Value], n: u32, ret: bool) -> Option<Value> {
         let n = self.word32(n);
-        let f = self.word(f as u64);
+        let f = self.symbol(f);
         let mut all = args.to_vec();
         all.push(n);
         self.call_at(f, &all, ret)

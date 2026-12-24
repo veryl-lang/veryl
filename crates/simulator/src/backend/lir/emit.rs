@@ -4,7 +4,7 @@
 use super::build::{Words, is_unit};
 use super::eval::{nw, range_mask, top_mask};
 use super::{Func, Item, Loc, Op, V};
-use crate::backend::native::wir::{Bin, Cond, Un, Value};
+use crate::backend::native::wir::{Bin, Cond, Symbol, Un, Value};
 use crate::{HashMap, HashSet};
 
 pub(super) struct Em<'a> {
@@ -77,6 +77,26 @@ impl<'a> Em<'a> {
     }
 }
 
+impl Em<'_> {
+    /// Notes that an item of the body needs `v` itself.
+    pub(super) fn root(&mut self, v: V) {
+        self.rooted[v as usize] = true;
+    }
+
+    /// Finds the users of each value, once every root is known.
+    pub(super) fn find_users(&mut self) {
+        let mut needed = self.rooted.clone();
+        for v in (0..self.f.vals.len()).rev() {
+            if needed[v] {
+                for a in self.f.vals[v].op.args() {
+                    needed[a as usize] = true;
+                    self.users[a as usize].push(v as V);
+                }
+            }
+        }
+    }
+}
+
 /// How much was made at some point.
 pub(super) struct Mark(usize, usize, usize);
 
@@ -101,15 +121,7 @@ pub fn emit(f: &Func, ff: Value, comb: Value, b: &mut Words) {
                 .or_insert(Some(l));
         }
     }
-    let mut needed = e.rooted.clone();
-    for v in (0..f.vals.len()).rev() {
-        if needed[v] {
-            for a in f.vals[v].op.args() {
-                needed[a as usize] = true;
-                e.users[a as usize].push(v as V);
-            }
-        }
-    }
+    e.find_users();
     // Values are made where they are first needed, so a long assembly does
     // not hold all its parts at once. A read waits too, but no longer than
     // the first write to the bytes it reads.
@@ -913,25 +925,21 @@ impl Em<'_> {
                     y = self.sx(y, w);
                 }
                 let f = match op {
-                    Op::Udiv(..) => super::eval::udiv64,
-                    Op::Urem(..) => super::eval::urem64,
-                    Op::Sdiv(..) => super::eval::sdiv64,
-                    Op::Pow(..) => super::eval::pow64,
-                    _ => super::eval::srem64,
+                    Op::Udiv(..) => Symbol::Udiv,
+                    Op::Urem(..) => Symbol::Urem,
+                    Op::Sdiv(..) => Symbol::Sdiv,
+                    Op::Pow(..) => Symbol::Pow,
+                    _ => Symbol::Srem,
                 };
-                let r = self.b.call(f as usize, &[x, y], 8, true).unwrap();
+                let r = self.b.call(f, &[x, y], 8, true).unwrap();
                 vec![self.mask_top(r, w)]
             }
             Op::Mul(a, b) if n > 1 => {
                 let (pa, pb) = (self.spill(a), self.spill(b));
                 let d = self.b.slot(8 * n as u32);
                 let d = self.b.addr(d);
-                self.b.call(
-                    crate::wide_ops::wide_mul as *const () as usize,
-                    &[d, pa, pb],
-                    8 * n as u32,
-                    false,
-                );
+                self.b
+                    .call(Symbol::WideMul, &[d, pa, pb], 8 * n as u32, false);
                 let mut r: Vec<Value> = (0..n as i32).map(|j| self.b.load(8, d, 8 * j)).collect();
                 r[n - 1] = self.mask_top(r[n - 1], w);
                 r

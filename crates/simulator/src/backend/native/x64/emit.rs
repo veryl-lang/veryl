@@ -27,7 +27,7 @@ pub(super) struct Emitter<'c, 'a> {
 }
 
 /// The machine code of what `c` has allocated; `kept` as in `Emitter`.
-pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Vec<u8>, String> {
+pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Assembled, String> {
     let mut e = Emitter {
         c,
         a: Asm::default(),
@@ -43,7 +43,7 @@ pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Vec<u8>
         reloads: HashMap::default(),
     };
     e.emit()?;
-    e.a.finish()
+    e.a.finish_symbols()
 }
 
 fn cc_of(cc: Cond) -> Cc {
@@ -766,6 +766,12 @@ impl Emitter<'_, '_> {
                         self.a.store(w, m, s);
                     }
                 }
+            }
+            Op::Symbol(s) => {
+                let r = f.result(i);
+                let d = self.dst_reg(r);
+                self.a.mov_symbol(d, s);
+                self.finish_dst(r, d);
             }
             Op::SlotAddr(slot, o) => {
                 let r = f.result(i);

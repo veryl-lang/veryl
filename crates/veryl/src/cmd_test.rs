@@ -435,7 +435,8 @@ impl CmdTest {
         };
 
         // `cc` keeps use_jit=true so Cranelift covers stmts it can't emit;
-        // --backend-validate forces the synchronous dual-run.
+        // --backend-validate compares every run of the code it checks, so the
+        // code has to be there from the first cycle.
         use crate::Backend;
         let validate = self.opt.backend_validate.is_some();
         let validate_stride = self.opt.backend_validate.unwrap_or(0);
@@ -451,8 +452,8 @@ impl CmdTest {
             aot_c,
             aot_c_event: aot_c,
             aot_c_async: aot_c && !validate,
-            aot_c_validate: aot_c && validate,
-            aot_c_validate_stride: validate_stride,
+            validate: use_jit && validate,
+            validate_stride,
             // No size floor: the compile pool (emit.rs) now caps concurrent
             // `cc`, so the old 256 flood workaround is obsolete — and a small
             // module that runs long benefits from `cc` too.  Override with
@@ -636,7 +637,10 @@ impl CmdTest {
                                     #[cfg(feature = "profile")]
                                     let t_build = std::time::Instant::now();
                                     let t0 = std::time::Instant::now();
-                                    veryl_simulator::timeline(format_args!("build_start {}", pending.test_name));
+                                    veryl_simulator::timeline(format_args!(
+                                        "build_start {}",
+                                        pending.test_name
+                                    ));
                                     let build_result = prepare_native_test(
                                         &pending.test_name,
                                         &pending.top,

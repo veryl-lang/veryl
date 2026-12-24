@@ -88,6 +88,8 @@ pub unsafe fn eval(f: &Func, args: [u64; 4]) -> Option<u64> {
                     continue;
                 }
                 Op::Offset(x, k) => at(x).wrapping_add(*k as i64 as u64),
+                Op::Symbol(Symbol::Data(n)) => f.data.as_ptr() as u64 + *n as u64,
+                Op::Symbol(s) => crate::backend::code_memory::address(*s),
                 Op::SlotAddr(s, o) => slots[s.0 as usize].as_mut_ptr() as u64 + *o as u64,
                 Op::Call(all) => {
                     let a: Vec<u64> = all.iter().map(at).collect();
@@ -204,33 +206,22 @@ fn dominators_are_those_on_every_path() {
     }
 }
 
-#[cfg(any(
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        target_arch = "x86_64"
-    )
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use checked::{Checked, map};
 
-#[cfg(any(
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        target_arch = "x86_64"
-    )
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod checked {
     use super::super::Target;
     use super::super::here::calls;
 
     pub fn map(code: &[u8]) -> memmap2::Mmap {
-        let mut m = memmap2::MmapOptions::new()
-            .len(code.len())
-            .map_anon()
-            .unwrap();
-        m.copy_from_slice(code);
-        m.make_exec().unwrap()
+        crate::backend::code_memory::alone(code, |_, _| ()).unwrap()
     }
 
     /// Calls functions of any target, and sees that they give back the
@@ -267,16 +258,14 @@ mod checked {
 
 /// Code made for a random program computes what the program says.
 #[test]
-#[cfg(any(
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        target_arch = "x86_64"
-    )
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn machine_code_keeps_the_meaning() {
     use super::here::{TARGETS, calls};
     use super::{Abi, generate_for};
+    use crate::backend::code_memory::place;
     const WORDS: usize = 12;
     // Buffers of 48 KB, some of them reached from far outside.
     const SIZE: usize = 6000;
@@ -298,6 +287,7 @@ fn machine_code_keeps_the_meaning() {
     };
     for round in 0..1500 {
         let mut f = Func::default();
+        f.data = (0..64).map(|_| rand(256) as u8).collect();
         let entry = f.new_block();
         f.place(entry);
         let [input, output, ..] = [(); 4].map(|_| f.param(entry, Ty::I64));
@@ -339,6 +329,17 @@ fn machine_code_keeps_the_meaning() {
                 let mut all = vec![f.result(c)];
                 all.extend((0..6).map(|_| any(&words, &mut rand)));
                 words.push(inst(&mut f, b, Op::Call(all), Ty::I64));
+            }
+            if rand(8) == 0 {
+                let at = Symbol::Data(8 * rand(8) as u32);
+                let base = inst(&mut f, b, Op::Symbol(at), Ty::I64);
+                let load = Op::Load {
+                    bytes: 8,
+                    signed: false,
+                    base,
+                    off: 0,
+                };
+                words.push(inst(&mut f, b, load, Ty::I64));
             }
             if step > 3 && rand(8) == 0 {
                 let off = [0, room - 8][rand(2)];
@@ -516,16 +517,23 @@ fn machine_code_keeps_the_meaning() {
         for (check, callee, enter) in &hosts {
             let (t, mut f) = (check.target, f.clone());
             for &c in &callees {
-                f.set(c, Op::Const(callee.as_ptr() as u64));
+                let named = Op::Symbol(Symbol::Gate(0));
+                let known = Op::Const(callee.as_ptr() as u64);
+                f.set(c, if round % 2 == 0 { named } else { known });
             }
             for abi in [Abi::Outer, Abi::Cell] {
-                let code = map(&generate_for(f.clone(), abi, t).expect("compiles"));
-                let run = if abi == Abi::Cell { enter } else { &code };
+                let code = generate_for(f.clone(), abi, t).expect("compiles");
+                let (code, _keep) = place(&code, &[callee.as_ptr() as u64]).unwrap();
+                let run = if abi == Abi::Cell {
+                    enter.as_ptr()
+                } else {
+                    code
+                };
                 let mut got = vec![0u64; SIZE];
                 let to = (got.as_mut_ptr() as u64).wrapping_sub(far[1]);
-                let args = [at, to, 0, 0, code.as_ptr() as u64];
+                let args = [at, to, 0, 0, code as u64];
                 // SAFETY: as above.
-                let g = unsafe { check.call(run.as_ptr(), args) };
+                let g = unsafe { check.call(run, args) };
                 assert_eq!(w, g, "round {round} {t:?}\n{f}");
                 assert!(want == got, "round {round} {t:?}\n{f}");
             }

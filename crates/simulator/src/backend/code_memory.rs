@@ -8,33 +8,84 @@
 //! cached across tests may outlive any single simulator, and the whole arena
 //! stays far smaller than the page-per-chunk scheme it replaces.
 
+use crate::backend::native::{Code, set_address, wir::Symbol};
+
 /// Makes `code` executable: in the shared arena, else in a mapping of its
 /// own that the caller keeps.
 pub fn publish(code: &[u8]) -> Option<(*const u8, Option<memmap2::Mmap>)> {
-    if let Some(p) = arena::alloc(code) {
+    publish_with(code, |_, _| ())
+}
+
+/// `publish` with a last change to the code where it knows its address.
+fn publish_with(
+    code: &[u8],
+    set: impl Fn(&mut [u8], u64),
+) -> Option<(*const u8, Option<memmap2::Mmap>)> {
+    if let Some(p) = arena::alloc(code, &set) {
         return Some((p, None));
     }
+    let own = alone(code, set)?;
+    Some((own.as_ptr(), Some(own)))
+}
+
+/// Makes `code` executable in a mapping of its own, after a last change by
+/// `set` where it knows its address.
+pub fn alone(code: &[u8], set: impl Fn(&mut [u8], u64)) -> Option<memmap2::Mmap> {
     let mut buffer = memmap2::MmapOptions::new()
         .len(code.len())
         .map_anon()
         .ok()?;
     buffer.copy_from_slice(code);
+    let at = buffer.as_ptr() as u64;
+    set(&mut buffer, at);
     let buffer = buffer.make_exec().ok()?;
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
-        unsafe extern "C" {
-            fn sys_icache_invalidate(at: *const std::ffi::c_void, len: usize);
-        }
-        // SAFETY: the whole of a live mapping.
-        unsafe { sys_icache_invalidate(buffer.as_ptr().cast(), buffer.len()) };
-    }
-    Some((buffer.as_ptr(), Some(buffer)))
+    // Linux does this as it makes the pages executable.
+    #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+    // SAFETY: the whole of a live mapping.
+    unsafe {
+        icache::sync(buffer.as_ptr(), buffer.len())
+    };
+    Some(buffer)
 }
 
-/// Platforms where one mapping can be written and run at the same time.
-#[cfg(any(
-    all(target_arch = "x86_64", any(target_os = "linux", windows)),
-    all(target_arch = "aarch64", target_os = "linux")
+/// Makes `code` executable with the addresses it names; `gates` are those of
+/// its gates' state.
+pub fn place(code: &Code, gates: &[u64]) -> Option<(*const u8, Option<memmap2::Mmap>)> {
+    publish_with(&code.bytes, |bytes, at| {
+        for &(o, s) in &code.symbols {
+            let to = match s {
+                Symbol::Gate(n) => gates[n as usize],
+                Symbol::Data(n) => at + (code.data + n) as u64,
+                _ => address(s),
+            };
+            set_address(bytes, o as usize, to);
+        }
+    })
+}
+
+/// Where a function or static of the program is.
+pub fn address(s: Symbol) -> u64 {
+    use crate::backend::cranelift::{runtime, statement::dirty_sink};
+    use crate::backend::lir::eval;
+    let at = match s {
+        Symbol::Udiv => eval::udiv64 as *const (),
+        Symbol::Urem => eval::urem64 as *const (),
+        Symbol::Sdiv => eval::sdiv64 as *const (),
+        Symbol::Srem => eval::srem64 as *const (),
+        Symbol::Pow => eval::pow64 as *const (),
+        Symbol::WideMul => crate::wide_ops::wide_mul as *const (),
+        Symbol::GateEnter => runtime::gate_enter as *const (),
+        Symbol::GateExit => runtime::gate_exit as *const (),
+        Symbol::Print => crate::ir::veryl_aot_sysfn_print as *const (),
+        Symbol::DirtySink => dirty_sink() as *const (),
+        Symbol::Gate(_) | Symbol::Data(_) => unreachable!("not the program's"),
+    };
+    at as u64
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod arena {
     use std::sync::Mutex;
@@ -52,8 +103,10 @@ mod arena {
     });
 
     const BLOCK: usize = 8 << 20;
+    /// A multiple of every platform's page.
+    const PAGE: usize = 1 << 16;
 
-    pub fn alloc(code: &[u8]) -> Option<*mut u8> {
+    pub fn alloc(code: &[u8], set: impl Fn(&mut [u8], u64)) -> Option<*mut u8> {
         // Cranelift on its own keeps a mapping per function there.
         let native = crate::backend::native::enabled();
         if !cfg!(all(target_arch = "x86_64", target_os = "linux")) && !native {
@@ -66,7 +119,7 @@ mod arena {
         let need = code.len().checked_add(15)? & !15;
         let mut a = ARENA.lock().unwrap();
         if a.remaining < need {
-            let size = BLOCK.max(need.next_multiple_of(4096));
+            let size = BLOCK.max(need.next_multiple_of(PAGE));
             a.cur = map(size)?;
             a.remaining = size;
         }
@@ -76,7 +129,12 @@ mod arena {
         // icache coherent with these stores once the pointer is published
         // through the artifact; elsewhere `sync` does.
         unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            {
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                let _open = Open::new();
+                std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                set(std::slice::from_raw_parts_mut(dst, code.len()), dst as u64);
+            }
             #[cfg(target_arch = "aarch64")]
             super::icache::sync(dst, code.len());
             a.cur = dst.add(need);
@@ -110,6 +168,44 @@ mod arena {
         Some(p as *mut u8)
     }
 
+    #[cfg(target_os = "macos")]
+    fn map(size: usize) -> Option<*mut u8> {
+        // SAFETY: a fresh anonymous mapping, error-checked below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        (p != libc::MAP_FAILED).then_some(p as *mut u8)
+    }
+
+    /// While this lives its thread can write the arena and cannot run it;
+    /// the other threads go on running it.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    struct Open;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    impl Open {
+        fn new() -> Open {
+            // SAFETY: changes this thread's access to its own arena.
+            unsafe { libc::pthread_jit_write_protect_np(0) };
+            Open
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    impl Drop for Open {
+        fn drop(&mut self) {
+            // SAFETY: as in `new`.
+            unsafe { libc::pthread_jit_write_protect_np(1) };
+        }
+    }
+
     #[cfg(windows)]
     fn map(size: usize) -> Option<*mut u8> {
         #[link(name = "kernel32")]
@@ -131,14 +227,13 @@ mod arena {
     }
 }
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", any(target_os = "linux", windows)),
-    all(target_arch = "aarch64", target_os = "linux")
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 mod arena {
-    /// macOS keeps memory from being writable and executable at once: there
-    /// every function gets a mapping of its own.
-    pub fn alloc(_code: &[u8]) -> Option<*mut u8> {
+    /// Elsewhere every function gets a mapping of its own.
+    pub fn alloc(_code: &[u8], _set: impl Fn(&mut [u8], u64)) -> Option<*mut u8> {
         None
     }
 }
@@ -179,5 +274,41 @@ mod icache {
             asm!("dsb ish", "isb");
         }
         membarrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
+    }
+}
+
+/// Makes stores to code visible to instruction fetches.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", windows)))]
+mod icache {
+    pub fn ready() -> bool {
+        true
+    }
+
+    /// # Safety
+    /// `at..at + len` is mapped.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn sync(at: *const u8, len: usize) {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(at: *const std::ffi::c_void, len: usize);
+        }
+        // SAFETY: the caller's range.
+        unsafe { sys_icache_invalidate(at.cast(), len) };
+    }
+
+    /// # Safety
+    /// `at..at + len` is mapped.
+    #[cfg(windows)]
+    pub unsafe fn sync(at: *const u8, len: usize) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn FlushInstructionCache(
+                process: *mut std::ffi::c_void,
+                at: *const std::ffi::c_void,
+                len: usize,
+            ) -> i32;
+        }
+        // SAFETY: the caller's range, in this process.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), at.cast(), len) };
     }
 }

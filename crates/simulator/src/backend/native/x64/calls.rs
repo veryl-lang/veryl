@@ -66,8 +66,16 @@ pub fn dispatcher(table: &[FuncPtr], t: &Target) -> Option<Vec<u8>> {
         a.load(W::B8, RESULT, at);
         a.store_imm(W::B8, at, 0);
         a.bind(run);
+        // Of a word that is not zero, a processor without `tzcnt` finds the
+        // same: it reads the instruction as `bsf`.
         a.tzcnt(index, RESULT);
-        a.blsr(word, RESULT);
+        if counts() {
+            a.blsr(word, RESULT);
+        } else {
+            a.mov_rr(W::B8, word, RESULT);
+            a.alu_ri(Alu::Sub, true, word, 1);
+            a.alu_rr(Alu::And, true, word, RESULT);
+        }
         a.store(W::B8, Mem::new(RSP, REST), word);
         a.mov_ri(ptrs, table[w * 64..].as_ptr() as u64);
         a.call_m(Mem {

@@ -1,4 +1,5 @@
-use crate::backend::cranelift::runtime::{build_binary_marked, build_word_event};
+use crate::backend::cranelift::runtime::{build_binary_marked, place_words, word_event};
+use crate::backend::lir::{Step, convert, convert_code, event};
 use crate::ir::opt::dataflow::{EventMarks, StoreMarks};
 use crate::ir::variable::native_bytes;
 use crate::ir::write_log::{
@@ -13,6 +14,16 @@ use crate::ir::{
 use crate::output_buffer;
 use std::sync::Arc;
 use veryl_parser::token_range::TokenRange;
+
+/// An event without gates, in its place.
+fn build_word_event(
+    proto: &[ProtoStatement],
+    marks: Option<crate::ir::opt::dataflow::StoreMarks>,
+    four: bool,
+    movable: bool,
+) -> Option<(crate::FuncPtr, Option<memmap2::Mmap>)> {
+    place_words(&word_event(proto, &[], marks, four, movable)?, &[], proto)
+}
 
 struct Rng(u64);
 
@@ -678,7 +689,7 @@ impl Event {
     ) -> Option<Self> {
         let marks = Some(marks.clone());
         let built = if lir {
-            build_word_event(stmts, &[], marks, use_4state, false)
+            build_word_event(stmts, marks, use_4state, false)
         } else {
             let config = Config {
                 use_4state,
@@ -922,7 +933,7 @@ fn check_event(
     // The other path does not take every shape.
     // One that panics counts as not taken.
     // It marks nothing for a register's x and z bits.
-    let elsewhere = build_word_event(stmts, &[], None, four, true).ok_or("not movable")?;
+    let elsewhere = build_word_event(stmts, None, four, true).ok_or("not movable")?;
     let plain = (!four).then(|| build(false).unwrap_or(None)).flatten();
     for (ff, comb) in inputs {
         let (want_ff, want_comb, printed) = interpret(stmts, ff, comb, four);
@@ -1048,6 +1059,88 @@ fn a_value_used_after_a_branch_is_read_before_it() {
         .run(&vec![0; 2 * size], &comb);
     assert_eq!(got.ff[a as usize], 7);
     assert_eq!((got.comb[a as usize], got.comb[b as usize]), (9, 5));
+}
+
+/// The costly side of a conditional expression runs only when it is taken.
+#[test]
+fn a_conditional_expression_branches_around_its_costly_side() {
+    let (offs, size) = offsets(false);
+    let (a, b) = (offs[6], offs[7]);
+    let var = |o: isize, width: usize| ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(o),
+        select: None,
+        dynamic_select: None,
+        width,
+        var_full_width: width,
+        expr_context: ctx(width),
+    };
+    let binary = |x, op, y| ProtoExpression::Binary {
+        x: Box::new(x),
+        op,
+        y: Box::new(y),
+        width: 64,
+        expr_context: ctx(64),
+    };
+    let costly = (0..40).fold(var(a, 64), |x, i| {
+        let op = if i % 2 == 0 { Op::Mul } else { Op::Add };
+        binary(x, op, var(b, 64))
+    });
+    let want = (0..40).fold(3u64, |x, i| {
+        if i % 2 == 0 {
+            x.wrapping_mul(7)
+        } else {
+            x.wrapping_add(7)
+        }
+    });
+    for inverted in [false, true] {
+        let cond = match inverted {
+            true => ProtoExpression::Unary {
+                op: Op::LogicNot,
+                x: Box::new(var(offs[0], 1)),
+                width: 1,
+                expr_context: ctx(1),
+            },
+            false => var(offs[0], 1),
+        };
+        let stmts = [ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Comb(a),
+            dst_width: 64,
+            select: None,
+            dynamic_select: None,
+            rhs_select: None,
+            expr: ProtoExpression::Ternary {
+                cond: Box::new(cond),
+                true_expr: Box::new(costly.clone()),
+                false_expr: Box::new(var(b, 64)),
+                width: 64,
+                expr_context: ctx(64),
+            },
+            dst_ff_current_offset: a,
+            comb_direct: false,
+            token: TokenRange::default(),
+        })];
+        assert_eq!(convert(&stmts, false).unwrap().groups.len(), 1);
+        let steps = convert_code(&stmts, &[], false).unwrap();
+        let steps: Vec<Step> = steps.into_iter().map(|f| Step::Code(Box::new(f))).collect();
+        let code = event(&steps, None, false).unwrap().to_string();
+        assert!(code.contains("  Br("), "{code}");
+        let marks: StoreMarks = Arc::new(EventMarks {
+            comb: vec![],
+            ff: vec![],
+        });
+        for c in [false, true] {
+            let mut comb = vec![0u8; size];
+            comb[offs[0] as usize] = c as u8;
+            comb[a as usize] = 3;
+            comb[b as usize] = 7;
+            let got = Event::build(&stmts, true, &marks, false)
+                .unwrap()
+                .run(&vec![0; 2 * size], &comb);
+            let at = a as usize;
+            let got = u64::from_le_bytes(got.comb[at..at + 8].try_into().unwrap());
+            assert_eq!(got, if c != inverted { want } else { 7 });
+        }
+    }
 }
 
 /// A store to an element picked at run time may change what was read or

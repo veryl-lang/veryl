@@ -966,7 +966,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                 {
                     return None;
                 }
-                let idx = emit_expr(&dyn_sel.index_expr)?;
+                let idx = emit_index(&dyn_sel.index_expr)?;
                 let max_idx = dyn_sel.num_elements - 1;
                 let src_nb = native_bytes(*var_full_width);
                 let res_nb = native_bytes(dyn_sel.window);
@@ -1102,7 +1102,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                 VarOffset::Ff(_) => "ff_values",
                 VarOffset::Comb(_) => "comb_values",
             };
-            let idx = emit_expr(index_expr)?;
+            let idx = emit_index(index_expr)?;
             let max_idx = num_elements.saturating_sub(1);
             let t = next_wide_tmp();
             // Clamp the index once; the address below references `_wi{t}`,
@@ -3009,6 +3009,19 @@ fn width_mask(width: usize) -> u64 {
     }
 }
 
+/// An index expression as one word: a value past 64 bits becomes all ones,
+/// which every bounds check takes as out of range.
+fn emit_index(expr: &ProtoExpression) -> Option<String> {
+    let index = emit_expr(expr)?;
+    match expr.width() {
+        ..=64 => Some(index),
+        65..=128 => Some(format!(
+            "({{ unsigned __int128 _ix = {index}; (_ix >> 64) ? ~0ull : (uint64_t)_ix; }})"
+        )),
+        _ => None,
+    }
+}
+
 /// C test that a runtime index is inside its array, or `None` where the
 /// index's own width cannot reach past the last element.
 ///
@@ -3714,7 +3727,7 @@ fn emit_event_ff_assign_wide_dynsel_field(
     }
     let packed = dst_raw == cur_off;
     let vmask = width_mask(win);
-    let idx = emit_expr(&ds.index_expr)?;
+    let idx = emit_index(&ds.index_expr)?;
     let rhs = emit_expr_root(&a.expr)?;
     let d = next_wide_tmp();
     let reg = format!("_w{d}");
@@ -3778,7 +3791,7 @@ fn emit_event_ff_assign_wide_dynsel_general(
         return None;
     }
     let packed = dst_raw == cur_off;
-    let idx = emit_expr(&ds.index_expr)?;
+    let idx = emit_index(&ds.index_expr)?;
     let mut pre = String::new();
     let r = emit_wide_operand(&a.expr, nb, &mut pre)?;
     let d = next_wide_tmp();
@@ -3843,7 +3856,7 @@ fn emit_event_ff_assign_wide_dynsel(
     let nb = ew / 8;
     let nw = wide_words(nb);
     let mut pre = String::new();
-    let idx = emit_expr(&ds.index_expr)?;
+    let idx = emit_index(&ds.index_expr)?;
     let r = emit_wide_operand(&a.expr, nb, &mut pre)?;
     let d = next_wide_tmp();
     pre.push_str(&format!(
@@ -3946,7 +3959,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
         }
         let vmask = (1u64 << win) - 1;
         let max_idx = ne - 1;
-        let idx = emit_expr(&dyn_sel.index_expr)?;
+        let idx = emit_index(&dyn_sel.index_expr)?;
         let body = format!(
             "uint64_t _di = _di_raw < {max} ? _di_raw : {max}; \
              uint64_t _sh = _di * {ew}ull; \
@@ -4072,7 +4085,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
         return None;
     }
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
     // `eval_step` takes the dynamic select over `select`.  The width mask on
@@ -4083,7 +4096,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
                 "uint64_t _si = (uint64_t)({si}); uint64_t _se = _si * {ew}ull; \
                  if (_si < {ne}ull && _se < {dw}ull) {{ \
                  uint64_t _vm = 0x{vm:x}ULL; ",
-                si = emit_expr(&ds.index_expr)?,
+                si = emit_index(&ds.index_expr)?,
                 ew = ds.elem_width,
                 ne = ds.num_elements,
                 dw = a.dst_width,
@@ -4189,7 +4202,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     let nb = native_bytes(a.dst_width);
     let nw = wide_words(nb);
     let max_idx = a.dst_num_elements.saturating_sub(1);
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let mut pre = String::new();
     // Mask into a fresh scratch — the source may alias a flat read, and the FF
     // slot must not be clobbered before commit.
@@ -4211,7 +4224,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
             pre.push_str(&format!(
                 "uint64_t _si = (uint64_t)({si}); uint64_t _sh = _si * {ew}ull; \
                  if (_si < {ne}ull && _sh < {dw}ull) {{ ",
-                si = emit_expr(&ds.index_expr)?,
+                si = emit_index(&ds.index_expr)?,
                 ew = ds.elem_width,
                 ne = ds.num_elements,
                 dw = a.dst_width,
@@ -5364,7 +5377,7 @@ fn contains_inlined_block(stmts: &[ProtoStatement], hier_calls: bool) -> bool {
 /// The running binary, by size and modification time: a rebuild changes the
 /// emitter without changing any input above, and the version tells apart only
 /// builds that stamp `VERSION`.
-fn binary_identity() -> Option<(u64, std::time::SystemTime)> {
+pub(crate) fn binary_identity() -> Option<(u64, std::time::SystemTime)> {
     static ID: OnceLock<Option<(u64, std::time::SystemTime)>> = OnceLock::new();
     *ID.get_or_init(|| {
         let meta = fs::metadata(std::env::current_exe().ok()?).ok()?;
@@ -5373,7 +5386,7 @@ fn binary_identity() -> Option<(u64, std::time::SystemTime)> {
 }
 
 /// The `VERYL_` variables, which switch emitter and compiler options.
-fn veryl_environment() -> &'static [(String, String)] {
+pub(crate) fn veryl_environment() -> &'static [(String, String)] {
     static ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
     ENV.get_or_init(|| {
         let mut vars: Vec<_> = std::env::vars()
@@ -6923,11 +6936,12 @@ const GC_STAMP: &str = "veryl_aot_gc.stamp";
 /// A published cache entry: an object, its index, a kept source or the log of
 /// a failed compile.  Temps and locks have their own rules.
 fn is_published_artifact(name: &str) -> bool {
-    name.starts_with("veryl_aot_")
-        && [".so", ".idx", ".c", ".log"]
-            .iter()
-            .any(|ext| name.ends_with(ext))
-        && !is_temp_artifact(name)
+    name.starts_with("veryl_native_") && name.ends_with(".bin")
+        || name.starts_with("veryl_aot_")
+            && [".so", ".idx", ".c", ".log"]
+                .iter()
+                .any(|ext| name.ends_with(ext))
+            && !is_temp_artifact(name)
 }
 
 fn sweep_unused_artifacts(dir: &Path, cutoff: std::time::SystemTime) {
@@ -6989,7 +7003,7 @@ fn finish_gc_scan(dir: &Path) {
 /// that exits first leaves the rest to whoever takes the scan once its lease
 /// runs out.  Losing a race with a process about to load an entry the scan
 /// deletes only drops that process to Cranelift.
-fn gc_unused_artifacts(dir: &Path) {
+pub(crate) fn gc_unused_artifacts(dir: &Path) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let Some(cutoff) =
@@ -7584,7 +7598,7 @@ fn compile_source_in(
 
 /// Bumps the mtime of a cached `.so` or `.idx` so a cache pruner can tell
 /// entries still in use from ones nothing reaches anymore. Best effort.
-fn mark_used(path: &Path) {
+pub(crate) fn mark_used(path: &Path) {
     let mut options = fs::File::options();
     // Write access to a loaded DLL is refused; the attributes alone are not.
     #[cfg(windows)]
@@ -8171,7 +8185,14 @@ fn acquire_compile_lock(cache_dir: &Path, hash: &str, so_path: &Path) -> Compile
             .create_new(true)
             .open(&path)
         {
-            Ok(_) => return CompileTicket::Owned(CompileLock { path }),
+            Ok(mut f) => {
+                // Ours until the compile's shell puts its own record here: a
+                // run that ends before that must not leave a lock without an
+                // owner.
+                use std::io::Write;
+                let _ = writeln!(f, "{}", owner_record(std::process::id()));
+                return CompileTicket::Owned(CompileLock { path });
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return CompileTicket::Unlocked,
         }
@@ -8202,7 +8223,7 @@ fn acquire_compile_lock(cache_dir: &Path, hash: &str, so_path: &Path) -> Compile
     }
 }
 
-fn aot_c_cache_dir() -> Result<PathBuf, String> {
+pub(crate) fn aot_c_cache_dir() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("VERYL_AOT_CACHE_DIR") {
         return Ok(PathBuf::from(p));
     }
@@ -9216,7 +9237,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                     }
                     let dst = format!("(uint8_t*)(comb_values + {store_off:#x})");
                     let max_idx = ne - 1;
-                    let idx = emit_expr(&dyn_sel.index_expr)?;
+                    let idx = emit_index(&dyn_sel.index_expr)?;
                     // A ≤64-bit window spans at most two destination words, so
                     // a two-word scalar RMW replaces the full-width shift/mask
                     // RMW below — the dynamic-index counterpart of
@@ -9639,7 +9660,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 if dyn_sel.window == 0 || dyn_sel.window > 64 || dyn_sel.elem_width == 0 {
                     return None;
                 }
-                let idx_str = emit_expr(&dyn_sel.index_expr)?;
+                let idx_str = emit_index(&dyn_sel.index_expr)?;
                 let max_idx = dyn_sel.num_elements.saturating_sub(1);
                 let vmask: u64 = if dyn_sel.window >= 64 {
                     !0u64
@@ -9915,7 +9936,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nb = native_bytes(a.dst_width);
                 let nw = wide_words(nb);
                 let max_idx = a.dst_num_elements.saturating_sub(1);
-                let idx_str = emit_expr(&a.dst_index_expr)?;
+                let idx_str = emit_index(&a.dst_index_expr)?;
                 let dmask = wpack(nb, a.dst_width);
                 // `_pa` is the element byte-address; declared in the block below
                 // before the wide ops reference it.  `pre` (the RHS scratch)
@@ -9993,7 +10014,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 VarOffset::Ff(_) => unreachable!(),
             };
             let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-            let idx_str = emit_expr(&a.dst_index_expr)?;
+            let idx_str = emit_index(&a.dst_index_expr)?;
             let max_idx = a.dst_num_elements.saturating_sub(1);
             let addr = format!(
                 "(comb_values + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)",
@@ -10995,7 +11016,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 {
                     return None;
                 }
-                let idx_str = emit_expr(&dyn_sel.index_expr)?;
+                let idx_str = emit_index(&dyn_sel.index_expr)?;
                 let max_idx = dyn_sel.num_elements.saturating_sub(1);
                 let oob = oob_cond("_idx_raw", dyn_sel.index_expr.width(), dyn_sel.num_elements);
                 if *var_full_width <= 128 {
@@ -12483,8 +12504,8 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
-                let sel_str = emit_expr(&dyn_sel.index_expr)?;
+                let idx_str = emit_index(index_expr)?;
+                let sel_str = emit_index(&dyn_sel.index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let max_sel = dyn_sel.num_elements.saturating_sub(1);
                 let mask = (1u64 << dyn_sel.window) - 1;
@@ -12535,7 +12556,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             VarOffset::Ff(o) => ("ff_values", *o),
                             VarOffset::Comb(o) => ("comb_values", *o),
                         };
-                        let idx = emit_expr(index_expr)?;
+                        let idx = emit_index(index_expr)?;
                         let max_idx = num_elements.saturating_sub(1);
                         let addr = format!(
                             "({buf} + {base_off:#x} + (intptr_t){stride} * (intptr_t)_idx)"
@@ -12566,7 +12587,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12606,7 +12627,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12658,7 +12679,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 VarOffset::Ff(o) => ("ff_values", *o),
                 VarOffset::Comb(o) => ("comb_values", *o),
             };
-            let idx_str = emit_expr(index_expr)?;
+            let idx_str = emit_index(index_expr)?;
             // Clamp at the C level — interpreter uses
             // `min(num_elements-1)`.  We materialize the idx into a
             // GCC statement expression so the index_expr is evaluated
@@ -16574,10 +16595,15 @@ mod tests {
         let ticket = acquire_compile_lock(&tmp, "deadbeef", &so);
         assert!(matches!(ticket, CompileTicket::Owned(_)));
         assert!(lock.exists());
+        // It names us before any compile is spawned, so it dies with us.
+        let me = std::process::id();
+        assert_eq!(
+            fs::read_to_string(&lock).unwrap().trim_end(),
+            owner_record(me).trim_end()
+        );
 
         // A second caller must not compile the same hash.  It waits, so give
-        // it the exit the owner's publish provides.  (The lock carries no pid
-        // yet, so the age rule keeps it alive — exactly the spawn window.)
+        // it the exit the owner's publish provides.
         fs::write(&so, b"not a real object").unwrap();
         assert!(matches!(
             acquire_compile_lock(&tmp, "deadbeef", &so),

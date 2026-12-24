@@ -11,7 +11,7 @@ fn aot_config(validate: bool) -> Config {
         aot_c: true,
         aot_c_event: true,
         aot_c_async: false,
-        aot_c_validate: validate,
+        validate,
         aot_c_min_stmts: 0,
         ..Default::default()
     }
@@ -410,12 +410,25 @@ fn whole_settle_entry_runs_after_an_unmarked_commit() {
 
 #[test]
 fn idle_settles_do_not_dilute_the_mode_probe() {
-    // Every settle that dirties a cell runs all of them, which the
-    // whole-settle entry does more cheaply; the many settles between them
-    // dirty nothing and cost the same in either mode.
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
+    if crate::tests::dataflow_on() && crate::tests::aot_c_loads() {
+        idle_settles_leave_the_mode_whole(&aot_config(false));
     }
+}
+
+#[test]
+fn idle_settles_do_not_dilute_the_mode_probe_without_cc() {
+    if crate::tests::dataflow_on() {
+        idle_settles_leave_the_mode_whole(&Config {
+            use_jit: true,
+            ..Default::default()
+        });
+    }
+}
+
+/// Every settle that dirties a cell runs all of them, which the whole-settle
+/// entry does more cheaply; the many settles between them dirty nothing and
+/// cost the same in either mode.
+fn idle_settles_leave_the_mode_whole(config: &Config) {
     let code = r#"
     module Top (
         a: input  logic<8>,
@@ -429,7 +442,7 @@ fn idle_settles_do_not_dilute_the_mode_probe() {
         assign q = a ^ 8'h55;
     }
     "#;
-    let ir = analyze(code, &aot_config(false));
+    let ir = analyze(code, config);
     let mut sim = Simulator::new(ir, None);
     let v = |x: u64| Value::new(x, 8, false);
     for tick in 0..4096u64 {
@@ -808,4 +821,49 @@ fn the_chunked_settle_compiles_when_first_run() {
     }
     let ir = analyze(TWO_CELLS, &four_state);
     assert!(ir.comb_statements.built().is_some());
+}
+
+/// A counter under `validate`, after `tamper` has changed what the
+/// interpreter runs beside it.
+fn run_tampered(tamper: impl Fn(&mut crate::ir::reference::Reference)) {
+    let code = r#"
+    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
+        var r: logic<8>;
+        always_ff {
+            if_reset { r = 0; } else { r += 1; }
+        }
+        assign o = r ^ 8'h55;
+    }
+    "#;
+    let config = Config {
+        use_jit: true,
+        validate: true,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(analyze(code, &config), None);
+    tamper(sim.ir.reference.as_mut().unwrap());
+    let clk = sim.get_clock("clk").unwrap();
+    let rst = sim.get_reset("rst").unwrap();
+    sim.step(&rst);
+    for _ in 0..4 {
+        sim.step(&clk);
+    }
+    assert_eq!(sim.get("o").unwrap().payload_u64(), 4 ^ 0x55);
+}
+
+#[test]
+fn validation_accepts_the_same_code() {
+    run_tampered(|_| ());
+}
+
+#[test]
+#[should_panic(expected = "CHECK MISMATCH")]
+fn validation_sees_a_settle_that_differs() {
+    run_tampered(|r| r.comb.clear());
+}
+
+#[test]
+#[should_panic(expected = "the compiled event differs")]
+fn validation_sees_an_event_that_differs() {
+    run_tampered(|r| r.events.values_mut().for_each(Vec::clear));
 }

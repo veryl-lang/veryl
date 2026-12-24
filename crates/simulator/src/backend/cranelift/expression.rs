@@ -2571,13 +2571,12 @@ impl ProtoExpression {
                     return self.build_binary_wide_ternary(context, builder);
                 }
 
-                let (cond_payload, cond_mask_xz) = cond.build_binary(context, builder)?;
+                let cond = build_condition(cond, context, builder)?;
                 let (mut true_payload, mut true_mask_xz) =
                     true_expr.build_binary(context, builder)?;
                 let (mut false_payload, mut false_mask_xz) =
                     false_expr.build_binary(context, builder)?;
 
-                let cond_wide = cond.width() > 64;
                 let result_wide = *width > 64;
                 let t_wide = true_expr.width() > 64;
                 let f_wide = false_expr.width() > 64;
@@ -2667,12 +2666,7 @@ impl ProtoExpression {
                     }
                 }
 
-                let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                    builder.ins().band_not(cond_payload, mask_xz)
-                } else {
-                    cond_payload
-                };
-                let cond_nz = icmp_const(builder, IntCC::NotEqual, effective_cond, 0, cond_wide);
+                let cond_nz = icmp_const(builder, IntCC::NotEqual, cond, 0, false);
                 let payload = builder.ins().select(cond_nz, true_payload, false_payload);
 
                 let z = zero_for_width(context, builder, *width);
@@ -2697,7 +2691,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let nb = *element_native_bytes;
-                let (idx_payload, idx_mask_xz) = index_expr.build_binary(context, builder)?;
+                let (idx_payload, idx_mask_xz) = build_index(index_expr, context, builder)?;
 
                 // An index that can leave the array reads the element type's
                 // default (IEEE 1800-2023 7.4.6), not the clamped neighbour.
@@ -4308,18 +4302,11 @@ impl ProtoExpression {
         };
 
         let nb = calc_native_bytes(*width);
-        let (cond_payload, cond_mask_xz) = cond.build_binary(context, builder)?;
+        let cond = build_condition(cond, context, builder)?;
         let (true_payload, true_mask_xz) = true_expr.build_binary(context, builder)?;
         let (false_payload, false_mask_xz) = false_expr.build_binary(context, builder)?;
 
-        // Condition is always narrow
-        let cond_wide = cond.width() > 64;
-        let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-            builder.ins().band_not(cond_payload, mask_xz)
-        } else {
-            cond_payload
-        };
-        let cond_nz = icmp_const(builder, IntCC::NotEqual, effective_cond, 0, cond_wide);
+        let cond_nz = icmp_const(builder, IntCC::NotEqual, cond, 0, false);
 
         // Materialize a branch as a wide pointer for `emit_wide_select`, deciding
         // pointer-vs-scalar by the ACTUAL value (`returns_wide_pointer`), not
@@ -4367,6 +4354,156 @@ impl ProtoExpression {
         };
 
         Some((payload, mask_xz))
+    }
+}
+
+fn short_circuit_min_cost() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VERYL_NATIVE_SC_COST")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12)
+    })
+}
+
+/// Rough count of the operations a branch could skip.  A variable read
+/// that `preload_leaves` hoists costs only its extraction; any other read
+/// weighs double.
+fn short_circuit_cost(e: &ProtoExpression) -> usize {
+    match e {
+        ProtoExpression::Value { .. } => 0,
+        ProtoExpression::Variable {
+            dynamic_select: None,
+            width,
+            var_full_width,
+            select,
+            ..
+        } if preload_width(*width, *var_full_width, select) <= 64 => 1,
+        ProtoExpression::Variable { .. } => 2,
+        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+            1 + short_circuit_cost(x)
+        }
+        ProtoExpression::Binary { x, y, .. } => 1 + short_circuit_cost(x) + short_circuit_cost(y),
+        ProtoExpression::Ternary {
+            cond,
+            true_expr,
+            false_expr,
+            ..
+        } => {
+            1 + short_circuit_cost(cond)
+                + short_circuit_cost(true_expr)
+                + short_circuit_cost(false_expr)
+        }
+        _ => 8,
+    }
+}
+
+/// The width a static read of a variable loads, as in `build_binary`.
+fn preload_width(width: usize, var_full_width: usize, select: &Option<(usize, usize)>) -> usize {
+    match select {
+        Some((beg, _)) => var_full_width.max(width.max(*beg + 1)),
+        None => var_full_width.max(width),
+    }
+}
+
+/// Loads every narrow, statically addressed variable `e` reads into the
+/// load cache.
+fn preload_leaves(
+    e: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) {
+    match e {
+        ProtoExpression::Variable {
+            var_offset,
+            dynamic_select: None,
+            width,
+            var_full_width,
+            select,
+            ..
+        } => {
+            let read_width = preload_width(*width, *var_full_width, select);
+            let local = matches!(var_offset, crate::ir::VarOffset::Comb(o) if context.locals.contains_key(o));
+            if read_width <= 64
+                && !local
+                && !context.disable_load_cache
+                && !context.load_cache.contains_key(var_offset)
+            {
+                let _ = e.build_binary(context, builder);
+            }
+        }
+        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+            preload_leaves(x, context, builder)
+        }
+        ProtoExpression::Binary { x, y, .. } => {
+            preload_leaves(x, context, builder);
+            preload_leaves(y, context, builder);
+        }
+        ProtoExpression::Ternary {
+            cond,
+            true_expr,
+            false_expr,
+            ..
+        } => {
+            preload_leaves(cond, context, builder);
+            preload_leaves(true_expr, context, builder);
+            preload_leaves(false_expr, context, builder);
+        }
+        _ => {}
+    }
+}
+
+/// Branches to `t` when `e` is nonzero, to `f` otherwise, evaluating the
+/// operands of `&&`, `||` and `!` only as far as they decide it.
+fn build_cond(
+    e: &ProtoExpression,
+    t: cranelift::prelude::Block,
+    f: cranelift::prelude::Block,
+    cache: &crate::HashMap<crate::ir::VarOffset, (CraneliftValue, Option<CraneliftValue>)>,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<()> {
+    match e {
+        ProtoExpression::Binary { x, op, y, .. }
+            if x.width() <= 64 && y.width() <= 64 && logic_op(*op, x, y).is_some() =>
+        {
+            let mid = builder.create_block();
+            if logic_op(*op, x, y) == Some(true) {
+                build_cond(x, mid, f, cache, context, builder)?;
+            } else {
+                build_cond(x, t, mid, cache, context, builder)?;
+            }
+            builder.switch_to_block(mid);
+            context.load_cache = cache.clone();
+            build_cond(y, t, f, cache, context, builder)
+        }
+        ProtoExpression::Unary {
+            op: Op::LogicNot,
+            x,
+            ..
+        } if x.width() <= 64 => build_cond(x, f, t, cache, context, builder),
+        _ => {
+            let (v, m) = e.build_binary(context, builder)?;
+            if m.is_some() || e.width() > 64 {
+                return None;
+            }
+            builder.ins().brif(v, t, &[], f, &[]);
+            Some(())
+        }
+    }
+}
+
+/// `Some(true)` for an and, `Some(false)` for an or, read as conditions:
+/// the logical ones, and the bitwise ones on single bits.
+fn logic_op(op: Op, x: &ProtoExpression, y: &ProtoExpression) -> Option<bool> {
+    let bits = x.width() == 1 && y.width() == 1;
+    match op {
+        Op::LogicAnd => Some(true),
+        Op::LogicOr => Some(false),
+        Op::BitAnd if bits => Some(true),
+        Op::BitOr if bits => Some(false),
+        _ => None,
     }
 }
 
@@ -4751,155 +4888,5 @@ mod tests {
             }
             assert_eq!(comb, want, "{name}: merged bytes differ from the reference");
         }
-    }
-}
-
-fn short_circuit_min_cost() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_NATIVE_SC_COST")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(12)
-    })
-}
-
-/// Rough count of the operations a branch could skip.  A variable read
-/// that `preload_leaves` hoists costs only its extraction; any other read
-/// weighs double.
-fn short_circuit_cost(e: &ProtoExpression) -> usize {
-    match e {
-        ProtoExpression::Value { .. } => 0,
-        ProtoExpression::Variable {
-            dynamic_select: None,
-            width,
-            var_full_width,
-            select,
-            ..
-        } if preload_width(*width, *var_full_width, select) <= 64 => 1,
-        ProtoExpression::Variable { .. } => 2,
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
-            1 + short_circuit_cost(x)
-        }
-        ProtoExpression::Binary { x, y, .. } => 1 + short_circuit_cost(x) + short_circuit_cost(y),
-        ProtoExpression::Ternary {
-            cond,
-            true_expr,
-            false_expr,
-            ..
-        } => {
-            1 + short_circuit_cost(cond)
-                + short_circuit_cost(true_expr)
-                + short_circuit_cost(false_expr)
-        }
-        _ => 8,
-    }
-}
-
-/// The width a static read of a variable loads, as in `build_binary`.
-fn preload_width(width: usize, var_full_width: usize, select: &Option<(usize, usize)>) -> usize {
-    match select {
-        Some((beg, _)) => var_full_width.max(width.max(*beg + 1)),
-        None => var_full_width.max(width),
-    }
-}
-
-/// Loads every narrow, statically addressed variable `e` reads into the
-/// load cache.
-fn preload_leaves(
-    e: &ProtoExpression,
-    context: &mut CraneliftContext,
-    builder: &mut FunctionBuilder,
-) {
-    match e {
-        ProtoExpression::Variable {
-            var_offset,
-            dynamic_select: None,
-            width,
-            var_full_width,
-            select,
-            ..
-        } => {
-            let read_width = preload_width(*width, *var_full_width, select);
-            let local = matches!(var_offset, crate::ir::VarOffset::Comb(o) if context.locals.contains_key(o));
-            if read_width <= 64
-                && !local
-                && !context.disable_load_cache
-                && !context.load_cache.contains_key(var_offset)
-            {
-                let _ = e.build_binary(context, builder);
-            }
-        }
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
-            preload_leaves(x, context, builder)
-        }
-        ProtoExpression::Binary { x, y, .. } => {
-            preload_leaves(x, context, builder);
-            preload_leaves(y, context, builder);
-        }
-        ProtoExpression::Ternary {
-            cond,
-            true_expr,
-            false_expr,
-            ..
-        } => {
-            preload_leaves(cond, context, builder);
-            preload_leaves(true_expr, context, builder);
-            preload_leaves(false_expr, context, builder);
-        }
-        _ => {}
-    }
-}
-
-/// Branches to `t` when `e` is nonzero, to `f` otherwise, evaluating the
-/// operands of `&&`, `||` and `!` only as far as they decide it.
-fn build_cond(
-    e: &ProtoExpression,
-    t: cranelift::prelude::Block,
-    f: cranelift::prelude::Block,
-    cache: &crate::HashMap<crate::ir::VarOffset, (CraneliftValue, Option<CraneliftValue>)>,
-    context: &mut CraneliftContext,
-    builder: &mut FunctionBuilder,
-) -> Option<()> {
-    match e {
-        ProtoExpression::Binary { x, op, y, .. }
-            if x.width() <= 64 && y.width() <= 64 && logic_op(*op, x, y).is_some() =>
-        {
-            let mid = builder.create_block();
-            if logic_op(*op, x, y) == Some(true) {
-                build_cond(x, mid, f, cache, context, builder)?;
-            } else {
-                build_cond(x, t, mid, cache, context, builder)?;
-            }
-            builder.switch_to_block(mid);
-            context.load_cache = cache.clone();
-            build_cond(y, t, f, cache, context, builder)
-        }
-        ProtoExpression::Unary {
-            op: Op::LogicNot,
-            x,
-            ..
-        } if x.width() <= 64 => build_cond(x, f, t, cache, context, builder),
-        _ => {
-            let (v, m) = e.build_binary(context, builder)?;
-            if m.is_some() || builder.func.dfg.value_type(v) == I128 {
-                return None;
-            }
-            builder.ins().brif(v, t, &[], f, &[]);
-            Some(())
-        }
-    }
-}
-
-/// `Some(true)` for an and, `Some(false)` for an or, read as conditions:
-/// the logical ones, and the bitwise ones on single bits.
-fn logic_op(op: Op, x: &ProtoExpression, y: &ProtoExpression) -> Option<bool> {
-    let bits = x.width() == 1 && y.width() == 1;
-    match op {
-        Op::LogicAnd => Some(true),
-        Op::LogicOr => Some(false),
-        Op::BitAnd if bits => Some(true),
-        Op::BitOr if bits => Some(false),
-        _ => None,
     }
 }

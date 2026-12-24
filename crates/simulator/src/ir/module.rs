@@ -105,6 +105,9 @@ pub struct Module {
     /// module's buffers at their partition's bases for the dispatcher to
     /// interpret, by `(partition, cell)`.
     pub dataflow_interp: Vec<((usize, usize), Vec<Statement>)>,
+    /// What the interpreter runs to check the compiled code, under
+    /// `Config::validate`.
+    pub reference: Option<crate::ir::reference::Reference>,
     /// Per-event whole-event dispatch handles (today populated by AOT-C
     /// when `Config::aot_c_event` is set).  Empty when no backend
     /// covered the event.
@@ -210,6 +213,8 @@ pub struct ProtoModule {
     pub event_gate_flags: Vec<u32>,
     /// See `Module::settle_info`.
     pub(crate) settle_info: crate::tb_dirty::SettleInfoCache,
+    /// See `Module::reference`.
+    pub reference: Option<Arc<crate::ir::reference::ProtoReference>>,
 }
 
 fn create_buffers(
@@ -526,6 +531,10 @@ impl ProtoModule {
             gate_state_base: self.gate_state_base,
             event_gate_flags: self.event_gate_flags.clone(),
             settle_info: Arc::clone(&self.settle_info),
+            reference: self
+                .reference
+                .as_ref()
+                .map(|r| r.bind((ff_ptr, ff_len), (comb_ptr, comb_len), self.use_4state)),
         }
     }
 
@@ -6071,8 +6080,10 @@ fn cond_hoist_transform(stmts: &mut Vec<ProtoStatement>, context: &mut Context) 
             ProtoStatement::If(if_stmt) => {
                 let body_jit = if_stmt.true_side.iter().all(|s| s.can_build_binary())
                     && if_stmt.false_side.iter().all(|s| s.can_build_binary());
+                // The temp holds one bit, which is all of a one-bit condition
+                // but would drop the rest of a wider one.
                 let cond_jit = match &if_stmt.cond {
-                    Some(c) => c.can_build_binary(),
+                    Some(c) => c.width() == 1 && c.can_build_binary(),
                     None => false,
                 };
                 if !cond_jit {
@@ -7341,7 +7352,16 @@ impl Conv<&air::Module> for ProtoModule {
         let event_access_of = |flat: &[ProtoStatement]| collect_event_access(flat, use_4state);
         for (e, stmts) in &all_event_statements {
             let flat = crate::ir::statement::flat_stmts(stmts);
-            event_comb_writes.insert(e.clone(), event_comb_write_offsets(&flat));
+            // An initial or final block stores into FF slots directly
+            // (`make_ff_stores_direct`), so no log commit marks the readers.
+            let direct_ff_store = (e.is_initial() || *e == Event::Final)
+                && flat.iter().any(ProtoStatement::writes_ff);
+            let writes = if direct_ff_store {
+                None
+            } else {
+                event_comb_write_offsets(&flat)
+            };
+            event_comb_writes.insert(e.clone(), writes);
             if track_access {
                 event_access.insert(e.clone(), event_access_of(&flat));
             }
@@ -8058,6 +8078,9 @@ impl Conv<&air::Module> for ProtoModule {
         stage.mark("event aot_c");
         let mut event_jit_marked: HashSet<Event> = HashSet::default();
         let mut event_jit_ff_marked: HashSet<Event> = HashSet::default();
+        let reference = context.config.validate.then(|| {
+            crate::ir::reference::ProtoReference::new(&pre_jit_stmts, &all_event_statements)
+        });
         let event_statements: HashMap<Event, ProtoStatements> = all_event_statements
             .into_iter()
             .map(|(event, stmts)| {
@@ -8085,9 +8108,7 @@ impl Conv<&air::Module> for ProtoModule {
                 }
                 // A whole-event function that already loaded runs every fire,
                 // so per-statement code for it would never run.
-                if !context.config.aot_c_validate
-                    && whole_events.get(&event).is_some_and(|w| w.ready())
-                {
+                if whole_events.get(&event).is_some_and(|w| w.ready()) {
                     event_gates.remove(&event);
                     let stmts = ProtoStatements(vec![ProtoStatementBlock::Interpreted(stmts)]);
                     return (event, stmts);
@@ -8320,6 +8341,7 @@ impl Conv<&air::Module> for ProtoModule {
             event_jit_marked,
             event_jit_ff_marked,
             settle_info: Default::default(),
+            reference,
         })
     }
 }

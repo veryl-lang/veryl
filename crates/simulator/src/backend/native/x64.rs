@@ -69,7 +69,7 @@ pub fn supported() -> bool {
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", windows)
     ))]
-    return std::is_x86_feature_detected!("popcnt") && std::is_x86_feature_detected!("bmi1");
+    return true;
     #[cfg(not(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", windows)
@@ -77,10 +77,27 @@ pub fn supported() -> bool {
     false
 }
 
+/// Whether to do with the instructions every x86-64 processor has.
+#[cfg(target_arch = "x86_64")]
+fn baseline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VERYL_NATIVE_BASELINE").as_deref() == Ok("1"))
+}
+
+/// Whether it has the instructions that count and clear bits.
+pub fn counts() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return !baseline()
+        && std::is_x86_feature_detected!("popcnt")
+        && std::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Whether it has the vector registers `pack` is for.
 pub fn vectors() -> bool {
     #[cfg(target_arch = "x86_64")]
-    return std::is_x86_feature_detected!("avx2");
+    return !baseline() && std::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     false
 }

@@ -373,12 +373,9 @@ fn simplified_programs_keep_their_meaning() {
             native += 1;
         }
     }
-    #[cfg(any(
-        all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-        all(
-            any(target_os = "linux", target_os = "macos", windows),
-            target_arch = "x86_64"
-        )
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", windows),
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     assert!(native > 300, "only {native} programs compiled");
     assert_eq!(inexact, 0, "programs that were not exact");
@@ -427,12 +424,9 @@ fn nested_merges_emit_linear_code() {
 
 /// Emits `f` in the word IR, runs that on a copy of the buffers and its
 /// machine code on the buffers themselves; false where there is none.
-#[cfg(any(
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        target_arch = "x86_64"
-    )
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn run_native(f: &Func, ff: &mut [u8], comb: &mut [u8]) -> bool {
     use crate::backend::native::{Abi, generate, wir_tests};
@@ -450,17 +444,11 @@ fn run_native(f: &Func, ff: &mut [u8], comb: &mut [u8]) -> bool {
     let Some(code) = generate(func.clone(), Abi::Outer) else {
         return false;
     };
-    let mut buf = memmap2::MmapOptions::new()
-        .len(code.len())
-        .map_anon()
-        .unwrap();
-    buf.copy_from_slice(&code);
-    let buf = buf.make_exec().unwrap();
+    let (at, _keep) = crate::backend::code_memory::place(&code, &[]).unwrap();
     // SAFETY: the code is a complete function of this signature that only
     // touches the two buffers within the ranges the program names.
     unsafe {
-        let call: extern "C" fn(*mut u8, *mut u8, u64, u64) -> u64 =
-            std::mem::transmute(buf.as_ptr());
+        let call: extern "C" fn(*mut u8, *mut u8, u64, u64) -> u64 = std::mem::transmute(at);
         call(ff.as_mut_ptr(), comb.as_mut_ptr(), 0, 0);
     }
     assert!(
@@ -470,12 +458,9 @@ fn run_native(f: &Func, ff: &mut [u8], comb: &mut [u8]) -> bool {
     true
 }
 
-#[cfg(not(any(
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        target_arch = "x86_64"
-    )
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn run_native(_: &Func, _: &mut [u8], _: &mut [u8]) -> bool {
     false

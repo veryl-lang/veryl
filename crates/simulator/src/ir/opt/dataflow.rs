@@ -1766,6 +1766,7 @@ struct WholeSettle {
     config: crate::ir::Config,
     /// Per cell, the ranges it keeps in registers.
     locals: Vec<Vec<(isize, usize)>>,
+    key: Option<crate::backend::code_cache::Key>,
     code: std::sync::OnceLock<Option<WholeCode>>,
 }
 
@@ -1807,10 +1808,24 @@ impl WholeSettle {
             funcs: Vec::new(),
             _keepalive: Vec::new(),
         };
-        for (body, dead) in parts.iter().filter(|p| !p.0.is_empty()) {
-            let four = self.config.use_4state;
-            let (f, keep) =
-                crate::backend::cranelift::runtime::build_word_settle(body, dead, four)?;
+        use crate::backend::{code_cache, cranelift::runtime};
+        let four = self.config.use_4state;
+        parts.retain(|p| !p.0.is_empty());
+        let found = self.key.and_then(code_cache::load);
+        let kept = found.and_then(|c| c.into_iter().collect::<Option<Vec<_>>>());
+        let codes = match kept {
+            Some(c) if c.len() == parts.len() => c,
+            _ => {
+                let made = parts.iter().map(|(b, d)| runtime::word_settle(b, d, four));
+                let made = made.collect::<Option<Vec<_>>>()?;
+                if let Some(key) = self.key {
+                    code_cache::save(key, &made.iter().map(Some).collect::<Vec<_>>());
+                }
+                made
+            }
+        };
+        for (c, (body, _)) in codes.iter().zip(&parts) {
+            let (f, keep) = runtime::place_words(c, &[], body)?;
             code.funcs.push(f);
             code._keepalive.extend(keep);
         }
@@ -1828,7 +1843,10 @@ pub fn compile_jit(
     localize: Option<&crate::backend::LocalizeInfo>,
 ) -> Option<DataflowJit> {
     let stmts = &all[..];
-    use crate::backend::cranelift::runtime::{CellWatch, build_cell_binary};
+    use crate::backend::code_cache;
+    use crate::backend::cranelift::runtime::{
+        CellWatch, PERFMAP_CELL, build_cell_binary, place_words, word_cell,
+    };
     let t = std::time::Instant::now();
     let n = plan.cells.len();
     let locals: Vec<Vec<(isize, usize)>> = match localize {
@@ -1865,56 +1883,91 @@ pub fn compile_jit(
         .map_or(1, |p| p.get())
         .clamp(1, 8);
     let per = n.div_ceil(threads).max(1);
-    type Compiled = Option<(crate::FuncPtr, Option<memmap2::Mmap>)>;
-    let results: Vec<Compiled> = std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..n)
-            .step_by(per)
-            .map(|lo| {
-                std::thread::Builder::new()
-                    .stack_size(crate::IR_WALK_STACK_BYTES)
-                    .spawn_scoped(sc, move || {
-                        (lo..(lo + per).min(n))
-                            .map(|k| {
-                                let watch = CellWatch {
-                                    boundary: &plan.boundary[k],
-                                    consumers: &plan.consumers[k],
-                                    always: plan.mark_always[k],
-                                    shadow: shadows[k]
-                                        .filter(|_| crate::backend::native::enabled())
-                                        .map(|at| {
-                                            let r = plan.range_consumers.get(k);
-                                            (r.map_or(&[][..], |v| v.as_slice()), at)
-                                        }),
-                                    own: crate::backend::cranelift::runtime::cells_return_marks()
-                                        .then_some((k / 64) as u32),
-                                };
-                                crate::backend::native::census::record(
-                                    &format!("k{k}of{n}"),
-                                    &body(k),
-                                );
-                                crate::backend::cranelift::runtime::PERFMAP_CELL
-                                    .with(|c| c.set(Some((k, n))));
-                                let r = build_cell_binary(config, body(k), &watch, &locals[k]);
-                                crate::backend::cranelift::runtime::PERFMAP_CELL
-                                    .with(|c| c.set(None));
-                                r
-                            })
-                            .collect::<Vec<Compiled>>()
-                    })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.ok().and_then(|h| h.join().ok()).unwrap_or_default())
+    enum Compiled {
+        Code(crate::backend::native::Code),
+        Placed(crate::FuncPtr, Option<memmap2::Mmap>),
+        No,
+    }
+    let key = code_cache::key("cells", stmts, (plan, locals, config.use_4state));
+    let found = key.and_then(code_cache::load).filter(|c| c.len() == n);
+    let hit = found.is_some();
+    let kept = found.map(|c| {
+        c.into_iter()
+            .map(|c| c.map_or(Compiled::No, Compiled::Code))
             .collect()
+    });
+    let results: Vec<Compiled> = kept.unwrap_or_else(|| {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..n)
+                .step_by(per)
+                .map(|lo| {
+                    std::thread::Builder::new()
+                        .stack_size(crate::IR_WALK_STACK_BYTES)
+                        .spawn_scoped(sc, move || {
+                            (lo..(lo + per).min(n))
+                                .map(|k| {
+                                    let watch = CellWatch {
+                                        boundary: &plan.boundary[k],
+                                        consumers: &plan.consumers[k],
+                                        always: plan.mark_always[k],
+                                        shadow: shadows[k]
+                                            .filter(|_| crate::backend::native::enabled())
+                                            .map(|at| {
+                                                let r = plan.range_consumers.get(k);
+                                                (r.map_or(&[][..], |v| v.as_slice()), at)
+                                            }),
+                                        own:
+                                            crate::backend::cranelift::runtime::cells_return_marks()
+                                                .then_some((k / 64) as u32),
+                                    };
+                                    crate::backend::native::census::record(
+                                        &format!("k{k}of{n}"),
+                                        &body(k),
+                                    );
+                                    if let Some(c) = word_cell(config, &body(k), &watch, &locals[k])
+                                    {
+                                        return Compiled::Code(c);
+                                    }
+                                    PERFMAP_CELL.with(|c| c.set(Some((k, n))));
+                                    let r = build_cell_binary(config, body(k), &watch, &locals[k]);
+                                    PERFMAP_CELL.with(|c| c.set(None));
+                                    r.map_or(Compiled::No, |(f, m)| Compiled::Placed(f, m))
+                                })
+                                .collect::<Vec<Compiled>>()
+                        })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.ok().and_then(|h| h.join().ok()).unwrap_or_default())
+                .collect()
+        })
     });
     if results.len() != n {
         return None;
+    }
+    let placed = |c: &Compiled| matches!(c, Compiled::Placed(..));
+    if let Some(key) = key.filter(|_| !hit && !results.iter().any(placed)) {
+        let codes = results.iter().map(|c| match c {
+            Compiled::Code(c) => Some(c),
+            _ => None,
+        });
+        code_cache::save(key, &codes.collect::<Vec<_>>());
     }
     let mut funcs = Vec::with_capacity(n);
     let mut interp = Vec::new();
     let mut keep = Vec::new();
     for (k, r) in results.into_iter().enumerate() {
+        let r = match r {
+            Compiled::Code(c) => {
+                PERFMAP_CELL.with(|c| c.set(Some((k, n))));
+                let r = place_words(&c, &[], &body(k));
+                PERFMAP_CELL.with(|c| c.set(None));
+                r
+            }
+            Compiled::Placed(f, m) => Some((f, m)),
+            Compiled::No => None,
+        };
         match r {
             Some((f, m)) => {
                 funcs.push(Some(f));
@@ -1968,6 +2021,7 @@ pub fn compile_jit(
                 true => vec![Vec::new(); n],
                 false => locals.clone(),
             },
+            key: key.filter(|_| !table.is_empty()).map(|k| k.also("whole")),
             code: Default::default(),
         },
         _table: table,

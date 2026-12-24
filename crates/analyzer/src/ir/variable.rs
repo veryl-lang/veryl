@@ -1131,6 +1131,9 @@ impl VarSelect {
                     Some(Value::new(0, 1, false))
                 };
 
+                // Neither a runtime position nor one with x or z bits bounds
+                // the window.
+                let known_beg = constant_beg && beg.as_ref().is_some_and(|x| !x.is_xz());
                 let mut beg = if let Some(beg) = beg {
                     beg.to_usize_saturating().unwrap_or(0)
                 } else {
@@ -1157,7 +1160,7 @@ impl VarSelect {
                         context.insert_error(AnalyzerError::zero_size(&range));
                         return None;
                     }
-                    if !constant_beg && matches!(op, VarSelectOp::MinusColon) {
+                    if !known_beg && matches!(op, VarSelectOp::MinusColon) {
                         beg = end.saturating_sub(1);
                     }
                     // A `-:` width exceeding beg+1 underflows below index 0; `eval_value`

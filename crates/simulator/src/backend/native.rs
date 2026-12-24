@@ -5,7 +5,7 @@
 //! picks and encodes its instructions is in `x64` and `a64`. What the JIT
 //! lowering builds as Cranelift IR is read into the word IR first; a
 //! function using anything it has no form for is refused and the caller
-//! falls back to Cranelift. `VERYL_NATIVE_PROTO=1` enables it;
+//! falls back to Cranelift. `VERYL_NATIVE_PROTO=0` disables it;
 //! `VERYL_NATIVE_PROTO_DIAG=1` reports every refusal on stderr.
 
 mod a64;
@@ -13,17 +13,13 @@ mod alloc;
 pub mod cell;
 #[cfg(all(
     test,
-    any(
-        all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-        all(
-            any(target_os = "linux", target_os = "macos", windows),
-            target_arch = "x86_64"
-        )
-    )
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod cell_tests;
 pub mod census;
 mod clif;
+mod counts;
 mod home;
 mod ids;
 mod ifconv;
@@ -43,12 +39,12 @@ use cranelift::codegen::ir::Function;
 use ids::{IdMap, IdSet};
 use smallvec::{SmallVec, smallvec};
 use target::{Isa, R, Target, W, X, size};
-use wir::{Bin, Block, Cfg, Cond, Def, Edge, Func, Inst, Op, Slot, Ty, Un, Value};
+use wir::{Bin, Block, Cfg, Cond, Def, Edge, Func, Inst, Op, Slot, Symbol, Ty, Un, Value};
 
 // The module whose code this process can run, for the tests.
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", windows),
     target_arch = "aarch64"
 ))]
 use a64 as here;
@@ -67,10 +63,12 @@ pub fn host() -> &'static Target {
     }
 }
 
+/// Whether this backend generates the machine code, which it does wherever it
+/// can: `VERYL_NATIVE_PROTO=0` leaves it to Cranelift.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VERYL_NATIVE_PROTO").as_deref() == Ok("1")
+        std::env::var("VERYL_NATIVE_PROTO").as_deref() != Ok("0")
             && (x64::supported() || a64::supported())
     })
 }
@@ -92,6 +90,66 @@ fn diag() -> bool {
     *ON.get_or_init(|| std::env::var("VERYL_NATIVE_PROTO_DIAG").as_deref() == Ok("1"))
 }
 
+/// Code, and where it holds which address.
+type Assembled = (Vec<u8>, Vec<(usize, Symbol)>);
+
+/// A function's machine code, still to be put in its place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Code {
+    pub bytes: Vec<u8>,
+    /// Where it holds which address.
+    pub symbols: Vec<(u32, Symbol)>,
+    /// Where `bytes` holds what `Symbol::Data` counts from.
+    pub data: u32,
+    /// What it was made from, for `VERYL_DIAG_CODE_DIR`.
+    pub text: Option<String>,
+}
+
+impl Code {
+    fn new((mut bytes, symbols): Assembled, data: &[u8]) -> Code {
+        if !data.is_empty() {
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+        }
+        let at = bytes.len() as u32;
+        bytes.extend(data);
+        Code {
+            bytes,
+            symbols: symbols.into_iter().map(|(o, s)| (o as u32, s)).collect(),
+            data: at,
+            text: None,
+        }
+    }
+}
+
+/// How much of the code an address takes up.
+pub fn address_bytes() -> usize {
+    if cfg!(target_arch = "aarch64") { 16 } else { 8 }
+}
+
+/// What the code depends on besides what it is made from.
+pub fn machine() -> impl std::hash::Hash {
+    (
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        x64::counts(),
+        x64::vectors(),
+    )
+}
+
+/// Writes the address `to` where `code` holds one, at `at`.
+pub fn set_address(code: &mut [u8], at: usize, to: u64) {
+    if cfg!(target_arch = "aarch64") {
+        for k in 0..4 {
+            let w = &mut code[at + 4 * k..][..4];
+            let old = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & !(0xffff << 5);
+            let half = (to >> (16 * k)) as u16 as u32;
+            w.copy_from_slice(&(old | half << 5).to_le_bytes());
+        }
+    } else {
+        code[at..at + 8].copy_from_slice(&to.to_le_bytes());
+    }
+}
+
 /// How a function is called.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Abi {
@@ -102,16 +160,16 @@ pub enum Abi {
 }
 
 /// A function called through the platform's ABI.
-pub fn compile(func: &Function) -> Option<Vec<u8>> {
+pub fn compile(func: &Function) -> Option<Code> {
     compile_as(func, Abi::Outer, host())
 }
 
 /// A dataflow cell, called as `cell` describes.
-pub fn compile_cell(func: &Function) -> Option<Vec<u8>> {
+pub fn compile_cell(func: &Function) -> Option<Code> {
     compile_as(func, Abi::Cell, host())
 }
 
-fn compile_as(func: &Function, abi: Abi, target: &'static Target) -> Option<Vec<u8>> {
+fn compile_as(func: &Function, abi: Abi, target: &'static Target) -> Option<Code> {
     let refused = |why: &str| {
         if diag() {
             eprintln!("[native-proto] refused: {why}");
@@ -143,11 +201,11 @@ fn compile_as(func: &Function, abi: Abi, target: &'static Target) -> Option<Vec<
 }
 
 /// The machine code of a function in the word IR.
-pub fn generate(func: Func, abi: Abi) -> Option<Vec<u8>> {
+pub fn generate(func: Func, abi: Abi) -> Option<Code> {
     generate_for(func, abi, host())
 }
 
-fn generate_for(mut func: Func, abi: Abi, target: &'static Target) -> Option<Vec<u8>> {
+fn generate_for(mut func: Func, abi: Abi, target: &'static Target) -> Option<Code> {
     if ifconv::enabled() {
         let n = ifconv::run(&mut func);
         if n > 0 && diag() {
@@ -160,10 +218,13 @@ fn generate_for(mut func: Func, abi: Abi, target: &'static Target) -> Option<Vec
             eprintln!("[native-proto] narrow {n}");
         }
     }
+    if target.isa == Isa::X64 && !x64::counts() {
+        counts::run(&mut func);
+    }
     match Compiler::new(&func, abi, target).run() {
         Ok(code) => {
             if diag() {
-                eprintln!("[native-proto] ok {} bytes", code.len());
+                eprintln!("[native-proto] ok {} bytes", code.bytes.len());
             }
             Some(code)
         }
@@ -836,6 +897,7 @@ impl<'a> Compiler<'a> {
                 // A baked address points at a static, never into an entry
                 // parameter's buffer.
                 Op::Const(_) if self.f.ty(v) == Ty::I64 => Region::Other,
+                Op::Symbol(_) => Region::Other,
                 Op::Select(_, x, y) => match (self.region(x), self.region(y)) {
                     (a, b) if a == b => a,
                     _ => Region::Unknown,
@@ -1221,7 +1283,7 @@ impl<'a> Compiler<'a> {
         self.live[&b].clone()
     }
 
-    fn run(self) -> Result<Vec<u8>, String> {
+    fn run(self) -> Result<Code, String> {
         let grown;
         let mut c = self;
         let isa = c.target.isa;
@@ -1268,12 +1330,12 @@ impl<'a> Compiler<'a> {
         match isa {
             Isa::X64 => {
                 c.layout_frame();
-                x64::emit(&c, kept)
+                Ok(Code::new(x64::emit(&c, kept)?, &c.f.data))
             }
             Isa::A64 => {
                 let most = kept.values().map(Vec::len).max();
                 c.frame_a64(most.unwrap_or(0) as i32)?;
-                a64::emit(&c, kept)
+                Ok(Code::new(a64::emit(&c, kept)?, &c.f.data))
             }
         }
     }
@@ -1281,13 +1343,8 @@ impl<'a> Compiler<'a> {
 
 #[cfg(all(
     test,
-    any(
-        all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"),
-        all(
-            any(target_os = "linux", target_os = "macos", windows),
-            target_arch = "x86_64"
-        )
-    )
+    any(target_os = "linux", target_os = "macos", windows),
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod tests {
     use super::*;
@@ -1325,13 +1382,8 @@ mod tests {
             b.ins().return_(&[r]);
         }
         b.seal_all_blocks();
-        let code = compile(&func).expect("the function must compile");
-        let mut buf = memmap2::MmapOptions::new()
-            .len(code.len())
-            .map_anon()
-            .unwrap();
-        buf.copy_from_slice(&code);
-        let buf = buf.make_exec().unwrap();
+        let code = compile(&func).expect("the function must compile").bytes;
+        let buf = crate::backend::code_memory::alone(&code, |_, _| ()).unwrap();
         // SAFETY: a complete function of this signature; it touches no memory
         // but what `x` points at, when `make` loads through it.
         unsafe {

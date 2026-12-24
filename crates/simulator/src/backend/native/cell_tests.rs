@@ -28,12 +28,7 @@ fn helper(t: &Target) -> i64 {
 }
 
 fn exec(code: &[u8]) -> (*const u8, memmap2::Mmap) {
-    let mut m = memmap2::MmapOptions::new()
-        .len(code.len())
-        .map_anon()
-        .unwrap();
-    m.copy_from_slice(code);
-    let m = m.make_exec().unwrap();
+    let m = crate::backend::code_memory::alone(code, |_, _| ()).unwrap();
     (m.as_ptr(), m)
 }
 
@@ -102,11 +97,11 @@ fn run_cells(t: &'static Target) {
         let func = cell_func(t, k, terms, call, k + 1 == shapes.len());
         let code = if k % 5 == 4 {
             // As a cell the native backend refused.
-            let (p, m) = exec(&compile_as(&func, Abi::Outer, t).unwrap());
+            let (p, m) = exec(&compile_as(&func, Abi::Outer, t).unwrap().bytes);
             keep.push(m);
             cell::adapter(p, t)
         } else {
-            compile_as(&func, Abi::Cell, t).unwrap()
+            compile_as(&func, Abi::Cell, t).unwrap().bytes
         };
         let (p, m) = exec(&code);
         keep.push(m);
@@ -249,7 +244,7 @@ fn spilled_values_survive_writes_to_where_they_came_from() {
         let flags =
             cranelift::codegen::settings::Flags::new(cranelift::codegen::settings::builder());
         b.finalize(isa.finish(flags).unwrap().frontend_config());
-        let (p, _keep) = exec(&super::compile_cell(&func).unwrap());
+        let (p, _keep) = exec(&super::compile_cell(&func).unwrap().bytes);
         let f = unsafe { std::mem::transmute::<*const u8, FuncPtr>(p) };
 
         let far = match over {
@@ -637,7 +632,7 @@ fn run_program(seed: u64, target: &'static Target) -> [usize; 2] {
     let (stub, _stub) = exec(&cell::caller(target));
     let before = super::pack::made();
     for abi in [Abi::Outer, Abi::Cell] {
-        let (f, _keep) = exec(&compile_as(&func, abi, target).expect("compiles"));
+        let (f, _keep) = exec(&compile_as(&func, abi, target).expect("compiles").bytes);
         let mut got = start.clone();
         let (mut log, mut dirty) = ([0u64; 2], [0u64; 2]);
         let [ff, comb] = &mut got;
@@ -694,7 +689,7 @@ fn a_loaded_offset_does_not_hide_which_buffer_a_store_hits() {
     let isa = cranelift_native::builder().unwrap();
     let flags = cranelift::codegen::settings::Flags::new(cranelift::codegen::settings::builder());
     b.finalize(isa.finish(flags).unwrap().frontend_config());
-    let (f, _keep) = exec(&super::compile(&func).expect("compiles"));
+    let (f, _keep) = exec(&super::compile(&func).expect("compiles").bytes);
     let f: unsafe extern "C" fn(*const u64, *mut u64, *mut u64, *mut u64) -> u64 =
         unsafe { std::mem::transmute(f) };
     let mut comb = [5u64, 6];

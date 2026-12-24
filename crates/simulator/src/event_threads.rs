@@ -182,7 +182,7 @@ impl EventThreads {
     /// The independent events of `ir` on `pool`, or `None` when fewer than
     /// two are.
     pub(crate) fn new(ir: &crate::ir::Ir, pool: &'static Pool) -> Option<Self> {
-        if ir.aot_c_validate {
+        if ir.reference.is_some() {
             return None;
         }
         // An edge firing anything but clocks runs in order, so only clocks

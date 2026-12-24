@@ -1,6 +1,7 @@
 //! An assembler for the instructions the emitter uses.
 
 use super::super::target::{R, W};
+use super::super::{Assembled, wir::Symbol};
 
 /// The zero register, where an instruction does not mean the stack pointer
 /// by the same number.
@@ -198,6 +199,8 @@ pub struct Asm {
     /// Where each label is, in words as first laid out.
     labels: Vec<usize>,
     fixes: Vec<(usize, Label, Fix)>,
+    /// The first of the four instructions making an address, in words.
+    symbols: Vec<(usize, Symbol)>,
 }
 
 const UNBOUND: usize = usize::MAX;
@@ -239,6 +242,11 @@ impl Asm {
 
     /// Lays the code out with the shortest branches that reach.
     pub fn finish(self) -> Result<Vec<u8>, String> {
+        Ok(self.finish_symbols()?.0)
+    }
+
+    /// The code, and where it wants which address.
+    pub fn finish_symbols(self) -> Result<Assembled, String> {
         // Branches start short; those out of reach skip over a long one, and
         // that may put more out of reach.
         let mut long = vec![false; self.fixes.len()];
@@ -308,7 +316,9 @@ impl Asm {
             };
             out.extend(w.to_le_bytes());
         }
-        Ok(out)
+        let moved = |at: usize| at + before[self.fixes.partition_point(|f| f.0 < at)];
+        let symbols = self.symbols.iter().map(|&(at, s)| (4 * moved(at), s));
+        Ok((out, symbols.collect()))
     }
 
     fn rrr(&mut self, op: u32, wide: bool, d: R, n: R, m: R) {
@@ -365,6 +375,14 @@ impl Asm {
             };
             self.i(op | (k as u32) << 21 | (h as u32) << 5 | d.0 as u32);
             first = false;
+        }
+    }
+
+    pub fn mov_symbol(&mut self, d: R, s: Symbol) {
+        self.symbols.push((self.code.len(), s));
+        for k in 0..4 {
+            let op = if k == 0 { 0xd280_0000 } else { 0xf280_0000 };
+            self.i(op | k << 21 | d.0 as u32);
         }
     }
 

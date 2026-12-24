@@ -18,6 +18,7 @@ pub(crate) mod module;
 pub(crate) mod nested_tb;
 pub(crate) mod opt;
 pub(crate) mod partial_index;
+pub mod reference;
 pub(crate) mod site_table;
 mod statement;
 pub(crate) mod string_type_utils;
@@ -179,13 +180,10 @@ pub struct Ir {
     pub(crate) dataflow_check_panic: std::cell::Cell<bool>,
     /// Variables the checks found different, summed over checks.
     pub(crate) dataflow_check_mismatches: std::cell::Cell<u64>,
-    /// Snapshotted from `Config::aot_c_validate`: when set, `step` dual-runs
-    /// the whole-event and Cranelift paths and panics on divergence, and the
-    /// dataflow settle is checked against a full rerun.
-    pub aot_c_validate: bool,
-    /// Snapshotted from `Config::aot_c_validate_stride`: dual-run only every
-    /// Nth settle (0/1 = every cycle).
-    pub aot_c_validate_stride: u64,
+    /// See `Module::reference`.
+    pub(crate) reference: Option<reference::Reference>,
+    /// See `Config::validate_stride`.
+    pub validate_stride: u64,
     /// Per-event whole-event dispatch handles.  When the current
     /// event's `try_dispatch` succeeds, `step()` invokes it instead of
     /// the per-stmt Cranelift dispatch.  Built in `ProtoModule::conv`
@@ -249,6 +247,13 @@ pub struct Ir {
 pub struct ComponentLibrary {
     pub path: PathBuf,
     pub type_name: String,
+}
+
+/// The storage of an `Ir` at one point, and how full its write log was.
+pub(crate) struct Snapshot {
+    pub(crate) ff: Vec<u8>,
+    pub(crate) comb: Vec<u8>,
+    pub(crate) log: reference::LogMark,
 }
 
 /// Publishes the dispatch tallies once, at the end of the Ir's life, so the
@@ -337,25 +342,19 @@ impl Ir {
             dataflow_always_mask: std::cell::OnceCell::new(),
             dataflow_unmarked: std::cell::Cell::new(false),
             dataflow_any: std::cell::Cell::new(false),
-            // The dataflow comb has no second backend to dual-run, so
-            // `--backend-validate` checks it against a full rerun instead.
-            // That covers the cells only: the validated AOT-C event runs
-            // without a dirty buffer, so its reader marks go unexercised.
-            dataflow_check: std::cell::Cell::new(if config.aot_c_validate {
-                config.aot_c_validate_stride.max(1)
+            dataflow_check: std::cell::Cell::new(if config.validate {
+                config.validate_stride.max(1)
             } else {
                 dataflow_check_stride()
             }),
             dataflow_check_settles: std::cell::Cell::new(0),
-            dataflow_check_panic: std::cell::Cell::new(
-                config.aot_c_validate || dataflow_check_panic(),
-            ),
+            dataflow_check_panic: std::cell::Cell::new(config.validate || dataflow_check_panic()),
             dataflow_check_mismatches: std::cell::Cell::new(0),
             dataflow: module.dataflow,
             dataflow_interp: module.dataflow_interp.into_iter().collect(),
             hier_runs: Vec::new(),
-            aot_c_validate: config.aot_c_validate,
-            aot_c_validate_stride: config.aot_c_validate_stride,
+            reference: module.reference,
+            validate_stride: config.validate_stride,
             whole_events: module.whole_events,
             external_components: module.external_components,
             seed: config.seed,
@@ -673,6 +672,9 @@ impl Ir {
         for s in self.master_cone.iter_mut().flatten() {
             patch_stmt_log_buf(s, log_buf);
         }
+        if let Some(r) = &mut self.reference {
+            r.set_log_buf(log_buf);
+        }
     }
 
     /// Run the master clocks' cone on a settled comb; `false` when there is
@@ -725,7 +727,15 @@ impl Ir {
         let settled = false;
         if !settled {
             self.seed_hier_partitions();
+            let before = self
+                .reference
+                .as_ref()
+                .is_some_and(|r| r.settle_due(self.validate_stride))
+                .then(|| self.snapshot());
             self.run_chunked_settle(mask_cache, status, profile);
+            if let Some(before) = before {
+                self.check_chunked_settle(&before);
+            }
         }
         if settle_converge_check() {
             self.check_settled(mask_cache, settled);
@@ -734,6 +744,81 @@ impl Ir {
         if self.hier_shared_blocks > 0 && !settled && crate::ir::hier_cells::check_enabled() {
             self.check_hier_cells(mask_cache);
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            ff: self.ff_values.to_vec(),
+            comb: self.comb_values.to_vec(),
+            log: reference::LogMark::of(&self.write_log_buffer),
+        }
+    }
+
+    /// Put the storage and the write log back to `at`.
+    pub(crate) fn restore(&self, at: &Snapshot) {
+        // SAFETY: the snapshot came from these buffers, which nothing
+        // borrows between dispatches, and the log is heap-stable.
+        unsafe {
+            let (ff, comb) = (self.ff_values.as_ptr(), self.comb_values.as_ptr());
+            std::ptr::copy_nonoverlapping(at.ff.as_ptr(), ff as *mut u8, at.ff.len());
+            std::ptr::copy_nonoverlapping(at.comb.as_ptr(), comb as *mut u8, at.comb.len());
+            let log = (&*self.write_log_buffer) as *const _ as *mut write_log::WriteLogBuffer;
+            at.log.rewind(log);
+        }
+    }
+
+    /// The comb bytes that hold variables: past them the event gates keep
+    /// state only compiled code has.
+    pub(crate) fn logic_len(&self) -> usize {
+        (self.gate_state_base as usize).min(self.comb_values.len())
+    }
+
+    /// Settle the comb again from `before` through the interpreter and panic
+    /// when the chunks that just settled it came out different.
+    fn check_chunked_settle(&self, before: &Snapshot) {
+        let Some(reference) = &self.reference else {
+            return;
+        };
+        let compiled = self.snapshot();
+        self.restore(before);
+        for _ in 0..self.required_comb_passes {
+            reference.run_comb();
+        }
+        let logic = self.logic_len();
+        let differ = self.report_bytes(
+            "settle",
+            &compiled.comb[..logic],
+            &self.comb_values[..logic],
+        );
+        self.restore(&compiled);
+        if differ {
+            panic!("the compiled settle differs from the interpreter (see above)");
+        }
+    }
+
+    /// Print where `compiled` and `reference`, two states of the comb
+    /// storage, differ; `false` when they do not.
+    pub(crate) fn report_bytes(&self, what: &str, compiled: &[u8], reference: &[u8]) -> bool {
+        let differ = compiled
+            .iter()
+            .zip(reference)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b);
+        let mut count = 0;
+        for (i, (a, b)) in differ {
+            if count < 32 {
+                let name = self.var_name_at(VarOffset::Comb(i as isize));
+                eprintln!(
+                    "[validate] {what}: comb {i:#x} {} compiled={a:#04x} interpreter={b:#04x}",
+                    name.unwrap_or_default(),
+                );
+            }
+            count += 1;
+        }
+        if count > 32 {
+            eprintln!("[validate] {what}: {count} bytes differ");
+        }
+        count != 0
     }
 
     /// Outside the dataflow settle the template instances' cells all run
@@ -896,7 +981,11 @@ impl Ir {
                 .all(|s| s.cell.get().is_some_and(|m| m.coarse_func.is_some()));
         // With no `.so` coming, the whole settle is the chunked one.
         let (coarse, probing) = if has_coarse || df.jit_only {
-            self.dataflow_mode.next(|| {
+            let call_cost = match on_aot {
+                true => DataflowMode::CALL_COST,
+                false => DataflowMode::JIT_CALL_COST,
+            };
+            self.dataflow_mode.next(call_cost, || {
                 space
                     .sets
                     .iter()
@@ -1011,7 +1100,7 @@ impl Ir {
         // A settle the whole-settle entry would skip costs the same in either
         // mode, so the probe counts neither it nor its work.
         let mut idle = false;
-        if on_aot || jit_whole {
+        if on_aot || jit_whole || count_jit {
             let always = self.dataflow_always_mask.get_or_init(|| {
                 let mut v = vec![0u64; layout.words];
                 for &k in &layout.always_run {
@@ -1115,7 +1204,7 @@ impl Ir {
             }
         }
         let counted = on_aot && probing && root_aot.is_some_and(|m| m.counted.is_some());
-        if (counted && !idle) || count_jit {
+        if (counted || count_jit) && !idle {
             self.dataflow_mode.record(counts[0], counts[1]);
         }
         drop(dirty);
@@ -1234,15 +1323,18 @@ impl Ir {
         }
         // The settle already ran the effect cells; the rerun is for values.
         // Template classes rerun every cell: the settle cleared their marks.
-        let mute = crate::output_buffer::Mute::begin();
-        let mut mc = MaskCache::default();
-        let mut status = SimStatus::default();
-        crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(true));
-        for x in &self.comb_statements {
-            dispatch_stmt_fast(x, &mut mc, &mut status);
+        if let Some(r) = &self.reference {
+            r.run_comb();
+        } else {
+            let _mute = crate::output_buffer::Mute::begin();
+            let mut mc = MaskCache::default();
+            let mut status = SimStatus::default();
+            crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(true));
+            for x in &self.comb_statements {
+                dispatch_stmt_fast(x, &mut mc, &mut status);
+            }
+            crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(false));
         }
-        crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(false));
-        drop(mute);
         let mut pos = 0usize;
         for &(a, b) in written_ff {
             let (a, b) = (a as usize, b as usize);
@@ -1743,17 +1835,15 @@ pub struct Config {
     pub aot_c_event: bool,
     /// Compile the `.so` on a background thread and hot-swap from Cranelift
     /// once ready, hiding the cold compile latency.  Requires `aot_c`; forced
-    /// off under `aot_c_validate` (validation must dual-run from cycle 0).
+    /// off under `validate`, which checks the code from the first cycle.
     pub aot_c_async: bool,
-    /// Dual-run each whole-event `.so` against Cranelift and check each
-    /// dataflow settle against a full rerun, panicking on the first divergence
-    /// (correctness check).  Implies a synchronous compile.
-    pub aot_c_validate: bool,
-    /// Stride for `aot_c_validate`: check only every Nth dataflow settle /
-    /// event (an off-stride event runs Cranelift only, the ground truth that
-    /// drives the sim).  0 or 1 = every cycle (full coverage); larger trades
-    /// coverage for speed on long tests.
-    pub aot_c_validate_stride: u64,
+    /// Check the compiled code against the interpreter: every settle and every
+    /// event runs through both on the same state, and the first difference
+    /// panics.  Implies a synchronous compile.
+    pub validate: bool,
+    /// Check only every Nth settle and event under `validate`; 0 or 1 checks
+    /// them all.
+    pub validate_stride: u64,
     /// Minimum module statement count (comb + event) before `cc` is attempted;
     /// below it the module stays on per-chunk Cranelift.  Default 0 (no floor)
     /// now that the compile pool caps concurrency; set `VERYL_AOT_C_MIN_STMTS=N`
@@ -1792,7 +1882,6 @@ impl Config {
         self.aot_c = false;
         self.aot_c_event = false;
         self.aot_c_async = false;
-        self.aot_c_validate = false;
     }
 
     /// Apply environment-variable overrides on top of an existing config.
@@ -1867,6 +1956,7 @@ impl Config {
                         use_4state,
                         use_jit,
                         disable_ff_opt,
+                        validate: use_jit,
                         ..Default::default()
                     });
                 }
@@ -1888,6 +1978,7 @@ impl Config {
                 aot_c: true,
                 aot_c_event: true,
                 aot_c_async: false,
+                validate: true,
                 ..Default::default()
             });
         }
@@ -1975,8 +2066,13 @@ impl DataflowMode {
     /// call cost from 17 to 40 picks the entry that ran fewer instructions.
     const CALL_COST: f64 = crate::ir::opt::dataflow::CELL_CALL_COST as f64;
 
+    /// The same for cells compiled in-process, whose calls pass their marks
+    /// in registers. Calibrated the same way, by cycles: any cost from 8 to
+    /// 16 picks the faster entry.
+    const JIT_CALL_COST: f64 = 12.0;
+
     /// This settle's mode, and whether it is a probe.
-    fn next(&self, stmts: impl FnOnce() -> usize) -> (bool, bool) {
+    fn next(&self, call_cost: f64, stmts: impl FnOnce() -> usize) -> (bool, bool) {
         let i = self.settles.get();
         let period = 1u64 << (Self::MIN_PERIOD_LOG2 + self.backoff.get());
         self.settles.set(if i + 1 == period { 0 } else { i + 1 });
@@ -1988,7 +2084,7 @@ impl DataflowMode {
         }
         if i == Self::PROBE + 1 {
             let [s, c, n] = self.counted.each_ref().map(|x| x.get());
-            let fine = (s as f64 + Self::CALL_COST * c as f64) / n.max(1) as f64;
+            let fine = (s as f64 + call_cost * c as f64) / n.max(1) as f64;
             let whole = stmts() as f64;
             let held = self.decided.replace(true) && (whole < fine) == self.coarse.get();
             self.backoff.set(if held {

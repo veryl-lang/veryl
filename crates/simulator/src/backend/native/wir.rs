@@ -3,6 +3,7 @@
 //! held zero-extended. An addition, subtraction or multiplication of 32 bits
 //! reads the low halves of its operands, whatever they hold above.
 
+use crate::HashSet;
 use smallvec::{SmallVec, smallvec};
 use std::fmt;
 
@@ -122,6 +123,25 @@ impl Cond {
     }
 }
 
+/// An address code uses that is known once the code is in its place.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Symbol {
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    Pow,
+    WideMul,
+    GateEnter,
+    GateExit,
+    Print,
+    DirtySink,
+    /// The state of the event's `n`th gate.
+    Gate(u32),
+    /// So far into the function's `data`.
+    Data(u32),
+}
+
 /// A way to a block, with the values of its parameters.
 #[derive(Clone, Debug)]
 pub struct Edge {
@@ -151,6 +171,7 @@ pub enum Op {
         off: i32,
     },
     SlotAddr(Slot, i32),
+    Symbol(Symbol),
     /// The operand plus a constant: an address to reach others from.
     Offset(Value, i32),
     /// The callee's address, then its arguments.
@@ -207,7 +228,12 @@ impl Op {
     /// The operands, without the values edges carry.
     pub fn args(&self) -> SmallVec<[Value; 4]> {
         match self {
-            Op::Const(_) | Op::SlotAddr(..) | Op::Jump(_) | Op::Return(None) | Op::Other(_) => {
+            Op::Const(_)
+            | Op::SlotAddr(..)
+            | Op::Symbol(_)
+            | Op::Jump(_)
+            | Op::Return(None)
+            | Op::Other(_) => {
                 smallvec![]
             }
             &Op::Bin(_, a, b) | &Op::Cmp(_, a, b) => smallvec![a, b],
@@ -263,6 +289,8 @@ pub struct Func {
     order: Vec<Block>,
     /// Stack memory: bytes and the shift of its alignment.
     pub slots: Vec<(u32, u8)>,
+    /// Bytes that go with the code.
+    pub data: Vec<u8>,
 }
 
 impl Func {
@@ -382,6 +410,11 @@ impl Func {
         self.values[v.0 as usize].0 = ty;
     }
 
+    /// Makes `insts` the code of `b`: what it holds now, and new ones.
+    pub fn reorder(&mut self, b: Block, insts: Vec<Inst>) {
+        self.blocks[b.0 as usize].insts = insts;
+    }
+
     /// Takes the last instruction off `b`.
     pub fn pop(&mut self, b: Block) {
         if let Some(i) = self.blocks[b.0 as usize].insts.pop() {
@@ -398,12 +431,14 @@ impl Func {
         self.blocks[b.0 as usize].insts.push(i);
     }
 
-    /// Takes `b` and what is left in it out of the function.
-    pub fn remove(&mut self, b: Block) {
-        for i in std::mem::take(&mut self.blocks[b.0 as usize].insts) {
-            self.insts[i.0 as usize].block = None;
+    /// Takes `gone` and what is left in them out of the function.
+    pub fn remove(&mut self, gone: &HashSet<Block>) {
+        for b in gone {
+            for i in std::mem::take(&mut self.blocks[b.0 as usize].insts) {
+                self.insts[i.0 as usize].block = None;
+            }
         }
-        self.order.retain(|&x| x != b);
+        self.order.retain(|x| !gone.contains(x));
     }
 
     pub fn edges_of(&self, b: Block) -> &[Edge] {

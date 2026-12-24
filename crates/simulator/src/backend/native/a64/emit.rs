@@ -22,7 +22,7 @@ struct Emitter<'c, 'a> {
 }
 
 /// The machine code of what `c` has allocated; `kept` as in `Emitter`.
-pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Vec<u8>, String> {
+pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Assembled, String> {
     let mut e = Emitter {
         c,
         a: Asm::default(),
@@ -34,7 +34,7 @@ pub fn emit(c: &Compiler, kept: HashMap<u32, Vec<(Value, R)>>) -> Result<Vec<u8>
         reloads: HashMap::default(),
     };
     e.emit()?;
-    e.a.finish()
+    e.a.finish_symbols()
 }
 
 fn cc_of(cc: Cond) -> Cc {
@@ -310,6 +310,31 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn lower_stack(&mut self, bytes: i32) {
+        const PAGE: i32 = 4096;
+        if !self.c.target.probe || bytes < PAGE {
+            self.a.add_ri(true, SP, SP, -bytes);
+            return;
+        }
+        let touch = Mem::new(SP, 0);
+        self.a.mov_ri(S1, (bytes / PAGE) as u64);
+        let next = self.a.new_label();
+        self.a.bind(next);
+        self.a.add_ri(true, SP, SP, -PAGE);
+        self.a.store(W::B8, touch, ZR);
+        self.a.add_ri(true, S1, S1, -1);
+        let more = If::Word {
+            r: S1,
+            wide: true,
+            nonzero: true,
+        };
+        self.a.b_if(more, next);
+        if bytes % PAGE > 0 {
+            self.a.add_ri(true, SP, SP, -(bytes % PAGE));
+            self.a.store(W::B8, touch, ZR);
+        }
+    }
+
     /// The registers the prologue saves, two by two from the bottom.
     fn saved(&self) -> Vec<R> {
         let link = (!self.c.leaf).then_some(LR);
@@ -338,7 +363,7 @@ impl Emitter<'_, '_> {
         }
         // Prologue.
         if c.frame_bytes > 0 {
-            self.a.add_ri(true, SP, SP, -c.frame_bytes);
+            self.lower_stack(c.frame_bytes);
         }
         for (k, rs) in self.saved().chunks(2).enumerate() {
             match *rs {
@@ -601,6 +626,12 @@ impl Emitter<'_, '_> {
                 let m = self.mem_for(i, w, base, off);
                 let s = self.src(val, S1);
                 self.a.store(w, m, s);
+            }
+            Op::Symbol(s) => {
+                let r = f.result(i);
+                let d = self.dst_reg(r);
+                self.a.mov_symbol(d, s);
+                self.finish_dst(r, d);
             }
             Op::SlotAddr(slot, o) => {
                 let r = f.result(i);

@@ -1242,8 +1242,7 @@ impl SystemFunctionCall {
                 format_str,
                 args,
             } => {
-                let val = condition.eval(mask_cache);
-                if val.payload_u64() == 0 {
+                if !condition.eval(mask_cache).is_true() {
                     let msg = format_assert_message(format_str, args, mask_cache);
                     match kind {
                         AssertKind::Fatal => status.record_fatal(msg),
@@ -3744,7 +3743,7 @@ impl AssignStatement {
             value
         };
         if let Some(dyn_sel) = &self.dynamic_select {
-            let Some(idx) = dyn_sel.index_expr.eval(mask_cache).to_usize() else {
+            let Some(idx) = dyn_sel.index_expr.eval(mask_cache).to_usize_saturating() else {
                 return;
             };
             let Some((beg, end, skip)) = dyn_sel.write_bounds(idx, self.dst_width) else {
@@ -3865,7 +3864,7 @@ impl AssignStatement {
 impl AssignDynamicStatement {
     pub fn eval_step(&self, mask_cache: &mut MaskCache) {
         let idx_val = self.dst_index_expr.eval(mask_cache);
-        let Some(idx) = idx_val.to_usize() else {
+        let Some(idx) = idx_val.to_usize_saturating() else {
             return;
         };
         // IEEE 1800-2023 11.5.1: a write through an out-of-range index has
@@ -3906,7 +3905,7 @@ impl AssignDynamicStatement {
             }
         };
         if let Some(dyn_sel) = &self.dynamic_select {
-            let Some(dyn_idx) = dyn_sel.index_expr.eval(mask_cache).to_usize() else {
+            let Some(dyn_idx) = dyn_sel.index_expr.eval(mask_cache).to_usize_saturating() else {
                 return;
             };
             let Some((beg, end, skip)) = dyn_sel.write_bounds(dyn_idx, self.dst_width) else {
@@ -4196,7 +4195,7 @@ impl IfStatement {
         let cond = self
             .cond
             .as_ref()
-            .is_some_and(|x| value_is_true(&x.eval(mask_cache)));
+            .is_some_and(|x| x.eval(mask_cache).is_true());
 
         if cond {
             for x in &self.true_side {
@@ -4228,20 +4227,6 @@ impl IfStatement {
     }
 }
 
-/// A branch/arm condition is taken when its value has any set bit that is not
-/// masked X/Z (matches Verilog's "non-zero, non-X" truth test).
-fn value_is_true(v: &Value) -> bool {
-    match v {
-        Value::U64(x) => (x.payload & !x.mask_xz) != 0,
-        Value::BigUint(x) => {
-            use veryl_analyzer::value::biguint_to_u128;
-            let payload = biguint_to_u128(&x.payload);
-            let mask_xz = biguint_to_u128(&x.mask_xz);
-            (payload & !mask_xz) != 0
-        }
-    }
-}
-
 /// Multiway branch, kept flat (not a nested `If` chain) so a large `case`
 /// doesn't build a statement tree deep enough to overflow the recursive
 /// conv/eval/emit passes.
@@ -4260,7 +4245,7 @@ pub struct CaseArm {
 impl CaseStatement {
     pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) -> ControlFlow {
         for arm in &self.arms {
-            if value_is_true(&arm.cond.eval(mask_cache)) {
+            if arm.cond.eval(mask_cache).is_true() {
                 for x in &arm.body {
                     if x.eval_step(mask_cache, status) == ControlFlow::Break {
                         return ControlFlow::Break;

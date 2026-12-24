@@ -49,7 +49,7 @@ fn apply_select(
     mask_cache: &mut MaskCache,
 ) -> Value {
     let mut val = if let Some(dyn_sel) = dynamic_select {
-        let Some(idx) = dyn_sel.index_expr.eval(mask_cache).to_usize() else {
+        let Some(idx) = dyn_sel.index_expr.eval(mask_cache).to_usize_saturating() else {
             return out_of_range_read(dyn_sel.window, signed, use_4state);
         };
         dyn_sel.read_value(val, idx, use_4state)
@@ -179,6 +179,8 @@ pub enum Expression {
         op: Op,
         y: Box<Expression>,
         operand_context: ExpressionContext,
+        /// Zero in place of an undefined result, for a two-state run.
+        two_state: bool,
     },
     Resize {
         x: Box<Expression>,
@@ -394,16 +396,21 @@ impl Expression {
                 op,
                 y,
                 operand_context,
+                two_state,
             } => {
                 let x = x.eval(mask_cache);
                 let y = y.eval(mask_cache);
-                op.eval_value_binary(
+                let mut value = op.eval_value_binary(
                     &x,
                     &y,
                     operand_context.width,
                     operand_context.signed,
                     mask_cache,
-                )
+                );
+                if *two_state {
+                    value.clear_xz();
+                }
+                value
             }
             Expression::Resize {
                 x,
@@ -436,12 +443,7 @@ impl Expression {
                 width,
                 signed,
             } => {
-                let cond_val = cond.eval(mask_cache);
-                let is_nonzero = match &cond_val {
-                    Value::U64(x) => (x.payload & !x.mask_xz) != 0,
-                    Value::BigUint(x) => *x.payload != (&*x.payload & &*x.mask_xz),
-                };
-                let ret = if is_nonzero {
+                let ret = if cond.eval(mask_cache).is_true() {
                     true_expr.eval(mask_cache)
                 } else {
                     false_expr.eval(mask_cache)
@@ -2524,9 +2526,13 @@ impl ProtoExpression {
                         signed: expr_context.signed,
                     }
                 }
-                ProtoExpression::Value { value, .. } => Expression::Value {
-                    value: value.clone(),
-                },
+                ProtoExpression::Value { value, .. } => {
+                    let mut value = value.clone();
+                    if !use_4state {
+                        value.clear_xz();
+                    }
+                    Expression::Value { value }
+                }
                 ProtoExpression::Unary {
                     op,
                     x,
@@ -2568,18 +2574,26 @@ impl ProtoExpression {
                         comb_len,
                         use_4state,
                     );
+                    // The x bits of a wildcard pattern are the pattern, not
+                    // unknown values.
+                    let pattern = matches!(op, Op::EqWildcard | Op::NeWildcard) && {
+                        let mut reads = vec![];
+                        y.gather_variable_offsets(&mut reads);
+                        reads.is_empty()
+                    };
                     let y = y.apply_values_ptr(
                         ff_values_ptr,
                         ff_len,
                         comb_values_ptr,
                         comb_len,
-                        use_4state,
+                        use_4state || pattern,
                     );
                     Expression::Binary {
                         x: Box::new(x),
                         op: *op,
                         y: Box::new(y),
                         operand_context,
+                        two_state: !use_4state && matches!(op, Op::Div | Op::Rem | Op::Pow),
                     }
                 }
                 ProtoExpression::Resize {

@@ -9,7 +9,7 @@ fn configurations() -> Vec<Config> {
             use_jit: true,
             aot_c: true,
             aot_c_async: false,
-            aot_c_validate: true,
+            validate: true,
             ..Default::default()
         });
     }

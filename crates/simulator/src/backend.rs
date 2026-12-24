@@ -20,6 +20,8 @@ use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 pub mod aot_c;
 #[cfg(not(target_family = "wasm"))]
+pub mod code_cache;
+#[cfg(not(target_family = "wasm"))]
 mod code_memory;
 #[cfg(not(target_family = "wasm"))]
 pub mod cranelift;

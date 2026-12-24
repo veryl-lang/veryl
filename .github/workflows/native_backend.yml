@@ -1,7 +1,6 @@
 name: Native backend
 
-# Runs only from its own branch: the backend is off by default, and nothing
-# else turns it on.
+# Runs only from its own branch, on every platform there is a release for.
 on:
   push:
     branches:
@@ -34,6 +33,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-15-intel
@@ -58,19 +59,18 @@ jobs:
       # Tells what the backend breaks from what already fails without it.
       - name: Library tests without the backend
         if: success() || failure()
+        env:
+          VERYL_NATIVE_PROTO: "0"
         run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib
       - name: Library tests with the backend
         if: success() || failure()
-        env:
-          VERYL_NATIVE_PROTO: "1"
-          VERYL_LIR: "1"
         run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib
 
   heliodor:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -90,18 +90,18 @@ jobs:
         run: cargo build --locked --profile release-verylup --bin veryl
       - name: Test without the backend
         working-directory: testcases/heliodor
-        run: ../../target/release-verylup/veryl test --backend cranelift
+        env:
+          VERYL_NATIVE_PROTO: "0"
+        run: time ../../target/release-verylup/veryl test --backend cranelift
       - name: Test with the backend
         if: success() || failure()
         working-directory: testcases/heliodor
         env:
-          VERYL_NATIVE_PROTO: "1"
-          VERYL_LIR: "1"
           VERYL_NATIVE_PROTO_DIAG: "1"
         run: |
           rm -rf .build
           rc=0
-          ../../target/release-verylup/veryl test --backend cranelift > ../native.log 2>&1 || rc=$?
+          time ../../target/release-verylup/veryl test --backend cranelift > ../native.log 2>&1 || rc=$?
           grep -v 'native-proto' ../native.log | tail -40
           made=$(grep -c 'native-proto\] ok' ../native.log || true)
           echo "functions made: $made"

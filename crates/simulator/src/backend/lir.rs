@@ -27,10 +27,11 @@ use crate::ir::{ProtoStatement, ProtoSystemFunctionCall};
 use eval::nw;
 use std::collections::BTreeMap;
 
+/// `VERYL_LIR=0` has the native backend take Cranelift's IR for everything.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::backend::native::enabled() && std::env::var("VERYL_LIR").as_deref() == Ok("1")
+        crate::backend::native::enabled() && std::env::var("VERYL_LIR").as_deref() != Ok("0")
     })
 }
 
@@ -219,7 +220,7 @@ pub struct Push {
 
 /// A `$display`, `$write` or `$finish`.
 pub struct Print {
-    pub format: &'static str,
+    pub format: Box<str>,
     /// The values, each with its width and whether it is signed.
     pub args: Vec<(V, u32, bool)>,
     /// The kind `veryl_aot_sysfn_print` takes.
@@ -955,21 +956,34 @@ impl Func {
                 (side(t, self), side(e, self))
             })
             .collect();
-        let mut group = Vec::new();
+        let mut made = Vec::new();
         for (l, (a, b)) in locs.into_iter().zip(vals) {
             let (v, sel) = self.select_changed(c, a, b, l.nb * 8);
-            if let Op::Select(k, t, e) = *self.op(sel)
-                && k == c
-                && !self.group_of.contains_key(&sel)
-            {
-                group.push((sel, t, e));
-            }
+            made.push(Some(sel));
             self.write(l, v);
         }
-        if !group.is_empty() {
-            for &(v, ..) in &group {
+        self.group(c, &made);
+    }
+
+    /// Lets the emitter run the sides of `made`, selects under `c`, as
+    /// branches.
+    fn group(&mut self, c: V, made: &[Option<V>]) {
+        // As `mk` turns the select around.
+        let c = match *self.op(c) {
+            Op::Not(x) => x,
+            _ => c,
+        };
+        let mut group = Vec::new();
+        for &v in made.iter().flatten() {
+            if let Op::Select(k, t, e) = *self.op(v)
+                && k == c
+                && !self.group_of.contains_key(&v)
+            {
                 self.group_of.insert(v, self.groups.len());
+                group.push((v, t, e));
             }
+        }
+        if !group.is_empty() {
             self.groups.push((c, group));
         }
     }

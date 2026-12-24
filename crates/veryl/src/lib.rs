@@ -266,15 +266,14 @@ pub struct OptTest {
     #[arg(long)]
     pub wave: bool,
 
-    /// Native-simulator code-generation backend (default: cc)
-    #[arg(long, value_enum, default_value = "cc")]
+    /// Native-simulator code-generation backend (default: cranelift)
+    #[arg(long, value_enum, default_value = "cranelift")]
     pub backend: Backend,
 
-    /// With the `cc` backend only: dual-run its event code against Cranelift
-    /// and check sampled dataflow settles against a full rerun, panicking on
-    /// divergence.  Takes an optional stride: check only every Nth event fire
-    /// and settle (default 64 when given with no value); `--backend-validate 1`
-    /// = every one.
+    /// Check the compiled code of the native simulator against its
+    /// interpreter, panicking on divergence.  Takes an optional stride: check
+    /// only every Nth event fire and settle (default 64 when given with no
+    /// value); `--backend-validate 1` = every one.
     #[arg(long, num_args = 0..=1, default_missing_value = "64", value_name = "STRIDE")]
     pub backend_validate: Option<u64>,
 
@@ -350,11 +349,12 @@ pub struct OptTest {
 pub enum Backend {
     /// Walk the IR statement tree each cycle (no codegen).
     Interpret,
-    /// In-process Cranelift JIT.
+    /// Machine code generated in-process, by Cranelift where the built-in
+    /// code generator does not cover the platform or the construct.
+    #[default]
     Cranelift,
     /// Emit C and compile via an external C compiler (comb + event + async),
     /// falling back to Cranelift for uncovered stmts / when no `cc` is present.
-    #[default]
     Cc,
 }
 

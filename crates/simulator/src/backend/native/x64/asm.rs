@@ -1,6 +1,7 @@
 //! Minimal x86-64 encoder for the prototype native backend.
 
 use super::super::target::{R, W, X};
+use super::super::{Assembled, wir::Symbol};
 
 pub const RAX: R = R(0);
 pub const RCX: R = R(1);
@@ -107,6 +108,8 @@ pub struct Asm {
     /// The jumps among the fixups, by index, made short where they can be.
     jumps: Vec<usize>,
     table_fixups: Vec<(usize, Label, Label)>,
+    /// Where the code holds the eight bytes of an address.
+    pub symbols: Vec<(usize, Symbol)>,
 }
 
 impl Asm {
@@ -187,6 +190,9 @@ impl Asm {
         for f in &mut self.table_fixups {
             f.0 = new(f.0);
         }
+        for s in &mut self.symbols {
+            s.0 = new(s.0);
+        }
         for l in self.labels.iter_mut().flatten() {
             *l = new(*l);
         }
@@ -194,7 +200,12 @@ impl Asm {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        Ok(self.finish_symbols()?.0)
+    }
+
+    /// The code, and where it wants which address.
+    pub fn finish_symbols(mut self) -> Result<Assembled, String> {
         self.shorten()?;
         for &(pos, l) in &self.fixups {
             let target = self.labels[l].ok_or("unbound label")?;
@@ -206,7 +217,7 @@ impl Asm {
             let g = self.labels[target].ok_or("unbound label")? as i64;
             self.code[pos..pos + 4].copy_from_slice(&((g - t) as i32).to_le_bytes());
         }
-        Ok(self.code)
+        Ok((self.code, self.symbols))
     }
 
     fn b(&mut self, x: u8) {
@@ -293,6 +304,13 @@ impl Asm {
             self.b(0xb8 + (dst.0 & 7));
             self.code.extend_from_slice(&imm.to_le_bytes());
         }
+    }
+
+    pub fn mov_symbol(&mut self, dst: R, s: Symbol) {
+        self.rex(true, 0, 0, dst.0, false);
+        self.b(0xb8 + (dst.0 & 7));
+        self.symbols.push((self.code.len(), s));
+        self.code.extend_from_slice(&[0; 8]);
     }
 
     /// Zero-extending load of `w` bytes.

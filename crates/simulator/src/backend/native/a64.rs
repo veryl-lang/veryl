@@ -44,13 +44,25 @@ static APPLE: Target = Target {
     ..AAPCS
 };
 
-/// The conventions to try here.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub static TARGETS: &[&Target] = &[&AAPCS, &APPLE];
+/// Windows walks the stack by the frame records X29 leads to.
+static WINDOWS: Target = Target {
+    frame: None,
+    probe: true,
+    ..AAPCS
+};
+
+/// The conventions to try here. Windows ends the process where a large frame
+/// is not touched page by page, so there the others cannot be.
+#[cfg(all(test, target_arch = "aarch64", not(windows)))]
+pub static TARGETS: &[&Target] = &[&AAPCS, &APPLE, &WINDOWS];
+#[cfg(all(test, target_arch = "aarch64", windows))]
+pub static TARGETS: &[&Target] = &[&WINDOWS];
 
 pub fn host() -> &'static Target {
     if cfg!(target_os = "macos") {
         &APPLE
+    } else if cfg!(windows) {
+        &WINDOWS
     } else {
         &AAPCS
     }
@@ -60,7 +72,7 @@ pub fn host() -> &'static Target {
 pub fn supported() -> bool {
     cfg!(all(
         target_arch = "aarch64",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))
 }
 

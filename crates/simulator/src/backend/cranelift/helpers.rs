@@ -159,7 +159,7 @@ pub(crate) fn build_dynamic_select_shift_checked(
     if dyn_sel.num_elements == 0 {
         return None;
     }
-    let (idx_payload, idx_mask_xz) = dyn_sel.index_expr.build_binary(context, builder)?;
+    let (idx_payload, idx_mask_xz) = build_index(&dyn_sel.index_expr, context, builder)?;
     let (idx_payload, rhs_shift) = if dyn_sel.low_adjust == 0 {
         (idx_payload, builder.ins().iconst(I64, 0))
     } else {
@@ -1372,6 +1372,66 @@ pub(crate) fn wide_any_xz(
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
+}
+
+/// An index expression as one word: a value past 64 bits becomes all ones,
+/// which every bounds check takes as out of range.  The mask stays as built.
+pub(crate) fn build_index(
+    expr: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
+    let (payload, mask_xz) = expr.build_binary(context, builder)?;
+    let flags = MemFlagsData::trusted();
+    let (low, high) = if returns_wide_pointer(expr) {
+        let low = builder.ins().load(I64, flags, payload, 0);
+        let mut high = builder.ins().iconst(I64, 0);
+        for i in 1..calc_native_bytes(expr.width()) / 8 {
+            let word = builder.ins().load(I64, flags, payload, (i * 8) as i32);
+            high = builder.ins().bor(high, word);
+        }
+        (low, high)
+    } else if builder.func.dfg.value_type(payload) == I128 {
+        builder.ins().isplit(payload)
+    } else {
+        return Some((payload, mask_xz));
+    };
+    let ones = builder.ins().iconst(I64, -1);
+    let fits = builder.ins().icmp_imm_u(IntCC::Equal, high, 0);
+    Some((builder.ins().select(fits, low, ones), mask_xz))
+}
+
+/// A condition as an integer that is nonzero exactly when some bit of `expr`
+/// is a known one.
+pub(crate) fn build_condition(
+    expr: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<CraneliftValue> {
+    let (payload, mask_xz) = expr.build_binary(context, builder)?;
+    if returns_wide_pointer(expr) {
+        let flags = MemFlagsData::trusted();
+        let mut ones = builder.ins().iconst(I64, 0);
+        for i in 0..calc_native_bytes(expr.width()) / 8 {
+            let mut word = builder.ins().load(I64, flags, payload, (i * 8) as i32);
+            if let Some(mask) = mask_xz {
+                let mask = builder.ins().load(I64, flags, mask, (i * 8) as i32);
+                word = builder.ins().band_not(word, mask);
+            }
+            ones = builder.ins().bor(ones, word);
+        }
+        return Some(ones);
+    }
+    let known = match mask_xz {
+        Some(mask) => builder.ins().band_not(payload, mask),
+        None => payload,
+    };
+    Some(if builder.func.dfg.value_type(known) == I128 {
+        let (low, high) = builder.ins().isplit(known);
+        builder.ins().bor(low, high)
+    } else {
+        known
+    })
 }
 
 /// Cranelift-side refinement of `ProtoExpression::builds_wide_pointer`:

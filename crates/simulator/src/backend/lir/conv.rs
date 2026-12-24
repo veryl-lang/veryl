@@ -410,6 +410,24 @@ impl Conv {
         self.branch(c, &arm.body, |s| s.case(rest, default))
     }
 
+    /// An index in at most 64 bits, all of them set where it needs more.
+    fn saturated(&mut self, idx: T) -> T {
+        if idx.w <= 64 {
+            return idx;
+        }
+        let high = self.f.mk(L::Extract(idx.v, 64), idx.w - 64);
+        let far = self.f.mk(L::RedOr(high), 1);
+        let ones = self.k64(!0);
+        let low = self.f.mk(L::Extract(idx.v, 0), 64);
+        let lost = self.unknown(&idx);
+        T {
+            v: self.f.mk(L::Select(far, ones, low), 64),
+            x: lost.map(|x| self.f.mk(L::Zext(x), 64)),
+            w: 64,
+            ..idx
+        }
+    }
+
     /// An index below `n`: whether it is (when it may not be), and the index
     /// as 64 bits, zero where it is not.
     fn bounded(&mut self, idx: T, n: u64) -> (Option<V>, V) {
@@ -595,10 +613,7 @@ impl Conv {
         lim.checked_add(below).ok_or("wide select")?;
         let ie = self.expr(&d.index_expr)?;
         let idx = self.sized(ie)?;
-        // A wider index reads as out of range whatever its value.
-        if idx.w > 64 {
-            return Err("wide index");
-        }
+        let idx = self.saturated(idx);
         let lost = self.unknown(&idx);
         let ix = self.resize(idx.v, idx.w, 64);
         let times_ew = |s: &mut Self, x: V| {
@@ -786,9 +801,6 @@ impl Conv {
         {
             let ie = self.expr(&d.index_expr)?;
             let idx = self.sized(ie)?;
-            if idx.w > 64 {
-                return Err("wide index");
-            }
             let (inr, ix) = self.bounded(idx, n as u64);
             let whole = win == ew && (matches!(ew, 8 | 16 | 32) || ew.is_multiple_of(64));
             for (_, at) in planes {
@@ -1579,6 +1591,7 @@ impl Conv {
                     let [a, b] = [t, f].map(|t| t.x.unwrap_or_else(|| self.f.zero(t.w)));
                     self.f.mk(L::Select(c, a, b), t.w)
                 });
+                self.f.group(c, &[Some(v), x]);
                 Ok(E::Val(T {
                     v,
                     x,

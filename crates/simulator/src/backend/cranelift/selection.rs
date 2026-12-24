@@ -39,10 +39,7 @@ fn known_index(
     context: &mut Context,
     builder: &mut FunctionBuilder,
 ) -> Option<(Value, Value)> {
-    let (index, mask) = expr.build_binary(context, builder)?;
-    if builder.func.dfg.value_type(index) != I64 {
-        return None;
-    }
+    let (index, mask) = build_index(expr, context, builder)?;
     let mut valid = builder
         .ins()
         .icmp_imm_u(IntCC::UnsignedLessThan, index, elements as i64);

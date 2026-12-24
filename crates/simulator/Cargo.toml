@@ -50,8 +50,8 @@ mimalloc        = {workspace = true}
 veryl-component = {version = "0.2.0", path = "../component"}
 wellen          = "0.25.5"
 
-# Only the Linux RWX code arena uses libc (raw mmap, MADV_HUGEPAGE, membarrier).
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# Only the shared code arena uses libc (raw mmap, MADV_HUGEPAGE, membarrier, MAP_JIT).
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

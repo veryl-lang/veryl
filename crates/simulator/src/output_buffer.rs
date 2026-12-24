@@ -39,7 +39,7 @@ pub fn take() -> String {
 }
 
 /// Byte length of the buffered output — a rollback point for a speculative
-/// run (the AOT-C validate dual-run) whose `$display` output must not land
+/// run (the convergence check's extra pass) whose `$display` output must not land
 /// twice.  Unbuffered output cannot roll back; 0 keeps `truncate_to` a no-op.
 pub fn mark() -> usize {
     BUFFER.with(|b| b.borrow().as_ref().map_or(0, |buf| buf.len()))

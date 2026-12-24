@@ -2,13 +2,13 @@ use crate::backend::{CompiledWhole, DispatchOutcome};
 use crate::component::loader::ComponentError;
 use crate::component::runtime::{RuntimeComponent, build_components};
 use crate::ir::opt::event_gate::{GateEntry, RtEventGates};
+use crate::ir::reference::LogMark;
 use crate::ir::write_log::{
-    WriteLogBuffer, clear_event_write_log, ff_commit_from_log, ff_commit_from_log_marking,
-    set_event_write_log,
+    clear_event_write_log, ff_commit_from_log, ff_commit_from_log_marking, set_event_write_log,
 };
 use crate::ir::{
-    Event, Ir, ModuleVariables, Statement, Value, VarId, VarPath, dispatch_stmt_fast,
-    read_native_value, write_native_value,
+    Event, Ir, ModuleVariables, Snapshot, Statement, Value, VarId, VarOffset, VarPath,
+    dispatch_stmt_fast, read_native_value, write_native_value,
 };
 use crate::residency;
 use crate::sim_status::SimStatus;
@@ -49,6 +49,14 @@ pub struct ResetWindow {
     pub clock: Event,
     pub reset: Event,
     pub assertion_edge: bool,
+}
+
+/// What evaluating an event did, before its commit.
+struct EventResult {
+    comb: Vec<u8>,
+    /// The FF bytes a commit would now write, those of the events evaluated
+    /// before this one included: a commit takes the last write of a byte.
+    committed: crate::HashMap<u32, u8>,
 }
 
 pub struct Simulator {
@@ -1552,6 +1560,8 @@ impl Simulator {
             (ptr, wptr)
         };
 
+        let reference = self.run_reference_event(event);
+
         // Snapshot the event's comb-reaching writes (`event_comb_watch`) so
         // an unchanged fire (a divided clock wave on its flat tick) marks no
         // reader.
@@ -1600,45 +1610,32 @@ impl Simulator {
             let comb_ptr = self.ir.comb_values.as_ptr() as *mut u8;
             let log_ptr = (&*self.ir.write_log_buffer) as *const _ as *mut u8;
 
-            // `--backend-validate`: dual-run paths and diff.  Default-off.
-            let validate = self.ir.aot_c_validate;
-
-            if !validate {
-                let delta = if df_marked && !unmarked {
-                    self.ir.dataflow_dirty.borrow_mut().as_mut_ptr() as isize
-                } else {
-                    0
-                };
-                match whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, delta) {
-                    DispatchOutcome::Done => {
-                        self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
-                        if crate::ir::take_aot_finish() {
-                            self.status.record_finish();
-                        }
-                        true
-                    }
-                    DispatchOutcome::NotReady => {
-                        self.ir.whole_event_dispatch[1].fetch_add(1, Ordering::Relaxed);
-                        // `false` degrades to the per-stmt path below
-                        // (see `residency`).
-                        if !self
-                            .ir
-                            .whole_event_fallback_recorded
-                            .swap(true, Ordering::Relaxed)
-                        {
-                            residency::record_fallback("whole_event", &self.ir.name.to_string());
-                        }
-                        false
-                    }
-                }
+            let delta = if df_marked && !unmarked {
+                self.ir.dataflow_dirty.borrow_mut().as_mut_ptr() as isize
             } else {
-                // For validate, the wrapper compares the whole-event
-                // dispatch against the per-stmt Cranelift path and panics
-                // on divergence.  The whole-event backend only exists on
-                // native (BackendRegistry stays empty on wasm), so this
-                // branch is effectively native-only at runtime.  NotReady
-                // returns false → normal per-stmt fallback below.
-                self.validate_event_aot(whole, stmts_ptr, df_marked && !unmarked)
+                0
+            };
+            match whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, delta) {
+                DispatchOutcome::Done => {
+                    self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
+                    if crate::ir::take_aot_finish() {
+                        self.status.record_finish();
+                    }
+                    true
+                }
+                DispatchOutcome::NotReady => {
+                    self.ir.whole_event_dispatch[1].fetch_add(1, Ordering::Relaxed);
+                    // `false` degrades to the per-stmt path below
+                    // (see `residency`).
+                    if !self
+                        .ir
+                        .whole_event_fallback_recorded
+                        .swap(true, Ordering::Relaxed)
+                    {
+                        residency::record_fallback("whole_event", &self.ir.name.to_string());
+                    }
+                    false
+                }
             }
         } else {
             false
@@ -1665,16 +1662,13 @@ impl Simulator {
             }
         }
 
-        // A validated fire keeps the Cranelift result, and the whole-event
-        // run it compared against marked only a copy.
-        let whole_ran = dispatched && !self.ir.aot_c_validate;
         let ff_marked = whole_event_ptr.is_some_and(|w| {
             // SAFETY: see the dispatch above.
             unsafe { &*w }.dataflow_ff_marked()
         });
         // The whole-event function only gets the dirty words when its comb
         // stores are marked; Cranelift code reads them from the log header.
-        let ff_covered = if whole_ran {
+        let ff_covered = if dispatched {
             df_marked && ff_marked
         } else {
             self.ir.dataflow_ready() && self.last_event_jit_ff_marked
@@ -1688,7 +1682,7 @@ impl Simulator {
         }
         if unmarked {
             // Nothing reads the cells' bits.
-        } else if df_marked && !whole_ran && !jit_marked {
+        } else if df_marked && !dispatched && !jit_marked {
             // The marked function did not run and nothing was snapshotted.
             self.ir.dataflow_mark_all();
         } else if df_marked {
@@ -1744,6 +1738,9 @@ impl Simulator {
                 },
                 None => {}
             }
+        }
+        if let Some((before, after)) = reference {
+            self.check_event(event, &before, &after, dataflow && ff_covered);
         }
 
         #[cfg(feature = "profile")]
@@ -2297,277 +2294,104 @@ impl Simulator {
         self.dump_variables();
     }
 
-    /// `--backend-validate` event-path check: run the AOT-C event function and
-    /// the Cranelift per-stmt dispatch on identical inputs, compare the
-    /// WriteLogEntries they push plus any direct ff/comb writes, and panic on
-    /// first divergence.  Leaves the Cranelift result live (ground truth).
-    /// Slow (clones ff/comb each event) — diagnostics only.  Unreachable on
-    /// wasm since no whole-event backend ever registers there.
-    ///
-    /// Returns true when the AOT function ran (and was compared).  NotReady —
-    /// the compile hasn't landed (or failed) — writes nothing, so comparing
-    /// would diff an empty log against the real Cranelift effect and report a
-    /// phantom divergence; mirror the non-validate path instead: return false
-    /// and let the caller run the per-stmt Cranelift dispatch.
-    ///
-    /// ONLY reachable for an event that has a whole-event handle.  An event the
-    /// emitter declined has none, so validate never sees it and never says so:
-    /// a green VALIDATE run covers the events AOT-C already compiled, not the
-    /// ones that most need checking.  Read `VERYL_BACKEND_DIAG` alongside it to
-    /// know what was actually compared.
-    ///
-    /// `marked` is whether the unvalidated fire would hand the function the
-    /// dirty words.  It then gets a copy here, and every cell that reads (or
-    /// co-writes) a byte the event changed must come out marked, FF bytes
-    /// only when the event marks its pushes.
-    fn validate_event_aot(
-        &mut self,
-        whole: &dyn CompiledWhole,
-        stmts_ptr: *const Vec<Statement>,
-        marked: bool,
-    ) -> bool {
-        // On off-stride cycles return false (skipping the AOT-C compare) so the
-        // caller runs the per-stmt Cranelift dispatch — the ground truth.
-        let stride = self.ir.aot_c_validate_stride;
-        if stride > 1 {
-            thread_local! {
-                static EV_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let sample = EV_COUNT.with(|c| {
-                let v = c.get();
-                c.set(v.wrapping_add(1));
-                v % stride == 0
-            });
-            if !sample {
-                return false;
-            }
+    /// Under `--backend-validate`, evaluate `event` through the interpreter
+    /// and put everything back: the state the event starts from, and the one
+    /// it must leave.
+    fn run_reference_event(&mut self, event: &Event) -> Option<(Snapshot, EventResult)> {
+        let reference = self.ir.reference.as_ref()?;
+        if !reference.event_due(self.ir.validate_stride) {
+            return None;
         }
-        let ff_ptr = self.ir.ff_values.as_ptr();
-        let comb_ptr = self.ir.comb_values.as_ptr() as *mut u8;
-        let log_ptr = (&*self.ir.write_log_buffer) as *const _ as *mut u8;
-
-        let ff_snap = self.ir.ff_values.to_vec();
-        let comb_snap = self.ir.comb_values.to_vec();
-        let count_before = self.ir.write_log_buffer.narrow_count as usize;
-        let wide_count_before = self.ir.write_log_buffer.wide_count as usize;
-
-        // Whole-event backend, then capture its pushed entries + ff/comb.
-        // A compared dispatch ran the artifact, so it counts; an off-stride
-        // cycle returned above and stays uncounted.  The Cranelift rerun
-        // below prints what the event prints, so this run stays silent.
-        let mut marks = marked.then(|| self.ir.dataflow_dirty.borrow().clone());
-        let mute = crate::output_buffer::Mute::begin();
-        let outcome = match marks.as_mut() {
-            Some(m) => whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, m.as_mut_ptr() as isize),
-            None => whole.try_dispatch(ff_ptr, comb_ptr, log_ptr),
-        };
-        drop(mute);
-        if matches!(outcome, DispatchOutcome::NotReady) {
-            self.ir.whole_event_dispatch[1].fetch_add(1, Ordering::Relaxed);
-            if !self
-                .ir
-                .whole_event_fallback_recorded
-                .swap(true, Ordering::Relaxed)
-            {
-                residency::record_fallback("whole_event", &self.ir.name.to_string());
-            }
-            return false;
+        let before = self.ir.snapshot();
+        if !reference.run_event(event) {
+            return None;
         }
-        self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
-        // The committed FF effect is what `ff_commit_from_log` writes: all
-        // narrow entries first (typed stores of `width_class` bytes), then all
-        // wide entries (memcpy of `native_bytes`), last-write-wins per byte.
-        // The SAME committed value can be routed through DIFFERENT pools by
-        // different backends — a 65-128 bit FF is ONE wide entry for AOT-C /
-        // interpret but TWO narrow u64 entries for the Cranelift JIT — so we
-        // must compare the RESOLVED per-byte effect, not pool-specific entry
-        // maps, or a byte-identical commit would false-positive.  (The dual-slot
-        // "next slot" direct writes are vestigial; only the log drives commit.)
-        let committed_bytes =
-            |buf: &WriteLogBuffer, nlo: usize, nhi: usize, wlo: usize, whi: usize| {
-                let mut m: HashMap<u32, u8> = Default::default();
-                for e in &buf.narrow_entries_slice()[nlo..nhi] {
-                    let nb = (e.width_class as usize).min(8);
-                    let bytes = e.payload.to_le_bytes();
-                    for (i, &b) in bytes.iter().take(nb).enumerate() {
-                        m.insert(e.offset + i as u32, b);
-                    }
-                }
-                for e in &buf.wide_entries_slice()[wlo..whi] {
-                    let nb = (e.native_bytes as usize).min(e.payload.len());
-                    for (i, &b) in e.payload.iter().take(nb).enumerate() {
-                        m.insert(e.offset + i as u32, b);
-                    }
-                }
-                m
-            };
-        let aot_count = self.ir.write_log_buffer.narrow_count as usize;
-        let aot_wide_count = self.ir.write_log_buffer.wide_count as usize;
-        let aot_bytes = committed_bytes(
-            &self.ir.write_log_buffer,
-            count_before,
-            aot_count,
-            wide_count_before,
-            aot_wide_count,
-        );
-        // The is_ff refinement can demote an `always_ff` variable to comb, and
-        // the event path then writes it directly rather than through the log —
-        // invisible to the committed-FF compare below.
-        let aot_comb = self.ir.comb_values.to_vec();
-        if let (Some(marks), Some(df)) = (&marks, &self.ir.dataflow) {
-            self.check_event_marks(
-                df, marks, &comb_snap, &aot_comb, &ff_snap, &aot_bytes, whole,
-            );
-        }
-
-        // Restore inputs + log count, then run the Cranelift event.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ff_snap.as_ptr(),
-                self.ir.ff_values.as_ptr() as *mut u8,
-                ff_snap.len(),
-            );
-            std::ptr::copy_nonoverlapping(
-                comb_snap.as_ptr(),
-                self.ir.comb_values.as_ptr() as *mut u8,
-                comb_snap.len(),
-            );
-        }
-        self.ir.write_log_buffer.narrow_count = count_before as u32;
-        self.ir.write_log_buffer.wide_count = wide_count_before as u32;
-        if !stmts_ptr.is_null() {
-            let statements: &Vec<Statement> = unsafe { &*stmts_ptr };
-            for x in statements {
-                dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
-            }
-        }
-        let cr_count = self.ir.write_log_buffer.narrow_count as usize;
-        let cr_wide_count = self.ir.write_log_buffer.wide_count as usize;
-        let cr_bytes = committed_bytes(
-            &self.ir.write_log_buffer,
-            count_before,
-            cr_count,
-            wide_count_before,
-            cr_wide_count,
-        );
-
-        // Logic storage only: the gate state region at the tail (event-gate
-        // flags) is bookkeeping the AOT-C path alone keeps.
-        let logic = (self.ir.gate_state_base as usize).min(self.ir.comb_values.len());
-        let comb_diff = aot_comb[..logic]
-            .iter()
-            .zip(self.ir.comb_values[..logic].iter())
-            .filter(|(a, c)| a != c)
-            .count();
-        if comb_diff > 0 {
-            eprintln!(
-                "[aot_event_validate] DIVERGENCE module={} event={:?}: comb storage differs ({comb_diff} bytes)",
-                self.ir.name, self.last_event,
-            );
-            let mut shown = 0;
-            for (off, (a, c)) in aot_comb[..logic]
-                .iter()
-                .zip(self.ir.comb_values[..logic].iter())
-                .enumerate()
-            {
-                if a != c {
-                    eprintln!("  comb off={off:#x}: aot={a:#04x} cranelift={c:#04x}");
-                    shown += 1;
-                    if shown == 32 {
-                        eprintln!("  ... (further differing bytes suppressed)");
-                        break;
-                    }
-                }
-            }
-            panic!("AOT-C event validate divergence in comb storage (see above)");
-        }
-
-        // Backends may log different byte SETS for one committed effect: a
-        // full-width select RMW (Cranelift) re-logs untouched bytes with
-        // their old values, while a range-exact slice writer (AOT-C) logs
-        // only the slice.  Commit overlays entries onto existing storage, so
-        // compare the POST-COMMIT state rather than the logged sets.
-        let eff = |m: &HashMap<u32, u8>, off: u32| {
-            m.get(&off)
-                .copied()
-                .or_else(|| ff_snap.get(off as usize).copied())
-        };
-        let mut offs: BTreeSet<u32> = Default::default();
-        offs.extend(aot_bytes.keys());
-        offs.extend(cr_bytes.keys());
-        if offs
-            .iter()
-            .any(|&off| eff(&aot_bytes, off) != eff(&cr_bytes, off))
-        {
-            eprintln!(
-                "[aot_event_validate] DIVERGENCE module={} event={:?}: committed-FF bytes differ (aot {} bytes, cranelift {} bytes)",
-                self.ir.name,
-                self.last_event,
-                aot_bytes.len(),
-                cr_bytes.len(),
-            );
-            for off in offs {
-                let a = eff(&aot_bytes, off);
-                let c = eff(&cr_bytes, off);
-                if a != c {
-                    eprintln!("  byte off={off:#x}: aot={a:?} cranelift={c:?}");
-                }
-            }
-            panic!("AOT-C event validate divergence (see above)");
-        }
-        true
+        let after = self.event_result();
+        self.ir.restore(&before);
+        Some((before, after))
     }
 
-    /// Panics when a cell that has to rerun after the event, because it reads
-    /// or co-writes a byte the event changed, is not set in `marks`, the
-    /// dirty words the event started from plus its own marks.
-    #[allow(clippy::too_many_arguments)]
-    fn check_event_marks(
+    /// What the event just evaluated did.  FF storage is left out:
+    /// only the write log decides what it holds after the commit.
+    fn event_result(&self) -> EventResult {
+        EventResult {
+            comb: self.ir.comb_values[..self.ir.logic_len()].to_vec(),
+            committed: LogMark::default().committed(&self.ir.write_log_buffer),
+        }
+    }
+
+    /// Panics when the event that just ran from `before` did not do what the
+    /// interpreter did, or left a dataflow cell reading (or co-writing) a byte
+    /// it changed unmarked.  FF bytes count for the marks only with
+    /// `ff_marked`: otherwise the commit marks them.
+    fn check_event(
         &self,
-        df: &crate::ir::opt::dataflow::CellSpace,
-        marks: &[u64],
-        comb_before: &[u8],
-        comb_after: &[u8],
-        ff_before: &[u8],
-        ff_committed: &HashMap<u32, u8>,
-        whole: &dyn CompiledWhole,
+        event: &Event,
+        before: &Snapshot,
+        reference: &EventResult,
+        ff_marked: bool,
     ) {
-        let words = df.layout.words;
-        let mut need = vec![0u64; words];
-        let logic = (self.ir.gate_state_base as usize).min(comb_after.len());
-        for (off, (b, a)) in comb_before[..logic]
-            .iter()
-            .zip(&comb_after[..logic])
-            .enumerate()
-        {
-            if b != a {
-                crate::ir::mark_readers(&df.layout.comb_marked, &mut need, off, off + 1);
+        let compiled = self.event_result();
+        let what = format!("{} {event:?}", self.ir.name);
+        let mut differ = self.ir.report_bytes(&what, &compiled.comb, &reference.comb);
+        let value = |r: &EventResult, at: u32| {
+            r.committed
+                .get(&at)
+                .or_else(|| before.ff.get(at as usize))
+                .copied()
+        };
+        let offsets: BTreeSet<u32> = compiled
+            .committed
+            .keys()
+            .chain(reference.committed.keys())
+            .copied()
+            .collect();
+        for &at in &offsets {
+            let (a, b) = (value(&compiled, at), value(reference, at));
+            if a != b {
+                let name = self.ir.var_name_at(VarOffset::Ff(at as isize));
+                eprintln!(
+                    "[validate] {what}: ff {at:#x} {} compiled={a:02x?} interpreter={b:02x?}",
+                    name.unwrap_or_default(),
+                );
+                differ = true;
             }
         }
-        if whole.dataflow_ff_marked() {
-            for (&off, &v) in ff_committed {
-                if ff_before.get(off as usize) != Some(&v) {
-                    let off = off as usize;
-                    crate::ir::mark_readers(&df.layout.ff_marked, &mut need, off, off + 1);
+        if differ {
+            panic!("the compiled event differs from the interpreter (see above)");
+        }
+
+        let Some(df) = &self.ir.dataflow else {
+            return;
+        };
+        // Otherwise the next settle runs every cell.
+        if self.ir.dataflow_unmarked.get() || !self.ir.dataflow_live.get() {
+            return;
+        }
+        let mut need = vec![0u64; df.layout.words];
+        for (at, (a, b)) in before.comb.iter().zip(&compiled.comb).enumerate() {
+            if a != b {
+                crate::ir::mark_readers(&df.layout.comb_marked, &mut need, at, at + 1);
+            }
+        }
+        if ff_marked {
+            for (&at, &v) in &before.log.committed(&self.ir.write_log_buffer) {
+                let at = at as usize;
+                if before.ff.get(at) != Some(&v) {
+                    crate::ir::mark_readers(&df.layout.ff_marked, &mut need, at, at + 1);
                 }
             }
         }
-        let missing: Vec<usize> = (0..words)
-            .flat_map(|w| {
-                let lost = need[w] & !marks[w];
-                (0..64)
-                    .filter(move |b| lost >> b & 1 == 1)
-                    .map(move |b| w * 64 + b)
-            })
+        let marks = self.ir.dataflow_dirty.borrow();
+        let missing: Vec<usize> = (0..need.len() * 64)
+            .filter(|k| need[k / 64] & !marks[k / 64] & (1 << (k % 64)) != 0)
             .collect();
         if !missing.is_empty() {
             eprintln!(
-                "[aot_event_validate] MISSING MARKS module={} event={:?}: cells {:?}",
-                self.ir.name,
-                self.last_event,
+                "[validate] {what}: unmarked cells {:?}",
                 &missing[..missing.len().min(32)],
             );
-            panic!("AOT-C event validate: the event left cells it changed unmarked (see above)");
+            panic!("the event left cells it changed unmarked (see above)");
         }
     }
 

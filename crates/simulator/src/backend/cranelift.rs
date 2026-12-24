@@ -8,7 +8,7 @@ pub(crate) mod runtime;
 mod selection;
 pub(crate) mod statement;
 
-use crate::backend::{Backend, ChunkArtifact, CompileCtx};
+use crate::backend::{Backend, ChunkArtifact, CompileCtx, code_cache};
 use crate::ir::ProtoStatement;
 use std::sync::Arc;
 
@@ -52,7 +52,12 @@ impl Backend for CraneliftBackend {
         let marks = || ctx.df_marks.map(|m| m.0.clone());
         let through_lir = self.lir_chunks && !runtime::proto_contains_compiled_block(stmts);
         let result = through_lir
-            .then(|| runtime::build_word_event(stmts, &[], marks(), ctx.config.use_4state, true))
+            .then(|| {
+                let four = ctx.config.use_4state;
+                let key = code_cache::key("chunk", stmts, (four, ctx.df_marks.map(|m| m.1)));
+                let make = || runtime::word_event(stmts, &[], marks(), four, true);
+                runtime::place_words(&code_cache::through(key, make)?, &[], stmts)
+            })
             .flatten()
             .or_else(|| {
                 if !stmts.iter().all(ProtoStatement::can_build_binary) {
@@ -126,8 +131,15 @@ pub fn compile_native_whole(
     crate::backend::native::census::record(&tag, stmts);
     runtime::PERFMAP_TAG.with(|t| *t.borrow_mut() = Some(tag));
     let marked = || marks.map(|m| m.0.clone());
-    let built = (crate::backend::lir::events_enabled() && !compiled_block)
-        .then(|| runtime::build_word_event(stmts, &regions, marked(), four, false))
+    let words = crate::backend::lir::events_enabled() && !compiled_block;
+    let key = words
+        .then(|| {
+            let ranges: Vec<_> = regions.iter().map(|g| (g.0, g.1)).collect();
+            code_cache::key("event", stmts, (four, ranges, marks.map(|m| m.1)))
+        })
+        .flatten();
+    let built = words
+        .then(|| build_gated(key, stmts, &regions, marked(), four))
         .flatten()
         .or_else(|| {
             // Its chunks leave to the interpreter only what they must.
@@ -148,6 +160,7 @@ pub fn compile_native_whole(
         stmts: stmts.to_vec(),
         regions,
         four,
+        key: key.map(|k| k.also("unmarked")),
         code: Default::default(),
     });
     Some(Arc::new(NativeWhole {
@@ -167,13 +180,30 @@ struct Unmarked {
     /// Gate ranges with the addresses of their state.
     regions: Vec<(usize, usize, i64)>,
     four: bool,
+    key: Option<code_cache::Key>,
     code: std::sync::OnceLock<Option<(crate::FuncPtr, Option<memmap2::Mmap>)>>,
+}
+
+/// An event with gates over `regions`, from the files under `key` if it is
+/// there.
+fn build_gated(
+    key: Option<code_cache::Key>,
+    stmts: &[ProtoStatement],
+    regions: &[(usize, usize, i64)],
+    marks: Option<crate::ir::opt::dataflow::StoreMarks>,
+    four: bool,
+) -> Option<(crate::FuncPtr, Option<memmap2::Mmap>)> {
+    let code = code_cache::through(key, || {
+        let ranges: Vec<_> = regions.iter().map(|g| (g.0, g.1)).collect();
+        runtime::word_event(stmts, &ranges, marks, four, false)
+    })?;
+    let gates: Vec<u64> = regions.iter().map(|g| g.2 as u64).collect();
+    runtime::place_words(&code, &gates, stmts)
 }
 
 impl Unmarked {
     fn func(&self) -> Option<crate::FuncPtr> {
-        let build =
-            || runtime::build_word_event(&self.stmts, &self.regions, None, self.four, false);
+        let build = || build_gated(self.key, &self.stmts, &self.regions, None, self.four);
         self.code.get_or_init(build).as_ref().map(|c| c.0)
     }
 }
