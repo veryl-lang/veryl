@@ -572,19 +572,18 @@ impl Conv<&PortDeclarationItem> for () {
                 Direction::Modport => {
                     match &r#type.kind {
                         ir::TypeKind::Modport(sig, name) => {
-                            // The effective interface signature: the connected
-                            // instance's signature if the instantiation site
-                            // provided one, the port type's otherwise.
+                            // Forward the declared interface too: an abstract child needs
+                            // its members, but their parameters are not yet bound.
                             let effective_sig = context
                                 .get_modport_signature(&value.identifier)
-                                .map(Arc::new)
-                                .unwrap_or_else(|| Arc::clone(sig));
+                                .unwrap_or_else(|| {
+                                    let mut declared = sig.as_ref().clone();
+                                    declared.unbound_modport = symbol_table::get_rc(sig.symbol)
+                                        .is_some_and(|s| s.kind.has_parameters());
+                                    declared
+                                });
                             let component = get_component(context, &effective_sig, token)?;
-                            // Register the port under its effective signature so
-                            // inner instances connecting this port (interface
-                            // pass-through) key their cache entries on it.
-                            context
-                                .insert_inst_signature(value.identifier.as_ref(), &effective_sig);
+                            context.insert_inst_signature(&value.identifier, &effective_sig);
                             let base = value.identifier.text();
                             let ir::Component::Interface(component) = component.as_ref() else {
                                 return Err(ir_error!(token));

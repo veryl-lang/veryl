@@ -9153,6 +9153,76 @@ fn mismatch_port_width() {
 
     let errors = analyze(code);
     assert!(port_width(&errors).is_empty(), "{errors:?}");
+
+    // A declaration can supply a modport's type without binding its parameters.
+    let link = r#"
+    interface Bus #(param W: u32 = 1) {
+        var data: logic<W>;
+        modport source { data: output, }
+    }
+    module Driver #(param W: u32 = 1) (data: output logic<W>) {
+        assign data = '1;
+    }
+    module Link #(param N: u32 = 3) (bus: modport Bus::source) {
+        inst driver: Driver #(W: N) (data: bus.data);
+    }
+    "#;
+    let code = format!(
+        r#"{link}
+    module Bridge #(param N: u32 = 3) (bus: modport Bus::source) {{
+        inst link: Link #(N) (bus);
+    }}
+    module Top (data: output logic<2>) {{
+        inst bus: Bus #(W: 2);
+        inst bridge: Bridge #(N: 2) (bus);
+        assign data = bus.data;
+    }}
+    "#
+    );
+    let errors = analyze(&code);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // An abstract child still needs the forwarded member for driver analysis.
+    let errors = analyze(&code.replacen("bus: modport Bus::source", "bus: interface", 1));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let computed = code
+        .replace("logic<W>;", "logic<W + 1>;")
+        .replace("Bus #(W: 2)", "Bus #(W: 1)");
+    let errors = analyze(&computed);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let indirect = code.replace(
+        "var data: logic<W>;",
+        "const SIZE: u32 = W; var data: logic<SIZE>;",
+    );
+    let errors = analyze(&indirect);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Fixed widths can be checked even without an instance.
+    for fixed in [
+        link.replace("logic<W>;", "logic<1>;"),
+        link.replace("bus.data", "bus.data[0]"),
+        link.replace(
+            "var data: logic<W>;",
+            "const FIXED: u32 = 1; var data: logic<FIXED>;",
+        ),
+    ] {
+        let errors = analyze(&fixed);
+        assert_eq!(port_width(&errors), vec![(3, 1, true)], "{errors:?}");
+    }
+
+    // Report only the real mismatch, with its instantiation site.
+    let errors = analyze(&code.replace("Bridge #(N: 2)", "Bridge #(N: 4)"));
+    assert_eq!(port_width(&errors), vec![(4, 2, true)], "{errors:?}");
+    assert!(errors[0].instance().is_some(), "{errors:?}");
+
+    // A real interface using defaults must not reuse the unbound specialization.
+    let defaults = code
+        .replace("Bus #(W: 2)", "Bus")
+        .replace("Bridge #(N: 2)", "Bridge");
+    let errors = analyze(&defaults);
+    assert_eq!(port_width(&errors), vec![(3, 1, true)], "{errors:?}");
 }
 
 #[test]
