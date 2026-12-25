@@ -9089,6 +9089,54 @@ fn function_calls_bind_their_generate_scope() {
 }
 
 #[test]
+fn interface_function_const_select_bounds() {
+    let code = r#"
+    interface BusIf {
+        const WIDTH: u32 = 4;
+        const POS: u32 = 4;
+        var data: logic<4>;
+
+        function get() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[4+:WIDTH] = data;
+            return packed_data;
+        }
+
+        function get_range() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[POS + 3:POS] = data;
+            return packed_data;
+        }
+    }
+
+    module Top (
+        indexed: output logic<8>,
+        ranged : output logic<8>,
+    ) {
+        inst bus: BusIf;
+        assign bus.data = 4'ha;
+        assign indexed = bus.get();
+        assign ranged = bus.get_range();
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["indexed", "ranged"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0xa0, 8, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn modport_function_reads_interface_struct_const() {
     // Unlike a scalar, a struct constant's member is read from storage.
     let code = r#"
