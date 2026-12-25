@@ -1169,7 +1169,17 @@ impl Context {
             variable.nodump |= attribute_table::contains(&token.beg, Attribute::NoDump);
 
             inserted.insert(variable.path.clone());
-            let comptime = Comptime::from_type(variable.r#type.clone(), clock_domain, token);
+            let mut comptime = Comptime::from_type(variable.r#type.clone(), clock_domain, token);
+            // Interface functions are converted with the member paths but without
+            // the instance's variable table. Keep scalar constants foldable there.
+            if variable.r#type.array.is_empty()
+                && matches!(variable.kind, VarKind::Const | VarKind::Param)
+                && let Some((_, source)) = component.var_paths.get(&variable.path)
+            {
+                comptime.is_const = source.is_const;
+                comptime.runtime_dependent = source.runtime_dependent;
+                comptime.value = source.value.clone();
+            }
             variable.path.add_prelude(&[base]);
             let id = self.insert_var_path(variable.path.clone(), comptime);
 
