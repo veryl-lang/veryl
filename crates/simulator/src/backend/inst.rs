@@ -914,7 +914,14 @@ pub fn try_compile_inst_chunks(
     } else {
         let mut event_funcs = HashMap::default();
         for (event, stmts) in all_event_statements.iter_mut() {
-            if stmts.is_empty() || !stmts.iter().all(|s| context.backends.any_supports_stmt(s)) {
+            // `initial` and `final` blocks use direct blocking FF stores
+            // (`make_ff_stores_direct`); compiled chunks emit NBA write-log
+            // pushes that bypass direct stores and lose intra-block updates.
+            if event.is_initial()
+                || *event == Event::Final
+                || stmts.is_empty()
+                || !stmts.iter().all(|s| context.backends.any_supports_stmt(s))
+            {
                 continue;
             }
             let artifact = {

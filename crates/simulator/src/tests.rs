@@ -638,3 +638,5 @@ mod selection_regressions;
 mod ff_payload_regressions;
 
 mod wide_bitwise_regressions;
+
+mod wide_initial_regressions;
