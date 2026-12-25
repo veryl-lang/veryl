@@ -7977,7 +7977,13 @@ impl Conv<&air::Module> for ProtoModule {
                     .collect(),
             ));
             for (event, stmts) in all_event_statements.iter() {
-                if interprets_reset_event(event, stmts) {
+                // `initial` and `final` blocks write FF slots directly (blocking
+                // semantics via `make_ff_stores_direct`), not through the NBA
+                // write log that whole-event backends emit.
+                if event.is_initial()
+                    || *event == Event::Final
+                    || interprets_reset_event(event, stmts)
+                {
                     continue;
                 }
                 let (stmts, gates) = match aot_nodes.get(event) {

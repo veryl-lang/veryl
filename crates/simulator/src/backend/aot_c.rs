@@ -89,7 +89,7 @@ impl Backend for AotCBackend {
         stmts: &[ProtoStatement],
         gates: &[crate::ir::opt::event_gate::EventGate],
     ) -> Option<Arc<dyn CompiledWhole>> {
-        if ctx.use_4state || !self.event_enabled {
+        if ctx.use_4state || !self.event_enabled || event.is_initial() || *event == Event::Final {
             return None;
         }
         let (cell, dataflow_marked, dataflow_ff_marked) = emit::prepare_event(
