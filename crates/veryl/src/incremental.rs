@@ -427,6 +427,12 @@ impl Incremental {
                 entry.1 |= !matches!(property.r#type, TestType::Native);
             }
         }
+        for test in symbol_table::get_doc_tests(&self.root_project) {
+            if let Some(src) = resource_table::get_path_value(test.path) {
+                let entry = tests.entry(src).or_default();
+                entry.0.push(test.module_name.to_string());
+            }
+        }
         for (src, (names, has_non_native_test)) in tests {
             self.store
                 .set_tests(&src.to_string_lossy(), names, has_non_native_test);
