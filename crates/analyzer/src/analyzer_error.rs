@@ -2752,6 +2752,11 @@ impl CachedDiagnostic {
         matches!(self.severity, Some(CachedSeverity::Error) | None)
     }
 
+    /// Whether it was reported inside an instance with overrides.
+    pub fn is_from_instance(&self) -> bool {
+        self.instance.is_some()
+    }
+
     pub fn token_path(&self) -> Option<&str> {
         self.token_path.as_deref()
     }
