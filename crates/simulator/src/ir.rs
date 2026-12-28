@@ -901,9 +901,9 @@ impl Ir {
                 residency::record_fallback("dataflow", &self.name.to_string());
             }
         }
-        // The Cranelift cells keep no boundary shadow, so on the switch to the
-        // `.so` every shadow is stale: a cell whose new value happens to equal
-        // it would mark nothing.  Running every cell once refreshes them all.
+        // On the switch to the `.so` a shadow may be stale, as an interpreted
+        // cell keeps none.  A cell whose new value happens to equal it would
+        // mark nothing, so every cell runs once to refresh them all.
         if self.dataflow_on_aot.replace(on_aot) != on_aot {
             self.dataflow_live.set(false);
         }

@@ -3396,6 +3396,13 @@ thread_local!(static NS_GENERIC_MAP_CACHE: RefCell<HashMap<(scope::ScopeId, Defi
 // clear is suppressed.
 thread_local!(static SYMBOL_ERR_CACHE: RefCell<HashMap<ResolveCacheKey, ResolveError>> = RefCell::new(HashMap::default()));
 
+// Cache for the structural walk of `resolve_generic_structural`, whose `None`
+// falls back to the mangled name. Unused while cache clear is suppressed: an
+// instance's affiliations change meanwhile without clearing it.
+type StructuralCache =
+    HashMap<(scope::ScopeId, DefineContext), HashMap<GenericSymbolPath, Option<Rc<ResolveResult>>>>;
+thread_local!(static STRUCTURAL_CACHE: RefCell<StructuralCache> = RefCell::new(HashMap::default()));
+
 // Structural identity index for generic instances. An instance is keyed by its
 // enclosing scope, its base template symbol, and its argument signature instead
 // of the mangled string `__Foo__8`. The enclosing scope distinguishes nested
@@ -3451,12 +3458,14 @@ fn clear_resolve_caches() {
     SYMBOL_CACHE.with(|f| f.borrow_mut().clear());
     SYMBOL_ERR_CACHE.with(|f| f.borrow_mut().clear());
     NS_GENERIC_MAP_CACHE.with(|f| f.borrow_mut().clear());
+    STRUCTURAL_CACHE.with(|f| f.borrow_mut().clear());
 }
 
 /// Suppress resolve-cache invalidation for bulk mutations that modify symbol
 /// metadata without affecting name resolution results. Must be paired with
 /// `resume_cache_clear`. `insert` still invalidates the caches.
 pub fn suppress_cache_clear() {
+    STRUCTURAL_CACHE.with(|f| f.borrow_mut().clear());
     SYMBOL_TABLE.with(|f| f.borrow_mut().suppress_cache_clear = true);
 }
 
@@ -3637,13 +3646,33 @@ pub fn resolve_generic_structural(
 ) -> Result<Rc<ResolveResult>, ResolveError> {
     let root = root.into();
     let structural = root.structural_scope().and_then(|(scope, define_context)| {
-        SYMBOL_TABLE.with(|f| {
-            f.borrow()
-                .resolve_generic_structural(path, scope, define_context)
-        })
+        let walk = |define_context| {
+            SYMBOL_TABLE.with(|f| {
+                f.borrow()
+                    .resolve_generic_structural(path, scope, define_context)
+                    .map(Rc::new)
+            })
+        };
+        if SYMBOL_TABLE.with(|f| f.borrow().suppress_cache_clear) {
+            return walk(define_context);
+        }
+        let start = (scope, define_context);
+        let cached =
+            STRUCTURAL_CACHE.with(|f| f.borrow().get(&start).and_then(|x| x.get(path).cloned()));
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let ret = walk(start.1.clone());
+        STRUCTURAL_CACHE.with(|f| {
+            f.borrow_mut()
+                .entry(start)
+                .or_default()
+                .insert(path.clone(), ret.clone());
+        });
+        ret
     });
     match structural {
-        Some(structural) => Ok(Rc::new(structural)),
+        Some(structural) => Ok(structural),
         None => resolve(root.fallback_path(path.mangled_path())),
     }
 }
@@ -3939,9 +3968,12 @@ pub fn check_wavedrom() -> Vec<AnalyzerError> {
 #[cfg(test)]
 mod tests {
     use crate::namespace::Namespace;
+    use crate::symbol::SymbolKind;
+    use crate::symbol_path::GenericSymbolPath;
     use crate::symbol_table::{ResolveError, ResolveResult, SymbolPath};
     use crate::{Analyzer, symbol_table};
     use veryl_metadata::Metadata;
+    use veryl_parser::veryl_token::Token;
     use veryl_parser::{Parser, resource_table};
 
     const CODE: &str = r##"
@@ -4433,6 +4465,70 @@ mod tests {
         import PkgB::*;
     }
     "##;
+
+    #[test]
+    fn generic_resolution_follows_the_table() {
+        parse();
+        let token = Token::from_external_text("ModuleA");
+        let path = GenericSymbolPath::from(&token);
+        let root = create_namespace(&[]);
+        let resolve = || symbol_table::resolve_generic_structural(&path, &root);
+
+        let first = resolve().unwrap().found.id;
+        assert_eq!(resolve().unwrap().found.id, first);
+        symbol_table::clear();
+        assert!(resolve().is_err());
+        parse();
+        assert_ne!(resolve().unwrap().found.id, first);
+    }
+
+    /// Bulk mutations change the instances without clearing the caches.
+    #[test]
+    fn generic_resolution_follows_affiliations_while_clear_is_suppressed() {
+        let code = "package PackageA { function FuncA::<N: u32> () -> logic<N> { return 0; } }\nmodule ModuleA {}\nmodule ModuleB {}";
+        let metadata = Metadata::create_default("prj").unwrap();
+        let parser = Parser::parse(code, &"").unwrap();
+        let analyzer = Analyzer::new(&metadata);
+        analyzer.clear();
+        analyzer.analyze_pass1("prj", &parser.veryl);
+
+        let find = |name: &str, namespace: &[&str]| {
+            let ret = resolve(&[name], namespace).unwrap();
+            ret.found.clone()
+        };
+        let base = find("FuncA", &["PackageA"]);
+        let users = ["ModuleA", "ModuleB"].map(|x| find(x, &[]));
+        let mut path = GenericSymbolPath::from(&Token::from_external_text("FuncA"));
+        path.paths[0].arguments = vec![GenericSymbolPath::from(&Token::from_external_text("8"))];
+        let root = create_namespace(&["PackageA"]);
+        let affiliations = || {
+            let ret = symbol_table::resolve_generic_structural(&path, &root).unwrap();
+            let SymbolKind::GenericInstance(x) = &ret.found.kind else {
+                panic!("{:?}", ret.found.kind);
+            };
+            x.affiliation_symbols.clone()
+        };
+
+        let instance = |x| path.paths[0].get_generic_instance(&base, Some(x)).unwrap();
+        let (token, symbol) = instance(&users[0]);
+        let id = symbol_table::insert(&token, symbol).unwrap();
+        symbol_table::add_generic_instance(base.id, id);
+        symbol_table::index_generic_instance(
+            crate::scope::intern_namespace(&base.namespace),
+            base.id,
+            &path.paths[0].arguments,
+            id,
+        );
+        assert_eq!(affiliations(), [users[0].id]);
+
+        symbol_table::suppress_cache_clear();
+        assert_eq!(affiliations(), [users[0].id]);
+        symbol_table::update_generic_instance_affiliation(base.id, &instance(&users[1]).1);
+        let both = affiliations();
+        symbol_table::resume_cache_clear();
+        assert_eq!(both, [users[0].id, users[1].id]);
+        assert_eq!(affiliations(), both);
+    }
 
     /// SystemVerilog import precedence: a local declaration or an explicit
     /// import shadows a wildcard import in the same scope without error, while

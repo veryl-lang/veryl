@@ -1729,6 +1729,23 @@ pub fn compile_jit(
     use crate::backend::cranelift::runtime::{CellWatch, build_cell_binary};
     let t = std::time::Instant::now();
     let n = plan.cells.len();
+    // Where each comparing cell's range shadows start, as the AOT-C settle
+    // lays them out past the dirty words.
+    let shadows: Vec<Option<u32>> = {
+        let mut at = (plan.words() * 8) as u32;
+        (0..n)
+            .map(|k| {
+                let b = &plan.boundary[k];
+                if b.is_empty() || plan.mark_always[k] {
+                    return None;
+                }
+                let here = at;
+                at += b.iter().map(|&(a, e)| e - a).sum::<u32>();
+                Some(here)
+            })
+            .collect()
+    };
+    let shadows = &shadows;
     let body = |k: usize| -> Vec<ProtoStatement> {
         plan.cells[k]
             .iter()
@@ -1753,6 +1770,8 @@ pub fn compile_jit(
                                     boundary: &plan.boundary[k],
                                     consumers: &plan.consumers[k],
                                     always: plan.mark_always[k],
+                                    range_consumers: &plan.range_consumers[k],
+                                    shadow: shadows[k],
                                 };
                                 build_cell_binary(config, body(k), &watch)
                             })
