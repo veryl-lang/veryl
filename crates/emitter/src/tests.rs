@@ -1557,6 +1557,69 @@ endmodule
 
     println!("ret\n{}exp\n{}", ret, expect);
     assert_eq!(ret, expect);
+
+    // The package's generic arguments left to their defaults
+    let code = r#"
+proto module ProtoModuleA;
+module ModuleA for ProtoModuleA {
+}
+module ModuleB for ProtoModuleA {
+}
+proto package ProtoPkgA {
+    alias module InstModule: ProtoModuleA;
+}
+package PkgA::<M: ProtoModuleA = ModuleA> for ProtoPkgA {
+    alias module InstModule = M;
+}
+package PkgB::<M: ProtoModuleA, N: ProtoModuleA = ModuleA> for ProtoPkgA {
+    alias module InstModule = N;
+}
+module ModuleC::<PKG: ProtoPkgA> {
+    inst u: PKG::InstModule;
+}
+module ModuleD {
+    inst u0: ModuleC::<PkgA::<>>;
+    inst u1: ModuleC::<PkgB::<ModuleB>>;
+    inst u2: PkgA::<>::InstModule;
+}
+"#;
+
+    let expect = r#"
+
+module prj_ModuleA;
+endmodule
+module prj_ModuleB;
+endmodule
+
+
+package prj___PkgA__ModuleA;
+
+
+endpackage
+package prj___PkgB__ModuleB__ModuleA;
+
+
+endpackage
+module prj___ModuleC__PkgA;
+    prj_ModuleA u ();
+endmodule
+module prj___ModuleC____PkgB__ModuleB;
+    prj_ModuleA u ();
+endmodule
+module prj_ModuleD;
+    prj___ModuleC__PkgA            u0 ();
+    prj___ModuleC____PkgB__ModuleB u1 ();
+    prj_ModuleA                    u2 ();
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
 }
 
 #[test]
