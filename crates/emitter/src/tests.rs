@@ -1623,6 +1623,69 @@ endmodule
 }
 
 #[test]
+fn inst_alias_module_of_package_given_generic_parameter() {
+    // `ModuleD` names its parameter as `PkgA` does, but for another module.
+    let code = r#"
+proto module ProtoModuleA;
+module ModuleA for ProtoModuleA {
+}
+module ModuleB for ProtoModuleA {
+}
+package PkgA::<M: ProtoModuleA, N: ProtoModuleA = ModuleB> {
+    alias module InstM = M;
+    alias module InstN = N;
+}
+module ModuleC::<T: ProtoModuleA> {
+    inst u0: PkgA::<T>::InstM;
+    inst u1: PkgA::<T>::InstN;
+    inst u2: PkgA::<T, ModuleB>::InstN;
+}
+module ModuleD::<N: ProtoModuleA> {
+    inst u0: PkgA::<N>::InstM;
+    inst u1: PkgA::<N>::InstN;
+}
+module ModuleE {
+    inst u0: ModuleC::<ModuleA>;
+    inst u1: ModuleD::<ModuleA>;
+}
+"#;
+
+    let expect = r#"
+
+module prj_ModuleA;
+endmodule
+module prj_ModuleB;
+endmodule
+package prj___PkgA__ModuleA__ModuleB;
+
+
+
+endpackage
+module prj___ModuleC__ModuleA;
+    prj_ModuleA u0 ();
+    prj_ModuleB u1 ();
+    prj_ModuleB u2 ();
+endmodule
+module prj___ModuleD__ModuleA;
+    prj_ModuleA u0 ();
+    prj_ModuleB u1 ();
+endmodule
+module prj_ModuleE;
+    prj___ModuleC__ModuleA u0 ();
+    prj___ModuleD__ModuleA u1 ();
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn expand_modport() {
     let code = r#"
 proto package ProtoPkgA {
