@@ -182,6 +182,10 @@ impl CheckError {
         }
     }
 
+    pub fn has_error(&self) -> bool {
+        self.related.iter().any(Diag::is_error)
+    }
+
     /// Whether errors past the error-count limit were left out of `related`.
     pub fn dropped_errors(&self) -> bool {
         self.dropped_errors
@@ -211,10 +215,10 @@ impl CheckError {
     }
 
     pub fn check_err(self) -> Result<Self> {
-        if self.related.iter().all(|x| !x.is_error()) {
-            Ok(self)
-        } else {
+        if self.has_error() {
             Err(self.into())
+        } else {
+            Ok(self)
         }
     }
 
