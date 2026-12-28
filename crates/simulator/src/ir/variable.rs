@@ -3,6 +3,7 @@ use crate::{HashMap, HashSet};
 use std::fmt;
 use veryl_analyzer::ir as air;
 use veryl_analyzer::ir::{Type, VarId, VarPath};
+use veryl_analyzer::symbol::Affiliation;
 use veryl_analyzer::value::Value;
 use veryl_parser::resource_table::StrId;
 
@@ -759,7 +760,7 @@ pub fn create_variable_meta(
                 initial_values,
                 uniform_buffer,
                 string_width,
-                nodump: v.nodump,
+                nodump: v.nodump || v.affiliation == Affiliation::Function,
             }),
             elements,
         };
