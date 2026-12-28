@@ -2755,6 +2755,64 @@ fn tb_file_native() {
     let _ = std::fs::remove_file(&out_path);
 }
 
+#[test]
+fn tb_method_arguments_read_values_nothing_else_does() {
+    let out_path = std::env::temp_dir().join(format!("veryl_tb_args_{}.txt", std::process::id()));
+    let out_str = out_path.to_str().unwrap().replace('\\', "\\\\");
+    // `folded` has one reader in the comb logic, `unread` none, and `elems` is
+    // read at a runtime index.
+    let code = format!(
+        r#"
+    module Dut (
+        a: input  logic<8>,
+        y: output logic<8>,
+    ) {{
+        var folded: logic<8>;
+        var unread: logic<8>;
+        var elems : logic<8> [4];
+        assign folded = a + 8'd5;
+        assign unread = a + 8'd6;
+        for i in 0..4 : g {{
+            assign elems[i] = a + (i as 8);
+        }}
+        assign y = folded ^ elems[0] ^ elems[1] ^ elems[2] ^ elems[3];
+    }}
+    #[test(test_args)]
+    module test_args {{
+        inst clk: $tb::clock_gen;
+        var a: logic<8>;
+        var k: logic<2>;
+        var y: logic<8>;
+        var f: $tb::file;
+        inst dut: Dut (a, y);
+        initial {{
+            a = 8'd3;
+            k = 2'd2;
+            clk.next(1);
+            f.open("{0}");
+            f.write("%h %h %h", dut.folded, dut.unread, dut.elems[k]);
+            f.close();
+            $finish();
+        }}
+    }}
+    "#,
+        out_str
+    );
+    for config in Config::all() {
+        let _ = std::fs::remove_file(&out_path);
+        let ir = analyze_top(&code, &config, "test_args").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        let event_map = build_event_map(&sim.ir);
+        let clock_periods = build_clock_periods(&sim.ir.event_statements);
+        let stmts = sim.ir.event_statements[&Event::Initial].clone();
+        let tb_stmts = convert_initial_to_testbench(&stmts, &event_map, &clock_periods, 3);
+        assert_eq!(run_testbench(&mut sim, &tb_stmts), TestResult::Pass);
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(content, "08 09 05", "{config:?}");
+    }
+    let _ = std::fs::remove_file(&out_path);
+}
+
 fn run_random_tb(code: &str, top: &str) {
     let config = Config::default();
     let ir = analyze_top(code, &config, top).expect("analyze");

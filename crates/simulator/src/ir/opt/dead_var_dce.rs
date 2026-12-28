@@ -28,9 +28,7 @@
 //! Default ON; opt out via `VERYL_DEAD_VAR_DCE=0`.
 
 use crate::HashSet;
-use crate::ir::statement::{
-    ProtoForBound, ProtoForRange, ProtoSystemFunctionCall, ProtoTbMethodKind,
-};
+use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoSystemFunctionCall};
 use crate::ir::{ProtoExpression, ProtoStatement, VarOffset};
 use std::sync::OnceLock;
 
@@ -330,69 +328,11 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
             }
             c.in_compiled = outer;
         }
-        ProtoStatement::TbMethodCall { method, .. } => match method {
-            // `f.write(fmt, args...)` reads its argument signals, exactly like
-            // `$display`/`$write`. Without this, a comb value read only by a
-            // file write is seen as unread and its writer is dropped, so the
-            // file records a stale value.
-            ProtoTbMethodKind::FileWrite { args, .. } => {
-                for a in args {
-                    walk_expr_reads(a, c);
-                }
+        ProtoStatement::TbMethodCall { method, .. } => {
+            for e in method.exprs() {
+                walk_expr_reads(e, c);
             }
-            ProtoTbMethodKind::ClockNext { count, period }
-            | ProtoTbMethodKind::ClockStart {
-                max_cycles: count,
-                period,
-            } => {
-                if let Some(e) = count {
-                    walk_expr_reads(e, c);
-                }
-                if let Some(e) = period {
-                    walk_expr_reads(e, c);
-                }
-            }
-            ProtoTbMethodKind::ResetAssert { duration, .. } => {
-                if let Some(e) = duration {
-                    walk_expr_reads(e, c);
-                }
-            }
-            // Component method arguments are reads for the same reason as
-            // file-write arguments.
-            ProtoTbMethodKind::Component { args, .. } => {
-                for a in args {
-                    for e in a.exprs() {
-                        walk_expr_reads(e, c);
-                    }
-                }
-            }
-            // `$tb::random` argument signals are reads, like file-write args.
-            ProtoTbMethodKind::RandomSeed { value } => {
-                walk_expr_reads(value, c);
-            }
-            ProtoTbMethodKind::Queue { value, .. } => {
-                if let Some(v) = value {
-                    walk_expr_reads(v, c);
-                }
-            }
-            ProtoTbMethodKind::RandomGetRange { min, max, .. } => {
-                walk_expr_reads(min, c);
-                walk_expr_reads(max, c);
-            }
-            ProtoTbMethodKind::FileOpen { path, .. } => {
-                walk_expr_reads(&path.0, c);
-            }
-            ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
-                walk_expr_reads(&name.0, c);
-                if let Some(e) = op.default_expr() {
-                    walk_expr_reads(e, c);
-                }
-            }
-            ProtoTbMethodKind::FileClose
-            | ProtoTbMethodKind::FileFlush
-            | ProtoTbMethodKind::RandomGet { .. }
-            | ProtoTbMethodKind::RandomGetSeed { .. } => {}
-        },
+        }
         ProtoStatement::Break => {}
         &ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")

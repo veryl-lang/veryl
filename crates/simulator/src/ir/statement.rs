@@ -359,6 +359,35 @@ pub enum ProtoTbMethodKind {
     },
 }
 
+impl ProtoTbMethodKind {
+    /// The expressions the call evaluates.
+    pub fn exprs(&self) -> Vec<&ProtoExpression> {
+        match self {
+            ProtoTbMethodKind::FileWrite { args, .. } => args.iter().collect(),
+            ProtoTbMethodKind::ClockNext { count, period }
+            | ProtoTbMethodKind::ClockStart {
+                max_cycles: count,
+                period,
+            } => count.iter().chain(period).collect(),
+            ProtoTbMethodKind::ResetAssert { duration, .. } => duration.iter().collect(),
+            ProtoTbMethodKind::Component { args, .. } => {
+                args.iter().flat_map(|a| a.exprs()).collect()
+            }
+            ProtoTbMethodKind::RandomSeed { value } => vec![value],
+            ProtoTbMethodKind::Queue { value, .. } => value.iter().collect(),
+            ProtoTbMethodKind::RandomGetRange { min, max, .. } => vec![min, max],
+            ProtoTbMethodKind::FileOpen { path, .. } => vec![&path.0],
+            ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
+                std::iter::once(&name.0).chain(op.default_expr()).collect()
+            }
+            ProtoTbMethodKind::FileClose
+            | ProtoTbMethodKind::FileFlush
+            | ProtoTbMethodKind::RandomGet { .. }
+            | ProtoTbMethodKind::RandomGetSeed { .. } => vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoRuntimeArgOp {
     Exists,
@@ -2533,7 +2562,11 @@ impl ProtoStatement {
                 }
                 outputs.extend(all_outs);
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_variable_offsets(inputs);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2643,7 +2676,11 @@ impl ProtoStatement {
                     }
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_reads_with_ranges(out);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2845,7 +2882,11 @@ impl ProtoStatement {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_variable_offsets_expanded(fold, inputs);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2939,7 +2980,12 @@ impl ProtoStatement {
                     s.collect_big_arrays(fold);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } | ProtoStatement::Break => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.collect_big_arrays(fold);
+                }
+            }
+            ProtoStatement::Break => {}
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
@@ -3036,7 +3082,11 @@ impl ProtoStatement {
                     s.gather_dynamic_read_ranges(ranges);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_dynamic_read_ranges(ranges);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
