@@ -9181,6 +9181,54 @@ fn function_calls_bind_their_generate_scope() {
 }
 
 #[test]
+fn interface_function_const_select_bounds() {
+    let code = r#"
+    interface BusIf {
+        const WIDTH: u32 = 4;
+        const POS: u32 = 4;
+        var data: logic<4>;
+
+        function get() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[4+:WIDTH] = data;
+            return packed_data;
+        }
+
+        function get_range() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[POS + 3:POS] = data;
+            return packed_data;
+        }
+    }
+
+    module Top (
+        indexed: output logic<8>,
+        ranged : output logic<8>,
+    ) {
+        inst bus: BusIf;
+        assign bus.data = 4'ha;
+        assign indexed = bus.get();
+        assign ranged = bus.get_range();
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["indexed", "ranged"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0xa0, 8, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn modport_function_reads_interface_struct_const() {
     // Unlike a scalar, a struct constant's member is read from storage.
     let code = r#"
@@ -23712,6 +23760,75 @@ fn wildcard_compare_keeps_an_unknown_target_bit_in_4state() {
 }
 
 #[test]
+fn case_and_switch_expression_take_first_matching_arm() {
+    // Arms may overlap through ranges, wildcards or independent `switch`
+    // conditions; the emitted `?:` chain takes the first match in source order.
+    let code = r#"
+    module Top (
+        a      : input  logic<4>,
+        o_range: output logic<4>,
+        o_wild : output logic<4>,
+        o_sw   : output logic<4>,
+    ) {
+        assign o_range = case a {
+            4'd0        : 1,
+            4'd1..=4'd8 : 2,
+            4'd4..=4'd12: 3,
+            4'd6..=4'd14: 4,
+            default     : 9,
+        };
+        assign o_wild = case a {
+            4'b0000: 1,
+            4'b01xx: 2,
+            4'b0xx1: 3,
+            4'bxxx1: 4,
+            default: 9,
+        };
+        assign o_sw = switch {
+            a[0]   : 1,
+            a[1]   : 2,
+            a[2]   : 3,
+            a[3]   : 4,
+            default: 9,
+        };
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for a in 0..16u64 {
+            sim.set("a", Value::new(a, 4, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let range_exp = match a {
+                0 => 1,
+                1..=8 => 2,
+                9..=12 => 3,
+                13..=14 => 4,
+                _ => 9,
+            };
+            let wild_exp = match a {
+                0 => 1,
+                4..=7 => 2,
+                1 | 3 => 3,
+                _ if a & 1 == 1 => 4,
+                _ => 9,
+            };
+            let sw_exp = if a == 0 {
+                9
+            } else {
+                u64::from(a.trailing_zeros()) + 1
+            };
+            let get = |sim: &mut Simulator, n: &str| sim.get(n).unwrap().payload_u64();
+            assert_eq!(get(&mut sim, "o_range"), range_exp, "a={a} {config:?}");
+            assert_eq!(get(&mut sim, "o_wild"), wild_exp, "a={a} {config:?}");
+            assert_eq!(get(&mut sim, "o_sw"), sw_exp, "a={a} {config:?}");
+        }
+    }
+}
+
+#[test]
 fn case_label_xz_digits_are_wildcards() {
     // Veryl `case` is SystemVerilog `case inside` (plain `case` is emitted only
     // when every label is 2-state), so an x/z digit in a label, or in the
@@ -35697,8 +35814,16 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
     // in SILENCE: no diagnostic, and the child ran at its default.
     //
     // The direct instantiation is the control; both must read 31.
+    //
+    // An alias of a generic package can name the package's generic parameter,
+    // so its target is known only with the generic arguments applied.
     let code = r#"
-    module Leaf #(
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
         param V: u32 = 0,
     ) (
         o: output logic<8>,
@@ -35719,14 +35844,27 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assign o = M as 16;
     }
     alias module WideAlias = Wide;
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
     module Top (
         direct: output logic<8> ,
         viaal : output logic<8> ,
+        viapkg: output logic<8> ,
         wdir  : output logic<16>,
         walias: output logic<16>,
     ) {
         inst ud: Leaf      #( V: 31 ) ( o: direct );
         inst ua: LeafAlias #( V: 31 ) ( o: viaal  );
+        inst up: Sub::<LeafPkg::<Leaf>> ( o: viapkg );
         inst uw: Wide      #( M: 16'habc, W: 16 ) ( o: wdir   );
         inst uv: WideAlias #( M: 16'habc, W: 16 ) ( o: walias );
     }
@@ -35741,6 +35879,72 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assert_eq!(sim.get("viaal").unwrap(), Value::new(31, 8, false));
         assert_eq!(sim.get("wdir").unwrap(), Value::new(0xabc, 16, false));
         assert_eq!(sim.get("walias").unwrap(), Value::new(0xabc, 16, false));
+        assert_eq!(sim.get("viapkg").unwrap(), Value::new(31, 8, false));
+    }
+}
+
+#[test]
+fn an_alias_module_resolves_through_a_default_generic_argument() {
+    // `given` is the control: the same package with its argument written out.
+    let code = r#"
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 1;
+    }
+    module Other for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 2;
+    }
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    package PartialPkg::<M: LeafProto, N: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = N;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
+    module Top (
+        given    : output logic<8>,
+        defaulted: output logic<8>,
+        partial  : output logic<8>,
+        direct   : output logic<8>,
+    ) {
+        inst ug: Sub::<LeafPkg::<Leaf>>     ( o: given     );
+        inst ud: Sub::<LeafPkg::<>>         ( o: defaulted );
+        inst up: Sub::<PartialPkg::<Other>> ( o: partial   );
+        inst ux: LeafPkg::<>::LEAF #( V: 31 ) ( o: direct  );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["given", "defaulted", "partial", "direct"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(32, 8, false),
+                "{name}, config={config:?}"
+            );
+        }
     }
 }
 

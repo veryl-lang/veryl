@@ -2858,9 +2858,8 @@ impl FunctionProperty {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemFuncitonProperty {
     pub ports: Vec<Port>,
-    /// A system task, which returns nothing.
-    #[serde(default)]
-    pub is_task: bool,
+    /// `false` for a system task, which returns nothing.
+    pub has_return: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -622,30 +622,23 @@ impl Conv<&Factor> for ir::Expression {
                 let cond =
                     case_condition(context, &tgt, x.case_expression.case_condition.as_ref())?;
 
-                let comptime = Box::new(Comptime::create_unknown(token));
-
-                let mut ret = ir::Expression::Ternary(
-                    Box::new(cond),
-                    Box::new(exp),
-                    Box::new(defaul),
-                    comptime,
-                );
-
+                let mut arms = vec![(cond, exp)];
                 for x in &x.case_expression.case_expression_list {
                     let cond = case_condition(context, &tgt, x.case_condition.as_ref())?;
                     let exp: ir::Expression = Conv::conv(context, x.expression.as_ref())?;
+                    arms.push((cond, exp));
+                }
 
-                    if let ir::Expression::Ternary(x, y, z, comptime) = ret {
-                        let arm = ir::Expression::Ternary(
-                            Box::new(cond),
-                            Box::new(exp),
-                            z,
-                            comptime.clone(),
-                        );
-                        ret = ir::Expression::Ternary(x, y, Box::new(arm), comptime);
-                    } else {
-                        unreachable!()
-                    }
+                // Fold from the last arm so that the first matching arm wins
+                let mut ret = defaul;
+                for (cond, exp) in arms.into_iter().rev() {
+                    let comptime = Box::new(Comptime::create_unknown(token));
+                    ret = ir::Expression::Ternary(
+                        Box::new(cond),
+                        Box::new(exp),
+                        Box::new(ret),
+                        comptime,
+                    );
                 }
                 Ok(ret)
             }
@@ -657,30 +650,23 @@ impl Conv<&Factor> for ir::Expression {
                 let cond =
                     switch_condition(context, x.switch_expression.switch_condition.as_ref())?;
 
-                let comptime = Box::new(Comptime::create_unknown(token));
-
-                let mut ret = ir::Expression::Ternary(
-                    Box::new(cond),
-                    Box::new(exp),
-                    Box::new(defaul),
-                    comptime,
-                );
-
+                let mut arms = vec![(cond, exp)];
                 for x in &x.switch_expression.switch_expression_list {
                     let cond = switch_condition(context, x.switch_condition.as_ref())?;
                     let exp: ir::Expression = Conv::conv(context, x.expression.as_ref())?;
+                    arms.push((cond, exp));
+                }
 
-                    if let ir::Expression::Ternary(x, y, z, comptime) = ret {
-                        let arm = ir::Expression::Ternary(
-                            Box::new(cond),
-                            Box::new(exp),
-                            z,
-                            comptime.clone(),
-                        );
-                        ret = ir::Expression::Ternary(x, y, Box::new(arm), comptime);
-                    } else {
-                        unreachable!()
-                    }
+                // Fold from the last arm so that the first matching arm wins
+                let mut ret = defaul;
+                for (cond, exp) in arms.into_iter().rev() {
+                    let comptime = Box::new(Comptime::create_unknown(token));
+                    ret = ir::Expression::Ternary(
+                        Box::new(cond),
+                        Box::new(exp),
+                        Box::new(ret),
+                        comptime,
+                    );
                 }
                 Ok(ret)
             }
