@@ -919,6 +919,15 @@ impl Context {
         }
     }
 
+    /// Runs `f` without reporting its diagnostics, for re-evaluating an
+    /// expression whose diagnostics were already reported.
+    pub fn without_errors<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let suppressed = std::mem::replace(&mut self.errors.suppressed, true);
+        let ret = f(self);
+        self.errors.suppressed = suppressed;
+        ret
+    }
+
     pub fn insert_error(&mut self, mut error: AnalyzerError) {
         if self.errors.suppressed {
             return;
@@ -1566,6 +1575,11 @@ impl Context {
 
     pub fn current_namespace(&self) -> Option<Namespace> {
         self.namespaces.last().cloned()
+    }
+
+    /// The namespace of the root caller.
+    pub fn root_namespace(&self) -> Option<Namespace> {
+        self.namespaces.first().cloned()
     }
 
     pub fn canonical_generic_argument(&mut self, arg: &GenericSymbolPath) -> GenericSymbolPath {

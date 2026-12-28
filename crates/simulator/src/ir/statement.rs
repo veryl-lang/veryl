@@ -132,6 +132,7 @@ pub(crate) fn array_literal_element_exprs(
         &mut context.scope().analyzer_context,
         Some(&r#type.array),
         Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
         &mut expr,
     ) else {
         return Ok(None);
@@ -2493,6 +2494,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets(inputs);
                 }
+                outputs.push(x.var_offset);
                 for s in &x.body {
                     s.gather_variable_offsets(inputs, outputs);
                 }
@@ -2828,6 +2830,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets_expanded(fold, inputs);
                 }
+                outputs.push(fold.canon(x.var_offset));
                 for s in &x.body {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }
@@ -3190,6 +3193,7 @@ impl ProtoStatement {
                             elem_width: dyn_sel.elem_width,
                             window: dyn_sel.window,
                             num_elements: dyn_sel.num_elements,
+                            limit: dyn_sel.limit,
                         });
                     Statement::AssignDynamic(AssignDynamicStatement {
                         dst_base_ptr,
@@ -4144,6 +4148,7 @@ impl ProtoAssignStatement {
                     elem_width: dyn_sel.elem_width,
                     window: dyn_sel.window,
                     num_elements: dyn_sel.num_elements,
+                    limit: dyn_sel.limit,
                 });
 
             // FF write log offset = canonical current byte offset.
@@ -4234,10 +4239,10 @@ fn value_is_true(v: &Value) -> bool {
     match v {
         Value::U64(x) => (x.payload & !x.mask_xz) != 0,
         Value::BigUint(x) => {
-            use veryl_analyzer::value::biguint_to_u128;
-            let payload = biguint_to_u128(&x.payload);
-            let mask_xz = biguint_to_u128(&x.mask_xz);
-            (payload & !mask_xz) != 0
+            let mut masks = x.mask_xz.iter_u64_digits();
+            x.payload
+                .iter_u64_digits()
+                .any(|digit| digit & !masks.next().unwrap_or(0) != 0)
         }
     }
 }
@@ -5275,6 +5280,7 @@ fn conv_assign_statements_inner(
                 &mut scope.analyzer_context,
                 Some(&dst_type.array),
                 Some(dst_type.width()),
+                dst_type.kind.width().unwrap_or(1),
                 &mut expr_clone,
             )
             .unwrap()
@@ -5904,9 +5910,10 @@ impl ProtoStatement {
         // interpreter's `Value::assign` masks to the width on its own, but the
         // compiling backends shift by the window's position, which wraps once
         // it passes the register and lands on bits that do exist.
+        let top = dst.select.2.map_or(dst_width, |limit| limit.min(dst_width));
         let select = match select {
-            Some((beg, end)) if beg >= dst_width => {
-                let Some(clipped) = clip_select_to_width(beg, end, dst_width) else {
+            Some((beg, end)) if beg >= top => {
+                let Some(clipped) = clip_select_to_width(beg, end, top) else {
                     return Ok(ProtoStatement::SequentialBlock(Vec::new()));
                 };
                 Some(clipped)
@@ -6070,10 +6077,18 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             index_is_absolute_bits,
         ) = {
             let scope = context.scope();
-            let meta = scope.variable_meta.get(&id).unwrap();
+            let unsupported = || SimulatorError::unsupported_description(&dst.token);
+            let meta = scope.variable_meta.get(&id).ok_or_else(unsupported)?;
 
-            let index = dst.index.eval_value(&mut scope.analyzer_context).unwrap();
-            let index = meta.r#type.array.calc_index(&index).unwrap();
+            let index = dst
+                .index
+                .eval_value(&mut scope.analyzer_context)
+                .ok_or_else(unsupported)?;
+            let index = meta
+                .r#type
+                .array
+                .calc_index(&index)
+                .ok_or_else(unsupported)?;
 
             let need_dynamic = crate::ir::expression::packed_select_needs_dynamic(
                 &dst.select,
@@ -6222,18 +6237,17 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
         let mut result = Vec::new();
 
         // Clone to avoid borrow conflict with context
+        let unsupported = || SimulatorError::unsupported_description(&src.comptime.token);
         let func = context
             .scope()
             .analyzer_context
             .functions
             .get(&src.id)
-            .unwrap()
+            .ok_or_else(unsupported)?
             .clone();
-        let body = if let Some(ref idx) = src.index {
-            func.get_function(idx).unwrap()
-        } else {
-            func.get_function(&[]).unwrap()
-        };
+        let body = func
+            .get_function(src.index.as_deref().unwrap_or(&[]))
+            .ok_or_else(unsupported)?;
 
         for (var_path, expr) in &src.inputs {
             let arg_var_id = body.arg_map.get(var_path).unwrap();
@@ -6249,6 +6263,7 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                     &mut context.scope().analyzer_context,
                     Some(&arg_meta.r#type.array),
                     Some(arg_meta.r#type.width()),
+                    arg_meta.r#type.kind.width().unwrap_or(1),
                     &mut expr,
                 )
                 .map_err(|_| SimulatorError::unsupported_description(&src.comptime.token))?

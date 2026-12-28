@@ -5003,3 +5003,112 @@ fn tb_short_circuit_skips_dynamic_loop() {
         );
     }
 }
+
+/// Every segment of a signal's path is a scope in the dump, so an instance in
+/// a generate block is told apart from its siblings in the other blocks.
+#[test]
+fn wave_dump_scopes_generate_blocks() {
+    let code = r#"
+    interface Bus {
+        var data: logic<8>;
+    }
+    module Sub #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
+    }
+    module Top (
+        o: output logic<8> [4],
+        p: output logic<8>    ,
+        q: output logic<8>    ,
+        r: output logic<16>   ,
+    ) {
+        for i in 0..2 :g {
+            let w: logic<8> = i as 8;
+            assign r[i * 8+:8] = w;
+            for j in 0..2 :h {
+                inst u: Sub #(V: i * 2 + j) (o: o[i * 2 + j]);
+            }
+        }
+        if 1 == 1 :c {
+            inst u: Sub #(V: 5) (o: p);
+        }
+        inst bus: Bus;
+        inst u: Sub #(V: 6) (o: bus.data);
+        assign q = bus.data;
+    }
+    "#;
+
+    let expected = [
+        ("Top.q", 6),
+        ("Top.bus.data", 6),
+        ("Top.g[1].w", 1),
+        ("Top.g[0].h[0].u.o", 0),
+        ("Top.g[0].h[1].u.o", 1),
+        ("Top.g[1].h[0].u.o", 2),
+        ("Top.g[1].h[1].u.o", 3),
+        ("Top.c.u.o", 5),
+        ("Top.u.o", 6),
+    ];
+
+    for fst in [false, true] {
+        let path = format!(
+            "{}/veryl_wave_scopes_{}.{}",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            if fst { "fst" } else { "vcd" },
+        );
+        use crate::wave_dumper::WaveDumper;
+        let dumper = if fst {
+            WaveDumper::new_fst(&path)
+        } else {
+            WaveDumper::new_vcd(Box::new(std::fs::File::create(&path).unwrap()))
+        };
+        // 4-state leaves out the passes that `--wave` turns off.
+        let config = Config {
+            use_4state: true,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(analyze(code, &config), Some(dumper));
+        // An FST of a single time step has no time table to read back.
+        for _ in 0..2 {
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            sim.time += 1;
+        }
+        drop(sim);
+
+        let mut wave = wellen::simple::read(&path).expect("failed to read the dump");
+        let hier = wave.hierarchy();
+        let scopes: Vec<String> = hier.all_scopes().map(|x| hier[x].full_name(hier)).collect();
+        for scope in ["Top.g[0].h[0].u", "Top.g[1].h[1].u", "Top.c.u", "Top.bus"] {
+            let n = scopes.iter().filter(|x| *x == scope).count();
+            assert_eq!(n, 1, "{scope} fst={fst}: {scopes:?}");
+        }
+        let mut names: Vec<String> = hier.all_vars().map(|x| hier[x].full_name(hier)).collect();
+        let vars: Vec<_> = expected
+            .iter()
+            .map(|(name, value)| {
+                let var = hier
+                    .all_vars()
+                    .find(|x| hier[*x].full_name(hier) == *name)
+                    .unwrap_or_else(|| panic!("{name} fst={fst}: {names:?}"));
+                (*name, *value, hier[var].signal_ref())
+            })
+            .collect();
+        let total = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), total, "fst={fst}: {names:?}");
+
+        for (name, value, signal) in vars {
+            wave.load_signals(&[signal]);
+            let signal = wave.get_signal(signal).unwrap();
+            let offset = signal.get_offset(0).unwrap();
+            let got = signal.get_value_at(&offset, 0).to_bit_string();
+            assert_eq!(got, Some(format!("{value:08b}")), "{name} fst={fst}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}

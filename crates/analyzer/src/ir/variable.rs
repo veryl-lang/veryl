@@ -6,6 +6,7 @@ use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::portability::check_initial_assign;
 use crate::conv::utils::eval_width_select;
 use crate::ir::ff_table::AssignTarget;
+use crate::ir::select_range::{constant_part_select_below_zero, part_select_out_of_range};
 use crate::ir::{
     AssignDestination, Comptime, Expression, Factor, FfTable, MemberSelectDomain, Op, Shape,
     ShapeRef, Type, TypeKind, ValueVariant,
@@ -522,7 +523,7 @@ impl VarIndex {
     }
 
     pub fn to_select(self) -> VarSelect {
-        VarSelect(self.indices, self.range.map(|range| *range))
+        VarSelect(self.indices, self.range.map(|range| *range), None)
     }
 
     /// Shape of an unpacked selection, retaining a range's dimension even
@@ -941,7 +942,11 @@ impl VarSelectOp {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct VarSelect(pub Vec<Expression>, pub Option<(VarSelectOp, Expression)>);
+pub struct VarSelect(
+    pub Vec<Expression>,
+    pub Option<(VarSelectOp, Expression)>,
+    pub Option<usize>,
+);
 
 impl VarSelect {
     pub fn set_instance(&mut self, instance: &InstanceIndex) {
@@ -986,7 +991,7 @@ impl VarSelect {
             (self, VarSelect::default())
         } else {
             let x = self.0.drain(0..i).collect();
-            (VarSelect(x, None), self)
+            (VarSelect(x, None, None), self)
         }
     }
 
@@ -1048,7 +1053,7 @@ impl VarSelect {
                 .iter()
                 .take_while(|expression| expression.comptime().is_const)
                 .count();
-            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None);
+            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
             prefix.eval_value(context, r#type, false).or_else(|| {
                 r#type
                     .total_width()
@@ -1130,6 +1135,7 @@ impl VarSelect {
                 } else {
                     Some(Value::new(0, 1, false))
                 };
+                let lead_value = beg.clone().filter(|_| constant_beg);
 
                 let mut beg = if let Some(beg) = beg {
                     beg.to_usize_saturating().unwrap_or(0)
@@ -1137,7 +1143,7 @@ impl VarSelect {
                     // Even if beg is unknown, single select can be determined
                     if self.1.is_none() {
                         let mut ret = r#type.to_owned();
-                        ret.drain(0..dim);
+                        ret.drain(0..dim.min(ret.dims()));
                         let ret = if !is_array && ret.is_empty() {
                             Some(Shape::new(vec![Some(1)]))
                         } else {
@@ -1155,6 +1161,23 @@ impl VarSelect {
                     let end = end_value.to_usize_saturating().unwrap_or(0);
                     if !matches!(op, VarSelectOp::Colon) && !end_value.is_xz() && end == 0 {
                         context.insert_error(AnalyzerError::zero_size(&range));
+                        return None;
+                    }
+                    if !end_value.is_xz()
+                        && let Some(lead) = &lead_value
+                        && let Some(kind) = constant_part_select_below_zero(op, lead, end)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                        return None;
+                    }
+                    if !constant_beg
+                        && !is_array
+                        && !end_value.is_xz()
+                        && let Some(Some(size)) = r#type.get(dim - 1).copied()
+                        && let Some(kind) =
+                            part_select_out_of_range(context, op, self.0.last().unwrap(), end, size)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
                         return None;
                     }
                     if !constant_beg && matches!(op, VarSelectOp::MinusColon) {

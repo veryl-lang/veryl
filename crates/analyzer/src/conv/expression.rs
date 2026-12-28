@@ -750,7 +750,10 @@ impl Conv<&Factor> for ir::Expression {
                                 return Err(ir_error!(token));
                             };
 
-                            msb_table::insert(msb.msb.msb_token.token.id, dim + 1);
+                            msb_table::insert(
+                                msb.msb.msb_token.token.id,
+                                msb_table::MsbDimension::Size(dim + 1),
+                            );
 
                             let msb = msb_dimension_width(&r#type, dim)
                                 .map(|x| x.saturating_sub(1))
@@ -846,7 +849,24 @@ impl Conv<&IdentifierFactor> for ir::Expression {
                 Conv::conv(context, value.expression_identifier.as_ref())?;
             let symbol_path: GenericSymbolPath = value.expression_identifier.as_ref().into();
 
-            let factor = eval_factor_path(context, symbol_path, var_path, true, token)?;
+            let mut factor = eval_factor_path(context, symbol_path, var_path, true, token)?;
+
+            // `T<4>`: the width goes outside the type's own.
+            if let Some(x) = &value.expression_identifier.expression_identifier_opt
+                && let ir::Factor::Value(comptime) = &mut factor
+                && let ValueVariant::Type(r#type) = &mut comptime.value
+            {
+                let exprs: Vec<_> = x.width.as_ref().into();
+                let mut width = Shape::default();
+                for expr in exprs {
+                    let (x, value) = eval_size(context, expr, false)?;
+                    comptime.is_global &= x.is_global;
+                    width.push(value);
+                }
+                width.append(r#type.width_mut());
+                r#type.set_concrete_width(width);
+            }
+
             let r#type = &factor.comptime().r#type;
             if value
                 .expression_identifier

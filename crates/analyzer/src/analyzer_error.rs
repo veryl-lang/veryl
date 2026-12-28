@@ -2121,7 +2121,7 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("unassignable type is connected to output port")]
+    #[error("unassignable expression is connected to output")]
     UnassignableOutput {
         #[source_code]
         input: MultiSources,
@@ -2586,39 +2586,6 @@ fn source_with_ordered_context(
         ranges.push((excerpt_base + local_span.offset(), local_span.len()).into());
     }
     (MultiSources { sources }, ranges)
-}
-
-#[cfg(test)]
-mod ordered_context_tests {
-    use super::*;
-    use miette::SourceCode;
-    use std::path::Path;
-    use veryl_parser::resource_table;
-    use veryl_parser::text_table::{self, TextInfo};
-    use veryl_parser::veryl_token::{Token, TokenSource};
-
-    #[test]
-    fn labels_on_one_line_share_a_source_excerpt() {
-        let text = "before\na = b; b = c;\nafter\n";
-        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
-        let text_id = text_table::set_current_text(TextInfo {
-            text: text.into(),
-            path,
-        });
-        let source = TokenSource::File {
-            path,
-            text: text_id,
-        };
-        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
-        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
-        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
-
-        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
-
-        assert_eq!(input.sources.len(), 2);
-        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
-        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5502,6 +5469,11 @@ pub enum InvalidSelectKind {
         end: usize,
         size: usize,
     },
+    BelowZero {
+        beg: i64,
+        end: i64,
+    },
+    ForEveryIndex(Box<InvalidSelectKind>),
     OutOfDimension {
         dim: usize,
         size: usize,
@@ -5524,6 +5496,16 @@ impl fmt::Display for InvalidSelectKind {
                 } else {
                     format!("out of range [{beg}:{end}] > {size}").fmt(f)
                 }
+            }
+            InvalidSelectKind::BelowZero { beg, end } => {
+                if beg == end {
+                    format!("out of range [{beg}] < 0").fmt(f)
+                } else {
+                    format!("out of range [{beg}:{end}] < 0").fmt(f)
+                }
+            }
+            InvalidSelectKind::ForEveryIndex(kind) => {
+                format!("{kind} for every index value").fmt(f)
             }
             InvalidSelectKind::OutOfDimension { .. } => "out of dimension".fmt(f),
             InvalidSelectKind::SelectAfterRange => "select after range is not allowed".fmt(f),
@@ -5754,5 +5736,38 @@ impl fmt::Display for UnevaluableValueKind {
                 write!(f, "{name} argument")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordered_context_tests {
+    use super::*;
+    use miette::SourceCode;
+    use std::path::Path;
+    use veryl_parser::resource_table;
+    use veryl_parser::text_table::{self, TextInfo};
+    use veryl_parser::veryl_token::{Token, TokenSource};
+
+    #[test]
+    fn labels_on_one_line_share_a_source_excerpt() {
+        let text = "before\na = b; b = c;\nafter\n";
+        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
+        let text_id = text_table::set_current_text(TextInfo {
+            text: text.into(),
+            path,
+        });
+        let source = TokenSource::File {
+            path,
+            text: text_id,
+        };
+        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
+        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
+        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
+
+        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
+
+        assert_eq!(input.sources.len(), 2);
+        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
+        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
     }
 }

@@ -6059,3 +6059,85 @@ fn reset_value_literal() {
         assert_eq!(port.nets, [exp], "{name}");
     }
 }
+
+/// A packed dimension is `[N-1:0]`, so the first item of an array literal is its
+/// highest index, whether the literal is assigned, kept in a ternary arm or
+/// passed to a function. An unpacked dimension is `[0:N-1]`, so there it is the
+/// lowest.
+#[test]
+fn packed_array_literal_puts_first_item_into_highest_index() {
+    let code = r#"
+        module Top (
+            a:         input  logic<2>,
+            b:         input  logic<2>,
+            s:         input  logic   ,
+            assign_hi: output logic<2>,
+            assign_lo: output logic<2>,
+            comb_hi:   output logic<2>,
+            comb_lo:   output logic<2>,
+            call_hi:   output logic<2>,
+            element_hi: output logic<2>,
+            element_lo: output logic<2>,
+            ternary:   output logic<4>,
+            nested:    output logic<8>,
+        ) {
+            function f (x: input logic<2, 2>) -> logic<2> {
+                return x[1];
+            }
+            var p: logic<2, 2>;
+            var r: logic<2, 2>;
+            var t: logic<2, 2>;
+            var m: logic<2, 2> [2];
+            var g: logic<2, 2, 2>;
+            always_comb {
+                g    = 0;
+                g[1] = '{a, b};
+            }
+            assign element_hi = g[1][1];
+            assign element_lo = g[1][0];
+            assign p = '{a, b};
+            always_comb {
+                r = '{a, b};
+                t = if s ? '{a, b} : '{b, a};
+                m = if s ? '{'{a, b}, '{b, a}} : '{'{b, a}, '{a, b}};
+            }
+            assign assign_hi = p[1];
+            assign assign_lo = p[0];
+            assign comb_hi   = r[1];
+            assign comb_lo   = r[0];
+            assign call_hi   = f('{a, b});
+            assign ternary   = t ^ (if s ? {a, b} : {b, a});
+            assign nested    = {m[0], m[1]} ^ (if s ? {a, b, b, a} : {b, a, a, b});
+        }
+    "#;
+    let (ir, top) = analyze(code, "Top");
+    let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+    let port = |name: &str| {
+        gate.ports
+            .iter()
+            .find(|p| p.name.to_string() == name)
+            .unwrap_or_else(|| panic!("port {name} not found"))
+            .nets
+            .clone()
+    };
+    for (out, input) in [
+        ("assign_hi", "a"),
+        ("assign_lo", "b"),
+        ("comb_hi", "a"),
+        ("comb_lo", "b"),
+        ("call_hi", "a"),
+        ("element_hi", "a"),
+        ("element_lo", "b"),
+    ] {
+        assert_eq!(port(out), port(input), "{out}");
+    }
+    for name in ["ternary", "nested"] {
+        for (k, &net) in port(name).iter().enumerate() {
+            assert!(
+                matches!(gate.nets[net as usize].driver, NetDriver::Const(false)),
+                "{name}[{k}] must fold to 0, got {:?}",
+                gate.nets[net as usize].driver
+            );
+        }
+    }
+}

@@ -1414,6 +1414,7 @@ pub struct ProtoDynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 /// Runtime dynamic bit selection (after apply_values_ptr).
@@ -1425,6 +1426,7 @@ pub struct DynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 impl DynamicBitSelect {
@@ -1448,6 +1450,7 @@ impl DynamicBitSelect {
     }
 
     pub fn write_bounds(&self, index: usize, width: usize) -> Option<(usize, usize, usize)> {
+        let width = self.limit.map_or(width, |limit| width.min(limit as usize));
         if self.row_elements.is_some() && index >= self.num_elements {
             return None;
         }
@@ -2247,7 +2250,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2275,7 +2278,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2897,7 +2900,11 @@ pub fn build_linear_index_expr(
     let mut valid: Option<ProtoExpression> = None;
 
     for (i, dim_size) in array.iter().enumerate().rev() {
-        let dim_size = dim_size.expect("array dimension size must be known");
+        let Some(dim_size) = *dim_size else {
+            return Err(SimulatorError::unsupported_description(
+                &index.indices[i].token_range(),
+            ));
+        };
         let mut idx_proto: ProtoExpression = Conv::conv(context, &index.indices[i])?;
         if !context.config.use_4state
             && let ProtoExpression::Value { value, .. } = &mut idx_proto
@@ -3008,6 +3015,15 @@ pub fn build_linear_index_expr(
     })
 }
 
+fn unsupported_select(select: &air::VarSelect) -> SimulatorError {
+    let token = select
+        .0
+        .first()
+        .map(|e| e.comptime().token)
+        .unwrap_or_default();
+    SimulatorError::unsupported_description(&token)
+}
+
 /// Build a `ProtoDynamicBitSelect` from a `VarSelect` containing variable
 /// expressions. Consumes the first `select_dims` dims of `width_shape`;
 /// unconsumed dims times `kind_width` form the returned element. A select
@@ -3063,14 +3079,7 @@ pub fn build_dynamic_bit_select(
             }
         })
         .collect::<Option<_>>()
-        .ok_or_else(|| {
-            let token = select
-                .0
-                .first()
-                .map(|e| e.comptime().token)
-                .unwrap_or_default();
-            SimulatorError::unsupported_description(&token)
-        })?;
+        .ok_or_else(|| unsupported_select(select))?;
 
     // Consumed = first select_dims dims (outermost), remaining = the rest (innermost).
     // elem_width = product of remaining dims * kind_width, except when the
@@ -3089,6 +3098,13 @@ pub fn build_dynamic_bit_select(
     };
 
     let num_elements: usize = consumed_dims.iter().product();
+    let limit = match select.2 {
+        Some(limit) if kind_width == 1 && select_dims == 1 => {
+            Some(u32::try_from(limit).map_err(|_| unsupported_select(select))?)
+        }
+        Some(_) => return Err(unsupported_select(select)),
+        None => None,
+    };
 
     if select_dims > 1 && select.1.is_none() {
         let dimensions: Vec<_> = consumed_dims.iter().copied().map(Some).collect();
@@ -3102,6 +3118,7 @@ pub fn build_dynamic_bit_select(
             elem_width,
             window: elem_width,
             num_elements,
+            limit,
         });
     }
 
@@ -3233,17 +3250,23 @@ pub fn build_dynamic_bit_select(
                 _ => {
                     // Non-constant or descending bounds: not representable
                     // in the (elem_width, window) model.
-                    let token = select
-                        .0
-                        .first()
-                        .map(|e| e.comptime().token)
-                        .unwrap_or_default();
-                    return Err(SimulatorError::unsupported_description(&token));
+                    return Err(unsupported_select(select));
                 }
             }
         }
         _ => (index_expr, elem_width),
     };
+
+    // A window that provably ends at or below the limit needs no clipping,
+    // which keeps the select on the plain compiled path.
+    let limit = limit.filter(|&limit| {
+        crate::ir::opt::dataflow::value_range(&index_expr)
+            .and_then(|(_, hi)| {
+                hi.checked_mul(elem_width as u128)?
+                    .checked_add(window as u128)
+            })
+            .is_none_or(|end| end > u128::from(limit))
+    });
 
     Ok(ProtoDynamicBitSelect {
         low_adjust: 0,
@@ -3252,6 +3275,7 @@ pub fn build_dynamic_bit_select(
         elem_width,
         window,
         num_elements,
+        limit,
     })
 }
 
@@ -4058,6 +4082,7 @@ impl ProtoDynamicBitSelect {
             elem_width: self.elem_width,
             window: self.window,
             num_elements: self.num_elements,
+            limit: self.limit,
         }
     }
 
@@ -4069,12 +4094,14 @@ impl ProtoDynamicBitSelect {
             elem_width,
             window,
             num_elements,
+            limit,
         } = self;
         *low_adjust == other.low_adjust
             && *row_elements == other.row_elements
             && *elem_width == other.elem_width
             && *window == other.window
             && *num_elements == other.num_elements
+            && *limit == other.limit
             && index_expr.same_structure(&other.index_expr)
     }
 
@@ -4086,7 +4113,7 @@ impl ProtoDynamicBitSelect {
     }
 
     pub(crate) fn adjusted(&self) -> bool {
-        self.low_adjust != 0 || self.row_elements.is_some()
+        self.low_adjust != 0 || self.row_elements.is_some() || self.limit.is_some()
     }
 }
 
@@ -4108,7 +4135,7 @@ pub(crate) fn build_packed_range_select(
         .filter(|rows| *rows != 0)
         .ok_or_else(invalid)?;
     let row = build_linear_index_expr(context, shape, &air::VarIndex::new(select.0))?;
-    let local = air::VarSelect(vec![last], select.1);
+    let local = air::VarSelect(vec![last], select.1, None);
     let mut result = build_dynamic_read_select(context, row_type.width(), &local, 1, true)?;
     let elements = result.num_elements;
     let stride = elements
@@ -4553,9 +4580,10 @@ impl Conv<&air::Expression> for ProtoExpression {
                         .scope()
                         .variable_meta
                         .get(id)
-                        .unwrap()
+                        .ok_or_else(|| SimulatorError::unsupported_description(&comptime.token))?
                         .r#type
                         .clone();
+                    let limit = select.2;
                     let (select_val, dynamic_select) =
                         conv_packed_select(context, select, &var_type)?;
                     let use_4state = context.config.use_4state;
@@ -4587,7 +4615,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            var_full_width,
+                            limit.map_or(var_full_width, |limit| limit.min(var_full_width)),
                             width,
                             expr_context,
                             use_4state,
@@ -4631,7 +4659,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            element_width,
+                            limit.map_or(element_width, |limit| limit.min(element_width)),
                             width,
                             expr_context,
                             use_4state,
@@ -5261,7 +5289,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                     expr_context,
                 })
             }
-            _ => panic!("unhandled Expression variant"),
+            air::Expression::ArrayLiteral(_, comptime) => {
+                Err(SimulatorError::unsupported_description(&comptime.token))
+            }
         }
     }
 }

@@ -40,6 +40,74 @@ jobs:
         cargo update
         cargo test
 
+  # The regression suite runs a fixed handful of fuzz seeds, which catches a
+  # regression most designs hit but rarely one only a few percent of them do.
+  # This walks a fresh window every week, under every self-check; a failure
+  # lists the seed and configuration to rerun with VERYL_DIFF_FUZZ_SEEDS.
+  sim-diff-fuzz:
+    name: Simulator differential fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SEEDS_PER_WEEK: "10000"
+      VERYL_DATAFLOW_CHECK: "1"
+      VERYL_DATAFLOW_CHECK_PANIC: "1"
+      VERYL_EVENT_GATE_CHECK: "1"
+      VERYL_HIER_CELLS_CHECK: "1"
+      VERYL_MASTER_CONE_CHECK: "1"
+      VERYL_SETTLE_CONVERGE_CHECK: "1"
+      VERYL_WAVE_GATE_CHECK: "1"
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7.0.1
+      with:
+        submodules: 'true'
+        persist-credentials: false
+    - name: Setup Rust
+      run: |
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup default stable
+    - name: Build
+      run: |
+        bin=$(cargo test --locked --no-run -p veryl-simulator --lib --message-format=json \
+          --config 'profile.dev.package."*".opt-level=1' \
+          --config 'profile.dev.package.veryl-parser.opt-level=1' \
+          --config 'profile.dev.package.veryl-analyzer.opt-level=1' \
+          --config 'profile.dev.package.veryl-simulator.opt-level=1' \
+          | jq -r 'select(.executable != null) | .executable')
+        # The default shell has no pipefail: a failed build leaves `bin` empty.
+        test -x "$bin"
+        echo "FUZZ_BIN=$bin" >> "$GITHUB_ENV"
+    - name: Run fuzz seeds
+      # The seeds of one test run in sequence, so the window is cut into one
+      # shard per core. The binary runs directly: concurrent `cargo test`
+      # invocations would queue on the build directory lock.
+      run: |
+        week=$(( $(date -u +%s) / 604800 ))
+        start=$(( week * SEEDS_PER_WEEK ))
+        shards=$(nproc)
+        per=$(( (SEEDS_PER_WEEK + shards - 1) / shards ))
+        end=$(( start + SEEDS_PER_WEEK ))
+        echo "seeds ${start}..${end} in ${shards} shards"
+        pids=()
+        for i in $(seq 0 $(( shards - 1 ))); do
+          lo=$(( start + i * per ))
+          hi=$(( lo + per < end ? lo + per : end ))
+          [ "$lo" -lt "$hi" ] || break
+          VERYL_DIFF_FUZZ_SEEDS="${lo}..${hi}" "$FUZZ_BIN" \
+            --ignored --exact tests::diff_fuzz::diff_fuzz_seeds_from_env \
+            > "shard-${i}.log" 2>&1 &
+          pids+=($!)
+        done
+        status=0
+        for i in "${!pids[@]}"; do
+          if ! wait "${pids[$i]}"; then
+            status=1
+            grep -E 'DIFF_FUZZ FAIL|failing \(seed' "shard-${i}.log" || tail -50 "shard-${i}.log"
+          fi
+        done
+        exit $status
+
   # Detect when the SCCACHE_CACHE_SIZE cap used by regression.yml / codspeed.yml
   # is about to become too small. The cap only needs to hold one full build
   # closure; this job builds that closure cold (no cache reuse) and fails if its
