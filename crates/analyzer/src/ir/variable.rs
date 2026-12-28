@@ -98,7 +98,17 @@ impl VarPathSelect {
                 // With part_select the width select is member-relative, so it
                 // can't be checked against the base type here; to_base_select
                 // bounds-checks it against the member instead.
-                width_select.eval_comptime(context, &comptime.r#type, false);
+                let mut r#type = comptime.r#type.clone();
+                if r#type.is_struct_union()
+                    && r#type.width().is_empty()
+                    && let Some(element) = r#type.kind.width()
+                {
+                    r#type.flatten_struct_union_enum();
+                    r#type.set_concrete_width(Shape::new(vec![Some(element)]));
+                }
+                if !r#type.is_struct_union() || r#type.width().is_empty() {
+                    width_select.eval_comptime(context, &r#type, false);
+                }
             }
             comptime.r#type.array.drain(0..array_select.dimension());
 
