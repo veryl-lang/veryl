@@ -11947,6 +11947,12 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                 "(((__uint128_t)({ye})) >= 64 ? 0 : (({xe}) {c_op} ({ye})))"
                             )));
                         }
+                        // See the unsigned division below.
+                        if matches!(op, Op::Div | Op::Rem) {
+                            return Some(wmask(format!(
+                                "(({ye}) == 0 ? 0 : (({xe}) {c_op} ({ye})))"
+                            )));
+                        }
                         return Some(wmask(format!("(({}) {} ({}))", xe, c_op, ye)));
                     }
                     if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {

@@ -42677,3 +42677,28 @@ fn a_two_state_wildcard_match_takes_any_constant_pattern() {
         }
     }
 }
+
+#[test]
+fn an_unsigned_division_in_a_signed_context_takes_a_zero_divisor() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: input  logic<8>,
+        d: output signed logic<8>,
+        r: output signed logic<8>,
+    ) {
+        assign d = $signed(a / b);
+        assign r = $signed(a % b) >>> 1;
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+        for (a, b, want) in [(200, 0, [0, 0]), (200, 1, [200, 0]), (200, 3, [66, 1])] {
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            sim.set("a", Value::new(a, 8, false));
+            sim.set("b", Value::new(b, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = ["d", "r"].map(|x| sim.get(x).unwrap().payload_u64());
+            assert_eq!(got, want, "{a} {b} {config:?}");
+        }
+    }
+}
