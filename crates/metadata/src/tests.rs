@@ -2265,3 +2265,15 @@ fn generated_file_keeps_a_clock_ahead_apart() {
     assert!(metadata.build_info.generated_files[&path] < ahead);
     assert_eq!(metadata.build_info.generated_mtimes[&path], ahead);
 }
+
+#[test]
+fn merge_defines_overrides_by_name() {
+    let mut test = Test {
+        defines: vec!["A=1".into(), "B".into(), "C=3".into()],
+        ..Default::default()
+    };
+    test.merge_defines(&["A=2".into(), "B=4".into(), "D".into()]);
+    assert_eq!(test.defines, ["C=3", "A=2", "B=4", "D"]);
+    assert_eq!(split_define("A=x=y"), ("A", Some("x=y")));
+    assert_eq!(split_define("A"), ("A", None));
+}

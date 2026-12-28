@@ -11,6 +11,7 @@ use crate::namespace::DefineContext;
 use crate::symbol::SymbolKind;
 use crate::symbol_table;
 use crate::{HashMap, ir_error};
+use std::sync::Arc;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
 
@@ -326,6 +327,8 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
                     if let Ok(block) = ret {
                         blocks[i] = block.0;
                     }
+                    // Logic of the interfaces instantiated by the item.
+                    blocks[i].append(&mut context.drain_declarations());
                 }
             }
             for mut block in blocks {
@@ -415,8 +418,13 @@ impl Conv<&InterfaceDeclaration> for () {
             for item in items {
                 match item {
                     InterfaceItem::GenerateItem(x) => {
-                        let _: IrResult<ir::DeclarationBlock> =
+                        let block: IrResult<ir::DeclarationBlock> =
                             Conv::conv(context, x.generate_item.as_ref());
+                        if let Ok(block) = block {
+                            for x in block.0 {
+                                context.insert_declaration(x);
+                            }
+                        }
                     }
                     InterfaceItem::MixinDeclaration(x) => {
                         let _: IrResult<()> = Conv::conv(context, x.mixin_declaration.as_ref());
@@ -454,8 +462,18 @@ impl Conv<&InterfaceDeclaration> for ir::Interface {
         let functions = context.drain_functions();
         let modports = context.drain_modports();
 
-        let variables = variables
-            .extract_if(|_, v| v.affiliation != Affiliation::Function)
+        let declarations = context.drain_declarations();
+
+        let local_variables = variables
+            .extract_if(|_, v| {
+                matches!(
+                    v.affiliation,
+                    Affiliation::Function
+                        | Affiliation::AlwaysComb
+                        | Affiliation::AlwaysFf
+                        | Affiliation::StatementBlock
+                )
+            })
             .collect();
 
         upper_context.inherit(&mut context);
@@ -469,6 +487,8 @@ impl Conv<&InterfaceDeclaration> for ir::Interface {
             variables,
             functions,
             modports,
+            declarations: Arc::new(declarations),
+            local_variables: Arc::new(local_variables),
         })
     }
 }

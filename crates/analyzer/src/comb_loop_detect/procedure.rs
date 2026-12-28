@@ -898,7 +898,9 @@ fn collect_summary_system_call_variables(
                 collect_summary_expression_variables(module, &input.0, ids);
             }
         }
-        SystemFunctionKind::Finish => {}
+        SystemFunctionKind::Sformatf(_)
+        | SystemFunctionKind::Sformat(..)
+        | SystemFunctionKind::Finish => {}
     }
 }
 
@@ -2000,7 +2002,9 @@ impl<'a, 's> ProcedureAnalysis<'a, 's> {
                     self.collect_expression_write_footprint(&input.0, keys, visited);
                 }
             }
-            SystemFunctionKind::Finish => {}
+            SystemFunctionKind::Sformatf(_)
+            | SystemFunctionKind::Sformat(..)
+            | SystemFunctionKind::Finish => {}
         }
     }
 
@@ -5287,6 +5291,8 @@ impl<'a, 's> ProcedureAnalysis<'a, 's> {
             SystemFunctionKind::Bits(_)
             | SystemFunctionKind::Size(..)
             | SystemFunctionKind::Clog2(_)
+            | SystemFunctionKind::Sformatf(_)
+            | SystemFunctionKind::Sformat(..)
             | SystemFunctionKind::Finish => Vec::new(),
             SystemFunctionKind::Onehot(input)
             | SystemFunctionKind::IsUnknown(input)

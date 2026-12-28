@@ -276,6 +276,21 @@ fn synth_struct_constructor(
     Ok(out)
 }
 
+/// Synthesizes a value bound to a destination with `unpacked_dims` unpacked
+/// dimensions, which an array literal in it needs to order its items.
+pub(crate) fn synthesize_assigned_expr(
+    ctx: &mut ConvContext,
+    expr: &Expression,
+    current: &mut HashMap<air::VarId, Vec<NetId>>,
+    ctx_width: usize,
+    unpacked_dims: usize,
+) -> Result<Vec<NetId>, SynthesizerError> {
+    let saved = std::mem::replace(&mut ctx.array_literal_unpacked_dims, unpacked_dims);
+    let ret = synthesize_expr(ctx, expr, current, ctx_width);
+    ctx.array_literal_unpacked_dims = saved;
+    ret
+}
+
 /// Element 0 occupies the *lowest* bits of the flattened nets (see the
 /// `Factor::Variable` arm), so unlike a concatenation the items are laid down
 /// in source order, filling `target_width` — the whole array.
@@ -318,12 +333,23 @@ fn synth_array_literal(
     }
     let elem_width = target_width / elem_count;
 
-    let mut out = Vec::with_capacity(target_width);
+    // Nets are LSB-first. An unpacked dimension is `[0:N-1]`, so its first
+    // item is the lowest index; a packed one is `[N-1:0]`, so it is the highest.
+    let unpacked_dims = ctx.array_literal_unpacked_dims;
+    let mut parts = Vec::with_capacity(items.len());
     for (item, count) in items.iter().zip(counts) {
         let air::ArrayLiteralItem::Value(e, _) = item else {
             unreachable!("defaults are rejected above");
         };
-        let bits = synthesize_expr(ctx, e, current, elem_width)?;
+        let bits =
+            synthesize_assigned_expr(ctx, e, current, elem_width, unpacked_dims.saturating_sub(1))?;
+        parts.push((bits, count));
+    }
+    if unpacked_dims == 0 {
+        parts.reverse();
+    }
+    let mut out = Vec::with_capacity(target_width);
+    for (bits, count) in parts {
         for _ in 0..count {
             out.extend(bits.iter().copied());
         }
@@ -1046,7 +1072,8 @@ fn synth_function_call(
         let arg_width = ctx.variables.get(arg_vid).map(|s| s.width).ok_or_else(|| {
             SynthesizerError::internal(format!("function arg {} not in module.variables", arg_vid))
         })?;
-        let expr_nets = synthesize_expr(ctx, expr, current, arg_width)?;
+        let unpacked_dims = ctx.variables.get(arg_vid).map_or(0, |s| s.shape.dims());
+        let expr_nets = synthesize_assigned_expr(ctx, expr, current, arg_width, unpacked_dims)?;
         inner.insert(*arg_vid, expr_nets);
     }
 

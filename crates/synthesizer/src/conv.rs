@@ -23,7 +23,7 @@ use veryl_parser::resource_table::StrId;
 use crate::RamConfig;
 use crate::conv::balance::balance_assoc_chains;
 use crate::conv::counter::count_scan_rebuild;
-use crate::conv::expression::synthesize_expr;
+use crate::conv::expression::synthesize_assigned_expr;
 use crate::conv::postpass::complex_gate_replacement;
 use crate::conv::prefix::{absorb_complement, prefix_parallelize};
 use crate::conv::ram::RamCandidate;
@@ -270,6 +270,9 @@ pub(crate) struct ConvContext {
     pub ram_config: RamConfig,
     /// Target cell library, scoring the restructure A/B in `finalize`.
     pub library: &'static dyn CellLibrary,
+    /// Unpacked dimensions of the value being synthesized, which decide the
+    /// item order of an array literal. See `synthesize_assigned_expr`.
+    pub array_literal_unpacked_dims: usize,
 }
 
 /// One enclosing branch condition. `Neg` (the `else` side) materialises its NOT
@@ -312,6 +315,7 @@ impl ConvContext {
             cond_stack: Vec::new(),
             ram_config,
             library,
+            array_literal_unpacked_dims: 0,
         }
     }
 
@@ -911,7 +915,17 @@ impl ConvContext {
                     port_path
                 )));
             }
-            let expr_nets = synthesize_expr(self, &input.expr, current, child_nets.len())?;
+            let unpacked_dims = child_module
+                .variables
+                .get(&vid)
+                .map_or(0, |v| v.r#type.array.dims());
+            let expr_nets = synthesize_assigned_expr(
+                self,
+                &input.expr,
+                current,
+                child_nets.len(),
+                unpacked_dims,
+            )?;
             for (cn, en) in child_nets.iter().zip(expr_nets.iter()) {
                 net_map[*cn as usize] = *en;
             }

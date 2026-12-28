@@ -318,11 +318,7 @@ impl CmdTest {
 
         // Mutate metadata so external simulator runners (which read
         // metadata.test.defines directly) also see CLI --define overrides.
-        for name in &self.opt.define {
-            if !metadata.test.defines.contains(name) {
-                metadata.test.defines.push(name.clone());
-            }
-        }
+        metadata.test.merge_defines(&self.opt.define);
         let combined_defines = metadata.test.defines.clone();
 
         let runtime_args = parse_runtime_args(&self.opt.runtime_arg)?;

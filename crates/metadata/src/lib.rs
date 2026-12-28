@@ -52,6 +52,7 @@ pub use semver;
 pub use synth::{Library, Synth};
 pub use test::{
     ComponentBackendKind, SimType, Test, WaveFormFormat, WaveFormTarget, WaveFormTimescale,
+    split_define,
 };
 pub use wasm_section::{append_wasm_custom_section, wasm_custom_section};
 

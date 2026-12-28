@@ -7,7 +7,7 @@ use crate::ir::expression::{
 use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
 use crate::ir::hier::HierInstance;
 use crate::ir::module::{
-    BitRange, ReadOffsets, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
+    AccessOffsets, BitRange, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
 };
 use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
@@ -28,6 +28,7 @@ use crate::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
+use veryl_analyzer::ir::peel::is_test_module;
 use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 
@@ -327,10 +328,10 @@ fn stable_topo_sort_impl(
     let mut stmt_reads: Vec<Vec<(VarOffset, BitRange)>> = Vec::with_capacity(n);
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     {
-        // A runtime-indexed write is reported as its first and last element
+        // A runtime-indexed access is reported as its first and last element
         // only; the elements between them have to be materialized here or
-        // their readers bind to no writer at all. See `ReadOffsets`.
-        let read_offsets = ReadOffsets::collect(&statements);
+        // their accesses bind to nothing at all. See `AccessOffsets`.
+        let accesses = AccessOffsets::collect(&statements);
         let mut ins = vec![];
         let mut bit_outs = vec![];
         let mut interior = vec![];
@@ -340,11 +341,14 @@ fn stable_topo_sort_impl(
             s.gather_variable_offsets(&mut ins, &mut outs);
             let mut reads = vec![];
             s.gather_reads_with_ranges(&mut reads);
+            interior.clear();
+            accesses.interior_reads(s, &mut interior);
+            reads.extend(interior.iter().map(|off| (*off, None)));
             stmt_reads.push(reads);
             bit_outs.clear();
             gather_bit_aware_outputs(s, &mut bit_outs);
             interior.clear();
-            read_offsets.interior_writes(s, &mut interior);
+            accesses.interior_writes(s, &mut interior);
             // An interior element carries no bit range of its own: the write
             // covers the whole element.
             outs.extend_from_slice(&interior);
@@ -684,7 +688,13 @@ fn stable_topo_sort_impl(
                     .map(|(_, wr)| *wr)
                     .collect()
             };
-            let Some((hi, lo)) = *rr else {
+            // A whole read by a statement that writes part of the variable
+            // still takes the other bits from their writers, so it is carved
+            // like a ranged read.
+            let writes_itself = writer_ranges
+                .get(key)
+                .is_some_and(|ws| ws.iter().any(|(p, _)| *p == reader_idx));
+            let Some((hi, lo)) = rr.or(writes_itself.then_some((usize::MAX, 0))) else {
                 split_reads.push((*key, *rr));
                 continue;
             };
@@ -743,11 +753,6 @@ fn stable_topo_sort_impl(
                     adj_opt[writer_idx].insert(reader_idx);
                     cause!(writer_idx, reader_idx, "raw-settled");
                 }
-            } else if relevant.binary_search(&reader_idx).is_ok() {
-                // A read of unknown range from a statement that also writes
-                // the variable: produced intra-statement, so it stays in
-                // source order.  It gets no edges from the other writers, so
-                // a dependency on them is not ordered.
             } else if let Some(&writer_idx) = (!split_driver.contains(key))
                 .then(|| {
                     relevant
@@ -3323,11 +3328,15 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     parent_index_is_absolute_bits,
                 ) = {
                     let parent_scope = context.scope();
-                    let parent_meta = parent_scope.variable_meta.get(&parent_dst.id).unwrap();
+                    let unsupported = || SimulatorError::unsupported_description(&parent_dst.token);
+                    let parent_meta = parent_scope
+                        .variable_meta
+                        .get(&parent_dst.id)
+                        .ok_or_else(unsupported)?;
                     let parent_index = parent_dst
                         .index
                         .eval_value(&mut parent_scope.analyzer_context)
-                        .unwrap();
+                        .ok_or_else(unsupported)?;
 
                     let select = if !parent_dst.select.is_empty() {
                         parent_dst.select.eval_value(
@@ -3762,8 +3771,10 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         let child_module_meta = ModuleVariableMeta {
             name: src.name,
             hierarchy: src.hierarchy.clone(),
+            is_test: is_test_module(child_module),
             variable_meta: child_variable_meta,
             children: Arc::new(all_child_modules),
+            nodump: src.nodump,
         };
 
         Ok(ProtoDeclaration {

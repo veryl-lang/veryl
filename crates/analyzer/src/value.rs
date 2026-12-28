@@ -1361,6 +1361,16 @@ impl Value {
 
     pub fn select(&self, beg: usize, end: usize) -> Self {
         match self {
+            // A select past the value's width can be wider than 64 bits.
+            Self::U64(x) if beg >= end && beg - end >= 64 => {
+                let x = ValueBigUint {
+                    payload: Box::new(BigUint::from(x.payload)),
+                    mask_xz: Box::new(BigUint::from(x.mask_xz)),
+                    width: x.width,
+                    signed: x.signed,
+                };
+                Self::BigUint(x.select(beg, end))
+            }
             Self::U64(x) => Self::U64(x.select(beg, end)),
             Self::BigUint(x) => {
                 let ret = x.select(beg, end);
@@ -1759,6 +1769,25 @@ impl Value {
         match self {
             Self::U64(x) => x.to_usize(),
             Self::BigUint(_) => None,
+        }
+    }
+
+    /// The value as a signed integer, saturating past i64. x/z is `None`.
+    pub fn to_i64_saturating(&self) -> Option<i64> {
+        if self.is_xz() {
+            return None;
+        }
+        match self {
+            Self::U64(x) => Some(x.to_i64().unwrap_or(i64::MAX)),
+            Self::BigUint(x) if x.signed => {
+                let x = x.to_bigint()?;
+                Some(x.to_i64().unwrap_or(if x.sign() == Sign::Minus {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }))
+            }
+            Self::BigUint(x) => Some(x.payload.to_i64().unwrap_or(i64::MAX)),
         }
     }
 
@@ -2230,6 +2259,48 @@ impl str::FromStr for Value {
         };
         Ok(ret)
     }
+}
+
+pub enum IntegralLiteral {
+    Based(Value),
+    BaseLess(Value),
+    AllBit(Value),
+}
+
+/// Parses `s` when it is exactly one integral number literal, digits checked
+/// against the base.
+pub fn parse_integral_literal(s: &str) -> Option<IntegralLiteral> {
+    fn is_digits(s: &str, is_digit: impl Fn(char) -> bool) -> bool {
+        !s.is_empty()
+            && s.split('_')
+                .all(|x| !x.is_empty() && x.chars().all(&is_digit))
+    }
+    let is_xz = |c: char| matches!(c, 'x' | 'X' | 'z' | 'Z');
+
+    let Some((width, rest)) = s.split_once('\'') else {
+        return is_digits(s, |c| c.is_ascii_digit())
+            .then(|| IntegralLiteral::BaseLess(from_base_less_str(s)));
+    };
+    if !width.is_empty() && !is_digits(width, |c| c.is_ascii_digit()) {
+        return None;
+    }
+    if matches!(rest, "0" | "1") || (rest.len() == 1 && rest.chars().all(is_xz)) {
+        return Some(IntegralLiteral::AllBit(from_all_bit_str(s)));
+    }
+
+    let rest = rest.strip_prefix('s').unwrap_or(rest);
+    let mut chars = rest.chars();
+    let radix = match chars.next()? {
+        'b' => 2,
+        'o' => 8,
+        'd' => 10,
+        'h' => 16,
+        _ => return None,
+    };
+    is_digits(chars.as_str(), |c| {
+        c.is_digit(radix) || (radix != 10 && is_xz(c))
+    })
+    .then(|| IntegralLiteral::Based(from_based_str(s)))
 }
 
 impl From<&syntax_tree::Based> for Value {
@@ -2727,6 +2798,29 @@ mod tests {
         assert_eq!(&format!("{:b}", x4), "2'b0x");
         assert_eq!(&format!("{:b}", x5), "3'b00x");
         assert_eq!(&format!("{:b}", x6), "4'b000x");
+    }
+
+    #[test]
+    fn integral_literal() {
+        let parse = |s: &str| match parse_integral_literal(s) {
+            Some(IntegralLiteral::Based(x)) => Some(("based", format!("{x:x}"))),
+            Some(IntegralLiteral::BaseLess(x)) => Some(("base-less", format!("{x:x}"))),
+            Some(IntegralLiteral::AllBit(x)) => Some(("all-bit", format!("{x:x}"))),
+            None => None,
+        };
+        assert_eq!(parse("1_000"), Some(("base-less", "32'sh000003e8".into())));
+        assert_eq!(parse("8'hff"), Some(("based", "8'hff".into())));
+        assert_eq!(parse("4'sb1010"), Some(("based", "4'sha".into())));
+        assert_eq!(parse("'hf"), Some(("based", "4'hf".into())));
+        assert_eq!(parse("'1"), Some(("all-bit", "'1".into())));
+        assert_eq!(parse("4'z"), Some(("all-bit", "4'hz".into())));
+
+        for s in [
+            "", "FOO", "-1", "1.5", " 8", "1__0", "_1", "8'", "8'h", "8'b2", "8'o8", "8'dx",
+            "8'hg", "8'q1", "a'h1", "'01",
+        ] {
+            assert!(parse_integral_literal(s).is_none(), "{s:?}");
+        }
     }
 
     #[test]

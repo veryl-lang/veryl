@@ -9,6 +9,7 @@ pub mod cmd_doc;
 pub mod cmd_dump;
 pub mod cmd_fmt;
 pub mod cmd_init;
+pub mod cmd_mcp;
 pub mod cmd_metadata;
 pub mod cmd_migrate;
 pub mod cmd_new;
@@ -26,6 +27,7 @@ mod explain;
 pub mod export_types;
 pub mod external_subcommand;
 pub mod incremental;
+pub(crate) mod mcp_docs;
 pub mod pipeline;
 pub mod runner;
 pub mod stopwatch;
@@ -96,9 +98,14 @@ pub enum Commands {
     Test(OptTest),
     Synth(OptSynth),
     Translate(OptTranslate),
+    Mcp(OptMcp),
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
+
+/// Run a Model Context Protocol (MCP) server over stdio
+#[derive(Args, Clone, Debug, Default)]
+pub struct OptMcp {}
 
 /// Translate SystemVerilog files into Veryl source
 #[derive(Args)]
@@ -294,9 +301,10 @@ pub struct OptTest {
     #[arg(long)]
     pub include_ignored: bool,
 
-    /// Define a name visible to `#[ifdef]` (can be specified multiple times).
-    /// Merged with `[test].defines` from Veryl.toml.
-    #[arg(short = 'D', long = "define", value_name = "NAME")]
+    /// Define a name visible to `#[ifdef]`, optionally with a value read by
+    /// `$define::NAME` (can be specified multiple times).
+    /// Overrides the same name in `[test].defines` from Veryl.toml.
+    #[arg(short = 'D', long = "define", value_name = "NAME[=VALUE]")]
     pub define: Vec<String>,
 
     /// Stream `$display`/`$write` output live instead of buffering it per test.
@@ -465,8 +473,9 @@ pub struct OptDump {
     #[arg(long)]
     pub ir: bool,
 
-    /// Define a name visible to `#[ifdef]` (can be specified multiple times)
-    #[arg(short = 'D', long = "define", value_name = "NAME")]
+    /// Define a name visible to `#[ifdef]`, optionally with a value read by
+    /// `$define::NAME` (can be specified multiple times)
+    #[arg(short = 'D', long = "define", value_name = "NAME[=VALUE]")]
     pub define: Vec<String>,
 }
 

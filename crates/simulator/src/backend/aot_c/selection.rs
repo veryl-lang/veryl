@@ -46,6 +46,7 @@ pub(super) fn handles(expr: &ProtoExpression) -> bool {
 }
 
 fn bounds(ds: &ProtoDynamicBitSelect, index: &str, width: usize) -> String {
+    let width = ds.limit.map_or(width, |limit| width.min(limit as usize));
     let elements = ds.row_elements.unwrap_or(ds.num_elements);
     let slots = elements + ds.low_adjust;
     let stride = slots.next_power_of_two();

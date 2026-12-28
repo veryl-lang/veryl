@@ -26,6 +26,7 @@ pub struct Test {
     pub waveform_timescale: WaveFormTimescale,
     #[serde(default)]
     pub include_files: Vec<PathBuf>,
+    /// `NAME` or `NAME=VALUE`, as a SystemVerilog `+define+` takes them.
     #[serde(default)]
     pub defines: Vec<String>,
     /// Base seed for per-instance component seeds. Unset draws a fresh random
@@ -45,6 +46,25 @@ pub struct Test {
     /// run time.
     #[serde(default)]
     pub shared_modules: Vec<String>,
+}
+
+impl Test {
+    /// Adds `overrides` to `defines`, each replacing an entry of the same name.
+    pub fn merge_defines(&mut self, overrides: &[String]) {
+        for define in overrides {
+            let (name, _) = split_define(define);
+            self.defines.retain(|x| split_define(x).0 != name);
+            self.defines.push(define.clone());
+        }
+    }
+}
+
+/// Splits a `NAME=VALUE` define into its name and value.
+pub fn split_define(define: &str) -> (&str, Option<&str>) {
+    match define.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (define, None),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

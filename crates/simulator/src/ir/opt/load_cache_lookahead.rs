@@ -166,8 +166,8 @@ fn walk_expr(expr: &ProtoExpression, idx: usize, reads: &mut FutureReads) {
                 walk_expr(&d.index_expr, idx, reads);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 walk_expr(x, idx, reads);
             }
         }

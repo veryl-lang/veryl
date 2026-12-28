@@ -223,15 +223,108 @@ pub enum Expression {
         dynamic_select: Option<DynamicBitSelect>,
         signed: bool,
     },
-    /// The handle of the concatenated texts of `string_pool` handles, each
-    /// repeated its count of times.
-    StringConcat {
-        elements: Vec<(Box<Expression>, usize)>,
-    },
+    /// The handle of the text an operation on strings makes.
+    String(StringOp<Expression>),
 }
 
 // SAFETY: Same as Statement — see statement.rs.
 unsafe impl Send for Expression {}
+
+/// An operation on strings, whose value is the `string_pool` handle of the
+/// text it makes. Only the interpreter evaluates it: the compiled backends
+/// decline any statement that contains it.
+#[derive(Clone, Debug, Hash)]
+pub enum StringOp<E> {
+    /// The concatenated texts of the handles, each repeated its count of
+    /// times.
+    Concat(Vec<(Box<E>, usize)>),
+    /// A call of a function that returns a string.
+    FunctionCall { func: StringFunc, args: Vec<E> },
+}
+
+/// A function that returns a string.
+#[derive(Clone, Debug, Hash)]
+pub enum StringFunc {
+    /// `$sformatf`: formats the arguments by `format_str`, as `$display`
+    /// does.
+    Sformatf { format_str: String },
+}
+
+impl StringFunc {
+    /// The text the function returns for the evaluated arguments `args`.
+    fn call(&self, args: &[Value]) -> String {
+        match self {
+            StringFunc::Sformatf { format_str } => {
+                crate::ir::statement::format_display_string(format_str, args)
+            }
+        }
+    }
+}
+
+impl<E> StringOp<E> {
+    /// The operands.
+    pub fn children(&self) -> impl Iterator<Item = &E> {
+        let (concat, call) = match self {
+            StringOp::Concat(elements) => (Some(elements.iter().map(|(x, _)| x.as_ref())), None),
+            StringOp::FunctionCall { args, .. } => (None, Some(args.iter())),
+        };
+        concat
+            .into_iter()
+            .flatten()
+            .chain(call.into_iter().flatten())
+    }
+
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut E> {
+        let (concat, call) = match self {
+            StringOp::Concat(elements) => {
+                (Some(elements.iter_mut().map(|(x, _)| x.as_mut())), None)
+            }
+            StringOp::FunctionCall { args, .. } => (None, Some(args.iter_mut())),
+        };
+        concat
+            .into_iter()
+            .flatten()
+            .chain(call.into_iter().flatten())
+    }
+
+    /// The same operation on the operands `f` makes.
+    pub fn map<F>(&self, mut f: impl FnMut(&E) -> F) -> StringOp<F> {
+        match self {
+            StringOp::Concat(elements) => StringOp::Concat(
+                elements
+                    .iter()
+                    .map(|(x, repeat)| (Box::new(f(x)), *repeat))
+                    .collect(),
+            ),
+            StringOp::FunctionCall { func, args } => StringOp::FunctionCall {
+                func: func.clone(),
+                args: args.iter().map(f).collect(),
+            },
+        }
+    }
+}
+
+impl StringOp<Expression> {
+    fn eval(&self, mask_cache: &mut MaskCache) -> Value {
+        let handle = match self {
+            StringOp::Concat(elements) => {
+                let mut bytes = Vec::new();
+                for (x, repeat) in elements {
+                    let text = crate::string_pool::bytes(x.eval(mask_cache).payload_u64());
+                    for _ in 0..*repeat {
+                        bytes.extend_from_slice(&text);
+                    }
+                }
+                crate::string_pool::intern_bytes(&bytes)
+            }
+            StringOp::FunctionCall { func, args } => {
+                let values: Vec<_> = args.iter().map(|x| x.eval(mask_cache)).collect();
+                crate::string_pool::intern(&func.call(&values))
+            }
+        };
+        Value::new(handle, crate::string_pool::HANDLE_WIDTH, false)
+    }
+}
 
 impl Expression {
     pub fn eval(&self, mask_cache: &mut MaskCache) -> Value {
@@ -287,17 +380,7 @@ impl Expression {
                     mask_cache,
                 )
             }
-            Expression::StringConcat { elements } => {
-                let mut bytes = Vec::new();
-                for (x, repeat) in elements {
-                    let text = crate::string_pool::bytes(x.eval(mask_cache).payload_u64());
-                    for _ in 0..*repeat {
-                        bytes.extend_from_slice(&text);
-                    }
-                }
-                let handle = crate::string_pool::intern_bytes(&bytes);
-                Value::new(handle, crate::string_pool::HANDLE_WIDTH, false)
-            }
+            Expression::String(op) => op.eval(mask_cache),
             Expression::Unary {
                 op,
                 x,
@@ -449,8 +532,8 @@ impl Expression {
                     dyn_sel.index_expr.gather_variable(inputs, outputs);
                 }
             }
-            Expression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            Expression::String(op) => {
+                for x in op.children() {
                     x.gather_variable(inputs, outputs);
                 }
             }
@@ -522,8 +605,8 @@ impl ProtoExpression {
                     d.index_expr.gather_variable_offsets(inputs);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.gather_variable_offsets(inputs);
                 }
             }
@@ -617,8 +700,8 @@ impl ProtoExpression {
                     d.index_expr.gather_reads_expanded_ranged(out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.gather_reads_expanded_ranged(out);
                 }
             }
@@ -996,8 +1079,8 @@ impl ProtoExpression {
                     d.index_expr.gather_reads_with_ranges(out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.gather_reads_with_ranges(out);
                 }
             }
@@ -1088,8 +1171,8 @@ impl ProtoExpression {
                     d.index_expr.gather_variable_offsets_expanded(fold, inputs);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.gather_variable_offsets_expanded(fold, inputs);
                 }
             }
@@ -1185,8 +1268,8 @@ impl ProtoExpression {
                     d.index_expr.collect_big_arrays(fold);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.collect_big_arrays(fold);
                 }
             }
@@ -1255,8 +1338,8 @@ impl ProtoExpression {
                     d.index_expr.gather_dynamic_read_ranges(ranges);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     x.gather_dynamic_read_ranges(ranges);
                 }
             }
@@ -1331,6 +1414,7 @@ pub struct ProtoDynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 /// Runtime dynamic bit selection (after apply_values_ptr).
@@ -1342,6 +1426,7 @@ pub struct DynamicBitSelect {
     pub elem_width: usize,
     pub window: usize,
     pub num_elements: usize,
+    pub limit: Option<u32>,
 }
 
 impl DynamicBitSelect {
@@ -1365,6 +1450,7 @@ impl DynamicBitSelect {
     }
 
     pub fn write_bounds(&self, index: usize, width: usize) -> Option<(usize, usize, usize)> {
+        let width = self.limit.map_or(width, |limit| width.min(limit as usize));
         if self.row_elements.is_some() && index >= self.num_elements {
             return None;
         }
@@ -1487,11 +1573,10 @@ pub enum ProtoExpression {
         width: usize,
         expr_context: ExpressionContext,
     },
-    /// A concatenation of strings: the handle of the concatenated texts of
-    /// the handles `elements`, each repeated its count of times. Only the
+    /// An operation on strings: the handle of the text it makes. Only the
     /// interpreter evaluates it, as [`ProtoExpression::StringBytes`].
-    StringConcat {
-        elements: Vec<(Box<ProtoExpression>, usize)>,
+    String {
+        op: StringOp<ProtoExpression>,
         expr_context: ExpressionContext,
     },
     /// Hierarchical testbench reference into a child module instance.
@@ -1772,8 +1857,8 @@ impl ProtoExpression {
                     d.index_expr.adjust_offsets(ff_delta, comb_delta);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children_mut() {
                     x.adjust_offsets(ff_delta, comb_delta);
                 }
             }
@@ -1844,8 +1929,8 @@ impl ProtoExpression {
                     d.index_expr.remap_offsets_with(f);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children_mut() {
                     x.remap_offsets_with(f);
                 }
             }
@@ -1880,7 +1965,7 @@ impl ProtoExpression {
             ProtoExpression::Unary { width, .. } | ProtoExpression::StringBytes { width, .. } => {
                 *width
             }
-            ProtoExpression::StringConcat { .. } => crate::string_pool::HANDLE_WIDTH,
+            ProtoExpression::String { .. } => crate::string_pool::HANDLE_WIDTH,
             ProtoExpression::Binary { width, .. } => *width,
             ProtoExpression::Concatenation { width, .. }
             | ProtoExpression::Resize { width, .. } => *width,
@@ -1917,7 +2002,7 @@ impl ProtoExpression {
         match self {
             ProtoExpression::HierVariable(x) => x.width,
             ProtoExpression::StringBytes { width, .. } => *width,
-            ProtoExpression::StringConcat { .. } => crate::string_pool::HANDLE_WIDTH,
+            ProtoExpression::String { .. } => crate::string_pool::HANDLE_WIDTH,
             ProtoExpression::Variable { width, .. } => *width,
             ProtoExpression::Value {
                 value: Value::U64(v),
@@ -1979,7 +2064,7 @@ impl ProtoExpression {
             ProtoExpression::Unary { expr_context, .. }
             | ProtoExpression::Resize { expr_context, .. }
             | ProtoExpression::StringBytes { expr_context, .. }
-            | ProtoExpression::StringConcat { expr_context, .. } => expr_context,
+            | ProtoExpression::String { expr_context, .. } => expr_context,
             ProtoExpression::Binary { expr_context, .. } => expr_context,
             ProtoExpression::Concatenation { expr_context, .. } => expr_context,
             ProtoExpression::Ternary { expr_context, .. } => expr_context,
@@ -2019,7 +2104,7 @@ impl ProtoExpression {
         match self {
             ProtoExpression::HierVariable(_)
             | ProtoExpression::StringBytes { .. }
-            | ProtoExpression::StringConcat { .. } => false,
+            | ProtoExpression::String { .. } => false,
             // A static bit-select with a ≤128-bit result extracts into a
             // register, so only a >128-bit result is a pointer.  A dynamic
             // select reads its window out of the wide source the same way, so
@@ -2157,7 +2242,7 @@ impl ProtoExpression {
         match self {
             ProtoExpression::HierVariable(_)
             | ProtoExpression::StringBytes { .. }
-            | ProtoExpression::StringConcat { .. } => false,
+            | ProtoExpression::String { .. } => false,
             ProtoExpression::Variable {
                 width,
                 select,
@@ -2165,7 +2250,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2193,7 +2278,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let result_width = if let Some(d) = dynamic_select {
-                    d.elem_width
+                    d.window
                 } else if let Some((beg, end)) = select {
                     beg - end + 1
                 } else {
@@ -2356,23 +2441,9 @@ impl ProtoExpression {
                     }),
                     signed: expr_context.signed,
                 },
-                ProtoExpression::StringConcat { elements, .. } => Expression::StringConcat {
-                    elements: elements
-                        .iter()
-                        .map(|(x, repeat)| {
-                            (
-                                Box::new(x.apply_values_ptr(
-                                    ff_values_ptr,
-                                    ff_len,
-                                    comb_values_ptr,
-                                    comb_len,
-                                    use_4state,
-                                )),
-                                *repeat,
-                            )
-                        })
-                        .collect(),
-                },
+                ProtoExpression::String { op, .. } => Expression::String(op.map(|x| {
+                    x.apply_values_ptr(ff_values_ptr, ff_len, comb_values_ptr, comb_len, use_4state)
+                })),
                 ProtoExpression::HierVariable(_) => {
                     unreachable!(
                         "hierarchical reference must be resolved by resolve_hier_refs first"
@@ -2829,7 +2900,11 @@ pub fn build_linear_index_expr(
     let mut valid: Option<ProtoExpression> = None;
 
     for (i, dim_size) in array.iter().enumerate().rev() {
-        let dim_size = dim_size.expect("array dimension size must be known");
+        let Some(dim_size) = *dim_size else {
+            return Err(SimulatorError::unsupported_description(
+                &index.indices[i].token_range(),
+            ));
+        };
         let mut idx_proto: ProtoExpression = Conv::conv(context, &index.indices[i])?;
         if !context.config.use_4state
             && let ProtoExpression::Value { value, .. } = &mut idx_proto
@@ -2940,6 +3015,15 @@ pub fn build_linear_index_expr(
     })
 }
 
+fn unsupported_select(select: &air::VarSelect) -> SimulatorError {
+    let token = select
+        .0
+        .first()
+        .map(|e| e.comptime().token)
+        .unwrap_or_default();
+    SimulatorError::unsupported_description(&token)
+}
+
 /// Build a `ProtoDynamicBitSelect` from a `VarSelect` containing variable
 /// expressions. Consumes the first `select_dims` dims of `width_shape`;
 /// unconsumed dims times `kind_width` form the returned element. A select
@@ -2995,14 +3079,7 @@ pub fn build_dynamic_bit_select(
             }
         })
         .collect::<Option<_>>()
-        .ok_or_else(|| {
-            let token = select
-                .0
-                .first()
-                .map(|e| e.comptime().token)
-                .unwrap_or_default();
-            SimulatorError::unsupported_description(&token)
-        })?;
+        .ok_or_else(|| unsupported_select(select))?;
 
     // Consumed = first select_dims dims (outermost), remaining = the rest (innermost).
     // elem_width = product of remaining dims * kind_width, except when the
@@ -3021,6 +3098,13 @@ pub fn build_dynamic_bit_select(
     };
 
     let num_elements: usize = consumed_dims.iter().product();
+    let limit = match select.2 {
+        Some(limit) if kind_width == 1 && select_dims == 1 => {
+            Some(u32::try_from(limit).map_err(|_| unsupported_select(select))?)
+        }
+        Some(_) => return Err(unsupported_select(select)),
+        None => None,
+    };
 
     if select_dims > 1 && select.1.is_none() {
         let dimensions: Vec<_> = consumed_dims.iter().copied().map(Some).collect();
@@ -3034,6 +3118,7 @@ pub fn build_dynamic_bit_select(
             elem_width,
             window: elem_width,
             num_elements,
+            limit,
         });
     }
 
@@ -3165,17 +3250,23 @@ pub fn build_dynamic_bit_select(
                 _ => {
                     // Non-constant or descending bounds: not representable
                     // in the (elem_width, window) model.
-                    let token = select
-                        .0
-                        .first()
-                        .map(|e| e.comptime().token)
-                        .unwrap_or_default();
-                    return Err(SimulatorError::unsupported_description(&token));
+                    return Err(unsupported_select(select));
                 }
             }
         }
         _ => (index_expr, elem_width),
     };
+
+    // A window that provably ends at or below the limit needs no clipping,
+    // which keeps the select on the plain compiled path.
+    let limit = limit.filter(|&limit| {
+        crate::ir::opt::dataflow::value_range(&index_expr)
+            .and_then(|(_, hi)| {
+                hi.checked_mul(elem_width as u128)?
+                    .checked_add(window as u128)
+            })
+            .is_none_or(|end| end > u128::from(limit))
+    });
 
     Ok(ProtoDynamicBitSelect {
         low_adjust: 0,
@@ -3184,6 +3275,7 @@ pub fn build_dynamic_bit_select(
         elem_width,
         window,
         num_elements,
+        limit,
     })
 }
 
@@ -3642,7 +3734,7 @@ fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) 
         ProtoExpression::StringBytes {
             x, dynamic_select, ..
         } => rec(x) && dyn_ok(dynamic_select),
-        ProtoExpression::StringConcat { elements, .. } => elements.iter().all(|(x, _)| rec(x)),
+        ProtoExpression::String { op, .. } => op.children().all(rec),
         ProtoExpression::Binary { x, y, .. } => rec(x) && rec(y),
         ProtoExpression::Concatenation { elements, .. } => elements.iter().all(|(x, _, _)| rec(x)),
         ProtoExpression::Ternary {
@@ -3876,6 +3968,7 @@ pub(crate) fn snapshot_selectors(
                     initial_values: vec![],
                     uniform_buffer: true,
                     string_width: None,
+                    nodump: false,
                 }),
                 elements: vec![super::variable::VariableElement {
                     native_bytes,
@@ -3989,6 +4082,7 @@ impl ProtoDynamicBitSelect {
             elem_width: self.elem_width,
             window: self.window,
             num_elements: self.num_elements,
+            limit: self.limit,
         }
     }
 
@@ -4000,12 +4094,14 @@ impl ProtoDynamicBitSelect {
             elem_width,
             window,
             num_elements,
+            limit,
         } = self;
         *low_adjust == other.low_adjust
             && *row_elements == other.row_elements
             && *elem_width == other.elem_width
             && *window == other.window
             && *num_elements == other.num_elements
+            && *limit == other.limit
             && index_expr.same_structure(&other.index_expr)
     }
 
@@ -4017,7 +4113,7 @@ impl ProtoDynamicBitSelect {
     }
 
     pub(crate) fn adjusted(&self) -> bool {
-        self.low_adjust != 0 || self.row_elements.is_some()
+        self.low_adjust != 0 || self.row_elements.is_some() || self.limit.is_some()
     }
 }
 
@@ -4039,7 +4135,7 @@ pub(crate) fn build_packed_range_select(
         .filter(|rows| *rows != 0)
         .ok_or_else(invalid)?;
     let row = build_linear_index_expr(context, shape, &air::VarIndex::new(select.0))?;
-    let local = air::VarSelect(vec![last], select.1);
+    let local = air::VarSelect(vec![last], select.1, None);
     let mut result = build_dynamic_read_select(context, row_type.width(), &local, 1, true)?;
     let elements = result.num_elements;
     let stride = elements
@@ -4409,6 +4505,16 @@ impl Conv<&air::Expression> for ProtoExpression {
                     if index.is_range() {
                         return Err(SimulatorError::unsupported_description(&comptime.token));
                     }
+                    // A constant the analyzer could not fold has no value to
+                    // start from: its value lives in SystemVerilog (`$sv::`,
+                    // or a `$define::` not given a numeric value).
+                    if let Some(var) = context.scope().analyzer_context.variables.get(id)
+                        && matches!(var.kind, air::VarKind::Param | air::VarKind::Const)
+                        && var.value.is_empty()
+                        && !comptime.r#type.is_string()
+                    {
+                        return Err(SimulatorError::unsupported_description(&var.token));
+                    }
                     let mut width = comptime.r#type.total_width().unwrap();
                     let mut expr_context: ExpressionContext = (&comptime.expr_context).into();
 
@@ -4474,9 +4580,10 @@ impl Conv<&air::Expression> for ProtoExpression {
                         .scope()
                         .variable_meta
                         .get(id)
-                        .unwrap()
+                        .ok_or_else(|| SimulatorError::unsupported_description(&comptime.token))?
                         .r#type
                         .clone();
+                    let limit = select.2;
                     let (select_val, dynamic_select) =
                         conv_packed_select(context, select, &var_type)?;
                     let use_4state = context.config.use_4state;
@@ -4508,7 +4615,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            var_full_width,
+                            limit.map_or(var_full_width, |limit| limit.min(var_full_width)),
                             width,
                             expr_context,
                             use_4state,
@@ -4552,7 +4659,7 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                         Ok(storage_bounded_read(
                             select_val,
-                            element_width,
+                            limit.map_or(element_width, |limit| limit.min(element_width)),
                             width,
                             expr_context,
                             use_4state,
@@ -4573,7 +4680,13 @@ impl Conv<&air::Expression> for ProtoExpression {
                 air::Factor::Value(comptime) => {
                     let value = comptime
                         .get_value()
-                        .map_err(|_| SimulatorError::unresolved_expression(&comptime.token))?
+                        .map_err(|_| {
+                            if comptime.r#type.kind == air::TypeKind::SystemVerilog {
+                                SimulatorError::unsupported_description(&comptime.token)
+                            } else {
+                                SimulatorError::unresolved_expression(&comptime.token)
+                            }
+                        })?
                         .clone();
                     let width = comptime
                         .r#type
@@ -4659,7 +4772,7 @@ impl Conv<&air::Expression> for ProtoExpression {
                             | ProtoExpression::Value { expr_context, .. }
                             | ProtoExpression::Unary { expr_context, .. }
                             | ProtoExpression::StringBytes { expr_context, .. }
-                            | ProtoExpression::StringConcat { expr_context, .. }
+                            | ProtoExpression::String { expr_context, .. }
                             | ProtoExpression::Resize { expr_context, .. }
                             | ProtoExpression::Binary { expr_context, .. }
                             | ProtoExpression::Concatenation { expr_context, .. }
@@ -4686,6 +4799,39 @@ impl Conv<&air::Expression> for ProtoExpression {
                     // A function body is shared by every caller, so an
                     // argument constant at only some call sites is a runtime
                     // value here; evaluating it would read a stale binding.
+                    air::SystemFunctionKind::Sformatf(inputs) => {
+                        let (format_str, args) = crate::ir::statement::extract_format_args(
+                            context,
+                            inputs,
+                            &call.comptime.token,
+                        )?;
+                        let width = crate::string_pool::HANDLE_WIDTH;
+                        let handle = ProtoExpression::String {
+                            op: StringOp::FunctionCall {
+                                func: StringFunc::Sformatf { format_str },
+                                args,
+                            },
+                            expr_context: ExpressionContext {
+                                width,
+                                signed: false,
+                            },
+                        };
+                        // Read as a string (`ProtoExpression::conv_for`) the
+                        // call is its handle; read as bits it is the bytes of
+                        // a text whose length is known only at run time.
+                        if call.comptime.r#type.is_string() {
+                            string_type_utils::cast(
+                                handle,
+                                None,
+                                false,
+                                "a bit operation",
+                                &call.comptime.token,
+                                (&call.comptime.expr_context).into(),
+                            )
+                        } else {
+                            Ok(handle)
+                        }
+                    }
                     air::SystemFunctionKind::IsUnknown(input)
                         if !context.config.use_4state || !input.0.comptime().is_const =>
                     {
@@ -5143,7 +5289,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                     expr_context,
                 })
             }
-            _ => panic!("unhandled Expression variant"),
+            air::Expression::ArrayLiteral(_, comptime) => {
+                Err(SimulatorError::unsupported_description(&comptime.token))
+            }
         }
     }
 }

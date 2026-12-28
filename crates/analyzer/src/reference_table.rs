@@ -635,7 +635,9 @@ impl ReferenceTable {
                     let mut args: Vec<_> = std::mem::take(&mut path.paths[i].arguments);
                     for param in params.iter().skip(n_args) {
                         //  apply default value
-                        args.push(param.1.default_value.as_ref().unwrap().clone());
+                        let mut arg = param.1.default_value.as_ref().unwrap().clone();
+                        arg.qualify_default_argument(&target_symbol, &namespace);
+                        args.push(arg);
                     }
 
                     for arg in args.iter_mut() {
@@ -814,11 +816,30 @@ impl ReferenceTable {
         }
 
         let target_namespace = &target.inner_namespace();
+        // A global function is emitted into the caller namespace, others stay
+        // where they are defined.
+        let caller = if is_global_func {
+            namespace
+        } else {
+            target_namespace
+        };
+        // A function belongs to the module, interface or package defining it, or
+        // to the caller if it is a global function. Select the symbol so that
+        // the instances of generic functions are affiliated with that component.
+        let affiliation = if matches!(target.kind, SymbolKind::Function(_)) {
+            affiliation_symbol
+        } else {
+            inst_symbol
+        };
+
         for path in &mut subordinate_paths {
             // check recursive reference
             if path.paths[0].base.text == target.token.text {
                 continue;
             }
+
+            let refers_global_function =
+                path.qualify_global_function_arguments(target_namespace, caller);
 
             path.apply_map(generic_maps);
             path.unalias(None);
@@ -826,13 +847,6 @@ impl ReferenceTable {
             // qualified from `target`'s inner namespace: the caller's namespace
             // neither sees `target`'s imports nor tells whether the referred
             // symbol lives in another project.
-            // A global function is emitted into the namespace that refers to
-            // it, so its arguments stay as written there. Qualifying them from
-            // the caller's namespace would prefix an argument seen through an
-            // import and break the match with the emitted mangled name.
-            let refers_global_function =
-                symbol_table::resolve((&path.generic_path(), target_namespace))
-                    .is_ok_and(|x| x.found.is_global_function());
             if !is_global_func && !refers_global_function {
                 path.append_namespace_path(target_namespace, &target.namespace);
             }
@@ -840,34 +854,36 @@ impl ReferenceTable {
             if let Ok(path_symbol) = symbol_table::resolve((&path.generic_path(), target_namespace))
             {
                 let ith = path.len() - 1;
-                if is_global_func {
-                    Self::insert_generic_instance(
-                        path,
-                        ith,
-                        namespace,
-                        &path_symbol.found,
-                        &mut generic_maps.to_vec(),
-                        affiliation_symbol,
-                    );
-                } else {
-                    // A generic function's own references belong to the
-                    // component the function instance belongs to, not to the
-                    // function instance: the emitter keeps an instance in a
-                    // generic component only if it is affiliated with it.
-                    let affiliation = if matches!(target.kind, SymbolKind::Function(_)) {
-                        affiliation_symbol
-                    } else {
-                        inst_symbol
-                    };
-                    Self::insert_generic_instance(
-                        path,
-                        ith,
-                        target_namespace,
-                        &path_symbol.found,
-                        &mut generic_maps.to_vec(),
-                        affiliation,
-                    );
+                if is_global_func && refers_global_function {
+                    // The calls in a global function are recorded as written,
+                    // without the inferred and default arguments.
+                    if generic_inference_table::apply_inferred_args(path, &path_symbol.found)
+                        == generic_inference_table::InferredApply::Applied
+                    {
+                        for arg in &mut path.paths[ith].arguments {
+                            arg.apply_map(generic_maps);
+                        }
+                    }
+                    let params = path_symbol.found.generic_parameters();
+                    let n_args = path.paths[ith].arguments.len();
+                    for (_, param) in params.iter().skip(n_args) {
+                        let Some(default) = &param.default_value else {
+                            break;
+                        };
+                        let mut arg = default.clone();
+                        arg.qualify_default_argument(&path_symbol.found, caller);
+                        arg.unalias(None);
+                        path.paths[ith].arguments.push(arg);
+                    }
                 }
+                Self::insert_generic_instance(
+                    path,
+                    ith,
+                    caller,
+                    &path_symbol.found,
+                    &mut generic_maps.to_vec(),
+                    affiliation,
+                );
             }
         }
     }
@@ -1206,6 +1222,11 @@ thread_local!(static REFERENCE_TABLE: RefCell<ReferenceTable> = RefCell::new(Ref
 
 pub fn add(cand: ReferenceCandidate) {
     REFERENCE_TABLE.with(|f| f.borrow_mut().add(cand))
+}
+
+pub fn clear() {
+    EXPANDED.with(|e| e.borrow_mut().clear());
+    REFERENCE_TABLE.with(|f| *f.borrow_mut() = ReferenceTable::new());
 }
 
 /// Returns the current number of pending candidates. Used as a watermark

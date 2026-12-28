@@ -68,6 +68,11 @@ fn enum_conversion() {
     let err = Mode::from_value(&Value::from_u64(3, 2)).unwrap_err();
     assert!(err.to_string().contains("3 is no value of enum `Mode`"));
     assert_eq!(Value::from(Mode::Idle), Value::from_u64(1, 2));
+    // `TryFrom` goes by the value, not by its width.
+    assert_eq!(Mode::try_from(&Value::from_u64(2, 32)).unwrap(), Mode::Busy);
+    let err = Mode::try_from(&Value::from_u64(3, 32)).unwrap_err();
+    assert!(err.to_string().contains("3 is no value of enum `Mode`"));
+    assert!(Mode::try_from(&Value::from_u64(6, 32)).is_err());
     // The variants are listed with their values, in declaration order.
     assert_eq!(Mode::VARIANTS, &[(Mode::Idle, 1), (Mode::Busy, 2)]);
     fn values<T: Enum>() -> Vec<u128> {
@@ -89,6 +94,9 @@ fn struct_layout() {
     assert_eq!((words[1] >> 10) & 0xfff, 0x321);
     assert_eq!((words[1] >> 6) & 0xf, 0b1110); // delta
     assert_eq!(BusConfig::from_value(&value).unwrap(), config());
+    assert_eq!(BusConfig::try_from(&value).unwrap(), config());
+    let wide = Value::from_bits(words.into(), Default::default(), 160);
+    assert_eq!(BusConfig::try_from(&wide).unwrap(), config());
 
     // An invalid enum value names the field.
     let mut words = value.as_slice().to_vec();

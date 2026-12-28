@@ -25,7 +25,6 @@ use crate::ir::variable::{VarOffset, native_bytes};
 use crate::ir::write_log::WriteLogBuffer;
 use crate::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One gated range `[lo, hi)` of an event's top-level statements.
 #[derive(Clone, Debug)]
@@ -59,6 +58,8 @@ pub(crate) const GATE_IDLE: usize = 0;
 pub(crate) const GATE_HELD: usize = 1;
 /// The gate is off: its range runs unchecked until the period below passes.
 pub(crate) const GATE_OFF: usize = 2;
+/// Check mode: a skipped fire, run anyway, wrote something.
+pub(crate) const GATE_WRONG_SKIP: usize = 3;
 /// The dirty streak while on, the fires since turning off while off.
 pub(crate) const GATE_COUNT: usize = 4;
 /// The off period, doubled each time the gate turns off again.
@@ -146,8 +147,8 @@ pub(crate) fn enabled() -> bool {
     std::env::var("VERYL_EVENT_GATE").as_deref() != Ok("0")
 }
 
-/// `VERYL_EVENT_GATE_CHECK=1`: a gate that would skip runs its range anyway
-/// and reports the first run that wrote something (a wrong skip).  Emit-time,
+/// `VERYL_EVENT_GATE_CHECK=1`: a gate that would skip runs its range anyway,
+/// and a run that wrote something (a wrong skip) fails the step.  Emit-time,
 /// so it changes the generated C.
 pub(crate) fn check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -189,8 +190,8 @@ fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
                 expr_reads(&d.index_expr, out);
             }
         }
-        ProtoExpression::StringConcat { elements, .. } => {
-            for (x, _) in elements {
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
                 expr_reads(x, out);
             }
         }
@@ -959,8 +960,6 @@ pub struct RtEventGate {
     cone: String,
     /// The gates nested in this one, in range order.
     pub children: Vec<usize>,
-    /// Check mode: this gate's wrong skip has been reported.
-    said: AtomicBool,
 }
 
 /// One event's gates; `roots` are the ones nested in no other.
@@ -982,6 +981,18 @@ pub enum GateEntry {
 }
 
 impl RtEventGates {
+    /// Check mode: the cone of a gate flagged by `check_skip` or its C
+    /// counterpart.
+    ///
+    /// # Safety
+    /// `comb` must be valid for every gate's state.
+    pub unsafe fn wrong_skip(&self, comb: *const u8) -> Option<&str> {
+        self.gates
+            .iter()
+            .find(|g| unsafe { *comb.add(g.state_off + GATE_WRONG_SKIP) } != 0)
+            .map(|g| g.cone.as_str())
+    }
+
     /// Partial overlaps never reach here (the planner drops them), so the
     /// ranges nest.
     pub fn new<'a>(gates: impl Iterator<Item = (&'a EventGate, (usize, usize))>) -> Self {
@@ -1011,7 +1022,6 @@ impl RtEventGates {
                 out_comb: g.out_comb.clone(),
                 cone: g.cone.clone(),
                 children: Vec::new(),
-                said: AtomicBool::new(false),
             });
             open.push(idx);
         }
@@ -1169,7 +1179,7 @@ impl RtEventGate {
     }
 
     /// Check mode: a `Skip` ran its range anyway from the log counts `n0` /
-    /// `w0`; report the first such run that wrote something.
+    /// `w0`; flag the gate when the run wrote something.
     ///
     /// # Safety
     /// As `exit`.
@@ -1182,11 +1192,9 @@ impl RtEventGate {
         w0: u32,
     ) {
         let wrote = unsafe { !(log_unchanged(ff, log, n0, w0) && self.out_comb_held(comb)) };
-        if wrote && !self.said.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "[event_gate] WRONG SKIP gate {} (per-statement path)",
-                self.cone
-            );
+        if wrote {
+            let (eg, _) = unsafe { self.state(comb) };
+            unsafe { *eg.add(GATE_WRONG_SKIP) = 1 };
         }
     }
 

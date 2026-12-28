@@ -252,7 +252,7 @@ impl ProtoExternalComponent {
             input: dir != PortDescDir::Output,
             group: None,
             member: None,
-            event_var: member.event_var.map(|id| (id, 0)),
+            event_var: member.event_var,
             is_clock: dir == PortDescDir::Clock,
             is_reset: dir == PortDescDir::Reset,
             width: member.desc.width,

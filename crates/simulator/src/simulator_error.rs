@@ -54,7 +54,7 @@ pub enum SimulatorError {
         severity(Error),
         code(undetermined_width),
         help(
-            "this is usually a width derived from an external SystemVerilog item (`$sv::`), whose value the simulator can't see"
+            "this is usually a width derived from an external SystemVerilog item (`$sv::`, or `$define::` not given a numeric value), whose value the simulator can't see"
         )
     )]
     #[error("width of {subject} can't be determined by the simulator")]

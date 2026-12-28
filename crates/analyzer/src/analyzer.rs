@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, ExceedLimitKind};
 use crate::attribute_table;
 use crate::comb_loop_detect;
+use crate::connect_operation_table;
 use crate::conv::{Context, Conv};
 use crate::definition_table;
 use crate::driver_check;
@@ -340,7 +341,10 @@ impl Analyzer {
     pub fn clear(&self) {
         attribute_table::clear();
         crate::component_manifest_table::clear();
+        connect_operation_table::clear();
+        definition_table::clear();
         msb_table::clear();
+        reference_table::clear();
         // `symbol_table::clear` also resets the scope arena (it re-registers
         // builtins that intern their scopes), keeping the two tables in sync.
         symbol_table::clear();
@@ -348,6 +352,7 @@ impl Analyzer {
         resolved_type_table::clear();
         generic_inference_table::clear();
         reset_value_table::clear();
+        unsafe_table::clear();
         doc_comment_table::clear();
     }
 }

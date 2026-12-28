@@ -1,4 +1,5 @@
 use super::*;
+use crate::analyzer_error::InvalidSelectKind;
 use crate::ir::{Component, Declaration, Statement};
 use crate::value::Value;
 
@@ -60,16 +61,19 @@ fn conditional_array_parameter_checks_known_condition() {
 
 #[test]
 fn array_slice_narrow_constant_index_preserves_valid_elements() {
+    // `None`: the slice reaches below element 0 and is rejected.
     for kind in ["logic", "bit"] {
         for (select, valid) in [
-            ("1'b0-:2", [false, true]),
-            ("4'b0-:2", [false, true]),
-            ("32'b0-:2", [false, true]),
-            ("64'b0-:2", [false, true]),
-            ("65'b0-:2", [false, true]),
-            ("1'sb1+:2", [false, true]),
-            ("1'sb1 step 2", [false, false]),
-            ("1'b1-:2", [true, true]),
+            ("1'b0-:2", None),
+            ("4'b0-:2", None),
+            ("32'b0-:2", None),
+            ("64'b0-:2", None),
+            ("65'b0-:2", None),
+            ("1'sb1+:2", None),
+            ("1'sb1 step 2", None),
+            ("1'b1-:2", Some([true, true])),
+            ("65'b1-:2", Some([true, true])),
+            ("2'sb01+:2", Some([true, true])),
         ] {
             let code = format!(
                 r#"
@@ -92,6 +96,19 @@ module Top(o: output {kind}<8>) {{
             errors.extend(Analyzer::analyze_post_pass1());
             errors.extend(analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
             errors.extend(Analyzer::analyze_post_pass2(&ir));
+            let Some(valid) = valid else {
+                assert!(
+                    matches!(
+                        errors[..],
+                        [AnalyzerError::InvalidSelect {
+                            kind: InvalidSelectKind::BelowZero { .. },
+                            ..
+                        }]
+                    ),
+                    "{kind}, {select}: {errors:#?}"
+                );
+                continue;
+            };
             assert!(errors.is_empty(), "{kind}, {select}: {errors:#?}");
 
             let Component::Module(module) = &ir.components[0] else {

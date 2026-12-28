@@ -190,6 +190,85 @@ fn hier_ref_get_var_hierarchical_path() {
     }
 }
 
+/// `Simulator::get_var` addresses an instance in a generate block by its full
+/// path, as testbench references do, and not by the instance name alone, which
+/// its siblings share.
+#[test]
+fn get_var_through_generate_blocks() {
+    let code = r#"
+    module Leaf #(
+        param V: u32 = 0,
+    ) (
+        clk: input  clock   ,
+        x  : input  logic<8>,
+        o  : output logic<8>,
+    ) {
+        // A register: the storage of a net nothing reads may be stale.
+        var v: logic<8>;
+        always_ff {
+            v = x + V;
+        }
+        assign o = v;
+    }
+    module Mid (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+    ) {
+        for i in 0..2 :g {
+            for j in 0..2 :h {
+                inst u: Leaf #(V: i * 2 + j) (clk, x, o: o[i * 2 + j]);
+            }
+        }
+    }
+    module Top (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+        p  : output logic<8>    ,
+        q  : output logic<8>    ,
+    ) {
+        inst m: Mid (clk, x, o);
+        if 1 == 1 :c {
+            inst u: Leaf #(V: 4) (clk, x, o: p);
+        }
+        inst u: Leaf #(V: 5) (clk, x, o: q);
+    }
+    "#;
+    let paths = [
+        ("m.g[0].h[0].u", 0),
+        ("m.g[0].h[1].u", 1),
+        ("m.g[1].h[0].u", 2),
+        ("m.g[1].h[1].u", 3),
+        ("c.u", 4),
+        ("u", 5),
+    ];
+    for config in Config::all() {
+        let ir = analyze_top(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x10, 8, false));
+        let clk = sim.get_clock("clk").unwrap();
+        sim.step(&clk);
+        for (path, offset) in paths {
+            assert_eq!(
+                sim.get_var(&format!("{path}.v")),
+                Some(Value::new(0x10 + offset, 8, false)),
+                "{path} config={config:?}"
+            );
+        }
+        for path in [
+            "m.u.v",
+            "m.g[0].u.v",
+            "m.h[0].u.v",
+            "m.g[2].h[0].u.v",
+            "m.g[0].h[0].v",
+            "g[0].h[0].u.v",
+        ] {
+            assert_eq!(sim.get_var(path), None, "{path} config={config:?}");
+        }
+    }
+}
+
 #[test]
 fn hier_ref_no_shadowing_by_nested_inst_name() {
     // A testbench-local struct variable that happens to share its name with
@@ -1443,10 +1522,12 @@ fn hier_ref_runtime_select_past_the_variable() {
         inst clk: $tb::clock_gen;
         inst rst: $tb::reset_gen(clk);
 
-        var din: logic<4>;
-        var idx: logic<2>;
-        var g  : logic<24> [8];
-        var e  : logic<24> [4];
+        var din : logic<4>;
+        var idx : logic<2>;
+        #[allow(unused_variable)]
+        var past: logic<3>;
+        var g   : logic<24> [8];
+        var e   : logic<24> [4];
 
         inst dut: Top (clk, rst, din);
 
@@ -1457,6 +1538,7 @@ fn hier_ref_runtime_select_past_the_variable() {
             // Read out of the DUT so the index is not comptime: that is what
             // puts the select on the runtime-index build site.
             idx = dut.u_sub.sel;
+            past = 0;
             for i in 0..8 {{
                 g[i] = dut.u_sub.wide[24 * i+:24];
             }}
@@ -1478,11 +1560,15 @@ fn hier_ref_runtime_select_past_the_variable() {
 
     // Compared straight out of the read: a stored copy would already have
     // dropped the x that tells a clipped read from an unbounded one.
+    // A runtime index: a loop index past the variable is rejected by the
+    // analyzer as out of range for every value.
     let exact = r#"for i in 4..8 {
-                $assert(dut.u_sub.wide[24 * i+:24] == 24'h0, "wholly past");
+                past = i;
+                $assert(dut.u_sub.wide[24 * past+:24] == 24'h0, "wholly past");
             }
             for i in 2..4 {
-                $assert(dut.u_sub.arr[idx][24 * i+:24] == 24'h0, "element wholly past");
+                past = i;
+                $assert(dut.u_sub.arr[idx][24 * past+:24] == 24'h0, "element wholly past");
             }"#;
 
     let mut ran = (0, 0);

@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, InvalidSelectKind};
 use crate::conv::Context;
 use crate::conv::utils::get_component;
+use crate::ir::select_range::part_select_out_of_range;
 use crate::ir::{
     Component, Expression, Factor, IrResult, Op, Shape, ShapeRef, Signature, VarIndex, VarPath,
     VarSelect, VarSelectOp,
@@ -10,6 +11,7 @@ use crate::literal::TypeLiteral;
 use crate::symbol::ClockDomain;
 use crate::symbol::{Direction, SymbolId};
 use crate::value::Value;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 use veryl_parser::resource_table::StrId;
@@ -133,11 +135,19 @@ impl PartSelectPath {
 
         let mut consumed_dims = 0;
         let mut containing_part = None;
+        let last = self.part_select.len();
         for (part, r#type) in std::iter::once(&self.base)
             .chain(self.part_select.iter().map(|part| &part.r#type))
             .enumerate()
         {
-            consumed_dims += r#type.width.dims();
+            let selects_below_member = part == last
+                && select.0.len().saturating_sub(consumed_dims) > r#type.width.dims()
+                && (r#type.is_struct_union() || r#type.is_enum());
+            consumed_dims += if selects_below_member {
+                member_select_type(r#type).width.dims()
+            } else {
+                r#type.width.dims()
+            };
             if prefix_len < consumed_dims {
                 containing_part = Some(part);
                 break;
@@ -150,7 +160,7 @@ impl PartSelectPath {
             path: self.path.clone(),
             part_select: self.part_select[..containing_part].to_vec(),
         };
-        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None);
+        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
         let (high, low) = prefix_path
             .to_base_select(context, &prefix_select)?
             .eval_value(context, &self.base, false)?;
@@ -197,6 +207,11 @@ impl PartSelectPath {
             (None, None)
         };
 
+        let range_part = select
+            .1
+            .as_ref()
+            .zip(select.0.last())
+            .map(|((op, width), lead)| (op, lead, width));
         let mut select = select.0.as_slice();
         if range_select.is_some() {
             select = &select[0..select.len() - 1];
@@ -214,6 +229,17 @@ impl PartSelectPath {
 
         for (i, x) in part_select.enumerate() {
             let has_sub_part = i != (len - 1);
+            let x = if !has_sub_part
+                && select.len() + usize::from(range_select.is_some()) > x.r#type.width.dims()
+                && (x.r#type.is_struct_union() || x.r#type.is_enum())
+            {
+                Cow::Owned(PartSelect {
+                    pos: x.pos,
+                    r#type: member_select_type(&x.r#type),
+                })
+            } else {
+                Cow::Borrowed(x)
+            };
             let dims = x.r#type.width.dims();
             let select_dims = select.len().min(dims);
             let remaining_dims = dims - select_dims;
@@ -310,6 +336,20 @@ impl PartSelectPath {
             // Bounds-check a bit-select range against the deepest member's
             // innermost dimension, the same modulo-wrap hazard as an index.
             if !has_sub_part
+                && let Some((op, lead, width)) = range_part
+                && !matches!(op, VarSelectOp::Colon)
+                && let Some(Some(size)) = remaining_width.first().copied()
+                && let Some(op_width) = range_op_width
+                && let Some(kind) = part_select_out_of_range(context, op, lead, op_width, size)
+            {
+                let mut range = lead.token_range();
+                range.set_end(width.token_range());
+                context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                return None;
+            }
+            if !has_sub_part
+                && let Some((op, _, _)) = range_part
+                && matches!(op, VarSelectOp::Colon)
                 && let Some((range_beg, range_end)) = &range_select
                 && let Some(Some(size)) = remaining_width.first().copied()
             {
@@ -371,6 +411,15 @@ impl PartSelectPath {
         }
 
         if let Some((pos, width, range_width)) = pos_width {
+            let limit = range_select
+                .as_ref()
+                .and_then(|_| {
+                    let mut pos = pos.clone();
+                    pos.eval_comptime(context, None);
+                    pos.eval_value(context)?.to_usize()
+                })
+                .and_then(|pos| pos.checked_add(width))
+                .filter(|limit| Some(*limit) < self.base.total_width());
             let single = width == 1;
             // `low +: select_width` keeps a dynamic base's width; `[beg:end]`
             // loses it in the simulator's dynamic-select folding.
@@ -460,13 +509,17 @@ impl PartSelectPath {
             end.eval_comptime(context, None);
 
             if single {
-                Some(VarSelect(vec![beg], None))
+                Some(VarSelect(vec![beg], None, None))
             } else if let Some(w) = select_width {
                 let w = Expression::create_value(Value::new(w as u64, 32, false), token);
-                Some(VarSelect(vec![end], Some((VarSelectOp::PlusColon, w))))
+                Some(VarSelect(
+                    vec![end],
+                    Some((VarSelectOp::PlusColon, w)),
+                    limit,
+                ))
             } else {
                 // Colon fallback: width unavailable, so constant bounds only.
-                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end))))
+                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end)), None))
             }
         } else {
             None
@@ -500,6 +553,24 @@ fn repeatable_coordinate(expression: &Expression) -> bool {
         }
         _ => false,
     }
+}
+
+fn member_select_type(r#type: &Type) -> Type {
+    let mut r#type = r#type.clone();
+    if r#type.is_enum() {
+        r#type.flatten_struct_union_enum();
+    } else {
+        let mut dims = r#type.width.as_slice().to_vec();
+        dims.push(r#type.kind.width());
+        r#type.kind = if r#type.is_2state() {
+            TypeKind::Bit
+        } else {
+            TypeKind::Logic
+        };
+        r#type.signed = false;
+        r#type.set_concrete_width(Shape::new(dims));
+    }
+    r#type
 }
 
 fn const_usize(context: &mut Context, x: &Expression) -> Option<usize> {
@@ -1942,7 +2013,7 @@ mod tests {
                 Expression::create_value(Value::new(end as u64, 32, false), token),
             )
         });
-        let select = VarSelect(expr, end);
+        let select = VarSelect(expr, end, None);
 
         let mut context = Context::default();
         let expr = path.to_base_select(&mut context, &select);

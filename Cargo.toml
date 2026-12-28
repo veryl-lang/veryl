@@ -86,7 +86,7 @@ toml                = "1.1.2"
 twox-hash           = {version = "2.1", default-features = false, features = ["xxhash3_128", "alloc"]}
 url                 = {version = "2.5", features = ["serde"]}
 vcd                 = "0.7.0"
-walkdir             = "2.5.0"
+walkdir             = "3.1.0"
 
 [workspace.metadata.release]
 tag = false

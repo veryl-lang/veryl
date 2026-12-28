@@ -460,6 +460,8 @@ impl<'a> Builder<'a> {
             SystemFunctionKind::Bits(_)
             | SystemFunctionKind::Size(..)
             | SystemFunctionKind::Clog2(_)
+            | SystemFunctionKind::Sformatf(_)
+            | SystemFunctionKind::Sformat(..)
             | SystemFunctionKind::Finish => {}
         }
     }

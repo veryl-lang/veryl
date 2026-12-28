@@ -106,6 +106,8 @@ pub struct Ir {
     /// Number of eval_comb passes needed for full convergence.
     /// Pre-computed from backward edges in the sorted comb statement list.
     pub required_comb_passes: usize,
+    /// See [`Ir::skip_settle_converge_check`].
+    settle_converge_check_skipped: bool,
     /// FF write site table: compile-time metadata for each FF write site,
     /// built at ProtoModule conv time.  Consumed by phases that need to
     /// reason about FF writes statically (write-log buffer sizing, NBA
@@ -303,6 +305,7 @@ impl Ir {
             event_jit_ff_marked: module.event_jit_ff_marked,
             comb_statements: module.comb_statements,
             required_comb_passes: module.required_comb_passes,
+            settle_converge_check_skipped: false,
             write_log_buffer: {
                 let (narrow_cap, wide_cap) = write_log_capacity(&module.site_table);
                 Box::new(write_log::WriteLogBuffer::with_capacity(
@@ -506,7 +509,7 @@ impl Ir {
             let here = if prefix.is_empty() {
                 m.name.to_string()
             } else {
-                format!("{prefix}.{}", m.name)
+                format!("{prefix}.{}", m.qualified_name())
             };
             for var in m.variables.values() {
                 for (i, &p) in var.current_values.iter().enumerate() {
@@ -729,7 +732,7 @@ impl Ir {
             self.seed_hier_partitions();
             self.run_chunked_settle(mask_cache, status, profile);
         }
-        if settle_converge_check() {
+        if settle_converge_check() && !self.settle_converge_check_skipped {
             self.check_settled(mask_cache, settled);
         }
         // A dataflow settle leaves chunk-local bytes stale on purpose.
@@ -777,6 +780,15 @@ impl Ir {
                 self.var_name_at(VarOffset::Comb(i as isize))
             );
         }
+    }
+
+    /// Leaves this design out of `VERYL_SETTLE_CONVERGE_CHECK`, for a design
+    /// known to read in an `always_comb` what a later statement of it writes:
+    /// such a read sees the value from before the block ran (IEEE 1800
+    /// 9.2.2.2), so another pass may legitimately change it.
+    #[doc(hidden)]
+    pub fn skip_settle_converge_check(&mut self) {
+        self.settle_converge_check_skipped = true;
     }
 
     /// `VERYL_SETTLE_CONVERGE_CHECK=1`: one extra pass must change nothing.
@@ -835,15 +847,19 @@ impl Ir {
             if a != b && !localized(i) {
                 if dataflow {
                     panic!(
-                        "dataflow settle did not converge ({}): comb byte {i} changed \
-                         {a:#x} -> {b:#x} on an extra pass",
+                        "dataflow settle did not converge ({}): comb byte {i} ({:?}) changed \
+                         {a:#x} -> {b:#x} on an extra pass{READ_AHEAD_HINT}",
                         self.name,
+                        self.var_name_at(VarOffset::Comb(i as isize)),
                     );
                 }
                 panic!(
-                    "settle did not converge in {} pass(es) ({}): comb byte {i} changed \
-                     {a:#x} -> {b:#x} on an extra pass -- required_comb_passes is too low",
-                    self.required_comb_passes, self.name,
+                    "settle did not converge in {} pass(es) ({}): comb byte {i} ({:?}) changed \
+                     {a:#x} -> {b:#x} on an extra pass -- required_comb_passes is too low\
+                     {READ_AHEAD_HINT}",
+                    self.required_comb_passes,
+                    self.name,
+                    self.var_name_at(VarOffset::Comb(i as isize)),
                 );
             }
         }
@@ -1482,7 +1498,11 @@ impl Ir {
                 }
             }
             for child in module.children() {
-                if let Some(n) = find(&child, addr, &format!("{prefix}{}.", child.name)) {
+                if let Some(n) = find(
+                    &child,
+                    addr,
+                    &format!("{prefix}{}.", child.qualified_name()),
+                ) {
                     return Some(n);
                 }
             }
@@ -1613,6 +1633,9 @@ fn write_log_capacity(site_table: &site_table::SiteTable) -> (usize, usize) {
     let wide_cap = if any_wide { wide.max(64) } else { 0 };
     (narrow_cap, wide_cap)
 }
+
+const READ_AHEAD_HINT: &str = " (or an always_comb reads a variable before a later statement of it \
+     writes it, which another pass legitimately changes)";
 
 /// `VERYL_SETTLE_CONVERGE_CHECK=1` — see [`Ir::check_settled`].  Read once:
 /// `settle_comb` runs every cycle.

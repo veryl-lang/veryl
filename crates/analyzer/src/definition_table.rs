@@ -173,3 +173,7 @@ pub fn export_in_window(start: usize, end: usize) -> Vec<(DefinitionId, Definiti
 pub fn drop(path: PathId, prj: Option<StrId>) {
     DEFINITION_TABLE.with(|f| f.borrow_mut().drop(path, prj))
 }
+
+pub fn clear() {
+    DEFINITION_TABLE.with(|f| f.borrow_mut().table.clear())
+}

@@ -253,6 +253,8 @@ pub struct Variable {
     /// simulation starts. Only the wave dumper reads it, to declare the
     /// variable as its text.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 impl fmt::Display for Variable {
@@ -310,6 +312,8 @@ pub struct VariableShape {
     /// that an operation on its bits sees; `None` when the length of its text
     /// is not known before the simulation starts.
     pub string_width: Option<usize>,
+    /// Left out of a dumped waveform (`#[nodump]`).
+    pub nodump: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +501,12 @@ fn collect_string_assigns<'a>(
                 unknown.insert(dst.id);
             }
         }
+        // A formatted text is known only once the call runs.
+        air::Statement::SystemFunctionCall(x) => {
+            if let air::SystemFunctionKind::Sformat(output, _) = &x.kind {
+                unknown.extend(output.local().iter().map(|x| x.id));
+            }
+        }
         air::Statement::Assign(x) => {
             for dst in &x.dst {
                 if variables.get(&dst.id).is_some_and(|v| v.r#type.is_string()) {
@@ -544,6 +554,12 @@ fn string_expr_width(
                 *widths.get(id).unwrap()
             }
             air::Factor::HierVariable(x) if x.comptime.r#type.is_string() => None,
+            // A formatted text is known only once the call runs.
+            air::Factor::SystemFunctionCall(x)
+                if matches!(x.kind, air::SystemFunctionKind::Sformatf(_)) =>
+            {
+                None
+            }
             air::Factor::FunctionCall(call)
                 if let Some(body) = functions
                     .get(&call.id)
@@ -743,6 +759,7 @@ pub fn create_variable_meta(
                 initial_values,
                 uniform_buffer,
                 string_width,
+                nodump: v.nodump,
             }),
             elements,
         };
@@ -791,9 +808,61 @@ pub struct ModuleVariableMeta {
     /// Generate-block prefix addressing this node (e.g. `["g_leaf[0]"]`), from
     /// `air::InstDeclaration::hierarchy`; empty for a plain instance or the top.
     pub hierarchy: Vec<StrId>,
+    /// A `#[test]` / `#[testbench]` module, whose variables no pass may leave
+    /// stale (see `test_module_storage`).
+    pub is_test: bool,
     pub variable_meta: HashMap<VarId, VariableMeta>,
     /// Shared: tests reusing a subtree share its metadata too.
     pub children: std::sync::Arc<Vec<ModuleVariableMeta>>,
+    /// The instance and everything below it are left out of a dumped
+    /// waveform (`#[nodump]`).
+    pub nodump: bool,
+}
+
+/// The storage of every variable of the `#[test]` / `#[testbench]` modules at
+/// or below a module, itself described by `is_test` and `variable_meta`.  A
+/// testbench component reads it by path at any time of the run, which no
+/// statement shows, so every pass that could leave it stale must keep it.  The
+/// other modules' variables are not covered.
+pub fn test_module_storage(
+    is_test: bool,
+    variable_meta: &HashMap<VarId, VariableMeta>,
+    children: &[ModuleVariableMeta],
+) -> HashSet<VarOffset> {
+    let mut ret = HashSet::default();
+    let mut add = |meta: &HashMap<VarId, VariableMeta>| {
+        for meta in meta.values() {
+            ret.extend(meta.elements.iter().map(|x| x.current));
+        }
+    };
+    if is_test {
+        add(variable_meta);
+    }
+    let mut stack: Vec<_> = children.iter().collect();
+    while let Some(x) = stack.pop() {
+        if x.is_test {
+            add(&x.variable_meta);
+        }
+        stack.extend(x.children.iter());
+    }
+    ret
+}
+
+impl ModuleVariableMeta {
+    /// The instance's name below its parent, generate blocks included.
+    pub fn qualified_name(&self) -> String {
+        qualified_name(&self.hierarchy, self.name)
+    }
+}
+
+fn qualified_name(hierarchy: &[StrId], name: StrId) -> String {
+    let mut ret = String::new();
+    for x in hierarchy {
+        ret.push_str(&x.to_string());
+        ret.push('.');
+    }
+    ret.push_str(&name.to_string());
+    ret
 }
 
 /// Hierarchical variable tree with resolved pointers into the flat buffers.
@@ -803,6 +872,8 @@ pub struct ModuleVariableMeta {
 #[derive(Clone, Debug)]
 pub struct ModuleVariables {
     pub name: StrId,
+    /// See `ModuleVariableMeta::hierarchy`.
+    pub hierarchy: Vec<StrId>,
     pub variables: HashMap<VarId, Variable>,
     children: std::sync::Arc<Vec<ModuleVariableMeta>>,
     ff_base: *mut u8,
@@ -841,11 +912,13 @@ impl ModuleVariables {
                     current_values,
                     next_values,
                     string_width: meta.string_width,
+                    nodump: meta.nodump,
                 },
             );
         }
         Self {
             name: meta.name,
+            hierarchy: meta.hierarchy.clone(),
             variables,
             children: std::sync::Arc::clone(&meta.children),
             ff_base,
@@ -954,6 +1027,40 @@ impl ModuleVariables {
     pub fn children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
         self.children
             .iter()
+            .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
+    }
+
+    /// See `ModuleVariableMeta::qualified_name`.
+    pub fn qualified_name(&self) -> String {
+        qualified_name(&self.hierarchy, self.name)
+    }
+
+    /// The variables `path` names, here or through child instances.  An
+    /// instance in a generate block is addressed by its full path
+    /// (`dut.g[0].u.x`), as testbench references address it.  Scopes of one
+    /// module may hold variables of the same path, so there can be several.
+    pub fn find_variables(&self, path: &VarPath) -> Vec<Variable> {
+        let mut ret = vec![];
+        for child in self.children.iter() {
+            if let Some(n) = air::qualified_prefix_len(&child.hierarchy, child.name, &path.0)
+                && n < path.0.len()
+            {
+                let child = ModuleVariables::new(child, self.ff_base, self.comb_base);
+                ret.extend(child.find_variables(&VarPath::from_slice(&path.0[n..])));
+            }
+        }
+        ret.extend(self.variables.values().filter(|x| x.path == *path).cloned());
+        ret
+    }
+
+    /// The children that belong in a dumped waveform. `#[nodump]` instances
+    /// are skipped on the metadata, before their variables are resolved: a
+    /// large simulation-only memory would otherwise be built just to be
+    /// thrown away.
+    pub(crate) fn dumped_children(&self) -> impl Iterator<Item = ModuleVariables> + '_ {
+        self.children
+            .iter()
+            .filter(|m| !m.nodump)
             .map(|m| ModuleVariables::new(m, self.ff_base, self.comb_base))
     }
 

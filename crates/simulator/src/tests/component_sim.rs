@@ -5495,6 +5495,9 @@ fn method_reference_arguments_must_name_variables() {
         var x: logic<4, 8>;
         var y: logic<4, 8>;
 
+        inst buses: PairIf [2];
+        var n: u32;
+
         inst c: $comp::ref_probe ( clk );
 
         initial {
@@ -5502,6 +5505,9 @@ fn method_reference_arguments_must_name_variables() {
             c.drive(y[0]);
             c.probe(bus.tb);
             c.attach(x);
+            n = 1;
+            c.attach(buses[n].tb);
+            c.attach(buses.tb);
             $finish();
         }
     }
@@ -5513,6 +5519,8 @@ fn method_reference_arguments_must_name_variables() {
         "argument 1 of method `drive` takes a reference: pass a variable, without an expression or a select",
         "argument 1 of method `probe` takes a reference: pass a variable, not a modport",
         "argument 1 of method `attach` takes a reference: pass a modport",
+        "interface instance select must be an elaboration-time constant",
+        "argument 1 of method `attach` takes a reference: pass a modport of an interface instance or of an element of an interface array",
     ] {
         assert!(text.contains(what), "missing `{what}` in:\n{text}");
     }
@@ -5886,6 +5894,58 @@ fn method_modport_clock_and_reset_members_fire_hooks() {
 }
 
 #[test]
+fn method_modport_clock_and_reset_members_of_interface_array_elements() {
+    // The clock and the reset members of an element of an interface array
+    // fire the hooks on that element's edges only.
+    let code = r#"
+    interface ClkIf {
+        var clk   : clock   ;
+        var rst   : reset   ;
+        var clocks: logic<8>;
+        var resets: logic<8>;
+
+        modport tb {
+            clk   : input ,
+            rst   : input ,
+            clocks: output,
+            resets: output,
+        }
+    }
+
+    #[test(comp_test)]
+    module comp_test {
+        inst clk0: $tb::clock_gen;
+        inst clk1: $tb::clock_gen;
+        inst rst0: $tb::reset_gen (clk: clk0);
+        inst rst1: $tb::reset_gen (clk: clk1);
+        inst bus : ClkIf [2];
+        assign bus[0].clk = clk0;
+        assign bus[0].rst = rst0;
+        assign bus[1].clk = clk1;
+        assign bus[1].rst = rst1;
+
+        inst c0: $comp::bus_clock_watch;
+        inst c1: $comp::bus_clock_watch;
+
+        initial {
+            c0.attach(bus[0].tb);
+            c1.attach(bus[1].tb);
+            rst0.assert(2);
+            rst1.assert(1);
+            clk0.next(3);
+            clk1.next(4);
+            $assert(bus[0].resets == 2, "on_reset on the edges of bus[0]'s reset window");
+            $assert(bus[0].clocks == 3, "on_clock on bus[0]'s edges only");
+            $assert(bus[1].resets == 1, "on_reset on the edges of bus[1]'s reset window");
+            $assert(bus[1].clocks == 4, "on_clock on bus[1]'s edges only");
+            $finish();
+        }
+    }
+    "#;
+    assert_all_pass(&run_component_test(code, "comp_test"));
+}
+
+#[test]
 fn method_clock_references_to_one_clock_share_a_port() {
     // `bus.clk` copies `clk`: all references hear the same edges, firing
     // `on_clock` once, so the component sees each fire for each of them.
@@ -6023,6 +6083,54 @@ fn method_references_distinguish_same_name_across_scopes() {
         let result = run_native_testbench(ir, None, module_name);
         assert_eq!(result.unwrap(), TestResult::Pass, "config: {config:?}");
     }
+}
+
+#[test]
+fn method_modport_reference_takes_interface_array_elements() {
+    // An element of an interface array, indexed with a literal, a constant
+    // or a generate variable, passes its modport: each member refers to
+    // that element.
+    let code = format!(
+        "{REF_PROBE_SRC}{}",
+        r#"
+    #[test(comp_test)]
+    module comp_test {
+        const K: u32 = 1;
+
+        inst clk : $tb::clock_gen;
+        inst bus : PairIf [2];
+        inst gbus: PairIf [3];
+
+        inst c0: $comp::ref_probe ( clk );
+        inst c1: $comp::ref_probe ( clk );
+
+        for i in 0..3 :g {
+            inst c: $comp::ref_probe ( clk );
+            initial {
+                c.attach(gbus[i].tb);
+            }
+        }
+
+        initial {
+            c0.attach(bus[0].tb);
+            c1.attach(bus[K].tb);
+            bus[0].req  = 8'd3;
+            bus[1].req  = 8'd5;
+            gbus[0].req = 8'd7;
+            gbus[1].req = 8'd11;
+            gbus[2].req = 8'd13;
+            clk.next();
+            $assert(bus[0].ack == 8'd6, "bus[0] through a literal index");
+            $assert(bus[1].ack == 8'd10, "bus[1] through a constant index");
+            $assert(gbus[0].ack == 8'd14, "gbus[0] through a generate variable");
+            $assert(gbus[1].ack == 8'd22, "gbus[1] through a generate variable");
+            $assert(gbus[2].ack == 8'd26, "gbus[2] through a generate variable");
+            $finish();
+        }
+    }
+    "#
+    );
+    assert_all_pass(&run_component_test(&code, "comp_test"));
 }
 
 #[test]

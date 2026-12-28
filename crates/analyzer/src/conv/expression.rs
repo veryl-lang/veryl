@@ -13,7 +13,7 @@ use crate::symbol::{SymbolKind, TypeKind as SymTypeKind};
 use crate::symbol_path::GenericSymbolPath;
 use crate::symbol_table;
 use crate::utils::{resolve_op, split_index};
-use crate::value::{Value, string_to_byte_value};
+use crate::value::{IntegralLiteral, Value, string_to_byte_value};
 use crate::{ir_error, msb_table};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
@@ -750,7 +750,10 @@ impl Conv<&Factor> for ir::Expression {
                                 return Err(ir_error!(token));
                             };
 
-                            msb_table::insert(msb.msb.msb_token.token.id, dim + 1);
+                            msb_table::insert(
+                                msb.msb.msb_token.token.id,
+                                msb_table::MsbDimension::Size(dim + 1),
+                            );
 
                             let msb = msb_dimension_width(&r#type, dim)
                                 .map(|x| x.saturating_sub(1))
@@ -846,7 +849,24 @@ impl Conv<&IdentifierFactor> for ir::Expression {
                 Conv::conv(context, value.expression_identifier.as_ref())?;
             let symbol_path: GenericSymbolPath = value.expression_identifier.as_ref().into();
 
-            let factor = eval_factor_path(context, symbol_path, var_path, true, token)?;
+            let mut factor = eval_factor_path(context, symbol_path, var_path, true, token)?;
+
+            // `T<4>`: the width goes outside the type's own.
+            if let Some(x) = &value.expression_identifier.expression_identifier_opt
+                && let ir::Factor::Value(comptime) = &mut factor
+                && let ValueVariant::Type(r#type) = &mut comptime.value
+            {
+                let exprs: Vec<_> = x.width.as_ref().into();
+                let mut width = Shape::default();
+                for expr in exprs {
+                    let (x, value) = eval_size(context, expr, false)?;
+                    comptime.is_global &= x.is_global;
+                    width.push(value);
+                }
+                width.append(r#type.width_mut());
+                r#type.set_concrete_width(width);
+            }
+
             let r#type = &factor.comptime().r#type;
             if value
                 .expression_identifier
@@ -883,76 +903,78 @@ impl Conv<&Number> for Comptime {
 
 impl Conv<&Based> for Comptime {
     fn conv(context: &mut Context, value: &Based) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
-
-        let kind = if value.is_xz() {
-            TypeKind::Logic
-        } else {
-            TypeKind::Bit
-        };
-
-        let width = context.check_size(value.width(), token);
-
-        let mut r#type = Type::new(kind);
-        r#type.signed = value.signed();
-        r#type.set_concrete_width(Shape::new(vec![width]));
-
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::Based(value.into()),
+            value.into(),
+        ))
     }
 }
 
 impl Conv<&BaseLess> for Comptime {
-    fn conv(_context: &mut Context, value: &BaseLess) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
-        let mut r#type = Type::new(TypeKind::Bit);
-        r#type.signed = true;
-        r#type.set_concrete_width(Shape::new(vec![Some(32)]));
-
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+    fn conv(context: &mut Context, value: &BaseLess) -> IrResult<Self> {
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::BaseLess(value.into()),
+            value.into(),
+        ))
     }
 }
 
 impl Conv<&AllBit> for Comptime {
-    fn conv(_context: &mut Context, value: &AllBit) -> IrResult<Self> {
-        let token: TokenRange = value.into();
-        let value: Value = value.into();
+    fn conv(context: &mut Context, value: &AllBit) -> IrResult<Self> {
+        Ok(integral_comptime(
+            context,
+            IntegralLiteral::AllBit(value.into()),
+            value.into(),
+        ))
+    }
+}
 
-        let kind = if value.is_xz() {
-            TypeKind::Logic
-        } else {
-            TypeKind::Bit
-        };
+pub fn integral_comptime(
+    context: &mut Context,
+    literal: IntegralLiteral,
+    token: TokenRange,
+) -> Comptime {
+    let (value, r#type) = match literal {
+        IntegralLiteral::Based(value) => {
+            let mut r#type = Type::new(bit_or_logic(&value));
+            r#type.signed = value.signed();
+            let width = context.check_size(value.width(), token);
+            r#type.set_concrete_width(Shape::new(vec![width]));
+            (value, r#type)
+        }
+        IntegralLiteral::BaseLess(value) => {
+            let mut r#type = Type::new(TypeKind::Bit);
+            r#type.signed = true;
+            r#type.set_concrete_width(Shape::new(vec![Some(32)]));
+            (value, r#type)
+        }
+        IntegralLiteral::AllBit(value) => {
+            let mut r#type = Type::new(bit_or_logic(&value));
+            r#type.signed = true;
+            // A width-prefixed all-bit literal (10'1) has a concrete width; only
+            // the bare '0/'1/'x/'z sentinel keeps the width-0 fill marker.
+            r#type.set_concrete_width(Shape::new(vec![Some(value.width())]));
+            (value, r#type)
+        }
+    };
 
-        let mut r#type = Type::new(kind);
-        r#type.signed = true;
-        // A width-prefixed all-bit literal (10'1) has a concrete width; only
-        // the bare '0/'1/'x/'z sentinel keeps the width-0 fill marker.
-        r#type.set_concrete_width(Shape::new(vec![Some(value.width())]));
+    Comptime {
+        value: ValueVariant::Numeric(value),
+        r#type,
+        is_const: true,
+        is_global: true,
+        token,
+        ..Default::default()
+    }
+}
 
-        Ok(Comptime {
-            value: ValueVariant::Numeric(value),
-            r#type,
-            is_const: true,
-            is_global: true,
-            token,
-            ..Default::default()
-        })
+fn bit_or_logic(value: &Value) -> TypeKind {
+    if value.is_xz() {
+        TypeKind::Logic
+    } else {
+        TypeKind::Bit
     }
 }
 

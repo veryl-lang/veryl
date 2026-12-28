@@ -331,8 +331,8 @@ pub(crate) fn collect_dynamic_spans(stmts: &[ProtoStatement], out: &mut Vec<(isi
                     expr(&d.index_expr, out);
                 }
             }
-            ProtoExpression::StringConcat { elements, .. } => {
-                for (x, _) in elements {
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
                     expr(x, out);
                 }
             }
@@ -855,8 +855,10 @@ mod tests {
         ModuleVariableMeta {
             name: Default::default(),
             hierarchy: vec![],
+            is_test: false,
             variable_meta: Default::default(),
             children: std::sync::Arc::new(children),
+            nodump: false,
         }
     }
 
