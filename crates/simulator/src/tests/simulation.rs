@@ -23649,6 +23649,75 @@ fn wildcard_compare_keeps_an_unknown_target_bit_in_4state() {
 }
 
 #[test]
+fn case_and_switch_expression_take_first_matching_arm() {
+    // Arms may overlap through ranges, wildcards or independent `switch`
+    // conditions; the emitted `?:` chain takes the first match in source order.
+    let code = r#"
+    module Top (
+        a      : input  logic<4>,
+        o_range: output logic<4>,
+        o_wild : output logic<4>,
+        o_sw   : output logic<4>,
+    ) {
+        assign o_range = case a {
+            4'd0        : 1,
+            4'd1..=4'd8 : 2,
+            4'd4..=4'd12: 3,
+            4'd6..=4'd14: 4,
+            default     : 9,
+        };
+        assign o_wild = case a {
+            4'b0000: 1,
+            4'b01xx: 2,
+            4'b0xx1: 3,
+            4'bxxx1: 4,
+            default: 9,
+        };
+        assign o_sw = switch {
+            a[0]   : 1,
+            a[1]   : 2,
+            a[2]   : 3,
+            a[3]   : 4,
+            default: 9,
+        };
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for a in 0..16u64 {
+            sim.set("a", Value::new(a, 4, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let range_exp = match a {
+                0 => 1,
+                1..=8 => 2,
+                9..=12 => 3,
+                13..=14 => 4,
+                _ => 9,
+            };
+            let wild_exp = match a {
+                0 => 1,
+                4..=7 => 2,
+                1 | 3 => 3,
+                _ if a & 1 == 1 => 4,
+                _ => 9,
+            };
+            let sw_exp = if a == 0 {
+                9
+            } else {
+                u64::from(a.trailing_zeros()) + 1
+            };
+            let get = |sim: &mut Simulator, n: &str| sim.get(n).unwrap().payload_u64();
+            assert_eq!(get(&mut sim, "o_range"), range_exp, "a={a} {config:?}");
+            assert_eq!(get(&mut sim, "o_wild"), wild_exp, "a={a} {config:?}");
+            assert_eq!(get(&mut sim, "o_sw"), sw_exp, "a={a} {config:?}");
+        }
+    }
+}
+
+#[test]
 fn case_label_xz_digits_are_wildcards() {
     // Veryl `case` is SystemVerilog `case inside` (plain `case` is emitted only
     // when every label is 2-state), so an x/z digit in a label, or in the
