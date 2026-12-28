@@ -197,6 +197,11 @@ impl PartSelectPath {
                     .eval_value(context)
                     .and_then(|v| v.to_usize_saturating());
                 if width == Some(0) {
+                    if const_usize(context, end) == Some(0) {
+                        let mut range = select.0.last().unwrap().token_range();
+                        range.set_end(end.token_range());
+                        context.insert_error(AnalyzerError::zero_size(&range));
+                    }
                     return None;
                 }
                 width
@@ -244,6 +249,24 @@ impl PartSelectPath {
             let select_dims = select.len().min(dims);
             let remaining_dims = dims - select_dims;
             let is_select = !select.is_empty();
+
+            // `VarSelect::eval_comptime` also lets one select through on a type
+            // without a packed dimension.
+            let dim = select.len() + usize::from(range_part.is_some());
+            if !has_sub_part && dim > dims.max(1) {
+                let mut range = range_part
+                    .map_or_else(|| select.last(), |(_, lead, _)| Some(lead))?
+                    .token_range();
+                if let Some((_, _, end)) = range_part {
+                    range.set_end(end.token_range());
+                }
+                context.insert_error(AnalyzerError::invalid_select(
+                    &InvalidSelectKind::OutOfDimension { dim, size: dims },
+                    &range,
+                    &[],
+                ));
+                return None;
+            }
 
             // check remaining dimension before the next parts
             if has_sub_part && dims > select.len() {
@@ -345,6 +368,23 @@ impl PartSelectPath {
                 let mut range = lead.token_range();
                 range.set_end(width.token_range());
                 context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                return None;
+            }
+            if !has_sub_part
+                && let Some((VarSelectOp::Colon, lead, last)) = range_part
+                && lead.comptime().is_const
+                && last.comptime().is_const
+                && let Some(beg) = const_usize(context, lead)
+                && let Some(end) = const_usize(context, last)
+                && beg < end
+            {
+                let mut range = lead.token_range();
+                range.set_end(last.token_range());
+                context.insert_error(AnalyzerError::invalid_select(
+                    &InvalidSelectKind::WrongOrder { beg, end },
+                    &range,
+                    &[],
+                ));
                 return None;
             }
             if !has_sub_part

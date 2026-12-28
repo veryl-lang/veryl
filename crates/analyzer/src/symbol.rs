@@ -335,7 +335,9 @@ impl Symbol {
         Symbol::trace_component_symbol(&parent)
     }
 
-    fn trace_component_symbol(symbol: &std::rc::Rc<Symbol>) -> Option<std::rc::Rc<Symbol>> {
+    pub(crate) fn trace_component_symbol(
+        symbol: &std::rc::Rc<Symbol>,
+    ) -> Option<std::rc::Rc<Symbol>> {
         match &symbol.kind {
             SymbolKind::Module(_)
             | SymbolKind::Interface(_)
@@ -2856,9 +2858,8 @@ impl FunctionProperty {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemFuncitonProperty {
     pub ports: Vec<Port>,
-    /// A system task, which returns nothing.
-    #[serde(default)]
-    pub is_task: bool,
+    /// `false` for a system task, which returns nothing.
+    pub has_return: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -66,6 +66,9 @@ pub enum MsgToServer {
     Initialize {
         capability: Capability,
     },
+    PreloadWorkspace {
+        url: Url,
+    },
     DidOpen {
         url: Url,
         text: String,
@@ -258,6 +261,7 @@ impl Server {
                     self.work_done_progress = capability.work_done_progress;
                     self.semantic_tokens_refresh = capability.semantic_tokens_refresh;
                 }
+                MsgToServer::PreloadWorkspace { url } => self.load_project(&url),
                 MsgToServer::DidOpen { url, text, version } => self.did_open(&url, &text, version),
                 MsgToServer::DidChange { url, text, version } => {
                     self.on_change(&url, &text, version)
@@ -338,7 +342,7 @@ impl Server {
 }
 
 impl Server {
-    fn did_open(&mut self, url: &Url, text: &str, version: i32) {
+    fn load_project(&mut self, url: &Url) {
         if let Ok(metadata) = self.get_metadata(url)
             && !self.loaded_projects.contains_key(&metadata.metadata_path)
             && !self
@@ -351,6 +355,10 @@ impl Server {
         {
             self.queue_background_analysis(metadata, url);
         }
+    }
+
+    fn did_open(&mut self, url: &Url, text: &str, version: i32) {
+        self.load_project(url);
         self.on_change(url, text, version);
     }
 
