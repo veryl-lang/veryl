@@ -4640,7 +4640,10 @@ fn union_bit_ranges(items: Vec<(VarOffset, BitRange)>) -> HashMap<VarOffset, Bit
 /// array all share one `VarOffset`, so a chain that walks `a[0] -> a[1] ->
 /// a[2]` reads as a cycle even though no bit ever reaches itself.  A dynamic
 /// bit-select can land anywhere, so it reports full width.
-fn gather_bit_aware_expr_reads(expr: &ProtoExpression, out: &mut Vec<(VarOffset, BitRange)>) {
+pub(crate) fn gather_bit_aware_expr_reads(
+    expr: &ProtoExpression,
+    out: &mut Vec<(VarOffset, BitRange)>,
+) {
     match expr {
         ProtoExpression::Value { .. } => {}
         ProtoExpression::HierVariable(_) => {}
