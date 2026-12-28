@@ -5393,6 +5393,7 @@ fn dump_vcd_generic_function() {
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
         sim.time += 1;
+        assert_eq!(sim.get("c").unwrap(), Value::new(11, 32, false));
 
         drop(sim);
         let dump = String::from_utf8(
@@ -5406,9 +5407,100 @@ fn dump_vcd_generic_function() {
         assert!(!dump.contains("::<"), "VCD should not contain '::<'");
         assert!(!dump.contains('>'), "VCD should not contain '>'");
         assert!(
-            dump.contains("Add1_32"),
-            "VCD should contain sanitized generic function name 'Add1_32'"
+            !dump.contains("Add1"),
+            "VCD should not dump generic function variables:\n{dump}"
         );
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" c $end"), "{dump}");
+    }
+}
+
+#[test]
+fn dump_vcd_omits_function_variables() {
+    let code = r#"
+    package Pkg {
+        function pkg_add (
+            p_arg: input logic<8>,
+        ) -> logic<8> {
+            var p_tmp: logic<8>;
+            p_tmp = p_arg + 2;
+            return p_tmp;
+        }
+    }
+
+    interface Bus {
+        var base: logic<8>;
+        function if_add (
+            i_arg: input logic<8>,
+        ) -> logic<8> {
+            let i_tmp: logic<8> = i_arg + base;
+            return i_tmp;
+        }
+    }
+
+    function global_add (
+        g_arg: input logic<8>,
+    ) -> logic<8> {
+        var g_tmp: logic<8>;
+        g_tmp = g_arg + 3;
+        return g_tmp;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        x: output logic<8>,
+        y: output logic<8>,
+        z: output logic<8>,
+    ) {
+        inst bus: Bus;
+        assign bus.base = 8'd10;
+
+        function add1 (
+            v: input logic<8>,
+        ) -> logic<8> {
+            var t: logic<8>;
+            t = v + 1;
+            return t;
+        }
+
+        assign x = add1(a) + add1(a + 8'd5);
+        assign y = Pkg::pkg_add(a) + global_add(a);
+        assign z = bus.if_add(a);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 4, &["x", "y", "z"]);
+        for forbidden in [
+            "add1",
+            " v $end",
+            " t $end",
+            " return $end",
+            "pkg_add",
+            "p_arg",
+            "p_tmp",
+            "global_add",
+            "g_arg",
+            "g_tmp",
+            "if_add",
+            "i_arg",
+            "i_tmp",
+        ] {
+            assert!(
+                !dump.contains(forbidden),
+                "VCD should not contain function item `{forbidden}`:\n{dump}"
+            );
+        }
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" x $end"), "{dump}");
+        assert!(dump.contains(" y $end"), "{dump}");
+        assert!(dump.contains(" z $end"), "{dump}");
+        assert!(dump.contains(" base $end"), "{dump}");
+        assert_eq!(values[0], Value::new((4 + 1) + (9 + 1), 8, false));
+        assert_eq!(values[1], Value::new((4 + 2) + (4 + 3), 8, false));
+        assert_eq!(values[2], Value::new(4 + 10, 8, false));
     }
 }
 
@@ -9085,6 +9177,54 @@ fn function_calls_bind_their_generate_scope() {
         assert_eq!(get("inner"), Value::new(31, 8, false), "{config:?}");
         assert_eq!(get("after"), Value::new(30, 8, false), "{config:?}");
         assert_eq!(get("funcs"), Value::new(0x2a2928, 24, false), "{config:?}");
+    }
+}
+
+#[test]
+fn interface_function_const_select_bounds() {
+    let code = r#"
+    interface BusIf {
+        const WIDTH: u32 = 4;
+        const POS: u32 = 4;
+        var data: logic<4>;
+
+        function get() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[4+:WIDTH] = data;
+            return packed_data;
+        }
+
+        function get_range() -> logic<8> {
+            var packed_data: logic<8>;
+            packed_data = '0;
+            packed_data[POS + 3:POS] = data;
+            return packed_data;
+        }
+    }
+
+    module Top (
+        indexed: output logic<8>,
+        ranged : output logic<8>,
+    ) {
+        inst bus: BusIf;
+        assign bus.data = 4'ha;
+        assign indexed = bus.get();
+        assign ranged = bus.get_range();
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["indexed", "ranged"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0xa0, 8, false),
+                "{name} {config:?}"
+            );
+        }
     }
 }
 
@@ -35494,8 +35634,16 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
     // in SILENCE: no diagnostic, and the child ran at its default.
     //
     // The direct instantiation is the control; both must read 31.
+    //
+    // An alias of a generic package can name the package's generic parameter,
+    // so its target is known only with the generic arguments applied.
     let code = r#"
-    module Leaf #(
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
         param V: u32 = 0,
     ) (
         o: output logic<8>,
@@ -35516,14 +35664,27 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assign o = M as 16;
     }
     alias module WideAlias = Wide;
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
     module Top (
         direct: output logic<8> ,
         viaal : output logic<8> ,
+        viapkg: output logic<8> ,
         wdir  : output logic<16>,
         walias: output logic<16>,
     ) {
         inst ud: Leaf      #( V: 31 ) ( o: direct );
         inst ua: LeafAlias #( V: 31 ) ( o: viaal  );
+        inst up: Sub::<LeafPkg::<Leaf>> ( o: viapkg );
         inst uw: Wide      #( M: 16'habc, W: 16 ) ( o: wdir   );
         inst uv: WideAlias #( M: 16'habc, W: 16 ) ( o: walias );
     }
@@ -35538,6 +35699,72 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assert_eq!(sim.get("viaal").unwrap(), Value::new(31, 8, false));
         assert_eq!(sim.get("wdir").unwrap(), Value::new(0xabc, 16, false));
         assert_eq!(sim.get("walias").unwrap(), Value::new(0xabc, 16, false));
+        assert_eq!(sim.get("viapkg").unwrap(), Value::new(31, 8, false));
+    }
+}
+
+#[test]
+fn an_alias_module_resolves_through_a_default_generic_argument() {
+    // `given` is the control: the same package with its argument written out.
+    let code = r#"
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 1;
+    }
+    module Other for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 2;
+    }
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    package PartialPkg::<M: LeafProto, N: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = N;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
+    module Top (
+        given    : output logic<8>,
+        defaulted: output logic<8>,
+        partial  : output logic<8>,
+        direct   : output logic<8>,
+    ) {
+        inst ug: Sub::<LeafPkg::<Leaf>>     ( o: given     );
+        inst ud: Sub::<LeafPkg::<>>         ( o: defaulted );
+        inst up: Sub::<PartialPkg::<Other>> ( o: partial   );
+        inst ux: LeafPkg::<>::LEAF #( V: 31 ) ( o: direct  );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["given", "defaulted", "partial", "direct"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(32, 8, false),
+                "{name}, config={config:?}"
+            );
+        }
     }
 }
 

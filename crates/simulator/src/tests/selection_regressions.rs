@@ -2529,3 +2529,177 @@ fn part_select_under_dynamic_struct_array_element_stays_in_element() {
         );
     }
 }
+
+#[test]
+fn bit_write_on_an_element_of_a_struct_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a       = '0;
+            a[1][3] = 1;
+        }
+        assign y = a;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x01000, 18, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn bit_write_on_an_element_of_a_multi_dimensional_struct_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<54>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2, 3>;
+        always_comb {
+            a          = '0;
+            a[1][2][3] = 1;
+        }
+        assign y = a;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x1_0000_0000_0000, 54, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn bit_op_assign_on_an_element_of_a_struct_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a        =  '0;
+            a[1][3] |= 1;
+        }
+        assign y = a;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x01000, 18, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn range_write_on_an_element_of_a_struct_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a         = '0;
+            a[1][3:0] = 4'h5;
+        }
+        assign y = a;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x00a00, 18, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn bit_write_on_an_element_of_a_union_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<16>,
+    ) {
+        union u_t {
+            a: logic<8>,
+            b: logic<8>,
+        }
+        var u: u_t<2>;
+        always_comb {
+            u       = '0;
+            u[1][7] = 1;
+        }
+        assign y = u;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x8000, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn indexed_part_write_on_an_element_of_a_struct_array_variable() {
+    let code = r#"
+    module Top (
+        y: output logic<18>,
+    ) {
+        struct f_t {
+            hdr : logic   ,
+            data: logic<8>,
+        }
+        var a: f_t<2>;
+        always_comb {
+            a          = '0;
+            a[1][2+:4] = 4'h5;
+        }
+        assign y = a;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("y").unwrap(),
+            Value::new(0x02800, 18, false),
+            "{config:?}"
+        );
+    }
+}
