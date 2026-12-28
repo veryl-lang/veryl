@@ -20,7 +20,7 @@ pub struct Backend {
     rcv: Receiver<MsgFromServer>,
     snd: Sender<MsgToServer>,
     register_file_watcher: AtomicBool,
-    workspace_roots: Mutex<Vec<Url>>,
+    workspace_root: Mutex<Option<Url>>,
 }
 
 impl Backend {
@@ -37,7 +37,7 @@ impl Backend {
             rcv: rx_from,
             snd: tx_to,
             register_file_watcher: AtomicBool::new(false),
-            workspace_roots: Mutex::new(Vec::new()),
+            workspace_root: Mutex::new(None),
         }
     }
 
@@ -69,13 +69,10 @@ impl LanguageServer for Backend {
             .unwrap_or(false);
         self.register_file_watcher
             .store(register_file_watcher, Ordering::Relaxed);
-        let roots: Vec<Url> = params
-            .workspace_folders
-            .as_ref()
-            .map(|folders| folders.iter().map(|f| f.uri.clone()).collect())
-            .unwrap_or_default();
-        if let Ok(mut guard) = self.workspace_roots.lock() {
-            *guard = roots;
+        // Diagnostics wait for every queued project, and same-named projects
+        // conflict, so multiple folders are loaded only when a file is opened.
+        if let Some([folder]) = params.workspace_folders.as_deref() {
+            *self.workspace_root.lock().unwrap() = Some(folder.uri.clone());
         }
         let capability: Capability = params.capabilities.into();
         self.send(MsgToServer::Initialize { capability }).await;
@@ -164,13 +161,9 @@ impl LanguageServer for Backend {
         self.client
             .log_message(MessageType::INFO, "server initialized!")
             .await;
-        let roots = self
-            .workspace_roots
-            .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default();
-        if !roots.is_empty() {
-            self.send(MsgToServer::PreloadWorkspace(roots)).await;
+        let root = self.workspace_root.lock().unwrap().take();
+        if let Some(url) = root {
+            self.send(MsgToServer::PreloadWorkspace { url }).await;
         }
         if self.register_file_watcher.load(Ordering::Relaxed) {
             let options = DidChangeWatchedFilesRegistrationOptions {
