@@ -2587,39 +2587,6 @@ fn source_with_ordered_context(
     (MultiSources { sources }, ranges)
 }
 
-#[cfg(test)]
-mod ordered_context_tests {
-    use super::*;
-    use miette::SourceCode;
-    use std::path::Path;
-    use veryl_parser::resource_table;
-    use veryl_parser::text_table::{self, TextInfo};
-    use veryl_parser::veryl_token::{Token, TokenSource};
-
-    #[test]
-    fn labels_on_one_line_share_a_source_excerpt() {
-        let text = "before\na = b; b = c;\nafter\n";
-        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
-        let text_id = text_table::set_current_text(TextInfo {
-            text: text.into(),
-            path,
-        });
-        let source = TokenSource::File {
-            path,
-            text: text_id,
-        };
-        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
-        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
-        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
-
-        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
-
-        assert_eq!(input.sources.len(), 2);
-        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
-        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestedFix {
     pub location: SourceSpan,
@@ -5738,5 +5705,38 @@ impl fmt::Display for UnevaluableValueKind {
                 write!(f, "{name} argument")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordered_context_tests {
+    use super::*;
+    use miette::SourceCode;
+    use std::path::Path;
+    use veryl_parser::resource_table;
+    use veryl_parser::text_table::{self, TextInfo};
+    use veryl_parser::veryl_token::{Token, TokenSource};
+
+    #[test]
+    fn labels_on_one_line_share_a_source_excerpt() {
+        let text = "before\na = b; b = c;\nafter\n";
+        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
+        let text_id = text_table::set_current_text(TextInfo {
+            text: text.into(),
+            path,
+        });
+        let source = TokenSource::File {
+            path,
+            text: text_id,
+        };
+        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
+        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
+        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
+
+        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
+
+        assert_eq!(input.sources.len(), 2);
+        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
+        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
     }
 }
