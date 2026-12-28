@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::server::{
@@ -19,6 +20,7 @@ pub struct Backend {
     rcv: Receiver<MsgFromServer>,
     snd: Sender<MsgToServer>,
     register_file_watcher: AtomicBool,
+    workspace_roots: Mutex<Vec<Url>>,
 }
 
 impl Backend {
@@ -35,6 +37,7 @@ impl Backend {
             rcv: rx_from,
             snd: tx_to,
             register_file_watcher: AtomicBool::new(false),
+            workspace_roots: Mutex::new(Vec::new()),
         }
     }
 
@@ -66,6 +69,14 @@ impl LanguageServer for Backend {
             .unwrap_or(false);
         self.register_file_watcher
             .store(register_file_watcher, Ordering::Relaxed);
+        let roots: Vec<Url> = params
+            .workspace_folders
+            .as_ref()
+            .map(|folders| folders.iter().map(|f| f.uri.clone()).collect())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.workspace_roots.lock() {
+            *guard = roots;
+        }
         let capability: Capability = params.capabilities.into();
         self.send(MsgToServer::Initialize { capability }).await;
 
@@ -153,6 +164,14 @@ impl LanguageServer for Backend {
         self.client
             .log_message(MessageType::INFO, "server initialized!")
             .await;
+        let roots = self
+            .workspace_roots
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        if !roots.is_empty() {
+            self.send(MsgToServer::PreloadWorkspace(roots)).await;
+        }
         if self.register_file_watcher.load(Ordering::Relaxed) {
             let options = DidChangeWatchedFilesRegistrationOptions {
                 watchers: vec![FileSystemWatcher {
@@ -182,10 +201,6 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
-        self.client
-            .log_message(MessageType::INFO, "did_change")
-            .await;
-
         let url = params.text_document.uri;
         let text = std::mem::take(&mut params.content_changes[0].text);
         let version = params.text_document.version;
