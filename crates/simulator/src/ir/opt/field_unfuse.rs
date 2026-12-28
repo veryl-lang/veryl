@@ -413,54 +413,8 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
         // in the comb list the call still reaches state the census cannot
         // bound, so it bails there as before.
         ProtoStatement::TbMethodCall { method, .. } => {
-            use crate::ir::statement::ProtoTbMethodKind as K;
-            match method {
-                K::ClockNext { count, period }
-                | K::ClockStart {
-                    max_cycles: count,
-                    period,
-                } => {
-                    for e in count.iter().chain(period.iter()) {
-                        census_expr(e, c, poison);
-                    }
-                }
-                K::ResetAssert { duration, .. } => {
-                    if let Some(d) = duration {
-                        census_expr(d, c, poison);
-                    }
-                }
-                K::FileWrite { args, .. } => {
-                    for a in args {
-                        census_expr(a, c, poison);
-                    }
-                }
-                K::Component { args, .. } => {
-                    for a in args {
-                        for e in a.exprs() {
-                            census_expr(e, c, poison);
-                        }
-                    }
-                }
-                K::RandomSeed { value } => census_expr(value, c, poison),
-                K::Queue { value, .. } => {
-                    if let Some(v) = value {
-                        census_expr(v, c, poison);
-                    }
-                }
-                K::RandomGetRange { min, max, .. } => {
-                    census_expr(min, c, poison);
-                    census_expr(max, c, poison);
-                }
-                K::FileOpen { path, .. } => {
-                    census_expr(&path.0, c, poison);
-                }
-                K::RuntimeArg { name, op, .. } => {
-                    census_expr(&name.0, c, poison);
-                    if let Some(e) = op.default_expr() {
-                        census_expr(e, c, poison);
-                    }
-                }
-                K::FileClose | K::FileFlush | K::RandomGet { .. } | K::RandomGetSeed { .. } => {}
+            for e in method.exprs() {
+                census_expr(e, c, poison);
             }
             if !poison {
                 c.bail = true;

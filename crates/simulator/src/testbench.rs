@@ -937,8 +937,7 @@ impl<'a> Process<'a> {
                     else_block,
                 } => {
                     sim.ensure_comb_updated();
-                    let val = condition.eval(&mut sim.mask_cache);
-                    let branch = if val.payload_u64() != 0 {
+                    let branch = if condition.eval(&mut sim.mask_cache).is_true() {
                         then_block
                     } else {
                         else_block
@@ -1686,8 +1685,7 @@ fn exec_simple(sim: &mut Simulator, stmt: &TestbenchStatement) -> ExecResult {
             args,
         } => {
             sim.ensure_comb_updated();
-            let val = condition.eval(&mut sim.mask_cache);
-            if val.payload_u64() == 0 {
+            if !condition.eval(&mut sim.mask_cache).is_true() {
                 let msg = format_assert_message(format_str, args, &mut sim.mask_cache);
                 match kind {
                     // The testbench's own assertion stops its process at once.

@@ -632,6 +632,7 @@ mod interface_body;
 mod simulation;
 mod test_module_storage;
 mod testbench;
+mod wide_condition;
 
 mod selection_regressions;
 

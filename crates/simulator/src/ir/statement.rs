@@ -359,6 +359,35 @@ pub enum ProtoTbMethodKind {
     },
 }
 
+impl ProtoTbMethodKind {
+    /// The expressions the call evaluates.
+    pub fn exprs(&self) -> Vec<&ProtoExpression> {
+        match self {
+            ProtoTbMethodKind::FileWrite { args, .. } => args.iter().collect(),
+            ProtoTbMethodKind::ClockNext { count, period }
+            | ProtoTbMethodKind::ClockStart {
+                max_cycles: count,
+                period,
+            } => count.iter().chain(period).collect(),
+            ProtoTbMethodKind::ResetAssert { duration, .. } => duration.iter().collect(),
+            ProtoTbMethodKind::Component { args, .. } => {
+                args.iter().flat_map(|a| a.exprs()).collect()
+            }
+            ProtoTbMethodKind::RandomSeed { value } => vec![value],
+            ProtoTbMethodKind::Queue { value, .. } => value.iter().collect(),
+            ProtoTbMethodKind::RandomGetRange { min, max, .. } => vec![min, max],
+            ProtoTbMethodKind::FileOpen { path, .. } => vec![&path.0],
+            ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
+                std::iter::once(&name.0).chain(op.default_expr()).collect()
+            }
+            ProtoTbMethodKind::FileClose
+            | ProtoTbMethodKind::FileFlush
+            | ProtoTbMethodKind::RandomGet { .. }
+            | ProtoTbMethodKind::RandomGetSeed { .. } => vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoRuntimeArgOp {
     Exists,
@@ -1243,8 +1272,7 @@ impl SystemFunctionCall {
                 format_str,
                 args,
             } => {
-                let val = condition.eval(mask_cache);
-                if val.payload_u64() == 0 {
+                if !condition.eval(mask_cache).is_true() {
                     let msg = format_assert_message(format_str, args, mask_cache);
                     match kind {
                         AssertKind::Fatal => status.record_fatal(msg),
@@ -2534,7 +2562,11 @@ impl ProtoStatement {
                 }
                 outputs.extend(all_outs);
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_variable_offsets(inputs);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2644,7 +2676,11 @@ impl ProtoStatement {
                     }
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_reads_with_ranges(out);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2846,7 +2882,11 @@ impl ProtoStatement {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_variable_offsets_expanded(fold, inputs);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -2940,7 +2980,12 @@ impl ProtoStatement {
                     s.collect_big_arrays(fold);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } | ProtoStatement::Break => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.collect_big_arrays(fold);
+                }
+            }
+            ProtoStatement::Break => {}
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
@@ -3037,7 +3082,11 @@ impl ProtoStatement {
                     s.gather_dynamic_read_ranges(ranges);
                 }
             }
-            ProtoStatement::TbMethodCall { .. } => {}
+            ProtoStatement::TbMethodCall { method, .. } => {
+                for e in method.exprs() {
+                    e.gather_dynamic_read_ranges(ranges);
+                }
+            }
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
@@ -3869,7 +3918,7 @@ impl AssignStatement {
 impl AssignDynamicStatement {
     pub fn eval_step(&self, mask_cache: &mut MaskCache) {
         let idx_val = self.dst_index_expr.eval(mask_cache);
-        let Some(idx) = idx_val.to_usize() else {
+        let Some(idx) = idx_val.to_usize_saturating() else {
             return;
         };
         // IEEE 1800-2023 11.5.1: a write through an out-of-range index has

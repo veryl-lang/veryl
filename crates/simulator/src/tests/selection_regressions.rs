@@ -1613,6 +1613,38 @@ fn multidimensional_union_array_member_write() {
     );
 }
 
+/// A window below an unknown constant is as wide as below a known one.
+#[test]
+fn a_window_below_an_unknown_constant_keeps_its_width() {
+    let code = r#"
+    module Top (
+        d: input  logic<8>,
+        c: output logic<8>,
+        n: output logic<8>,
+        a: output logic,
+        w: output logic<8>,
+    ) {
+        assign c = {3'b101, d[32'b0000000000000000000000000000000x-:3], 2'b10};
+        assign n = {~d[32'b0000000000000000000000000000000x-:3], 1'b1};
+        assign a = &d[32'b0000000000000000000000000000000x-:1];
+        assign w = d[32'b0000000000000000000000000000000x-:3];
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("d", Value::new(0xff, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let got = ["c", "n", "a", "w"].map(|x| sim.get(x).unwrap());
+        if config.use_4state {
+            let want = ["8'b101xxx10", "8'b0000xxx1", "1'bx", "8'b00000xxx"];
+            assert_eq!(got.map(|x| format!("{x:b}")), want, "{config:?}");
+        } else {
+            let got = got.map(|x| x.payload_u64());
+            assert_eq!(got, [0b1011_0010, 0b0111, 1, 0b100], "{config:?}");
+        }
+    }
+}
+
 #[test]
 fn dynamic_part_select_compared_with_zero_or_one() {
     // A dynamic part-select is `window` bits wide, not `elem_width`: taking it
@@ -2701,5 +2733,84 @@ fn indexed_part_write_on_an_element_of_a_struct_array_variable() {
             Value::new(0x02800, 18, false),
             "{config:?}"
         );
+    }
+}
+
+#[test]
+fn dense_case_takes_default_for_an_unmatched_selector() {
+    for width in [4, 40, 64, 65, 100, 128, 129, 200] {
+        let arms: String = (0..6).map(|i| format!("{i}: o = {};", i + 1)).collect();
+        let chain: String = (0..6)
+            .map(|i| format!("if s == {i} {{ p = {}; }} else ", i + 1))
+            .collect();
+        let code = format!(
+            r#"
+            module Top (
+                s: input logic<{width}>, o: output logic<8>, p: output logic<8>,
+            ) {{
+                always_comb {{ case s {{ {arms} default: o = 99; }} }}
+                always_comb {{ {chain} {{ p = 99; }} }}
+            }}
+            "#
+        );
+        for mut config in Config::all() {
+            config.aot_c_min_stmts = 0;
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let zeros = "0".repeat(width - 3);
+            let mut inputs = vec![
+                (format!("{zeros}000"), 1),
+                (format!("{zeros}101"), 6),
+                (format!("{zeros}110"), 99),
+                (format!("1{}", "0".repeat(width - 1)), 99),
+            ];
+            if config.use_4state {
+                for x in ['x', 'z'] {
+                    inputs.push((x.to_string().repeat(width), 99));
+                    inputs.push((format!("{zeros}00{x}"), 99));
+                    inputs.push((format!("{x}{}", "0".repeat(width - 1)), 99));
+                }
+            }
+            for (bits, expected) in inputs {
+                let s = Value::from_str(&format!("{width}'b{bits}")).unwrap();
+                sim.set("s", s);
+                for port in ["o", "p"] {
+                    assert_eq!(
+                        sim.get(port),
+                        Some(Value::new(expected, 8, false)),
+                        "{port} for {bits}, {config:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_bits_right_of_a_wildcard_match_reach_the_first_arm() {
+    let chain: String = (0..6)
+        .map(|i| format!("if 4'd{i} ==? s {{ o = {}; }} else ", i + 1))
+        .collect();
+    let code = format!(
+        r#"
+        module Top (s: input logic<4>, o: output logic<8>) {{
+            always_comb {{ {chain} {{ o = 99; }} }}
+        }}
+        "#
+    );
+    for mut config in Config::all() {
+        config.aot_c_min_stmts = 0;
+        let mut sim = Simulator::new(analyze(&code, &config), None);
+        let mut inputs = vec![("0000", 1), ("0101", 6), ("1000", 99)];
+        if config.use_4state {
+            inputs.extend([("xxxx", 1), ("00z1", 2), ("010x", 5), ("1xxx", 99)]);
+        }
+        for (bits, expected) in inputs {
+            sim.set("s", Value::from_str(&format!("4'b{bits}")).unwrap());
+            assert_eq!(
+                sim.get("o"),
+                Some(Value::new(expected, 8, false)),
+                "{bits}, {config:?}"
+            );
+        }
     }
 }

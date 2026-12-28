@@ -42564,3 +42564,141 @@ module Top (
         }
     }
 }
+
+#[test]
+fn a_two_state_run_never_sees_x_inside_an_expression() {
+    for width in [8usize, 64, 100, 128, 200] {
+        let code = format!(
+            r#"
+    module Top (
+        a: input  logic<{width}>,
+        z: input  logic<{width}>,
+        d: output logic<{width}>,
+        r: output logic<{width}>,
+        n: output logic<{width}>,
+        e: output logic<{width}>,
+        t: output logic<{width}>,
+        k: output logic<{width}>,
+        w: output logic,
+    ) {{
+        assign d = a / z - 1;
+        assign r = a % z - 1;
+        assign n = ~(a / z);
+        assign e = {{(a / z) == 0 repeat {width}}};
+        assign t = if (a / z) == 0 ? a : 0;
+        assign k = a ^ {width}'bx;
+        assign w = a ==? {width}'bx;
+    }}
+    "#
+        );
+        let ones: num_bigint::BigUint = (num_bigint::BigUint::from(1u32) << width) - 1u32;
+        let value = |x: &num_bigint::BigUint| {
+            if width <= 64 {
+                Value::new(x.iter_u64_digits().next().unwrap_or(0), width, false)
+            } else {
+                Value::new_biguint(x.clone(), width, false)
+            }
+        };
+        for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let a: num_bigint::BigUint = 5u32.into();
+            sim.set("a", value(&a));
+            sim.set("z", value(&num_bigint::BigUint::ZERO));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let ones = value(&ones);
+            let got = ["d", "r", "n", "e", "t", "k"].map(|x| sim.get(x).unwrap());
+            let want = [&ones, &ones, &ones, &ones, &value(&a), &value(&a)].map(Clone::clone);
+            assert_eq!(got, want, "{width} {config:?}");
+            assert!(sim.get("w").unwrap().is_true(), "{width} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_two_state_run_never_sees_x_from_a_power() {
+    let code = r#"
+    module Top (
+        z: input  signed logic<8>,
+        e: input  signed logic<8>,
+        p: output signed logic<8>,
+        q: output logic<8>,
+    ) {
+        assign p = z ** e - 1;
+        assign q = z ^ 8'bz;
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("z", Value::new(0, 8, true));
+        sim.set("e", Value::new(0xff, 8, true));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let got = ["p", "q"].map(|x| sim.get(x).unwrap());
+        assert!(got.iter().all(|x| !x.is_xz()), "{got:?} {config:?}");
+        assert_eq!(got[0].payload_u64(), 0xff, "{config:?}");
+        assert_eq!(got[1].payload_u64(), 0xff, "{config:?}");
+    }
+}
+
+/// The x and z bits of a constant pattern match anything, however it is
+/// written.
+#[test]
+fn a_two_state_wildcard_match_takes_any_constant_pattern() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: input  logic<130>,
+        y: output logic<6>,
+    ) {
+        const P: logic<4> = 4'bx;
+        assign y[0] = a ==? 8'b0000xxxx;
+        assign y[1] = a ==? {4'd0, 4'bx};
+        assign y[2] = a ==? {4'd0, 4'bz};
+        assign y[3] = a ==? {4'd0, P};
+        assign y[4] = a !=? {4'bx, 4'd5};
+        assign y[5] = b ==? {122'd0, 4'bx, 4'd5};
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+        for (a, want) in [
+            (1u64, 0b01_1111),
+            (5, 0b10_1111),
+            (0xf5, 0b10_0000),
+            (0x81, 0b01_0000),
+        ] {
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            sim.set("a", Value::new(a, 8, false));
+            sim.set("b", Value::new_biguint(a.into(), 130, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("y").unwrap().payload_u64(),
+                want,
+                "{a:x} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unsigned_division_in_a_signed_context_takes_a_zero_divisor() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: input  logic<8>,
+        d: output signed logic<8>,
+        r: output signed logic<8>,
+    ) {
+        assign d = $signed(a / b);
+        assign r = $signed(a % b) >>> 1;
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
+        for (a, b, want) in [(200, 0, [0, 0]), (200, 1, [200, 0]), (200, 3, [66, 1])] {
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            sim.set("a", Value::new(a, 8, false));
+            sim.set("b", Value::new(b, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = ["d", "r"].map(|x| sim.get(x).unwrap().payload_u64());
+            assert_eq!(got, want, "{a} {b} {config:?}");
+        }
+    }
+}

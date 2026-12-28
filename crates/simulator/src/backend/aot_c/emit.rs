@@ -1103,7 +1103,7 @@ fn emit_wide_expr(expr: &ProtoExpression, pre: &mut String) -> Option<WideRef> {
                 VarOffset::Ff(_) => "ff_values",
                 VarOffset::Comb(_) => "comb_values",
             };
-            let idx = emit_expr(index_expr)?;
+            let idx = emit_index(index_expr)?;
             let max_idx = num_elements.saturating_sub(1);
             let t = next_wide_tmp();
             // Clamp the index once; the address below references `_wi{t}`,
@@ -1498,7 +1498,7 @@ fn wide_shift_amount(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     }
 }
 
-/// The count of a shift as a C `uint64_t`; see `load_shift_count` in the
+/// The count of a shift as a C `uint64_t`; see `load_saturated` in the
 /// Cranelift backend.
 fn wide_shift_count(y: &ProtoExpression, pre: &mut String) -> Option<String> {
     let w = y.width();
@@ -3051,6 +3051,19 @@ fn width_mask(width: usize) -> u64 {
     }
 }
 
+/// An index expression as one word: a value past 64 bits becomes all ones,
+/// which every bounds check takes as out of range.
+fn emit_index(expr: &ProtoExpression) -> Option<String> {
+    let index = emit_expr(expr)?;
+    match expr.width() {
+        ..=64 => Some(index),
+        65..=128 => Some(format!(
+            "({{ unsigned __int128 _ix = {index}; (_ix >> 64) ? ~0ull : (uint64_t)_ix; }})"
+        )),
+        _ => None,
+    }
+}
+
 /// C test that a runtime index is inside its array, or `None` where the
 /// index's own width cannot reach past the last element.
 ///
@@ -4114,7 +4127,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
         return None;
     }
     let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
     // `eval_step` takes the dynamic select over `select`.  The width mask on
@@ -4231,7 +4244,7 @@ fn emit_event_ff_assign_dynamic_wide(a: &ProtoAssignDynamicStatement) -> Option<
     let nb = native_bytes(a.dst_width);
     let nw = wide_words(nb);
     let max_idx = a.dst_num_elements.saturating_sub(1);
-    let idx = emit_expr(&a.dst_index_expr)?;
+    let idx = emit_index(&a.dst_index_expr)?;
     let mut pre = String::new();
     // Mask into a fresh scratch — the source may alias a flat read, and the FF
     // slot must not be clobbered before commit.
@@ -7868,6 +7881,10 @@ pub fn detach_pending_compiles() {
             continue;
         }
         let lock_path = cache_dir.join(format!("veryl_aot_{hash}.lock"));
+        // The job gives up on any lock it finds.
+        if lock_abandoned(&lock_path) {
+            let _ = fs::remove_file(&lock_path);
+        }
         let key = CompileKey {
             cc: &cc,
             flags: &flags,
@@ -8115,8 +8132,8 @@ enum CompileTicket {
     Unlocked,
 }
 
-/// Backstop for a lock whose owner cannot be identified (the pid is not
-/// written yet, or this is not unix); set above any real compile — the
+/// Backstop for a lock whose owner cannot be identified (it is in another pid
+/// namespace, or this is not unix); set above any real compile — the
 /// largest source measured, 87 MB, takes ~4 min.  A provably dead owner is
 /// taken over at once instead — see [`owner_alive`].
 const COMPILE_LOCK_STALE: Duration = Duration::from_secs(600);
@@ -8138,23 +8155,27 @@ fn pid_namespace() -> Option<String> {
 
 /// Field 22 of `/proc/<pid>/stat`, the start time in clock ticks since boot.
 /// The command name in field 2 may itself hold spaces and parentheses, so the
-/// fields are counted from its closing parenthesis.
+/// fields are counted from its closing parenthesis.  `None` also for a process
+/// that ended but is not reaped yet.
 fn proc_start_time(pid: u32) -> Option<String> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(19).map(str::to_string)
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18).map(str::to_string)
 }
 
 /// [`owner_record`] of the running shell, for a lock the shell takes itself.
 #[cfg(unix)]
 const LOCK_RECORD_SH: &str = r#"s=$(cat /proc/$$/stat 2>/dev/null); s=${s##*) }; set -- $s; echo "$$ $(readlink /proc/self/ns/pid 2>/dev/null) ${20}""#;
 
-/// Is the compile shell recorded in a lock file still running?
+/// Is the process recorded in a lock file still running?
 ///
-/// The publishing shell outlives us on purpose, so its pid — not ours — is
-/// what makes a lock meaningful.  Without this check a run killed mid-compile
+/// The publishing shell outlives us on purpose, so once it runs its pid
+/// replaces ours in the lock.  Without this check a run killed mid-compile
 /// would hold the artifact hostage for [`COMPILE_LOCK_STALE`].
-/// `None` = the owner cannot be identified (no pid recorded yet, or one that
+/// `None` = the owner cannot be identified (no record, or one that
 /// procfs cannot vouch for); fall back to the age rule.
 fn owner_alive(lock_path: &Path) -> Option<bool> {
     let text = fs::read_to_string(lock_path).ok()?;
@@ -8190,6 +8211,19 @@ fn owner_alive(lock_path: &Path) -> Option<bool> {
     alive
 }
 
+/// Whether a lock file is left by an owner that died, or by an unknown one long
+/// ago.  Also of one we cannot stat, which is gone or unreadable: retrying the
+/// create resolves both.
+fn lock_abandoned(lock_path: &Path) -> bool {
+    match owner_alive(lock_path) {
+        Some(alive) => !alive,
+        None => fs::metadata(lock_path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().unwrap_or_default() > COMPILE_LOCK_STALE)
+            .unwrap_or(true),
+    }
+}
+
 /// Take the compile lock for `hash`, waiting for the owner rather than
 /// duplicating its work.
 ///
@@ -8211,24 +8245,21 @@ fn acquire_compile_lock(cache_dir: &Path, hash: &str, so_path: &Path) -> Compile
             .create_new(true)
             .open(&path)
         {
-            Ok(_) => return CompileTicket::Owned(CompileLock { path }),
+            Ok(mut f) => {
+                // Ours until the compile's shell is spawned and recorded in our
+                // place: a run that ends before that must not leave a lock
+                // without an owner.
+                use std::io::Write;
+                let _ = writeln!(f, "{}", owner_record(std::process::id()));
+                return CompileTicket::Owned(CompileLock { path });
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return CompileTicket::Unlocked,
         }
         if so_path.exists() {
             return CompileTicket::Published;
         }
-        let dead = match owner_alive(&path) {
-            Some(alive) => !alive,
-            // Owner unknown (pid not written yet, or not unix): age it out.
-            None => fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .map(|t| t.elapsed().unwrap_or_default() > COMPILE_LOCK_STALE)
-                // A lock we cannot stat is gone or unreadable; retrying the
-                // create resolves both.
-                .unwrap_or(true),
-        };
-        if dead {
+        if lock_abandoned(&path) {
             if diag_enabled() {
                 eprintln!(
                     "[aot_c] taking over abandoned compile lock {}",
@@ -9955,7 +9986,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 let nb = native_bytes(a.dst_width);
                 let nw = wide_words(nb);
                 let max_idx = a.dst_num_elements.saturating_sub(1);
-                let idx_str = emit_expr(&a.dst_index_expr)?;
+                let idx_str = emit_index(&a.dst_index_expr)?;
                 let dmask = wpack(nb, a.dst_width)?;
                 // `_pa` is the element byte-address; declared in the block below
                 // before the wide ops reference it.  `pre` (the RHS scratch)
@@ -10033,7 +10064,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 VarOffset::Ff(_) => unreachable!(),
             };
             let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
-            let idx_str = emit_expr(&a.dst_index_expr)?;
+            let idx_str = emit_index(&a.dst_index_expr)?;
             let max_idx = a.dst_num_elements.saturating_sub(1);
             let addr = format!(
                 "(comb_values + {off:#x} + (intptr_t){stride} * (intptr_t)_idx)",
@@ -11916,6 +11947,12 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                 "(((__uint128_t)({ye})) >= 64 ? 0 : (({xe}) {c_op} ({ye})))"
                             )));
                         }
+                        // See the unsigned division below.
+                        if matches!(op, Op::Div | Op::Rem) {
+                            return Some(wmask(format!(
+                                "(({ye}) == 0 ? 0 : (({xe}) {c_op} ({ye})))"
+                            )));
+                        }
                         return Some(wmask(format!("(({}) {} ({}))", xe, c_op, ye)));
                     }
                     if matches!(op, Op::LogicShiftL | Op::ArithShiftL | Op::LogicShiftR) {
@@ -12531,7 +12568,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let sel_str = emit_expr(&dyn_sel.index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let max_sel = dyn_sel.num_elements.saturating_sub(1);
@@ -12583,7 +12620,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             VarOffset::Ff(o) => ("ff_values", *o),
                             VarOffset::Comb(o) => ("comb_values", *o),
                         };
-                        let idx = emit_expr(index_expr)?;
+                        let idx = emit_index(index_expr)?;
                         let max_idx = num_elements.saturating_sub(1);
                         let addr = format!(
                             "({buf} + {base_off:#x} + (intptr_t){stride} * (intptr_t)_idx)"
@@ -12614,7 +12651,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12654,7 +12691,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     VarOffset::Ff(o) => ("ff_values", *o),
                     VarOffset::Comb(o) => ("comb_values", *o),
                 };
-                let idx_str = emit_expr(index_expr)?;
+                let idx_str = emit_index(index_expr)?;
                 let max_idx = num_elements.saturating_sub(1);
                 let value = oob_read(
                     format!(
@@ -12706,7 +12743,7 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                 VarOffset::Ff(o) => ("ff_values", *o),
                 VarOffset::Comb(o) => ("comb_values", *o),
             };
-            let idx_str = emit_expr(index_expr)?;
+            let idx_str = emit_index(index_expr)?;
             // Clamp at the C level — interpreter uses
             // `min(num_elements-1)`.  We materialize the idx into a
             // GCC statement expression so the index_expr is evaluated
@@ -16567,6 +16604,21 @@ mod tests {
         assert_eq!(owner_alive(&lock), None);
         fs::write(&lock, format!("{me}\n")).unwrap();
         assert_eq!(owner_alive(&lock), None);
+        // One that ended, though nothing has reaped it.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fs::write(&lock, owner_record(child.id())).unwrap();
+        assert_eq!(owner_alive(&lock), Some(true));
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while owner_alive(&lock) == Some(true) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(owner_alive(&lock), Some(false));
+        child.wait().unwrap();
 
         // The detached compile writes its record from the shell.
         fs::remove_file(&lock).unwrap();
@@ -16597,10 +16649,15 @@ mod tests {
         let ticket = acquire_compile_lock(&tmp, "deadbeef", &so);
         assert!(matches!(ticket, CompileTicket::Owned(_)));
         assert!(lock.exists());
+        // It names us before any compile is spawned, so it dies with us.
+        let me = std::process::id();
+        assert_eq!(
+            fs::read_to_string(&lock).unwrap().trim_end(),
+            owner_record(me).trim_end()
+        );
 
         // A second caller must not compile the same hash.  It waits, so give
-        // it the exit the owner's publish provides.  (The lock carries no pid
-        // yet, so the age rule keeps it alive — exactly the spawn window.)
+        // it the exit the owner's publish provides.
         fs::write(&so, b"not a real object").unwrap();
         assert!(matches!(
             acquire_compile_lock(&tmp, "deadbeef", &so),
@@ -16629,6 +16686,16 @@ mod tests {
             drop(retaken);
             assert!(!lock.exists());
         }
+
+        // One without a known owner is left alone until it is old.
+        fs::write(&lock, "").unwrap();
+        assert_eq!(owner_alive(&lock), None);
+        assert!(!lock_abandoned(&lock));
+        let old = std::time::SystemTime::now() - 2 * COMPILE_LOCK_STALE;
+        let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(lock_abandoned(&lock));
+        fs::remove_file(&lock).unwrap();
 
         // An unusable lock directory degrades to compiling unlocked rather
         // than failing the compile.
@@ -19022,6 +19089,82 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         assert!(published(), "the .so must publish after the run exits");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn queued_compiles_outlive_the_run_and_abandoned_locks() {
+        // As above, but with more sources than the one slot takes, whose locks
+        // earlier runs left behind.
+        const CHILD: &str = "VERYL_TEST_AOT_DETACH";
+        let sources = ["// a\n", "// b\n", "// c\n"];
+        if std::env::var(CHILD).is_ok() {
+            for src in sources {
+                compile_or_spawn(src.to_string(), true);
+            }
+            detach_pending_compiles();
+            std::process::exit(0);
+        }
+
+        let tmp = std::env::temp_dir().join(format!("veryl_aot_detach_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let slow_cc = tmp.join("slow_cc.sh");
+        write_executable(
+            &slow_cc,
+            "#!/bin/sh\nsleep 1\n\
+             while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n: > \"$out\"\n",
+        );
+        let run = || {
+            Command::new(std::env::current_exe().unwrap())
+                .arg("queued_compiles_outlive_the_run_and_abandoned_locks")
+                .env(CHILD, "1")
+                .env("VERYL_AOT_CACHE_DIR", &tmp)
+                .env("VERYL_AOT_C_COMPILE_JOBS", "1")
+                .env("VERYL_AOT_CC", &slow_cc)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+        };
+        // The published artifacts, once there are as many as sources.
+        let published = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let files = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path());
+                let files: Vec<PathBuf> = files
+                    .filter(|p| {
+                        let n = p.file_name().unwrap().to_string_lossy();
+                        n.ends_with(".so") && n.matches('.').count() == 1
+                    })
+                    .collect();
+                if files.len() == sources.len() || Instant::now() > deadline {
+                    return files;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        assert!(run().success());
+        let files = published();
+        assert_eq!(files.len(), sources.len());
+        let locks: Vec<PathBuf> = files.iter().map(|p| p.with_extension("lock")).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while locks.iter().any(|p| p.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let old = std::time::SystemTime::now() - 2 * COMPILE_LOCK_STALE;
+        for (k, (so, lock)) in files.iter().zip(&locks).enumerate() {
+            fs::remove_file(so).unwrap();
+            // One names a process that is gone, the others nobody.
+            let record = [owner_record(u32::MAX), String::new()][k.min(1)].clone();
+            fs::write(lock, record).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(lock).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        assert!(run().success());
+        assert_eq!(published().len(), sources.len());
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -269,9 +269,9 @@ fn const_shift_amount(y: &ProtoExpression) -> Option<u64> {
     }
 }
 
-/// The count of a wide shift as a u64, saturated when a bit above bit 63 is
-/// set: such a count is past any width.
-fn load_shift_count(
+/// A wide shift count or index as a u64, saturated when a bit above bit 63 is
+/// set: such a value is past any width or array.
+pub(super) fn load_saturated(
     builder: &mut FunctionBuilder,
     y_ptr: CraneliftValue,
     y_width: usize,
@@ -2672,7 +2672,7 @@ impl ProtoExpression {
                 ..
             } => {
                 let nb = *element_native_bytes;
-                let (idx_payload, idx_mask_xz) = index_expr.build_binary(context, builder)?;
+                let (idx_payload, idx_mask_xz) = build_index(index_expr, context, builder)?;
 
                 // An index that can leave the array reads the element type's
                 // default (IEEE 1800-2023 7.4.6), not the clamped neighbour.
@@ -3516,7 +3516,7 @@ impl ProtoExpression {
             }
             Op::LogicShiftL | Op::ArithShiftL => {
                 // Shift amount: extract from y_ptr as u64
-                let amount = load_shift_count(builder, y_ptr, y_width);
+                let amount = load_saturated(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 call_helper_void(
                     context,
@@ -3532,7 +3532,7 @@ impl ProtoExpression {
                 emit_wide_shift_const_inline(builder, x_ptr, c, op_nb, true)
             }
             Op::LogicShiftR => {
-                let amount = load_shift_count(builder, y_ptr, y_width);
+                let amount = load_saturated(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 call_helper_void(
                     context,
@@ -3553,7 +3553,7 @@ impl ProtoExpression {
                 emit_wide_shift_const_inline(builder, x_ptr, c, op_nb, true)
             }
             Op::ArithShiftR => {
-                let amount = load_shift_count(builder, y_ptr, y_width);
+                let amount = load_saturated(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 // `>>>` in an unsigned context is a logical shift (mirrors the
                 // narrow path and the interpreter). Signed, marshal_wide_operand
@@ -3616,7 +3616,7 @@ impl ProtoExpression {
                 } else {
                     src
                 };
-                let amount = load_shift_count(builder, y_ptr, y_width);
+                let amount = load_saturated(builder, y_ptr, y_width);
                 let dst = alloc_wide_slot(builder, op_nb);
                 let (helper, last) = match op {
                     Op::LogicShiftL | Op::ArithShiftL => (wide_fn_addrs::shl(), nb_val),

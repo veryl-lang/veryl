@@ -179,6 +179,8 @@ pub enum Expression {
         op: Op,
         y: Box<Expression>,
         operand_context: ExpressionContext,
+        /// Zero in place of an undefined result, for a two-state run.
+        two_state: bool,
     },
     Resize {
         x: Box<Expression>,
@@ -394,16 +396,21 @@ impl Expression {
                 op,
                 y,
                 operand_context,
+                two_state,
             } => {
                 let x = x.eval(mask_cache);
                 let y = y.eval(mask_cache);
-                op.eval_value_binary(
+                let mut value = op.eval_value_binary(
                     &x,
                     &y,
                     operand_context.width,
                     operand_context.signed,
                     mask_cache,
-                )
+                );
+                if *two_state {
+                    value.clear_xz();
+                }
+                value
             }
             Expression::Resize {
                 x,
@@ -2520,9 +2527,13 @@ impl ProtoExpression {
                         signed: expr_context.signed,
                     }
                 }
-                ProtoExpression::Value { value, .. } => Expression::Value {
-                    value: value.clone(),
-                },
+                ProtoExpression::Value { value, .. } => {
+                    let mut value = value.clone();
+                    if !use_4state {
+                        value.clear_xz();
+                    }
+                    Expression::Value { value }
+                }
                 ProtoExpression::Unary {
                     op,
                     x,
@@ -2576,6 +2587,7 @@ impl ProtoExpression {
                         op: *op,
                         y: Box::new(y),
                         operand_context,
+                        two_state: !use_4state && matches!(op, Op::Div | Op::Rem | Op::Pow),
                     }
                 }
                 ProtoExpression::Resize {
@@ -3122,10 +3134,18 @@ pub fn build_dynamic_bit_select(
         });
     }
 
-    let index_width = 32;
+    // Wide enough that no bit of an index past a word is lost before the
+    // position is checked.
+    let index_width = select.0.iter().map(|x| x.comptime().expr_context.width);
+    let index_width = index_width.filter(|&w| w > 64).max().unwrap_or(32);
     let index_expr_context = ExpressionContext {
         width: index_width,
         signed: false,
+    };
+
+    let index_value = |x: usize| {
+        let value = Value::new(x as u64, index_width.min(64), false);
+        value.expand(index_width, false).into_owned()
     };
 
     let mut ret: Option<ProtoExpression> = None;
@@ -3143,7 +3163,7 @@ pub fn build_dynamic_bit_select(
             idx_proto
         } else {
             let base_val = ProtoExpression::Value {
-                value: Value::new(base as u64, index_width, false),
+                value: index_value(base),
                 width: index_width,
                 expr_context: index_expr_context,
             };
@@ -3172,7 +3192,7 @@ pub fn build_dynamic_bit_select(
     }
 
     let index_expr = ret.unwrap_or(ProtoExpression::Value {
-        value: Value::new(0, index_width, false),
+        value: index_value(0),
         width: index_width,
         expr_context: index_expr_context,
     });
@@ -3181,7 +3201,7 @@ pub fn build_dynamic_bit_select(
     // `-:`/step adjust the start/stride via index_expr so every backend keeps the
     // plain `low = index*elem_width` formula.
     let const_op = |x: usize| ProtoExpression::Value {
-        value: Value::new(x as u64, index_width, false),
+        value: index_value(x),
         width: index_width,
         expr_context: index_expr_context,
     };
@@ -3413,7 +3433,7 @@ fn normalize_dynamic_select(
         ProtoExpression::Binary { x, op: Op::Mul, .. } if step => x.as_ref(),
         other => other,
     };
-    let validity = if (32..=64).contains(&coordinate.width()) {
+    let validity = if coordinate.width() >= 32 {
         let count = result.window / result.elem_width;
         let lower = if step || result.low_adjust != 0 {
             0
@@ -3441,7 +3461,8 @@ fn normalize_dynamic_select(
         match *result.index_expr {
             ProtoExpression::Binary {
                 x, op: Op::Mul, y, ..
-            } if x.expr_context().signed => {
+            } if x.expr_context().signed || x.width() > 64 => {
+                let signed = x.expr_context().signed;
                 result.index_expr = Box::new(ProtoExpression::Binary {
                     x: Box::new(resize_to_width(*x, 64, native)),
                     op: Op::Mul,
@@ -3449,7 +3470,7 @@ fn normalize_dynamic_select(
                     width: 64,
                     expr_context: native,
                 });
-                true
+                signed
             }
             other => {
                 result.index_expr = Box::new(other);
@@ -3458,7 +3479,7 @@ fn normalize_dynamic_select(
         }
     } else {
         let signed = result.index_expr.expr_context().signed;
-        if signed {
+        if signed || result.index_expr.width() > 64 {
             result.index_expr = Box::new(resize_to_width(*result.index_expr, 64, native));
         }
         signed
@@ -3504,17 +3525,20 @@ fn packed_write_coordinate_valid(
     upper: usize,
 ) -> ProtoExpression {
     let signed = coordinate.expr_context().signed;
-    let context = ExpressionContext { width: 64, signed };
-    let coordinate = resize_to_width(coordinate, 64, context);
-    let constant = |n: u64| ProtoExpression::Value {
-        value: Value::new(n, 64, signed),
-        width: 64,
+    let width = coordinate.width().max(64);
+    let context = ExpressionContext { width, signed };
+    let coordinate = resize_to_width(coordinate, width, context);
+    let constant = |n: i128| ProtoExpression::Value {
+        value: Value::new(n as u64, 64, signed)
+            .expand(width, true)
+            .into_owned(),
+        width,
         expr_context: context,
     };
     let below_end = ProtoExpression::Binary {
         x: Box::new(coordinate.clone()),
         op: Op::Less,
-        y: Box::new(constant(upper as u64)),
+        y: Box::new(constant(upper as i128)),
         width: 1,
         expr_context: context,
     };
@@ -3524,7 +3548,7 @@ fn packed_write_coordinate_valid(
     let above_start = ProtoExpression::Binary {
         x: Box::new(coordinate),
         op: Op::GreaterEq,
-        y: Box::new(constant(lower as u64)),
+        y: Box::new(constant(lower)),
         width: 1,
         expr_context: context,
     };
@@ -4961,6 +4985,13 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                 let x_kind = x.comptime().r#type.kind.clone();
                 let y_kind = y.comptime().r#type.kind.clone();
+                // What a wildcard match compares with, if it is a constant with
+                // x or z bits.
+                let pattern = (matches!(op, Op::EqWildcard | Op::NeWildcard)
+                    && y.comptime().is_const)
+                    .then(|| y.eval_value(&mut context.scope().analyzer_context))
+                    .flatten()
+                    .filter(Value::is_xz);
                 // Strings compared for equality compare their handles, each
                 // operand converted for its peer; any other operation reads a
                 // runtime `string` as bits.
@@ -5061,18 +5092,13 @@ impl Conv<&air::Expression> for ProtoExpression {
 
                 if matches!(op, Op::EqWildcard | Op::NeWildcard)
                     && !context.config.use_4state
-                    && let ProtoExpression::Value {
-                        value: yv,
-                        width: y_width,
-                        ..
-                    } = &y
-                    && yv.is_xz()
+                    && let Some(pattern) = &pattern
                 {
                     return Ok(lower_wildcard_const_compare(
                         x,
                         *op,
-                        yv,
-                        *y_width,
+                        pattern,
+                        y.width(),
                         width,
                         expr_context,
                     ));

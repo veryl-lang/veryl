@@ -73,6 +73,11 @@ pub fn extract_eq_const(cond: &ProtoExpression) -> Option<(&ProtoExpression, u64
     if let Some(r) = try_extract(y, x) {
         return Some(r);
     }
+    // The x and z bits of a wildcard match's right side match anything, so
+    // there the selector's value alone does not tell the arm.
+    if op == veryl_analyzer::ir::Op::EqWildcard {
+        return None;
+    }
     try_extract(x, y)
 }
 
