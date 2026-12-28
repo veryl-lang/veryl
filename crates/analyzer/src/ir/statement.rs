@@ -988,6 +988,10 @@ impl AssignDestination {
     }
 
     pub fn set_instance(&mut self, instance: &InstanceIndex) {
+        for expression in self.index.expressions_mut() {
+            expression.set_instance(instance);
+        }
+        self.select.set_instance(instance);
         if !instance.shared.contains(&self.id) {
             self.index.add_prelude(&instance.index);
         }
