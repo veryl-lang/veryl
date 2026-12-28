@@ -1,5 +1,6 @@
 use crate::conv::checker::alias::{AliasType, check_alias_target};
 use crate::conv::checker::generic::check_generic_bound;
+use crate::conv::checker::import::check_file_scope_import;
 use crate::conv::checker::proto::check_proto;
 use crate::conv::utils::{
     check_module_with_unevaluable_generic_parameters, get_component, get_component_body,
@@ -145,6 +146,7 @@ impl Conv<&Veryl> for ir::Ir {
                     DescriptionItem::ImportDeclaration(x) => {
                         let _: IrResult<ir::DeclarationBlock> =
                             Conv::conv(context, x.import_declaration.as_ref());
+                        check_file_scope_import(context, x.import_declaration.as_ref());
                     }
                     _ => (),
                 }

@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::server::{
@@ -19,6 +20,7 @@ pub struct Backend {
     rcv: Receiver<MsgFromServer>,
     snd: Sender<MsgToServer>,
     register_file_watcher: AtomicBool,
+    workspace_root: Mutex<Option<Url>>,
 }
 
 impl Backend {
@@ -35,6 +37,7 @@ impl Backend {
             rcv: rx_from,
             snd: tx_to,
             register_file_watcher: AtomicBool::new(false),
+            workspace_root: Mutex::new(None),
         }
     }
 
@@ -66,6 +69,11 @@ impl LanguageServer for Backend {
             .unwrap_or(false);
         self.register_file_watcher
             .store(register_file_watcher, Ordering::Relaxed);
+        // Diagnostics wait for every queued project, and same-named projects
+        // conflict, so multiple folders are loaded only when a file is opened.
+        if let Some([folder]) = params.workspace_folders.as_deref() {
+            *self.workspace_root.lock().unwrap() = Some(folder.uri.clone());
+        }
         let capability: Capability = params.capabilities.into();
         self.send(MsgToServer::Initialize { capability }).await;
 
@@ -153,6 +161,10 @@ impl LanguageServer for Backend {
         self.client
             .log_message(MessageType::INFO, "server initialized!")
             .await;
+        let root = self.workspace_root.lock().unwrap().take();
+        if let Some(url) = root {
+            self.send(MsgToServer::PreloadWorkspace { url }).await;
+        }
         if self.register_file_watcher.load(Ordering::Relaxed) {
             let options = DidChangeWatchedFilesRegistrationOptions {
                 watchers: vec![FileSystemWatcher {
@@ -182,10 +194,6 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
-        self.client
-            .log_message(MessageType::INFO, "did_change")
-            .await;
-
         let url = params.text_document.uri;
         let text = std::mem::take(&mut params.content_changes[0].text);
         let version = params.text_document.version;
