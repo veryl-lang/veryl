@@ -603,8 +603,14 @@ impl GenericSymbolPath {
                     lookup.paths[i].arguments.clone_from(&path.arguments);
                 }
 
+                // Arguments still depending on a generic parameter name no instance:
+                // the segment resolves to the generic component itself, whose members
+                // need the arguments all the same.
+                let is_generic_prefix =
+                    (i + 1) < lookup.len() && matches!(&symbol, Ok(x) if x.found.kind.is_generic());
                 if let Ok(ref symbol) = symbol
-                    && (matches!(&symbol.found.kind, SymbolKind::GenericInstance(_))
+                    && (is_generic_prefix
+                        || matches!(&symbol.found.kind, SymbolKind::GenericInstance(_))
                         || symbol.found.has_generic_consts())
                 {
                     let map = symbol
