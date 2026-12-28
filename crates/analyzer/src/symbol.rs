@@ -335,7 +335,9 @@ impl Symbol {
         Symbol::trace_component_symbol(&parent)
     }
 
-    fn trace_component_symbol(symbol: &std::rc::Rc<Symbol>) -> Option<std::rc::Rc<Symbol>> {
+    pub(crate) fn trace_component_symbol(
+        symbol: &std::rc::Rc<Symbol>,
+    ) -> Option<std::rc::Rc<Symbol>> {
         match &symbol.kind {
             SymbolKind::Module(_)
             | SymbolKind::Interface(_)

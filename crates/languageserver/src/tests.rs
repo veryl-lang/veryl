@@ -3,7 +3,7 @@
 use crate::Backend;
 use serde_json::{Value, json};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tower_lsp_server::jsonrpc::{Id, Request, Response};
 use tower_lsp_server::ls_types::Uri as Url;
@@ -558,6 +558,107 @@ async fn check_semantic_tokens_after_declaration_edit(
                 semantic_lines(&mut server, &references_uri, references, variable).await,
                 expected_lines
             );
+        }
+    }
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
+async fn preloaded_sources_match_open_documents() {
+    let project = tempfile::tempdir().unwrap();
+    let root = editor_project_root(&project);
+    let source = "package Types { const WIDTH: u32 = 8; }";
+    write_preload_project(&root, &[("types.veryl", source)]);
+
+    let mut server = start_in_workspace(&[&root]).await;
+    assert_eq!(wait_for_project_load(&mut server).await.len(), 1);
+
+    let uri = Url::from_file_path(root.join("types.veryl")).unwrap();
+    server.send_request(build_did_open_at(uri, source)).await;
+    loop {
+        let message: Value = serde_json::from_str(&server.recv_message().await).unwrap();
+        if message["method"] == "textDocument/publishDiagnostics" {
+            assert_eq!(message["params"]["diagnostics"], json!([]));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
+async fn multiple_workspace_folders_load_only_opened_projects() {
+    let workspace = tempfile::tempdir().unwrap();
+    let unopened = workspace.path().join("unopened");
+    let opened = workspace.path().join("opened");
+    let source = "module Top {}";
+    write_preload_project(&unopened, &[("unopened_disk.veryl", "module Disk {}")]);
+    write_preload_project(
+        &opened,
+        &[
+            ("top.veryl", source),
+            ("opened_disk.veryl", "module Disk {}"),
+        ],
+    );
+
+    let mut server = start_in_workspace(&[&unopened, &opened]).await;
+    let uri = Url::from_file_path(opened.join("top.veryl")).unwrap();
+    server.send_request(build_did_open_at(uri, source)).await;
+
+    let analyzed = wait_for_project_load(&mut server).await;
+    assert_eq!(analyzed.len(), 1, "{analyzed:?}");
+    assert!(analyzed[0].ends_with("opened_disk.veryl") && !analyzed[0].contains("unopened"));
+}
+
+fn write_preload_project(root: &Path, sources: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("Veryl.toml"),
+        "[project]\nname = \"preload_test\"\nversion = \"0.1.0\"\n[build]\nexclude_std = true\nincremental = false\n",
+    )
+    .unwrap();
+    for (name, text) in sources {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+}
+
+async fn start_in_workspace(folders: &[&Path]) -> TestServer {
+    let folders: Vec<_> = folders
+        .iter()
+        .map(|path| json!({"uri": Url::from_file_path(path).unwrap(), "name": "folder"}))
+        .collect();
+    let mut server = TestServer::new(Backend::new);
+    server
+        .send_request(
+            Request::build("initialize")
+                .params(json!({
+                    "capabilities": {"window": {"workDoneProgress": true}},
+                    "workspaceFolders": folders,
+                }))
+                .id(1)
+                .finish(),
+        )
+        .await;
+    server.recv_response_skipping().await;
+    server.send_request(build_initialized()).await;
+    server
+}
+
+/// Returns the files analyzed from disk until the first project finishes loading.
+async fn wait_for_project_load(server: &mut TestServer) -> Vec<String> {
+    let mut analyzed = Vec::new();
+    loop {
+        let message = server.recv_message().await;
+        let value: Value = serde_json::from_str(&message).unwrap();
+        if value["method"] == "window/workDoneProgress/create" {
+            let request: Request = serde_json::from_str(&message).unwrap();
+            server.send_ack(request.id().unwrap()).await;
+        } else if let Some(path) = value["params"]["message"]
+            .as_str()
+            .and_then(|x| x.strip_prefix("background_analyze: "))
+        {
+            analyzed.push(path.to_string());
+        } else if value["params"]["value"]["kind"] == "end" {
+            return analyzed;
         }
     }
 }
