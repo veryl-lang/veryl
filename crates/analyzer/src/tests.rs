@@ -30851,3 +30851,63 @@ fn out_of_range_index_on_a_struct_array_variable_is_reported_once() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn malformed_select_on_a_struct_array_or_member() {
+    let analyze_with = |body: &str| {
+        analyze(&format!(
+            r#"
+    module ModuleA (
+        i: input  logic    ,
+        y: output logic<18>,
+        z: output logic<4> ,
+    ) {{
+        struct f_t {{
+            hdr : logic   ,
+            data: logic<8>,
+        }}
+        var a: f_t<2>;
+        {body}
+    }}
+    "#
+        ))
+    };
+
+    let cases = [
+        ("a[0:1]", "wrong index order [0:1]"),
+        ("a[1][0:3]", "wrong index order [0:3]"),
+        ("a[i][0:3]", "wrong index order [0:3]"),
+        ("a[1].data[0:3]", "wrong index order [0:3]"),
+        ("a[1][3][0]", "out of dimension"),
+        ("a[1][3][1:0]", "out of dimension"),
+        ("a[1].data[3][0]", "out of dimension"),
+        ("a[0+:0]", "size is evaluated to 0"),
+        ("a[1][3+:0]", "size is evaluated to 0"),
+        ("a[1][i+:0]", "size is evaluated to 0"),
+        ("a[1].data[3-:0]", "size is evaluated to 0"),
+    ];
+    for (select, expected) in cases {
+        let write = format!("always_comb {{ a = '0; {select} = '0; }} assign y = a; assign z = 0;");
+        let read = format!("assign a = '0; assign y = a; assign z = {select};");
+        for body in [write, read] {
+            let errors = analyze_with(&body);
+            assert!(
+                matches!(&errors[..], [error] if error.to_string().contains(expected)),
+                "{body}: {errors:#?}"
+            );
+        }
+    }
+
+    for select in [
+        "a[1:0]",
+        "a[1][3:0]",
+        "a[1][3:3]",
+        "a[i][3:0]",
+        "a[1].data[3:0]",
+    ] {
+        let errors = analyze_with(&format!(
+            "always_comb {{ a = '0; {select} = '0; }} assign y = a; assign z = 0;"
+        ));
+        assert!(errors.is_empty(), "{select}: {errors:#?}");
+    }
+}
