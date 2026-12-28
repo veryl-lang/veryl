@@ -294,6 +294,7 @@ impl Analyzer {
         context.config.function_instance_depth_limit = self.build_opt.function_instance_depth_limit;
         context.config.symbol_eval_depth_limit = self.build_opt.symbol_eval_depth_limit;
         context.config.evaluate_size_limit = self.build_opt.evaluate_size_limit;
+        context.config.lint_implicit_extension = self.lint_opt.width.implicit_extension;
         context.config.evaluate_array_limit = self.build_opt.evaluate_array_limit;
 
         let mut ir_result = Self::create_ir(context, input);

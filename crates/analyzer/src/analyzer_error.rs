@@ -1335,6 +1335,27 @@ pub enum AnalyzerError {
     },
 
     #[diagnostic(
+        severity(Warning),
+        code(implicit_width_extension),
+        help("make the width explicit, for example with `as {dst_width}`"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a {src_width}-bit value is implicitly extended to {dst_width} bits")]
+    ImplicitWidthExtension {
+        src_width: usize,
+        dst_width: usize,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        #[label(collection, "instantiated at")]
+        inst_context: Vec<SourceSpan>,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
         severity(Error),
         code(implicit_clock_conversion),
         help(
@@ -2883,6 +2904,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
             AnalyzerError::MemberAccessOnArray { input, .. } => input,
             AnalyzerError::MismatchAssignment { input, .. } => input,
+            AnalyzerError::ImplicitWidthExtension { input, .. } => input,
             AnalyzerError::MismatchAttributeArgs { input, .. } => input,
             AnalyzerError::MismatchCaseLabel { input, .. } => input,
             AnalyzerError::MismatchClockDomain { input, .. } => input,
@@ -3021,6 +3043,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { input, .. } => input,
             AnalyzerError::MemberAccessOnArray { input, .. } => input,
             AnalyzerError::MismatchAssignment { input, .. } => input,
+            AnalyzerError::ImplicitWidthExtension { input, .. } => input,
             AnalyzerError::MismatchAttributeArgs { input, .. } => input,
             AnalyzerError::MismatchCaseLabel { input, .. } => input,
             AnalyzerError::MismatchClockDomain { input, .. } => input,
@@ -3196,6 +3219,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { instance, .. } => instance,
             AnalyzerError::MemberAccessOnArray { instance, .. } => instance,
             AnalyzerError::MismatchAssignment { instance, .. } => instance,
+            AnalyzerError::ImplicitWidthExtension { instance, .. } => instance,
             AnalyzerError::ImplicitClockConversion { instance, .. } => instance,
             AnalyzerError::InvalidClockAssignment { instance, .. } => instance,
             AnalyzerError::NonPositiveValue { instance, .. } => instance,
@@ -3334,6 +3358,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { instance, .. } => instance.as_ref(),
             AnalyzerError::MemberAccessOnArray { instance, .. } => instance.as_ref(),
             AnalyzerError::MismatchAssignment { instance, .. } => instance.as_ref(),
+            AnalyzerError::ImplicitWidthExtension { instance, .. } => instance.as_ref(),
             AnalyzerError::ImplicitClockConversion { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidClockAssignment { instance, .. } => instance.as_ref(),
             AnalyzerError::NonPositiveValue { instance, .. } => instance.as_ref(),
@@ -3472,6 +3497,7 @@ impl AnalyzerError {
             AnalyzerError::LastItemWithDefineInModport { token_source, .. } => *token_source,
             AnalyzerError::MemberAccessOnArray { token_source, .. } => *token_source,
             AnalyzerError::MismatchAssignment { token_source, .. } => *token_source,
+            AnalyzerError::ImplicitWidthExtension { token_source, .. } => *token_source,
             AnalyzerError::ImplicitClockConversion { token_source, .. } => *token_source,
             AnalyzerError::InvalidClockAssignment { token_source, .. } => *token_source,
             AnalyzerError::NonPositiveValue { token_source, .. } => *token_source,
@@ -4299,6 +4325,23 @@ impl AnalyzerError {
             src: src.to_string(),
             dst: dst.to_string(),
             kind,
+            input,
+            error_location: token.into(),
+            inst_context,
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+    pub fn implicit_width_extension(
+        src_width: usize,
+        dst_width: usize,
+        token: &TokenRange,
+        inst_context: &[TokenRange],
+    ) -> Self {
+        let (input, inst_context) = source_with_context(token, inst_context);
+        AnalyzerError::ImplicitWidthExtension {
+            src_width,
+            dst_width,
             input,
             error_location: token.into(),
             inst_context,

@@ -30911,3 +30911,81 @@ fn malformed_select_on_a_struct_array_or_member() {
         assert!(errors.is_empty(), "{select}: {errors:#?}");
     }
 }
+
+#[test]
+fn implicit_width_extension() {
+    let extensions = |code: &str, enabled: bool| {
+        let mut lint = Lint::default();
+        lint.width.implicit_extension = enabled;
+        let mut found: Vec<_> = analyze_with_lint(code, lint)
+            .into_iter()
+            .filter_map(|x| match x {
+                AnalyzerError::ImplicitWidthExtension {
+                    src_width,
+                    dst_width,
+                    ..
+                } => Some((src_width, dst_width)),
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    // The cases of #3925. A based literal keeps the width it is emitted at,
+    // so 16 hex digits starting with 0 are 61 bits wide.
+    let code = r#"
+    module ModuleA (
+        a: input  logic<8> ,
+        b: output logic<16>,
+        c: output logic<16>,
+    ) {
+        const A: logic<16> = 8'h02;
+        const B: logic<64> = 'h0000_0000_0000_0001;
+        const C: logic<64> = 64'h0000_0000_0000_0001;
+        assign b = a;
+        assign c = a as 16;
+    }
+    "#;
+    assert!(extensions(code, false).is_empty());
+    assert_eq!(extensions(code, true), vec![(8, 16), (8, 16), (61, 64)]);
+
+    // A value sized by its destination is not extended: an unsized decimal,
+    // a bare fill literal and an operation evaluated at the destination's width.
+    let code = r#"
+    module ModuleB (
+        a: input  logic<8> ,
+        b: input  logic<8> ,
+        c: output logic<16>,
+        d: output logic<16>,
+        e: output logic<16>,
+        f: output logic<16>,
+    ) {
+        assign c = 1;
+        assign d = '0;
+        assign e = a + b;
+        assign f = {a, b};
+    }
+    "#;
+    assert!(extensions(code, true).is_empty());
+
+    // Procedural assignments, a function argument and a return value.
+    let code = r#"
+    module ModuleC (
+        a: input  logic<8> ,
+        b: output logic<16>,
+        c: output logic<16>,
+    ) {
+        function widen (
+            x: input logic<16>,
+        ) -> logic<16> {
+            return a;
+        }
+        always_comb {
+            b = a;
+        }
+        assign c = widen(a);
+    }
+    "#;
+    assert_eq!(extensions(code, true), vec![(8, 16), (8, 16), (8, 16)]);
+}

@@ -207,6 +207,7 @@ pub fn eval_expr(
             let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
 
             check_compatibility(context, &dst_type, &comptime, &token);
+            check_implicit_width_extension(context, &dst_type, &comptime, &expr, &token);
             if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
                 check_strict_array_literal(context, &dst_type, &expr);
             }
@@ -5668,6 +5669,63 @@ pub fn check_port_width(
             connection,
             truncated,
         },
+        token,
+        &[],
+    ));
+}
+
+/// Report a value narrower than its destination, which SystemVerilog extends in
+/// silence (`[lint.width] implicit_extension`). As in `check_port_width`, only a
+/// value having a width of its own is reported: an operation is evaluated at
+/// the destination's width. An unsized decimal and a bare `'0` are sized by the
+/// destination too, but a based literal keeps its width even without a prefix.
+pub fn check_implicit_width_extension(
+    context: &mut Context,
+    dst: &ir::Type,
+    src: &Comptime,
+    expr: &ir::Expression,
+    token: &TokenRange,
+) {
+    if !context.config.lint_implicit_extension
+        || context.in_dependency
+        || context.in_generic
+        || !expr.is_self_determined()
+        // A variable connected to a port of another width is reported by
+        // `check_port_width` already.
+        || (context.inst_port_kind.is_some() && !src.is_const)
+    {
+        return;
+    }
+    if let ir::Expression::Term(factor) = expr {
+        match factor.as_ref() {
+            ir::Factor::Value(x) if !x.token.beg.to_string().contains('\'') => return,
+            ir::Factor::SystemFunctionCall(_)
+            | ir::Factor::Anonymous(_)
+            | ir::Factor::ResetValue(..) => return,
+            _ => (),
+        }
+    }
+    let src_type = &src.r#type;
+    let plain = |x: &ir::Type| {
+        !(x.is_unknown()
+            || x.is_systemverilog()
+            || x.is_string()
+            || x.is_array()
+            || x.is_struct_union()
+            || x.is_type())
+    };
+    if !plain(dst) || !plain(src_type) || !dst.compatible(src, false) {
+        return;
+    }
+    let (Some(dst_width), Some(src_width)) = (dst.total_width(), src_type.total_width()) else {
+        return;
+    };
+    if src_width == 0 || src_width >= dst_width {
+        return;
+    }
+    context.insert_error(AnalyzerError::implicit_width_extension(
+        src_width,
+        dst_width,
         token,
         &[],
     ));

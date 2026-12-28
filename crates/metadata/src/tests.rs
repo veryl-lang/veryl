@@ -559,6 +559,33 @@ allow_in_dependencies = ["initial_assignment"]
 }
 
 #[test]
+fn lint_width_defaults_off_and_parses() {
+    let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
+    assert!(!metadata.lint.width.implicit_extension);
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[lint.width]
+implicit_extension = true
+"#;
+    let metadata: Metadata = toml::from_str(toml).unwrap();
+    assert!(metadata.lint.width.implicit_extension);
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[lint.width]
+implicit_extensions = true
+"#;
+    assert!(toml::from_str::<Metadata>(toml).is_err());
+}
+
+#[test]
 fn synth_ram_thresholds_default_and_override() {
     // Omitted RAM thresholds fall back to the built-in defaults.
     let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
