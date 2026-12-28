@@ -30,6 +30,8 @@ pub enum Attribute {
     Export,
     /// Keep the variables of the item out of the native simulator's waveform.
     NoDump,
+    /// Emit the module, interface or package without the project prefix.
+    OmitProjectPrefix,
 }
 
 impl Attribute {
@@ -111,6 +113,7 @@ impl fmt::Display for Attribute {
             Attribute::Inline => String::from("inline"),
             Attribute::Export => String::from("export"),
             Attribute::NoDump => String::from("nodump"),
+            Attribute::OmitProjectPrefix => String::from("omit_project_prefix"),
         };
         text.fmt(f)
     }
@@ -278,6 +281,7 @@ struct Pattern {
     pub inline: StrId,
     pub export: StrId,
     pub nodump: StrId,
+    pub omit_project_prefix: StrId,
 }
 
 impl Pattern {
@@ -319,6 +323,7 @@ impl Pattern {
             inline: resource_table::insert_str("inline"),
             export: resource_table::insert_str("export"),
             nodump: resource_table::insert_str("nodump"),
+            omit_project_prefix: resource_table::insert_str("omit_project_prefix"),
         }
     }
 }
@@ -618,6 +623,13 @@ impl TryFrom<&veryl_parser::veryl_grammar_trait::Attribute> for Attribute {
                     Err(AttributeError::MismatchArgs("no argument".to_string()))
                 } else {
                     Ok(Attribute::Export)
+                }
+            }
+            x if x == pat.omit_project_prefix => {
+                if value.attribute_opt.is_some() {
+                    Err(AttributeError::MismatchArgs("no argument".to_string()))
+                } else {
+                    Ok(Attribute::OmitProjectPrefix)
                 }
             }
             x if x == pat.nodump => {

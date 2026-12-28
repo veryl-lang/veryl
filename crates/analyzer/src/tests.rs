@@ -30911,3 +30911,46 @@ fn malformed_select_on_a_struct_array_or_member() {
         assert!(errors.is_empty(), "{select}: {errors:#?}");
     }
 }
+
+#[test]
+fn invalid_omit_project_prefix() {
+    for code in [
+        r#"
+        #[omit_project_prefix]
+        module ModuleA {}
+        "#,
+        r#"
+        #[omit_project_prefix]
+        interface InterfaceA {}
+        "#,
+        r#"
+        #[omit_project_prefix]
+        package PackageA {}
+        "#,
+    ] {
+        let errors = analyze(code);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    let code = r#"
+    module ModuleA {
+        #[omit_project_prefix]
+        const A: u32 = 1;
+    }
+    "#;
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::InvalidOmitProjectPrefix { .. }
+    ));
+
+    let code = r#"
+    #[omit_project_prefix(foo)]
+    module ModuleA {}
+    "#;
+    let errors = analyze(code);
+    assert!(matches!(
+        errors[0],
+        AnalyzerError::MismatchAttributeArgs { .. }
+    ));
+}

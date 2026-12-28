@@ -3170,7 +3170,7 @@ impl Emitter {
     fn inline_types_package_name(&mut self, interface: &Symbol, map: &GenericMap) -> String {
         let name = if map.generic() {
             let name = map.name(true, self.build_opt.hashed_mangled_name);
-            let name = if self.build_opt.omit_project_prefix {
+            let name = if self.build_opt.omit_project_prefix || omits_project_prefix(interface) {
                 let project_name = format!("{}_", self.project_name.unwrap());
                 name.strip_prefix(&project_name)
                     .map(|x| x.to_string())
@@ -3183,7 +3183,7 @@ impl Emitter {
             let context: SymbolContext = self.into();
             format!(
                 "{}__{}",
-                namespace_string(&interface.namespace, &GenericTables::default(), &context),
+                declaration_namespace_string(interface, &GenericTables::default(), &context),
                 interface.token
             )
         };
@@ -6769,12 +6769,16 @@ impl VerylWalker for Emitter {
             self.module(&arg.module);
             self.space(1);
             if map.generic() {
-                self.emit_generic_instance_name(&arg.identifier.identifier_token, map, false);
+                self.emit_generic_instance_name(
+                    &arg.identifier.identifier_token,
+                    map,
+                    omits_project_prefix(&symbol.found),
+                );
             } else {
                 let context: SymbolContext = self.into();
                 let text = format!(
                     "{}{}",
-                    namespace_string(&symbol.found.namespace, &symbol.generic_tables, &context),
+                    declaration_namespace_string(&symbol.found, &symbol.generic_tables, &context),
                     arg.identifier.identifier_token
                 );
                 self.veryl_token(&arg.identifier.identifier_token.replace(&text));
@@ -6869,12 +6873,16 @@ impl VerylWalker for Emitter {
             self.interface(&arg.interface);
             self.space(1);
             if map.generic() {
-                self.emit_generic_instance_name(&arg.identifier.identifier_token, map, false);
+                self.emit_generic_instance_name(
+                    &arg.identifier.identifier_token,
+                    map,
+                    omits_project_prefix(&symbol.found),
+                );
             } else {
                 let context: SymbolContext = self.into();
                 let text = format!(
                     "{}{}",
-                    namespace_string(&symbol.found.namespace, &symbol.generic_tables, &context),
+                    declaration_namespace_string(&symbol.found, &symbol.generic_tables, &context),
                     arg.identifier.identifier_token
                 );
                 self.veryl_token(&arg.identifier.identifier_token.replace(&text));
@@ -7119,12 +7127,16 @@ impl VerylWalker for Emitter {
             self.package(&arg.package);
             self.space(1);
             if map.generic() {
-                self.emit_generic_instance_name(&arg.identifier.identifier_token, map, false);
+                self.emit_generic_instance_name(
+                    &arg.identifier.identifier_token,
+                    map,
+                    omits_project_prefix(&symbol.found),
+                );
             } else {
                 let context: SymbolContext = self.into();
                 let text = format!(
                     "{}{}",
-                    namespace_string(&symbol.found.namespace, &symbol.generic_tables, &context),
+                    declaration_namespace_string(&symbol.found, &symbol.generic_tables, &context),
                     arg.identifier.identifier_token
                 );
                 self.veryl_token(&arg.identifier.identifier_token.replace(&text));
@@ -7376,6 +7388,37 @@ impl From<&mut Emitter> for SymbolContext {
     }
 }
 
+/// Whether a module, an interface or a package has `#[omit_project_prefix]`.
+fn omits_project_prefix(symbol: &Symbol) -> bool {
+    matches!(
+        symbol.kind,
+        SymbolKind::Module(_) | SymbolKind::Interface(_) | SymbolKind::Package(_)
+    ) && attribute_table::contains(&symbol.token, Attr::OmitProjectPrefix)
+}
+
+/// Drop the project prefix from a name emitted for `symbol`, a top-level
+/// declaration, if it has `#[omit_project_prefix]`.
+fn strip_project_prefix(text: String, symbol: &Symbol) -> String {
+    if omits_project_prefix(symbol)
+        && let Some(project) = symbol.namespace.paths.first()
+        && let Some(x) = text.strip_prefix(&format!("{project}_"))
+    {
+        x.to_string()
+    } else {
+        text
+    }
+}
+
+/// The namespace emitted before the name of a top-level declaration.
+fn declaration_namespace_string(
+    symbol: &Symbol,
+    generic_tables: &GenericTables,
+    context: &SymbolContext,
+) -> String {
+    let text = namespace_string(&symbol.namespace, generic_tables, context);
+    strip_project_prefix(text, symbol)
+}
+
 fn namespace_string(
     namespace: &Namespace,
     generic_tables: &GenericTables,
@@ -7408,6 +7451,15 @@ fn namespace_string(
                 } else {
                     true
                 };
+                // A member of a declaration having `#[omit_project_prefix]`.
+                let emit_prj_prefix = emit_prj_prefix
+                    && !namespace
+                        .paths
+                        .get(1)
+                        .and_then(|x| struct_cursor.and_then(|s| scope::child(s, *x)))
+                        .and_then(scope::owner_of)
+                        .and_then(symbol_table::get)
+                        .is_some_and(|x| omits_project_prefix(&x));
 
                 if emit_prj_prefix {
                     ret.push_str(&text);
@@ -7533,8 +7585,8 @@ pub fn symbol_string(
         SymbolKind::Interface(x) if x.is_proto => (),
         SymbolKind::Package(x) if x.is_proto => (),
         SymbolKind::Module(_) | SymbolKind::Interface(_) | SymbolKind::Package(_) => {
-            ret.push_str(&namespace_string(
-                &symbol.namespace,
+            ret.push_str(&declaration_namespace_string(
+                symbol,
                 generic_tables,
                 context,
             ));
@@ -7647,7 +7699,8 @@ pub fn symbol_string(
             let add_namespace =
                 (scope_depth >= 2) | !(visible_local | is_imported) | top_level | global_func;
             if add_namespace {
-                ret.push_str(&namespace_string(symbol_namespace, generic_tables, context));
+                let text = namespace_string(symbol_namespace, generic_tables, context);
+                ret.push_str(&strip_project_prefix(text, &base));
             }
             if context.build_opt.hashed_mangled_name {
                 let name = symbol

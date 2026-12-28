@@ -31,6 +31,10 @@ pub struct CheckAttribute {
     /// Whether the attributes being checked belong to a package or an
     /// interface declaration, the only places `#[export]` is allowed.
     export_allowed: bool,
+    /// Whether the attributes being checked belong to a module, an interface
+    /// or a package declaration, the only places `#[omit_project_prefix]` is
+    /// allowed.
+    omit_project_prefix_allowed: bool,
     /// Whether the project declares an `[[exports]]` package, where the
     /// description of what `#[export]` marks is written.
     exports_declared: bool,
@@ -112,6 +116,12 @@ impl CheckAttribute {
                     self.check_portability(&attr, arg);
                     if matches!(attr, Attr::Export) {
                         self.check_export(arg);
+                    }
+                    if matches!(attr, Attr::OmitProjectPrefix) && !self.omit_project_prefix_allowed
+                    {
+                        self.errors.push(AnalyzerError::invalid_omit_project_prefix(
+                            &arg.identifier.as_ref().into(),
+                        ));
                     }
                     ret.push(Some((attr, arg.range())));
                 }
@@ -310,6 +320,22 @@ impl CheckAttribute {
 
 /// Whether a description group is a single package or interface
 /// declaration.
+fn is_component_declaration(group: &DescriptionGroup) -> bool {
+    let DescriptionGroupGroup::DescriptionItem(x) = group.description_group_group.as_ref() else {
+        return false;
+    };
+    let DescriptionItem::DescriptionItemOptPublicDescriptionItem(x) = x.description_item.as_ref()
+    else {
+        return false;
+    };
+    matches!(
+        x.public_description_item.as_ref(),
+        PublicDescriptionItem::ModuleDeclaration(_)
+            | PublicDescriptionItem::PackageDeclaration(_)
+            | PublicDescriptionItem::InterfaceDeclaration(_)
+    )
+}
+
 fn is_package_or_interface(group: &DescriptionGroup) -> bool {
     let DescriptionGroupGroup::DescriptionItem(x) = group.description_group_group.as_ref() else {
         return false;
@@ -581,8 +607,10 @@ impl VerylGrammarTrait for CheckAttribute {
                     .map(|x| x.attribute.as_ref())
                     .collect();
                 self.export_allowed = is_package_or_interface(x);
+                self.omit_project_prefix_allowed = is_component_declaration(x);
                 self.attrs(&attrs, x.range(), false);
                 self.export_allowed = false;
+                self.omit_project_prefix_allowed = false;
             }
         }
         Ok(())

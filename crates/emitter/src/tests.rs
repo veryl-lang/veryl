@@ -8387,3 +8387,75 @@ module Top (
     };
     assert_eq!(name(" u0 "), name(" u1 "), "{ret}");
 }
+
+#[test]
+fn omit_project_prefix_attribute() {
+    let code = r#"#[omit_project_prefix]
+module foo (
+    bus: modport bar::mp,
+) {
+    import baz::*;
+    inst u_helper: Helper;
+    inst u_gen: Gen::<4>;
+    var _a: logic<baz::W>;
+    assign bus.x = baz::W;
+}
+
+module Helper {
+}
+
+#[omit_project_prefix]
+module Gen::<N: u32> {
+}
+
+#[omit_project_prefix]
+interface bar {
+    var x: logic<8>;
+    modport mp {
+        x: output,
+    }
+}
+
+#[omit_project_prefix]
+package baz {
+    const W: u32 = 8;
+}
+"#;
+
+    let expect = r#"module foo
+    import baz::*;
+(
+    bar.mp bus
+);
+
+    prj_Helper u_helper ();
+    __Gen__4   u_gen    ();
+    logic      [baz::W-1:0] _a      ;
+    always_comb bus.x    = baz::W;
+endmodule
+
+module prj_Helper;
+endmodule
+
+module __Gen__4;
+endmodule
+
+interface bar;
+    logic [8-1:0] x;
+    modport mp (
+        output x
+    );
+endinterface
+
+package baz;
+    localparam int unsigned W = 8;
+endpackage
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}

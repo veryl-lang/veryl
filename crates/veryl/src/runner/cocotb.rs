@@ -8,9 +8,25 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tokio::runtime::Runtime;
 use tokio_util::codec::{FramedRead, LinesCodec};
+use veryl_analyzer::attribute::Attribute;
+use veryl_analyzer::attribute_table;
+use veryl_analyzer::namespace::Namespace;
+use veryl_analyzer::symbol_path::SymbolPath;
+use veryl_analyzer::symbol_table;
 use veryl_metadata::{Metadata, WaveFormFormat};
 use veryl_parser::resource_table::{self, PathId, StrId};
 use veryl_parser::veryl_grammar_trait::{self as syntax_tree};
+
+/// Whether the top module is emitted without the project prefix.
+fn omits_project_prefix(metadata: &Metadata, top: StrId) -> bool {
+    if metadata.build.omit_project_prefix {
+        return true;
+    }
+    let mut namespace = Namespace::new();
+    namespace.push(resource_table::insert_str(&metadata.project.name));
+    symbol_table::resolve((&SymbolPath::new(&[top]), &namespace))
+        .is_ok_and(|x| attribute_table::contains(&x.found.token, Attribute::OmitProjectPrefix))
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -168,7 +184,12 @@ impl Runner for Cocotb {
         sources = format!("[{}]", sources.strip_suffix(',').unwrap());
         let includes = format_py_str_array(file_list.include_dirs.iter());
 
-        let module = format!("{}_{}", metadata.project.name, top.unwrap());
+        let top = top.unwrap();
+        let module = if omits_project_prefix(metadata, top) {
+            top.to_string()
+        } else {
+            format!("{}_{}", metadata.project.name, top)
+        };
 
         let (py_waves, wave_args) = match wave.then_some(metadata.test.waveform_format) {
             Some(WaveFormFormat::Vcd) => ("True", ["--trace"].as_slice()),
