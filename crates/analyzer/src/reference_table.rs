@@ -553,7 +553,10 @@ impl ReferenceTable {
                         // the import checker instead.
                         // https://github.com/veryl-lang/veryl/issues/1619
                         if !impoted_path && n_args != 0 {
-                            self.errors.push(AnalyzerError::invalid_import(&path.range))
+                            self.errors.push(AnalyzerError::invalid_import(
+                                crate::analyzer_error::InvalidImportKind::NotImportable,
+                                &path.range,
+                            ))
                         }
                         continue;
                     }
