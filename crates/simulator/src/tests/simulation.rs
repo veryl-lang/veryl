@@ -9349,6 +9349,117 @@ fn interface_array_function_arguments() {
 }
 
 #[test]
+fn interface_array_function_const_select() {
+    let code = r#"
+    package Info {
+        struct info_t {
+            pos  : u32,
+            width: u32,
+        }
+    }
+
+    interface BusIf {
+        const POS : u32          = 4;
+        const IDX : u32          = 1;
+        const INFO: Info::info_t = Info::info_t'{ pos: 8, width: 4 };
+        var data: logic<4>;
+        var mem : logic<8> [2];
+
+        function get_by_position() -> logic<16> {
+            var packed_data: logic<16>;
+            packed_data = '1;
+            packed_data[POS+:4] = data;
+            return packed_data;
+        }
+
+        function get_by_width() -> logic<16> {
+            var packed_data: logic<16>;
+            packed_data = '1;
+            packed_data[8+:INFO.width] = data;
+            return packed_data;
+        }
+
+        function set_by_index() {
+            mem[IDX - 1]     = '1;
+            mem[IDX]         = '1;
+            mem[IDX][POS+:4] = data;
+        }
+    }
+
+    module Top (
+        o_position0  : output logic<16>,
+        o_position1  : output logic<16>,
+        o_width0     : output logic<16>,
+        o_width1     : output logic<16>,
+        o_position0_2: output logic<16>,
+        o_position1_0: output logic<16>,
+        o_width0_2   : output logic<16>,
+        o_width1_0   : output logic<16>,
+        o_index0     : output logic<16>,
+        o_index1     : output logic<16>,
+        o_index0_2   : output logic<16>,
+        o_index1_0   : output logic<16>,
+    ) {
+        inst u_bus: BusIf [2];
+        assign u_bus[0].data = 4'ha;
+        assign u_bus[1].data = 4'h5;
+        assign o_position0 = u_bus[0].get_by_position();
+        assign o_position1 = u_bus[1].get_by_position();
+        assign o_width0 = u_bus[0].get_by_width();
+        assign o_width1 = u_bus[1].get_by_width();
+        always_comb {
+            u_bus[0].set_by_index();
+            u_bus[1].set_by_index();
+        }
+        assign o_index0 = {u_bus[0].mem[1], u_bus[0].mem[0]};
+        assign o_index1 = {u_bus[1].mem[1], u_bus[1].mem[0]};
+
+        inst u_multi: BusIf [2, 3];
+        for i in 0..2 :g_i {
+            for j in 0..3 :g_j {
+                assign u_multi[i][j].data = i * 3 + j;
+                always_comb {
+                    u_multi[i][j].set_by_index();
+                }
+            }
+        }
+        assign o_position0_2 = u_multi[0][2].get_by_position();
+        assign o_position1_0 = u_multi[1][0].get_by_position();
+        assign o_width0_2 = u_multi[0][2].get_by_width();
+        assign o_width1_0 = u_multi[1][0].get_by_width();
+        assign o_index0_2 = {u_multi[0][2].mem[1], u_multi[0][2].mem[0]};
+        assign o_index1_0 = {u_multi[1][0].mem[1], u_multi[1][0].mem[0]};
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, exp) in [
+            ("o_position0", 0xffaf),
+            ("o_position1", 0xff5f),
+            ("o_width0", 0xfaff),
+            ("o_width1", 0xf5ff),
+            ("o_position0_2", 0xff2f),
+            ("o_position1_0", 0xff3f),
+            ("o_width0_2", 0xf2ff),
+            ("o_width1_0", 0xf3ff),
+            ("o_index0", 0xafff),
+            ("o_index1", 0x5fff),
+            ("o_index0_2", 0x2fff),
+            ("o_index1_0", 0x3fff),
+        ] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(exp, 16, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_interface_array_function_call() {
     let code = r#"
     interface Inner {
