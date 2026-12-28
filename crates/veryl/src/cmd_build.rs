@@ -1462,6 +1462,24 @@ dep = {path = "../dep"}
     }
 
     #[test]
+    fn incremental_test_build_keeps_doc_test_ir() {
+        const DOCUMENTED: &str = "/// ```wavedrom,test\n/// {signal: [{name: 'i', wave: '01'}, {name: 'o', wave: '01'}]}\n/// ```\npub module Documented (i: input logic, o: output logic) {\n    assign o = i;\n}\n";
+
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) =
+            create_incremental_project(tempdir.path(), "incremental_doc_test");
+        fs::write(project_path.join("src/t.veryl"), INC_FILE_T).unwrap();
+        fs::write(project_path.join("src/d.veryl"), DOCUMENTED).unwrap();
+
+        for restored in [0, 2] {
+            let ir = run_build_with_ir(&mut metadata);
+            assert_eq!(crate::incremental::last_restored_count(), restored);
+            assert!(ir_module_names(&ir).iter().any(|x| x == "Documented"));
+        }
+    }
+
+    #[test]
     fn incremental_build_corrupt_cache_falls_back() {
         let _lock = BUILD_TEST_LOCK.lock().unwrap();
         let tempdir = tempfile::tempdir().unwrap();

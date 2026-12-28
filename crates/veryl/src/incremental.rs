@@ -163,15 +163,7 @@ impl Incremental {
             hashes.insert(path.src.clone(), hash);
         }
 
-        // Anything depending on a miss is a miss too. The dependency map
-        // from the previous build is already transitively closed.
-        let mut dependents = HashSet::new();
-        for path in &miss {
-            if let Some(entry) = store.entry(&path.to_string_lossy()) {
-                dependents.extend(entry.dependents.iter().map(PathBuf::from));
-            }
-        }
-        miss.extend(dependents);
+        add_dependent_misses(&store, &hashes, &mut miss);
 
         debug!(
             "Incremental build: {} files, {} cache hits",
@@ -427,6 +419,12 @@ impl Incremental {
                 entry.1 |= !matches!(property.r#type, TestType::Native);
             }
         }
+        for test in symbol_table::get_doc_tests(&self.root_project) {
+            if let Some(src) = resource_table::get_path_value(test.path) {
+                let entry = tests.entry(src).or_default();
+                entry.0.push(test.module_name.to_string());
+            }
+        }
         for (src, (names, has_non_native_test)) in tests {
             self.store
                 .set_tests(&src.to_string_lossy(), names, has_non_native_test);
@@ -438,8 +436,6 @@ impl Incremental {
             }
         }
 
-        // Restored files' diagnostics are already preserved by `Store::keep`,
-        // so only freshly analyzed files appear here.
         for (src, diagnostics) in diagnosed {
             match fragment_cache::capture_diagnostics(diagnostics) {
                 Ok(blob) => self.store.set_diagnostics(&src.to_string_lossy(), &blob),
@@ -448,6 +444,52 @@ impl Incremental {
         }
 
         self.store.save();
+    }
+}
+
+/// Extends `miss` to the files the ones in it make a miss: their dependents,
+/// and a file with a warning that an instance in one of them may have caused,
+/// which only analyzing every user of the file again can tell.
+fn add_dependent_misses(
+    store: &Store,
+    hashes: &HashMap<PathBuf, String>,
+    miss: &mut HashSet<PathBuf>,
+) {
+    // The dependency map from the previous build is already transitively
+    // closed.
+    let dependents = |path: &Path| {
+        let entry = store.entry(&path.to_string_lossy());
+        entry.into_iter().flat_map(|x| x.dependents.iter())
+    };
+    let has_instance_warning = |path: &Path| {
+        store
+            .entry(&path.to_string_lossy())
+            .and_then(|x| store.load_diagnostics(x))
+            .and_then(|x| fragment_cache::restore_diagnostics(&x).ok())
+            .is_some_and(|x| x.iter().any(CachedDiagnostic::is_from_instance))
+    };
+
+    let mut added: Vec<PathBuf> = miss.iter().cloned().collect();
+    let mut unchecked: Vec<&PathBuf> = hashes.keys().collect();
+    loop {
+        for path in std::mem::take(&mut added) {
+            miss.extend(dependents(&path).map(PathBuf::from));
+        }
+        unchecked.retain(|path| {
+            // A deleted file is still listed.
+            let user_changed = dependents(path).any(|x| {
+                let x = Path::new(x);
+                miss.contains(x) || !hashes.contains_key(x)
+            });
+            if user_changed && !miss.contains(*path) && has_instance_warning(path) {
+                added.push(PathBuf::clone(path));
+            }
+            !user_changed
+        });
+        if added.is_empty() {
+            break;
+        }
+        miss.extend(added.iter().cloned());
     }
 }
 

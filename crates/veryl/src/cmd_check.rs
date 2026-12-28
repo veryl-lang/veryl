@@ -251,7 +251,11 @@ impl CmdCheck {
         } = pipeline::analyze(metadata, &paths, options, None, None)?;
 
         // Save clean files before failing on warnings, so a second check warms.
-        if let Some(mut inc) = incremental {
+        // Without `fail_fast` errors get here too, and a stored one would come
+        // back after what caused it is corrected.
+        if let Some(mut inc) = incremental
+            && !check_error.has_error()
+        {
             inc.save(&pipeline::collect_diagnosed(&check_error));
         }
 
@@ -775,5 +779,26 @@ module ModuleA (
             ..Default::default()
         });
         assert!(cmd.exec(&mut metadata).unwrap());
+    }
+
+    #[test]
+    fn an_error_left_by_fix_is_gone_once_corrected() {
+        const SUB: &str = "module Sub #(param W: u32 = 1) (i: input logic<4>, o: output logic) { assign o = i[W]; }\n";
+        let top = |w: u32| {
+            format!(
+                "module Top (i: input logic<4>, o: output logic) {{ inst u: Sub #(W: {w}) (i, o); }}\n"
+            )
+        };
+        let (mut metadata, tempdir, mut cmd) =
+            check_files(&[("sub.veryl", SUB), ("top.veryl", &top(9))], Format::Json);
+        metadata.build.incremental = true;
+        cmd.opt.fix = true;
+        assert!(!cmd.exec(&mut metadata).unwrap());
+        assert_eq!(crate::incremental::last_restored_count(), 0);
+        fs::write(tempdir.path().join("test_check/src/top.veryl"), top(2)).unwrap();
+        cmd.opt.fix = false;
+        veryl_analyzer::Analyzer::new(&metadata).clear();
+        let report = cmd.report(&mut metadata);
+        assert!(report.success, "{:?}", codes(&report));
     }
 }

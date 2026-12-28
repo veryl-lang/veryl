@@ -1,5 +1,6 @@
 use super::*;
 use crate::pipeline::{self, AnalyzeOptions, Diag};
+use miette::Diagnostic;
 
 const SOURCE: &str =
     "module Top (data: input logic<8>, result: output logic<8>) { assign result = data >>> 1; }";
@@ -232,4 +233,165 @@ fn replay_keeps_conflicts_with_types_inferred_before() {
 
     let cold = Project::with_files(&[("lib.veryl", LIB), ("top.veryl", &edited)], "");
     assert!(cold.fails());
+}
+
+#[test]
+fn warnings_from_instances_follow_the_instances() {
+    const LEAF: &str = "module Leaf #(param P: bit<1> = 0) (o: output logic) { assign o = P; }\n";
+    const SUB: &str = "module Sub #(param W: u32 = 1) (o: output logic<2>) {\n    const L: logic<1> = 1;\n    if W == 2 :g { inst p: Leaf #(P: L) (o: o[0]); } else { assign o[0] = 0; }\n    if W == 3 :h { inst q: Leaf #(P: L) (o: o[1]); } else { assign o[1] = 0; }\n}\n";
+    let user = |name: &str, w: u32| {
+        format!("module {name} (o: output logic<2>) {{ inst u: Sub #(W: {w}) (o); }}\n")
+    };
+    let (a, b) = (user("A", 2), user("B", 3));
+    let files = [("leaf.veryl", LEAF), ("sub.veryl", SUB), ("b.veryl", &b)];
+
+    // An edit of one user keeps the warning only the other one causes.
+    let project = Project::with_files(&[files[0], files[1], files[2], ("a.veryl", &a)], "");
+    assert_eq!(project.analyze().1.len(), 2);
+    for i in 0..3 {
+        if i == 0 {
+            project.write("b.veryl", &format!("{b}// edited\n"));
+        }
+        assert_eq!(project.analyze().1.len(), 2, "run {i}");
+    }
+
+    // Also when the other one is in the file of the component.
+    let both = format!("{SUB}{a}");
+    let project = Project::with_files(&[files[0], ("sub.veryl", &both), files[2]], "");
+    assert_eq!(project.analyze().1.len(), 2);
+    project.write("b.veryl", &format!("{b}// edited\n"));
+    assert_eq!(project.analyze().1.len(), 2);
+    assert_eq!(project.analyze().1.len(), 2);
+
+    // Once its only user no longer causes it, the warning is gone.
+    let project = Project::with_files(&files, "");
+    assert_eq!(project.analyze().1.len(), 1);
+    project.write("b.veryl", &user("B", 4));
+    assert_eq!(project.analyze(), (1, vec![]));
+    assert_eq!(project.analyze(), (3, vec![]));
+
+    // As when that user is deleted.
+    let project = Project::with_files(&files, "");
+    project.analyze();
+    fs::remove_file(project._directory.path().join("b.veryl")).unwrap();
+    let mut project = project;
+    project.paths = project.metadata.paths::<&str>(&[], true, true).unwrap();
+    assert_eq!(project.analyze(), (1, vec![]));
+}
+
+#[test]
+fn warnings_of_a_component_outlive_its_instances() {
+    const LEAF: &str = "module Leaf #(param P: bit<1> = 0) (o: output logic) { assign o = P; }\n";
+    const SUB: &str = "module Sub #(param W: u32 = 1) (o: output logic<W>) {\n    const L: logic<1> = 1;\n    inst p: Leaf #(P: L) (o: o[0]);\n}\n";
+    const USER: &str = "module A (o: output logic<2>) { inst u: Sub #(W: 2) (o); }\n";
+    let files = [("leaf.veryl", LEAF), ("sub.veryl", SUB), ("a.veryl", USER)];
+    let project = Project::with_files(&files, "");
+    let count = || {
+        let (_, warnings) = project.analyze();
+        let mismatch = |x: &&CachedDiagnostic| x.to_string().contains("can't be assigned");
+        warnings.iter().filter(mismatch).count()
+    };
+    assert!(count() > 0);
+    project.write("a.veryl", &format!("{USER}// edited\n"));
+    assert!(count() > 0);
+    project.write("a.veryl", "module A {}\n");
+    assert_eq!(count(), 1);
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn warnings_from_an_instance_through_another_file_are_kept() {
+    const LEAF: &str = "module Leaf #(param P: bit<1> = 0) (o: output logic) { assign o = P; }\n";
+    const SUB: &str = "module Sub #(param W: u32 = 1) (o: output logic) {\n    const L: logic<1> = 1;\n    if W == 2 :g { inst p: Leaf #(P: L) (o); } else { assign o = 0; }\n}\nmodule Wrap (o: output logic) { inst u: Alias #(W: 2) (o); }\n";
+    const ALIAS: &str = "alias module Alias = Sub;\n";
+    let files = [
+        ("leaf.veryl", LEAF),
+        ("sub.veryl", SUB),
+        ("alias.veryl", ALIAS),
+    ];
+    let project = Project::with_files(&files, "");
+    assert_eq!(project.analyze().1.len(), 1);
+    project.write("alias.veryl", &format!("{ALIAS}// edited\n"));
+    assert_eq!(project.analyze().1.len(), 1);
+    assert_eq!(project.analyze().1.len(), 1);
+}
+
+/// Runs `edits` one after another over `files` and compares what each run
+/// reports, and one more without an edit, with a run from nothing.
+fn check_against_cold(files: &[(&str, &str)], edits: &[&[(&str, Option<&str>)]]) {
+    let report = |project: &Project| {
+        // Users that cause the same warning report it once or each.
+        let (_, diagnostics) = project.analyze();
+        let mut ret: Vec<_> = diagnostics
+            .iter()
+            .map(|x| {
+                let label = x.labels().and_then(|mut x| x.next());
+                (label.map(|x| x.offset()), x.to_string())
+            })
+            .collect();
+        ret.sort();
+        ret.dedup();
+        ret
+    };
+    let mut files: Vec<(String, String)> = files
+        .iter()
+        .map(|(name, source)| (name.to_string(), source.to_string()))
+        .collect();
+    let as_refs = |files: &[(String, String)]| -> Vec<(&'static str, &'static str)> {
+        let leak = |x: &String| -> &'static str { String::leak(x.clone()) };
+        files.iter().map(|(x, y)| (leak(x), leak(y))).collect()
+    };
+    let mut project = Project::with_files(&as_refs(&files), "");
+    project.analyze();
+    for (i, edit) in edits.iter().enumerate() {
+        for (name, source) in edit.iter() {
+            files.retain(|x| x.0 != *name);
+            match source {
+                Some(source) => {
+                    project.write(name, source);
+                    files.push((name.to_string(), source.to_string()));
+                }
+                None => fs::remove_file(project._directory.path().join(name)).unwrap(),
+            }
+        }
+        project.paths = project.metadata.paths::<&str>(&[], true, true).unwrap();
+        let cold = report(&Project::with_files(&as_refs(&files), ""));
+        assert_eq!(report(&project), cold, "edit {i}");
+        assert_eq!(report(&project), cold, "after edit {i}");
+    }
+}
+
+#[test]
+fn a_change_of_one_user_keeps_what_the_others_cause() {
+    const LEAF: &str = "module Leaf #(param P: bit<1> = 0) (o: output logic) { assign o = P; }\n";
+    const SUB: &str = "module Sub #(param W: u32 = 1) (o: output logic<2>, r: output logic) {\n    const L: logic<1> = 1;\n    inst own: Leaf #(P: L) (o: r);\n    if W == 2 :g { inst p: Leaf #(P: L) (o: o[0]); } else { assign o[0] = 0; }\n    if W == 3 :h { inst q: Leaf #(P: L) (o: o[1]); } else { assign o[1] = 0; }\n}\nmodule Other (o: output logic) {\n    const L: logic<1> = 1;\n    inst p: Leaf #(P: L) (o);\n}\n";
+    const A2: &str =
+        "module A (o: output logic<2>, r: output logic) { inst u: Sub #(W: 2) (o, r); }\n";
+    const A3: &str =
+        "module A (o: output logic<2>, r: output logic) { inst u: Sub #(W: 3) (o, r); }\n";
+    const A9: &str =
+        "module A (o: output logic<2>, r: output logic) { inst u: Sub #(W: 9) (o, r); }\n";
+    const B2: &str =
+        "module B (o: output logic<2>, r: output logic) { inst u: Sub #(W: 2) (o, r); }\n";
+    const B3: &str =
+        "module B (o: output logic<2>, r: output logic) { inst u: Sub #(W: 3) (o, r); }\n";
+    const B9: &str =
+        "module B (o: output logic<2>, r: output logic) { inst u: Sub #(W: 9) (o, r); }\n";
+    let files = |a, b| {
+        [
+            ("leaf.veryl", LEAF),
+            ("sub.veryl", SUB),
+            ("a.veryl", a),
+            ("b.veryl", b),
+        ]
+    };
+    let a = |x| ("a.veryl", Some(x));
+    let b = |x| ("b.veryl", Some(x));
+    check_against_cold(&files(A2, B9), &[&[a(A3)], &[a(A9)]]);
+    check_against_cold(&files(A2, B3), &[&[a(A9)], &[b(B9)]]);
+    check_against_cold(&files(A2, B2), &[&[a(A9)], &[b(B9)]]);
+    check_against_cold(&files(A9, B9), &[&[a(A2)], &[b(B3)], &[a(A9)]]);
+    check_against_cold(&files(A2, B3), &[&[("b.veryl", None)], &[b(B2)]]);
+    // A new user adds to what the component has.
+    check_against_cold(&files(A2, "module B {}\n"), &[&[b(B3)], &[b(B9)]]);
 }

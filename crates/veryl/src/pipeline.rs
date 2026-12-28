@@ -182,6 +182,10 @@ impl CheckError {
         }
     }
 
+    pub fn has_error(&self) -> bool {
+        self.related.iter().any(Diag::is_error)
+    }
+
     /// Whether errors past the error-count limit were left out of `related`.
     pub fn dropped_errors(&self) -> bool {
         self.dropped_errors
@@ -211,10 +215,10 @@ impl CheckError {
     }
 
     pub fn check_err(self) -> Result<Self> {
-        if self.related.iter().all(|x| !x.is_error()) {
-            Ok(self)
-        } else {
+        if self.has_error() {
             Err(self.into())
+        } else {
+            Ok(self)
         }
     }
 
@@ -640,12 +644,13 @@ pub fn analyze(
     })
 }
 
-/// Freshly produced diagnostics grouped by the source file that owns them,
-/// each flattened to a [`CachedDiagnostic`] for storage. A warm run reloads
-/// these and re-reports the warning instead of re-running pass2.
+/// The diagnostics of each file with a freshly produced one, flattened to
+/// [`CachedDiagnostic`]s for storage. A warm run reloads these and re-reports
+/// the warning instead of re-running pass2.
 ///
-/// `Cached` diagnostics are skipped: `Store::keep` already preserves a
-/// restored file's blob.
+/// They replace what the file is stored with, so the `Cached` ones of a
+/// restored file are included. Without a fresh one `Store::keep` already
+/// preserves its blob.
 ///
 /// A warning whose token resolves to no file (`Builtin`/`External`) can't be
 /// cached, so it would vanish on a warm restore rather than be re-reported.
@@ -654,15 +659,23 @@ pub fn analyze(
 pub fn collect_diagnosed(check_error: &CheckError) -> HashMap<PathBuf, Vec<CachedDiagnostic>> {
     let mut ret: HashMap<PathBuf, Vec<CachedDiagnostic>> = HashMap::new();
     for diag in &check_error.related {
-        let Diag::Analyzer(error) = diag else {
+        if !matches!(diag, Diag::Analyzer(_)) {
+            continue;
+        }
+        if let Some(path) = diag.path() {
+            ret.entry(path).or_default();
+        } else {
+            debug!("diagnostic without a source path, not cached for warm restore: {diag}");
+        }
+    }
+    for diag in &check_error.related {
+        let Some(stored) = diag.path().and_then(|x| ret.get_mut(&x)) else {
             continue;
         };
-        if let Some(path) = diag.path() {
-            ret.entry(path)
-                .or_default()
-                .push(CachedDiagnostic::from_error(error));
-        } else {
-            debug!("diagnostic without a source path, not cached for warm restore: {error}");
+        match diag {
+            Diag::Analyzer(x) => stored.push(CachedDiagnostic::from_error(x)),
+            Diag::Cached(x) => stored.push(x.clone()),
+            Diag::Parser(_) => (),
         }
     }
     ret
