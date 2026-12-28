@@ -6,9 +6,6 @@ package Package90 {
     }
 }
 
-import Package90::EnumPkg::P;
-import Package90::EnumPkg::*;
-
 module Module90A {
     import Package90::EnumPkg::P;
     import Package90::EnumPkg::*;
