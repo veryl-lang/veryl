@@ -2571,9 +2571,11 @@ impl ProtoExpression {
                     && false_expr.width() > 0;
 
                 // Widen branches to match; skip when the value is already
-                // I128 (unsized all_bit literal).
+                // I128 (unsized all_bit literal). A branch whose node is wide
+                // can still build a narrow payload (a reduction is one bit
+                // whatever its context width), so the payload type decides.
                 if result_wide || t_wide || f_wide {
-                    if !t_wide && builder.func.dfg.value_type(true_payload) != I128 {
+                    if builder.func.dfg.value_type(true_payload) != I128 {
                         if both_signed && *width > true_expr.width() {
                             (true_payload, true_mask_xz) = expand_sign(
                                 *width,
@@ -2601,7 +2603,7 @@ impl ProtoExpression {
                             builder,
                         );
                     }
-                    if !f_wide && builder.func.dfg.value_type(false_payload) != I128 {
+                    if builder.func.dfg.value_type(false_payload) != I128 {
                         if both_signed && *width > false_expr.width() {
                             (false_payload, false_mask_xz) = expand_sign(
                                 *width,

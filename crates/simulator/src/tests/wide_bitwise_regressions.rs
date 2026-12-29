@@ -150,3 +150,52 @@ fn wide_four_state_arithmetic_gives_x() {
         }
     }
 }
+
+#[test]
+fn reduction_of_narrow_operand_in_wide_context() {
+    // A one-bit operand of `!` evaluated in the context of a struct wider than
+    // 64 bits arrives as an I128 payload; the reduction must compare it as one.
+    let code = r#"
+    package P {
+        struct S {
+            va: logic<64>,
+            st: logic,
+            q : logic,
+        }
+    }
+    module Top (
+        clk: input clock, rst: input reset, a: input logic, b: input logic,
+        o: output P::S,
+    ) {
+        var r: logic;
+        always_ff {
+            if_reset {r = 0;}
+            else {r = a;}
+        }
+        always_comb {
+            o.va = 0;
+            o.st = if r ? !b : 1'b0;
+            o.q  = if r ? |b : 1'b1;
+        }
+    }
+    "#;
+    for use_jit in [false, true] {
+        let config = Config {
+            use_jit,
+            ..Default::default()
+        };
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let clock = sim.get_clock("clk").unwrap();
+        let reset = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clock, &reset);
+        sim.set("a", Value::new(1, 1, false));
+        sim.set("b", Value::new(0, 1, false));
+        sim.step(&clock);
+        assert_eq!(
+            sim.get("o"),
+            Some(Value::new(1 << 1, 66, false)),
+            "jit={use_jit}"
+        );
+    }
+}
