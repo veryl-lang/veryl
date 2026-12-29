@@ -56,7 +56,7 @@ pub struct Simulator {
     pub time: u64,
     pub dump: Option<WaveDumper>,
     dump_vars: Vec<DumpVar>,
-    wave_clock_levels: SmallVec<[(VarId, bool); 4]>,
+    wave_clock_levels: SmallVec<(VarId, bool), 4>,
     pub mask_cache: MaskCache,
     /// The end requests and assertion failures raised so far.
     pub status: SimStatus,
@@ -768,7 +768,7 @@ impl Simulator {
         if rst.active_low { 1 - bit } else { bit }
     }
 
-    fn derived_reset_members(&self, indices: &[usize]) -> SmallVec<[VarId; 4]> {
+    fn derived_reset_members(&self, indices: &[usize]) -> SmallVec<VarId, 4> {
         indices
             .iter()
             .flat_map(|&i| {
@@ -814,7 +814,7 @@ impl Simulator {
         let n = self.ir.derived_clock_schedule.clocks.len();
         debug_assert_eq!(fired.len(), n, "the fired mask covers every derived clock");
         for _ in 0..n {
-            let mut chained: SmallVec<[usize; 4]> = SmallVec::new();
+            let mut chained: SmallVec<usize, 4> = SmallVec::new();
             for (i, fired_i) in fired.iter().enumerate().take(n) {
                 if *fired_i {
                     continue;
@@ -876,7 +876,7 @@ impl Simulator {
     fn fire_asserted_derived_resets(&mut self) {
         let n = self.ir.derived_clock_schedule.resets.len();
         for _ in 0..=n {
-            let mut fired: SmallVec<[usize; 4]> = SmallVec::new();
+            let mut fired: SmallVec<usize, 4> = SmallVec::new();
             for i in 0..n {
                 let rst = &self.ir.derived_clock_schedule.resets[i];
                 let asserted = self.read_derived_reset_asserted(rst);
@@ -1785,7 +1785,7 @@ impl Simulator {
             threads.in_order(InOrder::SettleNotReady);
             return false;
         }
-        let all: SmallVec<[Event; 8]> = events
+        let all: SmallVec<Event, 8> = events
             .iter()
             .cloned()
             .chain(
@@ -1807,7 +1807,7 @@ impl Simulator {
             threads.in_order(why);
             return false;
         }
-        let (parallel, serial): (SmallVec<[Event; 8]>, SmallVec<[Event; 8]>) =
+        let (parallel, serial): (SmallVec<Event, 8>, SmallVec<Event, 8>) =
             all.into_iter().partition(|e| threads.runs(e));
         let marking = dataflow && !unmarked;
         let pool = threads.pool();
@@ -1971,7 +1971,7 @@ impl Simulator {
         // Hoisted so loops test a local bool.
         let watch_enabled = !self.watch_vars.is_empty();
 
-        let masters: SmallVec<[VarId; 2]> = events
+        let masters: SmallVec<VarId, 2> = events
             .iter()
             .filter_map(|event| match event {
                 Event::Clock(id, _) | Event::Reset(id, _)
@@ -2035,7 +2035,7 @@ impl Simulator {
         let n = self.ir.derived_clock_schedule.clocks.len();
         let mut fired_mask = std::mem::take(&mut self.fired_mask_scratch);
         fired_mask.fill(false);
-        let mut pre_fire: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut pre_fire: SmallVec<usize, 8> = SmallVec::new();
         // Master-gated values WHILE THE MASTER IS HIGH.  A clock the master
         // inverts is low here and rises when the master falls, so that edge
         // needs this baseline -- `prev_derived_clock_values` is the previous
@@ -2156,7 +2156,7 @@ impl Simulator {
             // first domain before the second reads it.  A clock that rises
             // only BECAUSE an earlier fire committed is a genuine chain and
             // waits for the next iteration.
-            let mut batch: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut batch: SmallVec<usize, 8> = SmallVec::new();
             for i in 0..n {
                 if fired_mask[i] {
                     continue;
@@ -2173,7 +2173,7 @@ impl Simulator {
             // Resets that have just reached their asserted level, from the
             // same settled state.  A reset asserts BECAUSE a commit put
             // it there, so it belongs in this loop and not once per step.
-            let mut rst_batch: SmallVec<[usize; 4]> = SmallVec::new();
+            let mut rst_batch: SmallVec<usize, 4> = SmallVec::new();
             for i in 0..n_rst {
                 let rst = &self.ir.derived_clock_schedule.resets[i];
                 if self.prev_derived_reset_asserted[i] == 0
@@ -2278,7 +2278,7 @@ impl Simulator {
             // the fall is at `time + high_time`, inside this step, so a
             // testbench reading between two `clk.next(1)` calls is reading
             // after it.
-            let mut fall: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut fall: SmallVec<usize, 8> = SmallVec::new();
             for (i, high) in high_values.iter().enumerate() {
                 let clk = &self.ir.derived_clock_schedule.clocks[i];
                 if clk.current_offset.is_ff() || !clk.master_gated {
@@ -2651,7 +2651,7 @@ impl Simulator {
 
         // The testbench supplies clock levels for the trace. Restore the
         // simulator's clock inputs so waveform sampling cannot drive the design.
-        let mut saved_clocks = SmallVec::<[(VarId, Value); 4]>::new();
+        let mut saved_clocks = SmallVec::<(VarId, Value), 4>::new();
         for i in 0..self.wave_clock_levels.len() {
             let (id, high) = self.wave_clock_levels[i];
             let Some(var) = self.ir.variable(&id) else {

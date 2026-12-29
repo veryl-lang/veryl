@@ -60,7 +60,7 @@ pub type EdgeCandidate = (VarId, VarOffset, usize, Option<bool>, bool);
 
 /// Statement indices that write one offset, ascending.  A single writer is
 /// the ordinary case; sibling conditional arms are what make it more.
-type Writers = SmallVec<[usize; 1]>;
+type Writers = SmallVec<usize, 1>;
 
 #[derive(Clone, Debug, Default)]
 pub struct DerivedClockSchedule {
@@ -70,7 +70,7 @@ pub struct DerivedClockSchedule {
     /// see a rising edge.  Boundary inputs of the dependency closure
     /// that match a top-module clock-typed variable — either an input
     /// port or a testbench `$tb::clock_gen` inst output.
-    pub master_input_clocks: SmallVec<[VarId; 4]>,
+    pub master_input_clocks: SmallVec<VarId, 4>,
     /// `(copy, source)` for a derived clock that only copies another clock:
     /// its flops fire on the source's event, sampling the same values.
     pub aliases: Vec<(VarId, VarId)>,
@@ -347,7 +347,7 @@ pub(crate) fn master_cone(
         }
         origin.resize(flat.len(), None);
     }
-    let mut writers: HashMap<VarOffset, SmallVec<[u32; 1]>> = HashMap::default();
+    let mut writers: HashMap<VarOffset, SmallVec<u32, 1>> = HashMap::default();
     for (i, (_, outs)) in io.iter().enumerate() {
         for o in outs {
             writers.entry(*o).or_default().push(i as u32);
@@ -579,7 +579,7 @@ fn mark_master_gated(
     pre_jit_stmts: &[ProtoStatement],
     output_to_writer: &HashMap<VarOffset, Writers>,
     input_clock_offsets: &HashMap<VarOffset, VarId>,
-) -> SmallVec<[VarId; 4]> {
+) -> SmallVec<VarId, 4> {
     let comb_writers = |clk: &DerivedClock| -> &[usize] {
         if clk.current_offset.is_ff() {
             return &[];
@@ -652,7 +652,7 @@ fn mark_master_gated(
     }
     // The masters the gated clocks' closures read.
     let mut seen: HashSet<usize> = HashSet::default();
-    let mut found: SmallVec<[VarId; 4]> = SmallVec::new();
+    let mut found: SmallVec<VarId, 4> = SmallVec::new();
     while let Some(i) = stack.pop() {
         if !seen.insert(i) {
             continue;

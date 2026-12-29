@@ -1221,7 +1221,7 @@ fn run_processes(sim: &mut Simulator, blocks: &[&[TestbenchStatement]]) -> ExecR
                 }
             }
             Due::Edge(t) => {
-                let fired: SmallVec<[usize; 4]> = (0..clocks.len())
+                let fired: SmallVec<usize, 4> = (0..clocks.len())
                     .filter(|&i| {
                         clocks[i].next_edge.max(now) == t
                             && (clocks[i].free.is_some()
@@ -1531,8 +1531,8 @@ fn take_edges<'a>(
     negedges: &mut Vec<(u64, usize)>,
 ) -> ExecResult {
     let has_dump = sim.dump.is_some();
-    let events: SmallVec<[Event; 4]> = fired.iter().map(|&i| clocks[i].event.clone()).collect();
-    let mut windows: SmallVec<[crate::simulator::ResetWindow; 2]> = SmallVec::new();
+    let events: SmallVec<Event, 4> = fired.iter().map(|&i| clocks[i].event.clone()).collect();
+    let mut windows: SmallVec<crate::simulator::ResetWindow, 2> = SmallVec::new();
     for task in tasks.iter_mut() {
         if let TaskState::Waiting {
             clock,

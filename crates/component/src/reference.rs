@@ -9,6 +9,7 @@
 //! from the call on. [`SimCtx::port_info`] describes the referenced variable.
 
 use crate::sys::{PortDesc, PortDescDir};
+use crate::value::Bits;
 use crate::{ClockPort, InputPort, OutputPort, ResetPort, Result, SimCtx, Value, bail, sys};
 
 /// An argument passed to a component method: a value, or a reference to
@@ -413,7 +414,7 @@ impl SimCtx {
 /// Bits `[lsb, lsb + width)` of `value`.
 fn slice_bits(value: &Value, range: BitRange) -> Value {
     let BitRange { lsb, width } = range;
-    let Value::Bits { words, mask_xz, .. } = value else {
+    let Value::Bits(Bits { words, mask_xz, .. }) = value else {
         return Value::from_u64(0, width);
     };
     let get = |w: &[u64], i: u32| -> bool {
@@ -422,8 +423,8 @@ fn slice_bits(value: &Value, range: BitRange) -> Value {
             .is_some_and(|x| x >> (bit % 64) & 1 != 0)
     };
     let n = crate::value::words_for(width);
-    let mut out_words = smallvec::SmallVec::from_elem(0u64, n);
-    let mut out_mask = smallvec::SmallVec::from_elem(0u64, n);
+    let mut out_words = crate::value::zeroed_words(n);
+    let mut out_mask = crate::value::zeroed_words(n);
     for i in 0..width {
         if get(words, i) {
             out_words[(i / 64) as usize] |= 1 << (i % 64);
@@ -432,7 +433,7 @@ fn slice_bits(value: &Value, range: BitRange) -> Value {
             out_mask[(i / 64) as usize] |= 1 << (i % 64);
         }
     }
-    Value::from_bits(out_words, out_mask, width)
+    Value::from_words(out_words, out_mask, width)
 }
 
 fn check_range(port_width: u32, range: BitRange) -> Result<()> {

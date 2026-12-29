@@ -55,14 +55,8 @@ impl Component for EchoWide {
 
     fn on_clock(&mut self, ctx: &mut SimCtx) -> Result<()> {
         let value = ctx.read(self.win);
-        let Value::Bits { words, width, .. } = value else {
-            bail!("expected bits");
-        };
-        let inverted: smallvec::SmallVec<[u64; 2]> = words.iter().map(|w| !w).collect();
-        ctx.write(
-            self.wout,
-            Value::from_bits(inverted, Default::default(), width),
-        );
+        let inverted: Vec<u64> = value.as_slice().iter().map(|w| !w).collect();
+        ctx.write(self.wout, Value::from_bits(&inverted, &[], value.width()));
         Ok(())
     }
 }
