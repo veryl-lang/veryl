@@ -1,3 +1,4 @@
+use crate::SVec;
 use crate::ir::VarPath;
 use crate::literal::Literal;
 use crate::literal_table;
@@ -7,7 +8,6 @@ use crate::symbol::{
     DocComment, GenericInstanceProperty, GenericMap, Symbol, SymbolId, SymbolKind,
 };
 use crate::symbol_table::{self, ResolveResult};
-use crate::{SVec, svec};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
@@ -80,16 +80,16 @@ impl From<&[Token]> for SymbolPath {
 
 impl From<&Token> for SymbolPath {
     fn from(value: &Token) -> Self {
-        let path = svec![resource_table::canonical_str_id(value.text)];
+        let path = SVec::from([resource_table::canonical_str_id(value.text)]);
         SymbolPath(path)
     }
 }
 
 impl From<&syntax_tree::Identifier> for SymbolPath {
     fn from(value: &syntax_tree::Identifier) -> Self {
-        let path = svec![resource_table::canonical_str_id(
-            value.identifier_token.token.text
-        )];
+        let path = SVec::from([resource_table::canonical_str_id(
+            value.identifier_token.token.text,
+        )]);
         SymbolPath(path)
     }
 }

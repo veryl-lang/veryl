@@ -989,7 +989,7 @@ unsafe fn run_template_batch(runs: &[*const HierClassRun], force: bool) -> bool 
     else {
         return false;
     };
-    let mut instances = smallvec::SmallVec::<[TemplateInstance; 16]>::new();
+    let mut instances = smallvec::SmallVec::<TemplateInstance, 16>::new();
     for &run in runs {
         let run = unsafe { &*run };
         if run.compare_inputs

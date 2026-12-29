@@ -823,7 +823,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2 0.10.9",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -877,7 +877,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
  "log",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -1746,7 +1746,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "regex",
  "signal-hook",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -1787,7 +1787,7 @@ dependencies = [
  "gix-path",
  "gix-quote",
  "gix-trace",
- "smallvec",
+ "smallvec 1.16.6",
  "unicode-bom",
 ]
 
@@ -1816,7 +1816,7 @@ dependencies = [
  "gix-trace",
  "gix-traverse",
  "gix-worktree",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -1871,7 +1871,7 @@ dependencies = [
  "gix-sec",
  "gix-trace",
  "gix-utils",
- "smallvec",
+ "smallvec 1.16.6",
  "unicode-bom",
 ]
 
@@ -2018,7 +2018,7 @@ dependencies = [
  "gix-quote",
  "gix-trace",
  "gix-utils",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2124,7 +2124,7 @@ dependencies = [
  "libc",
  "memmap2",
  "rustix",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2234,7 +2234,7 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "itoa",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2285,7 +2285,7 @@ dependencies = [
  "gix-zlib",
  "memmap2",
  "parking_lot 0.13.0",
- "smallvec",
+ "smallvec 1.16.6",
  "uluru",
 ]
 
@@ -2420,7 +2420,7 @@ dependencies = [
  "gix-error",
  "gix-hash",
  "gix-validate",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2454,7 +2454,7 @@ dependencies = [
  "gix-hash",
  "gix-hashtable",
  "gix-object",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2581,7 +2581,7 @@ dependencies = [
  "gix-hashtable",
  "gix-object",
  "gix-revwalk",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2933,7 +2933,7 @@ dependencies = [
  "httparse",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
  "want",
 ]
@@ -3036,7 +3036,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -3095,7 +3095,7 @@ dependencies = [
  "icu_provider",
  "icu_segmenter_data",
  "potential_utf",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
  "zerotrie",
  "zerovec",
@@ -3120,7 +3120,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -4191,7 +4191,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -4203,7 +4203,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -4491,7 +4491,7 @@ dependencies = [
  "log",
  "nix 0.26.4",
  "once_cell",
- "smallvec",
+ "smallvec 1.16.6",
  "spin 0.10.1",
  "symbolic-demangle",
  "tempfile",
@@ -4836,7 +4836,7 @@ dependencies = [
  "log",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -4977,7 +4977,7 @@ version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93411e420bcd1a75ddd1dc3caf18c23155eda2c090631a85af21ba19e97093b5"
 dependencies = [
- "smallvec",
+ "smallvec 1.16.6",
  "str_indices",
 ]
 
@@ -5431,6 +5431,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5464,7 +5473,7 @@ version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ee68a0bcb4ca2153e4ddaafe134777134e46913edbb2707e139ab5225959f6"
 dependencies = [
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -6347,7 +6356,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar 3.3.0",
- "smallvec",
+ "smallvec 2.0.0",
  "strnum_bitwidth",
  "strum",
  "strum_macros",
@@ -6380,7 +6389,7 @@ dependencies = [
  "anyhow",
  "bnum",
  "num-bigint",
- "smallvec",
+ "smallvec 2.0.0",
  "veryl-component-macros",
  "veryl-component-sys",
 ]
@@ -6582,7 +6591,7 @@ dependencies = [
  "rand",
  "rand_pcg",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "target-lexicon",
  "thiserror",
  "toml",
@@ -6843,7 +6852,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_derive",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmparser",
  "wasmtime-environ",
@@ -6878,7 +6887,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_derive",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasm-encoder",
  "wasmparser",
@@ -6919,7 +6928,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object 0.40.0",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmparser",
  "wasmtime-environ",
@@ -7042,7 +7051,7 @@ dependencies = [
  "num_enum",
  "rayon",
  "rustc-hash",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror",
 ]
 
