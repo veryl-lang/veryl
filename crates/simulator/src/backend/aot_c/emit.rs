@@ -4463,6 +4463,28 @@ struct QueueState {
     free: usize,
     /// Jobs the workers are compiling.
     running: usize,
+    /// Running jobs whose compile shell is not spawned yet: an exit now
+    /// drops them, as it drops the queued ones.
+    starting: usize,
+}
+
+thread_local! {
+    /// This pool worker's job counts in [`QueueState::starting`].
+    static SPAWN_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Takes this worker's job out of [`QueueState::starting`] once its compile
+/// no longer depends on this process, or never will.  Repeated calls are no-ops.
+fn compile_started() {
+    if !SPAWN_PENDING.with(|p| p.replace(false)) {
+        return;
+    }
+    if let Some(pool) = POOL.get()
+        && let Ok(mut state) = pool.state.lock()
+    {
+        state.starting -= 1;
+        pool.ready.notify_all();
+    }
 }
 
 /// Concurrent external `cc` cap — the `-jN` knob for the compile pool (see
@@ -4899,6 +4921,7 @@ fn compile_pool() -> &'static CompileQueue {
                 jobs: BinaryHeap::new(),
                 free: slots,
                 running: 0,
+                starting: 0,
             }),
             ready: Condvar::new(),
             slots,
@@ -4923,6 +4946,8 @@ fn compile_pool() -> &'static CompileQueue {
                                     let job = state.jobs.pop().expect("peeked");
                                     state.free -= job.slots;
                                     state.running += 1;
+                                    state.starting += 1;
+                                    SPAWN_PENDING.with(|p| p.set(true));
                                     break job;
                                 }
                                 state = match queue.ready.wait(state) {
@@ -4945,6 +4970,7 @@ fn compile_pool() -> &'static CompileQueue {
                                 publish(m, &job.cell, &job.fanout);
                             }
                         }));
+                        compile_started();
                         if let Ok(mut state) = queue.state.lock() {
                             state.free += job.slots;
                             state.running -= 1;
@@ -7591,6 +7617,7 @@ fn compile_source_in(
             if let Some(lp) = &lock_path {
                 let _ = fs::write(lp, format!("{}\n", owner_record(child.id())));
             }
+            compile_started();
             child
                 .wait_with_output()
                 .map_err(|e| format!("wait sh/cc: {e}"))?
@@ -7850,6 +7877,9 @@ fn stage_compile(
     })
 }
 
+#[cfg(unix)]
+const DETACH_SPAWN_WAIT: Duration = Duration::from_secs(2);
+
 /// A running compile survives the exit on its own, but a queued one would be
 /// dropped, so a run shorter than the queue would never leave the cache warm.
 #[cfg(unix)]
@@ -7862,6 +7892,12 @@ pub fn detach_pending_compiles() {
         while let Some(job) = state.jobs.pop() {
             jobs.push(job);
         }
+        // A worker that took its job but has not spawned the compile yet
+        // would lose it at the exit.  Bounded: a worker waiting for a hash
+        // lock another process holds stays starting until that one ends.
+        let _ = pool
+            .ready
+            .wait_timeout_while(state, DETACH_SPAWN_WAIT, |s| s.starting > 0);
     }
     if jobs.is_empty() {
         return;
@@ -18699,6 +18735,7 @@ mod tests {
                 jobs: BinaryHeap::new(),
                 free: 1,
                 running: 0,
+                starting: 0,
             }),
             ready: Condvar::new(),
             slots: 1,
