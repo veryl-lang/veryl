@@ -30988,4 +30988,34 @@ fn implicit_width_extension() {
     }
     "#;
     assert_eq!(extensions(code, true), vec![(8, 16), (8, 16), (8, 16)]);
+
+    // A constant expression is judged by its shape, not by the value it is
+    // folded into: a constant and a concatenation have a width of their own,
+    // an operation does not.
+    let code = r#"
+    module ModuleD (
+        a: output logic<16>,
+        b: output logic<16>,
+        c: output logic<16>,
+    ) {
+        const K8: logic<8>  = 8'h1;
+        const A : logic<16> = 8'h1;
+        const B : logic<16> = K8;
+        const C : logic<16> = {8'h1};
+        const D : logic<64> = 8'h1 + 1;
+        const E : logic<64> = 1 + 8'h1;
+        function widen (
+            x: input logic<16>,
+        ) -> logic<16> {
+            return x;
+        }
+        assign a = widen(K8);
+        assign b = widen({8'h1});
+        assign c = widen(8'h1 + 1);
+    }
+    "#;
+    assert_eq!(
+        extensions(code, true),
+        vec![(8, 16), (8, 16), (8, 16), (8, 16), (8, 16)]
+    );
 }

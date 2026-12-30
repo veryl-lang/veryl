@@ -769,6 +769,8 @@ impl Arguments {
                         // before it can be folded, just as an assignment does.
                         // Otherwise `f(2'b11 + 2'b01)` evaluates the addition
                         // at 2 bits even when `f` takes a wider argument.
+                        let extension_candidate =
+                            crate::conv::utils::implicit_extension_candidate(context, &expr);
                         let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
                         let expr_token = expr_comptime.token;
                         let expr_type = expr_comptime.r#type.clone();
@@ -788,13 +790,14 @@ impl Arguments {
                                 &expr_type,
                                 &expr_token,
                             );
-                            crate::conv::utils::check_implicit_width_extension(
-                                context,
-                                arg_type,
-                                &src_comptime,
-                                &expr,
-                                &expr_token,
-                            );
+                            if extension_candidate {
+                                crate::conv::utils::check_implicit_width_extension(
+                                    context,
+                                    arg_type,
+                                    &src_comptime,
+                                    &expr_token,
+                                );
+                            }
                         }
                         if arg_type.include_clock_reset() {
                             let expr_comptime = expr.eval_comptime(context, None);
