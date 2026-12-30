@@ -939,6 +939,45 @@ fn ff_read_as_system_function_arg_from_other_block() {
 }
 
 #[test]
+fn unknown_reset_is_inactive_on_a_clock_edge() {
+    for kind in ["sync_low", "sync_high", "async_low", "async_high"] {
+        let code = format!(
+            r#"
+            module Top (clk: input clock, rst: input reset_{kind}, q: output logic<4>) {{
+                always_ff {{
+                    if_reset {{ q = 0; }} else {{ q += 1; }}
+                }}
+            }}
+            "#
+        );
+        let (active, inactive) = if kind.ends_with("low") {
+            ("1'b0", "1'b1")
+        } else {
+            ("1'b1", "1'b0")
+        };
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let clk = sim.get_clock("clk").unwrap();
+            for (rst, expected) in [
+                (active, 0),
+                ("1'bx", 1),
+                ("1'bz", 2),
+                (inactive, 3),
+                (active, 0),
+            ] {
+                sim.set("rst", rst.parse().unwrap());
+                sim.step(&clk);
+                assert_eq!(
+                    sim.get("q"),
+                    Some(Value::new(expected, 4, false)),
+                    "{kind} rst={rst} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn ff_statement_after_if_reset() {
     // Regression: statements placed after the `if_reset` block in an always_ff
     // must still execute. They previously got dropped by the simulator IR
