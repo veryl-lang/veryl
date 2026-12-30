@@ -2747,9 +2747,13 @@ pub(crate) fn resize_to_width(
 ) -> ProtoExpression {
     let sign_extend = expr.expr_context().signed;
     if let ProtoExpression::Value { mut value, .. } = expr {
-        value.set_signed(sign_extend);
-        let mut value = value.expand(width, sign_extend).into_owned();
-        value.trunc(width);
+        // A width-zero fill keeps its pattern until a consumer sizes it.
+        // Expanding or truncating it to zero would erase both bit planes.
+        if width != 0 || value.width() != 0 {
+            value.set_signed(sign_extend);
+            value = value.expand(width, sign_extend).into_owned();
+            value.trunc(width);
+        }
         value.set_signed(expr_context.signed);
         return ProtoExpression::Value {
             value,
@@ -4785,30 +4789,17 @@ impl Conv<&air::Expression> for ProtoExpression {
                 air::Factor::SystemFunctionCall(call) => match &call.kind {
                     air::SystemFunctionKind::Signed(input)
                     | air::SystemFunctionKind::Unsigned(input) => {
-                        let mut inner: ProtoExpression = Conv::conv(context, &input.0)?;
-                        // Stamp the cast's signedness onto the inner
-                        // expression's expr_context so downstream
-                        // consumers see the post-cast flag.
-                        let signed = matches!(call.kind, air::SystemFunctionKind::Signed(_));
-                        let ctx = match &mut inner {
-                            ProtoExpression::HierVariable(x) => &mut x.expr_context,
-                            ProtoExpression::Variable { expr_context, .. }
-                            | ProtoExpression::Value { expr_context, .. }
-                            | ProtoExpression::Unary { expr_context, .. }
-                            | ProtoExpression::StringBytes { expr_context, .. }
-                            | ProtoExpression::String { expr_context, .. }
-                            | ProtoExpression::Resize { expr_context, .. }
-                            | ProtoExpression::Binary { expr_context, .. }
-                            | ProtoExpression::Concatenation { expr_context, .. }
-                            | ProtoExpression::Ternary { expr_context, .. }
-                            | ProtoExpression::DynamicVariable { expr_context, .. } => expr_context,
-                        };
-                        ctx.signed = signed;
-                        // Constant folding extends by the value's own flag.
-                        if let ProtoExpression::Value { value, .. } = &mut inner {
-                            value.set_signed(signed);
-                        }
-                        Ok(inner)
+                        // The analyzer preserves the cast's signedness on the
+                        // call even in a mixed-sign expression. Only the parent
+                        // operator decides how to extend the cast result. Keep
+                        // the argument's own width and signedness until then.
+                        let inner: ProtoExpression = Conv::conv(context, &input.0)?;
+                        let width = inner.width();
+                        Ok(resize_to_width(
+                            inner,
+                            width,
+                            (&call.comptime.expr_context).into(),
+                        ))
                     }
                     // `$bits`/`$size`/`$clog2`/`$onehot` are elaboration-time
                     // values. The analyzer folds one that sits in a `const`
