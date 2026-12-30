@@ -2001,6 +2001,9 @@ impl ProtoExpression {
                         Op::Add
                             | Op::Sub
                             | Op::Mul
+                            // Signed division and remainder run at native width.
+                            | Op::Div
+                            | Op::Rem
                             | Op::LogicShiftL
                             | Op::ArithShiftL
                             | Op::ArithShiftR
