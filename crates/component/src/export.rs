@@ -4,6 +4,7 @@
 //! panics and `Err` returns are reported through the host `fail` service and
 //! folded into the non-zero return code.
 
+use crate::value::Bits;
 use crate::{BuildCtx, Component, MethodArg, SimCtx, Value, sys};
 use std::any::Any;
 use std::ffi::c_void;
@@ -122,11 +123,11 @@ fn write_return(value: Value, ret: &mut sys::VrlValue) -> crate::Result<()> {
             ret.nwords = 0;
             Ok(())
         }
-        Value::Bits {
+        Value::Bits(Bits {
             words,
             mask_xz,
             width,
-        } => {
+        }) => {
             if words.len() > ret.nwords {
                 crate::bail!(
                     "method return value of {width} bits exceeds the host buffer ({} words)",

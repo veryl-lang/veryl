@@ -359,7 +359,8 @@ pub unsafe extern "C" fn wide_window_store(
     let n = w1 - w0 + 1;
     // Runs per executed statement, and a window is a handful of words: only a
     // very wide one reaches the heap.
-    let mut merged: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::from_elem(0, n);
+    let mut merged: smallvec::SmallVec<u64, 16> = smallvec::SmallVec::new();
+    merged.resize(n, 0);
     unsafe {
         for (k, out) in merged.iter_mut().enumerate() {
             let word = w0 + k;
@@ -432,7 +433,8 @@ pub unsafe extern "C" fn wide_window_store_from(
     let n = w1 - w0 + 1;
     // Runs per executed statement, and a window is a handful of words: only a
     // very wide one reaches the heap.
-    let mut merged: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::from_elem(0, n);
+    let mut merged: smallvec::SmallVec<u64, 16> = smallvec::SmallVec::new();
+    merged.resize(n, 0);
     unsafe {
         for (k, out) in merged.iter_mut().enumerate() {
             let word = w0 + k;

@@ -1,5 +1,5 @@
 use crate::runtime_arg::{self, ArgError, ArgValue, RuntimeArg};
-use crate::value::words_for;
+use crate::value::{words_for, zeroed_words};
 use crate::{EventId, EventPort, Result, Value, bail, sys};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -510,11 +510,11 @@ impl SimCtx {
     pub fn read(&mut self, port: impl Into<InputPort>) -> Value {
         let port = port.into();
         let n = words_for(port.width);
-        let mut words: SmallVec<[u64; 2]> = SmallVec::from_elem(0, n);
+        let mut words: SmallVec<u64, 2> = zeroed_words(n);
         // Two-state simulation carries no X/Z, so skip the mask buffer and let
         // the host skip its copy (it tolerates a null mask pointer).
         if self.four_state {
-            let mut mask_xz: SmallVec<[u64; 2]> = SmallVec::from_elem(0, n);
+            let mut mask_xz: SmallVec<u64, 2> = zeroed_words(n);
             unsafe {
                 (self.raw.api().read_input)(
                     self.raw.ctx,
@@ -523,7 +523,7 @@ impl SimCtx {
                     mask_xz.as_mut_ptr(),
                 )
             };
-            Value::from_bits(words, mask_xz, port.width)
+            Value::from_words(words, mask_xz, port.width)
         } else {
             unsafe {
                 (self.raw.api().read_input)(
@@ -533,7 +533,7 @@ impl SimCtx {
                     std::ptr::null_mut(),
                 )
             };
-            Value::from_bits(words, SmallVec::new(), port.width)
+            Value::from_words(words, SmallVec::new(), port.width)
         }
     }
 
@@ -654,7 +654,7 @@ impl SimCtx {
             return;
         }
         // Fallback masks a copy, since the caller's slice is shared.
-        let mut buf: SmallVec<[u64; 4]> = SmallVec::from_slice(&words[..n]);
+        let mut buf: SmallVec<u64, 4> = SmallVec::from(&words[..n]);
         buf[n - 1] &= top_mask;
         unsafe {
             (self.raw.api().write_output)(self.raw.ctx, port.idx, buf.as_ptr(), std::ptr::null())
@@ -704,7 +704,7 @@ impl SimCtx {
             // SAFETY: the host's buffer holds the port's `n` words.
             return f(unsafe { std::slice::from_raw_parts(port.words_ptr, n) });
         }
-        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, n);
+        let mut words: SmallVec<u64, 4> = zeroed_words(n);
         self.read_two_state(port, &mut words);
         f(&words)
     }
@@ -725,7 +725,7 @@ impl SimCtx {
             }
             return;
         }
-        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, n);
+        let mut words: SmallVec<u64, 4> = zeroed_words(n);
         f(&mut words);
         self.write_words(port, &words);
     }

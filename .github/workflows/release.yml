@@ -112,7 +112,7 @@ jobs:
         path: artifacts
         merge-multiple: true
     - name: Release
-      uses: softprops/action-gh-release@v3.0.6
+      uses: softprops/action-gh-release@v3.1.0
       with:
         generate_release_notes: true
         files: |
@@ -168,7 +168,7 @@ jobs:
     steps:
     - name: Token
       id: token
-      uses: actions/create-github-app-token@v3.4.0
+      uses: actions/create-github-app-token@v3.5.0
       with:
         client-id: ${{ secrets.CI_APP_CLIENT_ID }}
         private-key: ${{ secrets.CI_APP_KEY }}

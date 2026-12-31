@@ -29,7 +29,7 @@ pub use reference::{
     RefArg,
 };
 pub use runtime_arg::{ArgError, ArgValue, RuntimeArg};
-pub use value::Value;
+pub use value::{Bits, Value};
 pub use variable::{
     Enum, FixedWidth, InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed,
 };

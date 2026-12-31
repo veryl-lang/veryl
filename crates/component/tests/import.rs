@@ -95,13 +95,13 @@ fn struct_layout() {
     assert_eq!((words[1] >> 6) & 0xf, 0b1110); // delta
     assert_eq!(BusConfig::from_value(&value).unwrap(), config());
     assert_eq!(BusConfig::try_from(&value).unwrap(), config());
-    let wide = Value::from_bits(words.into(), Default::default(), 160);
+    let wide = Value::from_bits(words, &[], 160);
     assert_eq!(BusConfig::try_from(&wide).unwrap(), config());
 
     // An invalid enum value names the field.
     let mut words = value.as_slice().to_vec();
     words[1] |= 0b11 << 30;
-    let value = Value::from_bits(words.into(), Default::default(), 96);
+    let value = Value::from_bits(&words, &[], 96);
     let err = format!("{:#}", BusConfig::from_value(&value).unwrap_err());
     assert!(err.contains("field `mode` of struct `BusConfig`"), "{err}");
 
@@ -290,10 +290,7 @@ fn variables_of_primitives_and_enums() {
     // 128 bits through two words, both ways.
     let w = sim.signal_ref("w_in", false, &[100]);
     let words = [WIDE as u64, (WIDE >> 64) as u64];
-    sim.set(
-        "w_in",
-        Value::from_bits(words.into(), Default::default(), 100),
-    );
+    sim.set("w_in", Value::from_bits(&words, &[], 100));
     let ret = sim.call_with_refs(&mut typed, "check_wide", &[w]).unwrap();
     assert!(ret.as_bool());
     let w = sim.signal_ref("w_out", true, &[100]);
@@ -335,14 +332,7 @@ fn four_state_variables_read_xz_as_zero() {
     let mut typed = sim.build::<Typed>().unwrap();
     let s = sim.signal_ref("s", false, &[4]);
     // Bits 0 (Z) and 2 (X) read as 0: 0b1010 as 4 bits is -6.
-    sim.set(
-        "s",
-        Value::from_bits(
-            smallvec::SmallVec::from_slice(&[0b1011]),
-            smallvec::SmallVec::from_slice(&[0b0101]),
-            4,
-        ),
-    );
+    sim.set("s", Value::from_bits(&[0b1011], &[0b0101], 4));
     let ret = sim.call_with_refs(&mut typed, "read_signed", &[s]).unwrap();
     assert_eq!(ret.as_i64().unwrap(), -6);
 
@@ -350,11 +340,7 @@ fn four_state_variables_read_xz_as_zero() {
     let s = sim.signal_ref("bs", false, &[130]);
     sim.set(
         "bs",
-        Value::from_bits(
-            smallvec::SmallVec::from_slice(&[u64::MAX, u64::MAX, 0b11]),
-            smallvec::SmallVec::from_slice(&[0b0101, 0, 0]),
-            130,
-        ),
+        Value::from_bits(&[u64::MAX, u64::MAX, 0b11], &[0b0101, 0, 0], 130),
     );
     let ret = sim
         .call_with_refs(&mut typed, "read_bnum_signed", &[s])

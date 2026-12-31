@@ -5,23 +5,35 @@ use smallvec::SmallVec;
 /// arguments and returns.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Value {
-    /// LSB-first 64-bit words holding `width` bits; excess high bits are zero.
-    ///
-    /// `mask_xz` is the parallel four-state mask (always the same length as
-    /// `words`): a set bit marks that payload bit as X (payload 0) or Z
-    /// (payload 1). It is all-zero for a two-state value; it only carries X/Z
-    /// under a four-state simulation ([`crate::SimCtx::is_4state`]).
-    Bits {
-        words: SmallVec<[u64; 2]>,
-        mask_xz: SmallVec<[u64; 2]>,
-        width: u32,
-    },
+    /// Built by [`Value::from_u64`] and [`Value::from_bits`], read by the
+    /// methods of [`Value`].
+    Bits(Bits),
     Str(String),
     Unit,
 }
 
+/// The payload of [`Value::Bits`]. Opaque, so that its storage is not part of
+/// the public API.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Bits {
+    /// LSB-first 64-bit words holding `width` bits; excess high bits are zero.
+    pub(crate) words: SmallVec<u64, 2>,
+    /// The parallel four-state mask (always the same length as `words`): a set
+    /// bit marks that payload bit as X (payload 0) or Z (payload 1). It is
+    /// all-zero for a two-state value; it only carries X/Z under a four-state
+    /// simulation ([`crate::SimCtx::is_4state`]).
+    pub(crate) mask_xz: SmallVec<u64, 2>,
+    pub(crate) width: u32,
+}
+
 pub(crate) fn words_for(width: u32) -> usize {
     (width as usize).div_ceil(64).max(1)
+}
+
+pub(crate) fn zeroed_words<const N: usize>(n: usize) -> SmallVec<u64, N> {
+    let mut words = SmallVec::new();
+    words.resize(n, 0);
+    words
 }
 
 fn mask_top_word(words: &mut [u64], width: u32) {
@@ -51,19 +63,32 @@ impl Value {
         words.push(v);
         words.resize(words_for(width), 0);
         mask_top_word(&mut words, width);
-        let mask_xz = SmallVec::from_elem(0, words.len());
-        Value::Bits {
+        let mask_xz = zeroed_words(words.len());
+        Value::Bits(Bits {
             words,
             mask_xz,
             width,
-        }
+        })
     }
 
-    /// Bits with a four-state `mask_xz` parallel to `words`. Both are resized to
-    /// `width` and their excess high bits cleared.
-    pub fn from_bits(
-        mut words: SmallVec<[u64; 2]>,
-        mut mask_xz: SmallVec<[u64; 2]>,
+    /// Bits of exactly `width` from LSB-first 64-bit words, with a four-state
+    /// `mask_xz` parallel to `words` (empty for a two-state value). Missing
+    /// words read as zero and bits above `width` are dropped.
+    pub fn from_bits(words: &[u64], mask_xz: &[u64], width: u32) -> Self {
+        let n = words_for(width);
+        let resized = |src: &[u64]| {
+            let mut dst = zeroed_words(n);
+            let len = src.len().min(n);
+            dst[..len].copy_from_slice(&src[..len]);
+            dst
+        };
+        Self::from_words(resized(words), resized(mask_xz), width)
+    }
+
+    /// [`Self::from_bits`] taking over the buffers.
+    pub(crate) fn from_words(
+        mut words: SmallVec<u64, 2>,
+        mut mask_xz: SmallVec<u64, 2>,
         width: u32,
     ) -> Self {
         let n = words_for(width);
@@ -71,18 +96,18 @@ impl Value {
         mask_xz.resize(n, 0);
         mask_top_word(&mut words, width);
         mask_top_word(&mut mask_xz, width);
-        Value::Bits {
+        Value::Bits(Bits {
             words,
             mask_xz,
             width,
-        }
+        })
     }
 
     /// The four-state mask: a set bit marks an X or Z payload bit. Empty for
     /// non-bits values.
     pub fn mask_xz(&self) -> &[u64] {
         match self {
-            Value::Bits { mask_xz, .. } => mask_xz,
+            Value::Bits(Bits { mask_xz, .. }) => mask_xz,
             _ => &[],
         }
     }
@@ -95,7 +120,7 @@ impl Value {
     /// True if any bit is X (mask_xz set, payload clear).
     pub fn has_x(&self) -> bool {
         match self {
-            Value::Bits { words, mask_xz, .. } => {
+            Value::Bits(Bits { words, mask_xz, .. }) => {
                 mask_xz.iter().zip(words).any(|(m, w)| m & !w != 0)
             }
             _ => false,
@@ -105,7 +130,7 @@ impl Value {
     /// True if any bit is Z (mask_xz set, payload set).
     pub fn has_z(&self) -> bool {
         match self {
-            Value::Bits { words, mask_xz, .. } => {
+            Value::Bits(Bits { words, mask_xz, .. }) => {
                 mask_xz.iter().zip(words).any(|(m, w)| m & w != 0)
             }
             _ => false,
@@ -115,7 +140,7 @@ impl Value {
     /// State of bit `i`: `Some(false)` = X, `Some(true)` = Z, `None` = known
     /// (0 or 1). Out-of-range or non-bits bits are `None`.
     pub fn unknown_at(&self, i: u32) -> Option<bool> {
-        let Value::Bits { words, mask_xz, .. } = self else {
+        let Value::Bits(Bits { words, mask_xz, .. }) = self else {
             return None;
         };
         let (w, b) = (i as usize / 64, i as usize % 64);
@@ -128,7 +153,7 @@ impl Value {
 
     pub fn as_u64(&self) -> Result<u64> {
         match self {
-            Value::Bits { words, width, .. } => {
+            Value::Bits(Bits { words, width, .. }) => {
                 if *width > 64 {
                     bail!("value is {width} bits wide, does not fit in u64");
                 }
@@ -143,7 +168,7 @@ impl Value {
     /// sign-extended to 64 bits.
     pub fn as_i64(&self) -> Result<i64> {
         match self {
-            Value::Bits { words, width, .. } => {
+            Value::Bits(Bits { words, width, .. }) => {
                 if *width == 0 || *width > 64 {
                     bail!("value is {width} bits wide, does not fit in i64");
                 }
@@ -158,7 +183,7 @@ impl Value {
 
     pub fn as_slice(&self) -> &[u64] {
         match self {
-            Value::Bits { words, .. } => words,
+            Value::Bits(Bits { words, .. }) => words,
             _ => &[],
         }
     }
@@ -166,7 +191,7 @@ impl Value {
     /// True if any bit is set. Strings and unit are false.
     pub fn as_bool(&self) -> bool {
         match self {
-            Value::Bits { words, .. } => words.iter().any(|w| *w != 0),
+            Value::Bits(Bits { words, .. }) => words.iter().any(|w| *w != 0),
             _ => false,
         }
     }
@@ -174,7 +199,7 @@ impl Value {
     /// True if any bit is set; errors when the value is not bits.
     pub fn as_bool_strict(&self) -> Result<bool> {
         match self {
-            Value::Bits { words, .. } => Ok(words.iter().any(|w| *w != 0)),
+            Value::Bits(Bits { words, .. }) => Ok(words.iter().any(|w| *w != 0)),
             Value::Str(_) => bail!("value is a string, not bits"),
             Value::Unit => bail!("value is unit, not bits"),
         }
@@ -189,7 +214,7 @@ impl Value {
 
     pub fn width(&self) -> u32 {
         match self {
-            Value::Bits { width, .. } => *width,
+            Value::Bits(Bits { width, .. }) => *width,
             _ => 0,
         }
     }
@@ -201,14 +226,14 @@ impl Value {
     pub(crate) unsafe fn from_vrl(v: &sys::VrlValue) -> Self {
         match v.kind {
             sys::VRL_VALUE_BITS => {
-                let read = |ptr: *const u64| -> SmallVec<[u64; 2]> {
+                let read = |ptr: *const u64| -> SmallVec<u64, 2> {
                     if v.nwords == 0 || ptr.is_null() {
-                        SmallVec::from_elem(0, v.nwords)
+                        zeroed_words(v.nwords)
                     } else {
                         unsafe { std::slice::from_raw_parts(ptr, v.nwords) }.into()
                     }
                 };
-                Value::from_bits(read(v.words), read(v.mask_xz), v.width)
+                Value::from_words(read(v.words), read(v.mask_xz), v.width)
             }
             sys::VRL_VALUE_STRING => Value::Str(unsafe { v.str_.as_str() }.to_string()),
             _ => Value::Unit,
@@ -216,11 +241,11 @@ impl Value {
     }
 
     /// Resizes the payload to exactly `width`, zero-extending or truncating.
-    pub(crate) fn to_port_words(&self, width: u32) -> Result<SmallVec<[u64; 2]>> {
-        let Value::Bits { words, .. } = self else {
+    pub(crate) fn to_port_words(&self, width: u32) -> Result<SmallVec<u64, 2>> {
+        let Value::Bits(Bits { words, .. }) = self else {
             bail!("cannot write a non-bits value to a port");
         };
-        let mut out: SmallVec<[u64; 2]> = words.clone();
+        let mut out: SmallVec<u64, 2> = words.clone();
         out.resize(words_for(width), 0);
         mask_top_word(&mut out, width);
         Ok(out)
@@ -228,11 +253,11 @@ impl Value {
 
     /// Resizes the four-state mask to exactly `width` (parallel to
     /// [`Self::to_port_words`]).
-    pub(crate) fn to_port_mask_xz(&self, width: u32) -> Result<SmallVec<[u64; 2]>> {
-        let Value::Bits { mask_xz, .. } = self else {
+    pub(crate) fn to_port_mask_xz(&self, width: u32) -> Result<SmallVec<u64, 2>> {
+        let Value::Bits(Bits { mask_xz, .. }) = self else {
             bail!("cannot write a non-bits value to a port");
         };
-        let mut out: SmallVec<[u64; 2]> = mask_xz.clone();
+        let mut out: SmallVec<u64, 2> = mask_xz.clone();
         out.resize(words_for(width), 0);
         mask_top_word(&mut out, width);
         Ok(out)
@@ -310,6 +335,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_bits_fits_words_to_width() {
+        let narrowed = Value::from_bits(&[u64::MAX, u64::MAX, 7], &[0, u64::MAX], 68);
+        assert_eq!(narrowed.as_slice(), &[u64::MAX, 0xf]);
+        assert_eq!(narrowed.mask_xz(), &[0, 0xf]);
+
+        let extended = Value::from_bits(&[5], &[], 130);
+        assert_eq!(extended.as_slice(), &[5, 0, 0]);
+        assert_eq!(extended.mask_xz(), &[0, 0, 0]);
+        assert_eq!(extended.width(), 130);
+    }
+
+    #[test]
     fn from_u64_masks_and_extends() {
         let zero_width = Value::from_u64(1, 0);
         assert!(!zero_width.as_bool());
@@ -317,7 +354,7 @@ mod tests {
 
         let wide = Value::from_u64(5, 128);
         assert_eq!(wide.width(), 128);
-        let Value::Bits { words, .. } = &wide else {
+        let Value::Bits(Bits { words, .. }) = &wide else {
             unreachable!()
         };
         assert_eq!(words.as_slice(), &[5, 0]);
