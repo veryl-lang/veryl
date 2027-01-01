@@ -3,10 +3,11 @@ use crate::conv::checker::portability::check_initial_assign_system_function_args
 use crate::conv::utils::{
     CaseOperand, SourceSelect, TbMethodCallPosition, TypePosition, argument_list,
     assign_rhs_context_type, build_for_range, build_for_statement, case_patterns,
-    check_assign_clock_domain, eval_array_range_assign, eval_assign_statement, eval_case_target,
-    eval_expr, eval_variable, expand_connect, expand_connect_const, function_call, get_return_str,
-    hoist_component_method_call, single_function_call_factor, switch_condition, tb_method_call,
-    to_hier_assign_destination, try_infer_decl_type, try_infer_var_assign,
+    check_assign_clock_domain, eval_array_range_assign, eval_assign_rhs, eval_assign_statement,
+    eval_case_target, eval_expr, eval_variable, expand_connect, expand_connect_const,
+    function_call, get_return_str, hoist_component_method_call, single_function_call_factor,
+    switch_condition, tb_method_call, to_hier_assign_destination, try_infer_decl_type,
+    try_infer_var_assign,
 };
 use crate::conv::{Context, Conv};
 use crate::ir::{
@@ -391,7 +392,7 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                                 inferred
                             } else {
                                 let ctx_type = assign_rhs_context_type(context, &dst);
-                                eval_expr(context, Some(ctx_type), &x.assignment.expression, false)?
+                                eval_assign_rhs(context, &dst, ctx_type, &x.assignment.expression)?
                             };
 
                             let statements = eval_assign_statement(
@@ -436,8 +437,11 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                                 ctx_type.clone()
                             };
                             let rhs_ctx = (!op.binary_y_self_determined()).then_some(rhs_ctx);
-                            let (_, expr) =
-                                eval_expr(context, rhs_ctx, &x.assignment.expression, false)?;
+                            let rhs = &x.assignment.expression;
+                            let (_, expr) = match rhs_ctx {
+                                Some(rhs_ctx) => eval_assign_rhs(context, &dst, rhs_ctx, rhs)?,
+                                None => eval_expr(context, None, rhs, false)?,
+                            };
 
                             let width = dst.total_width(context);
                             let comptime = Box::new(Comptime::create_unknown(token));

@@ -31924,6 +31924,113 @@ fn assign_rhs_sized_by_lhs_bit_select_width() {
 }
 
 #[test]
+fn assign_rhs_sized_by_lhs_member_width() {
+    // `~` sets the bits above `x`, and `>> 3` brings them into the member if
+    // the context is wider than the bits written.
+    let code = r#"
+    module Top (
+        x: input  logic<5>,
+        i: input  logic<1>,
+        j: input  logic<2>,
+        o: output logic<13, 8>,
+    ) {
+        struct Inner {
+            u: logic<3>,
+            v: logic<8>,
+        }
+        struct S {
+            a: logic<8>,
+            b: logic<8>,
+            k: Inner,
+            m: logic<2, 8>,
+        }
+        union U {
+            w: logic<43>,
+            s: S,
+        }
+        var s: S;
+        var t: S;
+        var p: S<2>;
+        var q: S [2];
+        var u: U;
+        var r: S<2, 3>;
+        var w: S;
+        var c: S<2, 3>;
+        var d: logic<8>;
+
+        assign s.a = 0;
+        assign s.b = ~x >> 3;
+        assign s.k = 0;
+        assign s.m = 0;
+        always_comb {
+            t      = 0;
+            t.b    = 8'hff;
+            t.b    &= ~x >> 3;
+            t.a[3:0] = ~x[1:0] >> 1;
+            t.k.v  = ~x >> 3;
+            t.m[i] = ~x >> 3;
+        }
+        always_comb {
+            p      = 0;
+            p[i].b = ~x >> 3;
+        }
+        always_comb {
+            q[0]   = 0;
+            q[1]   = 0;
+            q[i].b = ~x >> 3;
+        }
+        always_comb {
+            u.w   = 0;
+            u.s.b = ~x >> 3;
+        }
+        always_comb {
+            r         = 0;
+            r[i][j].b = ~x >> 3;
+        }
+        always_comb {
+            w         = 0;
+            w[7:0]    = ~x >> 3;
+            w.b[i+:4] = ~x[1:0] >> 1;
+        }
+        assign o[0] = s.b;
+        assign o[1] = t.b;
+        assign o[2] = t.a;
+        assign o[3] = t.k.v;
+        assign o[4] = r[1][2].b;
+        assign o[5] = t.m[1];
+        assign o[6] = p[1].b;
+        assign o[7] = q[1].b;
+        assign o[8] = u.s.b;
+        assign o[9] = w[7:0];
+        assign o[10] = w.b;
+        assign {c[i][j].b, d} = {8'h12, 8'h34};
+        assign o[11] = c[1][2].b;
+        assign o[12] = d;
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x02, 5, false));
+        sim.set("i", Value::new(1, 1, false));
+        sim.set("j", Value::new(2, 2, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let expected = [
+            0x1f, 0x1f, 0x06, 0x1f, 0x1f, 0x1f, 0x1f, 0x1f, 0x1f, 0x1f, 0x0c, 0x12, 0x34,
+        ];
+        let o = sim.get("o").unwrap();
+        for (i, expected) in expected.into_iter().enumerate() {
+            assert_eq!(
+                o.select(i * 8 + 7, i * 8),
+                Value::new(expected, 8, false),
+                "o[{i}] config={config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn wide_value_into_a_dynamically_indexed_narrow_element() {
     // A value over 64 bits is held in two registers and one over 128 bits in
     // memory: the store into a narrow element must take its low word.

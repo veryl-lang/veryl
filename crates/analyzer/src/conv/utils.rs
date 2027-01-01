@@ -197,6 +197,29 @@ pub fn eval_expr(
     expr: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
+    let width = dst_type.as_ref().and_then(|x| x.total_width());
+    eval_expr_with_width(context, dst_type, width, expr, allow_anonymous)
+}
+
+/// IEEE 1800 sizes an assignment RHS against the bits written. `dst_type` is
+/// only what it is checked against, and may be the type of the whole variable.
+pub fn eval_assign_rhs(
+    context: &mut Context,
+    dst: &ir::AssignDestination,
+    dst_type: ir::Type,
+    expr: &Expression,
+) -> IrResult<(Comptime, ir::Expression)> {
+    let width = dst.total_width(context).or_else(|| dst_type.total_width());
+    eval_expr_with_width(context, Some(dst_type), width, expr, false)
+}
+
+fn eval_expr_with_width(
+    context: &mut Context,
+    dst_type: Option<ir::Type>,
+    width: Option<usize>,
+    expr: &Expression,
+    allow_anonymous: bool,
+) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = expr.into();
     let expr: IrResult<ir::Expression> = Conv::conv(context, expr);
 
@@ -204,7 +227,7 @@ pub fn eval_expr(
         check_anonymous(context, &expr, allow_anonymous, token);
 
         let mut comptime = if let Some(dst_type) = dst_type {
-            let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
+            let mut comptime = expr.eval_comptime(context, width).clone();
 
             check_compatibility(context, &dst_type, &comptime, &token);
             if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
@@ -970,10 +993,9 @@ pub fn eval_assign_statement(
     Ok(ret)
 }
 
-/// IEEE 1800 sizes an assignment RHS against the LHS *select*, not the whole
-/// variable.  Only observable when the RHS is no wider than the select, since
-/// the context is the max of the two: with an 8-bit `y`, `x[7:0] = (y << 4)
-/// >> 4` is 0x0d at 8 bits and 0xcd at a 32-bit `x`'s width.
+/// The type an assignment RHS is checked against, narrowed to the select where
+/// the type allows it so that diagnostics name the selected width.
+/// `eval_assign_rhs` decides the width the RHS is evaluated at.
 pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestination) -> ir::Type {
     let mut full = dst.comptime.r#type.clone();
     if dst.comptime.part_select.is_some() {
@@ -982,7 +1004,7 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
         }
         // A member destination carries the whole variable's type. It must not
         // be checked as a whole struct having clock/reset members, so it is
-        // flattened, which keeps the width of the RHS context.
+        // flattened.
         if full.has_clock_reset_member() {
             full.flatten_struct_union_enum();
         }
