@@ -2747,13 +2747,9 @@ pub(crate) fn resize_to_width(
 ) -> ProtoExpression {
     let sign_extend = expr.expr_context().signed;
     if let ProtoExpression::Value { mut value, .. } = expr {
-        // A width-zero fill keeps its pattern until a consumer sizes it.
-        // Expanding or truncating it to zero would erase both bit planes.
-        if width != 0 || value.width() != 0 {
-            value.set_signed(sign_extend);
-            value = value.expand(width, sign_extend).into_owned();
-            value.trunc(width);
-        }
+        value.set_signed(sign_extend);
+        let mut value = value.expand(width, sign_extend).into_owned();
+        value.trunc(width);
         value.set_signed(expr_context.signed);
         return ProtoExpression::Value {
             value,
@@ -4873,10 +4869,9 @@ impl Conv<&air::Expression> for ProtoExpression {
                 air::Factor::SystemFunctionCall(call) => match &call.kind {
                     air::SystemFunctionKind::Signed(input)
                     | air::SystemFunctionKind::Unsigned(input) => {
-                        // The analyzer preserves the cast's signedness on the
-                        // call even in a mixed-sign expression. Only the parent
-                        // operator decides how to extend the cast result. Keep
-                        // the argument's own width and signedness until then.
+                        // The call's context says how the consumer extends the
+                        // result. The argument keeps its own width and
+                        // signedness.
                         let inner: ProtoExpression = Conv::conv(context, &input.0)?;
                         let width = inner.width();
                         Ok(resize_to_width(
