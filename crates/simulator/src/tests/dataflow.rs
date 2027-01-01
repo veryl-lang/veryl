@@ -1,30 +1,22 @@
 use crate::ir::Config;
 use crate::output_buffer;
 use crate::simulator::Simulator;
-use crate::tests::analyze;
+use crate::tests::{analyze, analyze_top};
 use veryl_analyzer::value::Value;
 
-fn aot_config(validate: bool) -> Config {
+fn native_config(validate: bool) -> Config {
     Config {
-        use_4state: false,
         use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_validate: validate,
-        aot_c_min_stmts: 0,
+        validate,
         ..Default::default()
     }
 }
 
 #[test]
 fn validated_event_keeps_the_marks_of_the_code_it_keeps() {
-    // A validated fire keeps the Cranelift result, so the readers' marks must
-    // come from the Cranelift code (or mark everything), never from the AOT-C
-    // function whose stores were rolled back.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
+    // A validated fire keeps the compiled code's result, so the readers' marks
+    // must come from that code (or mark everything), never from the
+    // interpreter's run, whose stores were rolled back.
     let code = r#"
     module Top (clk: input clock, rst: input reset, o: output logic<8>) {
         var r: logic<8>;
@@ -41,7 +33,7 @@ fn validated_event_keeps_the_marks_of_the_code_it_keeps() {
     }
     "#;
     for validate in [false, true] {
-        let ir = analyze(code, &aot_config(validate));
+        let ir = analyze(code, &native_config(validate));
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
         let rst = sim.get_reset("rst").unwrap();
@@ -57,62 +49,7 @@ fn validated_event_keeps_the_marks_of_the_code_it_keeps() {
 }
 
 #[test]
-fn validate_reports_an_event_that_misses_its_marks() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let code = r#"
-    module ValidateMissingMarks (clk: input clock, rst: input reset, o: output logic<8>) {
-        var r: logic<8>;
-        always_ff (clk, rst) {
-            if_reset { r = 0; } else { r = r + 3; }
-        }
-        assign o = r ^ 8'h5a;
-    }
-    "#;
-    // With the FF optimisation `r` is stored in comb storage, so the event
-    // marks at a comb store; without it, at its log push.
-    for disable_ff_opt in [false, true] {
-        let config = Config {
-            disable_ff_opt,
-            ..aot_config(true)
-        };
-        let run = |drop_marks: bool| -> Option<String> {
-            crate::backend::aot_c::emit::DROP_DF_MARKS.with(|d| d.set(drop_marks));
-            let result = std::panic::catch_unwind(|| {
-                let ir = crate::tests::analyze_top(code, &config, "ValidateMissingMarks").unwrap();
-                assert!(ir.dataflow_ready());
-                let mut sim = Simulator::new(ir, None);
-                let clk = sim.get_clock("clk").unwrap();
-                let rst = sim.get_reset("rst").unwrap();
-                sim.step_reset(&clk, &rst);
-                for _ in 0..4 {
-                    sim.step(&clk);
-                    sim.ensure_comb_updated();
-                }
-            });
-            crate::backend::aot_c::emit::DROP_DF_MARKS.with(|d| d.set(false));
-            result.err().map(|e| {
-                e.downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| e.downcast_ref::<String>().cloned())
-                    .unwrap_or_default()
-            })
-        };
-        assert_eq!(run(false), None, "disable_ff_opt={disable_ff_opt}");
-        let panic = run(true).expect("an event without its marks is reported");
-        assert!(
-            panic.contains("unmarked"),
-            "disable_ff_opt={disable_ff_opt}: {panic}"
-        );
-    }
-}
-
-#[test]
 fn validated_wide_select_reaches_its_readers() {
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -151,15 +88,12 @@ fn validated_wide_select_reaches_its_readers() {
         out
     };
     let interp = run(&Config::default());
-    assert_eq!(run(&aot_config(false)), interp, "plain");
-    assert_eq!(run(&aot_config(true)), interp, "validate");
+    assert_eq!(run(&native_config(false)), interp, "plain");
+    assert_eq!(run(&native_config(true)), interp, "validate");
 }
 
 #[test]
 fn check_reruns_the_comb_without_repeating_its_output() {
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     module Top (
         clk: input  clock   ,
@@ -179,7 +113,7 @@ fn check_reruns_the_comb_without_repeating_its_output() {
     }
     "#;
     output_buffer::enable();
-    let ir = analyze(code, &aot_config(false));
+    let ir = analyze(code, &native_config(false));
     ir.dataflow_check.set(1);
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
@@ -193,7 +127,7 @@ fn check_reruns_the_comb_without_repeating_its_output() {
 
 #[test]
 fn check_reports_a_suppressed_mark() {
-    if !crate::tests::dataflow_on() || !crate::backend::aot_c::cc_available() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -204,8 +138,8 @@ fn check_reports_a_suppressed_mark() {
         assign o = a + 1;
     }
     "#;
-    let ir = analyze(code, &aot_config(false));
-    assert!(ir.dataflow_ready());
+    let ir = analyze(code, &native_config(false));
+    assert!(ir.dataflow.is_some());
     ir.dataflow_check.set(1);
     ir.dataflow_check_panic.set(false);
     let mut sim = Simulator::new(ir, None);
@@ -219,35 +153,6 @@ fn check_reports_a_suppressed_mark() {
     assert_eq!(sim.get("o").unwrap().payload_u64(), 6);
     assert_eq!(sim.ir.dataflow_check_mismatches.get(), 1);
     assert!(!sim.ir.dataflow_live.get());
-}
-
-#[test]
-fn a_declined_dataflow_settle_is_reported() {
-    if !crate::tests::dataflow_on() {
-        return;
-    }
-    let listed = |name: &str| {
-        crate::residency::degraded_modules().contains(&format!("dataflow_declined:{name}"))
-    };
-    let code = |name: &str| {
-        format!("module {name} (a: input logic<8>, o: output logic<8>) {{ assign o = a + 1; }}")
-    };
-    let four_state = Config {
-        use_4state: true,
-        ..aot_config(false)
-    };
-    let name = "DfDeclinedFourState";
-    crate::tests::analyze_top(&code(name), &four_state, name).unwrap();
-    assert!(listed(name), "a 4-state module big enough for AOT-C");
-
-    // Below the size floor no dataflow settle is expected.
-    let small = Config {
-        aot_c_min_stmts: usize::MAX,
-        ..four_state
-    };
-    let name = "DfDeclinedTooSmall";
-    crate::tests::analyze_top(&code(name), &small, name).unwrap();
-    assert!(!listed(name), "a module below the size floor");
 }
 
 /// `h` names `f` but its truncation drops it, so the sort puts `h` ahead of
@@ -291,8 +196,7 @@ fn a_truncation_dropping_a_variable_whole_keeps_the_cells() {
     }
 }
 
-/// Two cells (`x`, and `o` reading it with other inputs) plus an unrelated
-/// cell `q` that drives settles without touching the others.
+/// Two cells (`x`, and `o` reading it with other inputs) and one apart.
 const TWO_CELLS: &str = r#"
     module Top (
         a : input  logic<8>,
@@ -309,182 +213,9 @@ const TWO_CELLS: &str = r#"
     }
 "#;
 
-/// Settles through `c` and `q` until the runtime picks the given mode; a
-/// period's probe window runs the per-cell entry.
-fn settle_until_mode(sim: &mut Simulator, coarse: bool, tick: &mut u64) {
-    if !coarse {
-        sim.ir.dataflow_mode.restart_period();
-    }
-    for _ in 0..8192 {
-        if sim.ir.dataflow_mode.was_coarse.get() == coarse {
-            return;
-        }
-        *tick += 1;
-        sim.set("c", Value::new(*tick & 0x7f, 8, false));
-        sim.get("q").unwrap();
-    }
-    panic!("the mode never became coarse={coarse}");
-}
-
 #[test]
-fn leaving_the_whole_settle_entry_reruns_every_cell() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let ir = analyze(TWO_CELLS, &aot_config(false));
-    assert!(
-        ir.dataflow
-            .as_ref()
-            .unwrap()
-            .root_set()
-            .unwrap()
-            .cell
-            .get()
-            .unwrap()
-            .coarse_func
-            .is_some()
-    );
-    let mut sim = Simulator::new(ir, None);
-    let v = |x: u64| Value::new(x, 8, false);
-    sim.set("z1", v(0));
-    sim.set("z2", v(0));
-    sim.set("a", v(0x31));
-    assert_eq!(sim.get("o").unwrap(), v(0x01));
-    let mut tick = 0;
-    settle_until_mode(&mut sim, true, &mut tick);
-    // The whole-settle entry moves `x` past its cell's boundary shadow.
-    sim.set("a", v(0x36));
-    assert_eq!(sim.get("o").unwrap(), v(0x06));
-    settle_until_mode(&mut sim, false, &mut tick);
-    // `x` returns to the value in that shadow, so only a rerun of every cell
-    // reaches `o`.
-    sim.set("a", v(0x41));
-    assert_eq!(sim.get("o").unwrap(), v(0x01));
-}
-
-#[test]
-fn whole_settle_entry_runs_after_an_unmarked_commit() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let code = r#"
-    module Top (
-        clk: input  clock   ,
-        a  : input  logic<8>,
-        c  : input  logic<8>,
-        o  : output logic<8>,
-        q  : output logic<8>,
-    ) {
-        var r: logic<8>;
-        always_ff (clk) { r = a; }
-        assign o = r + 1;
-        assign q = c + 1;
-    }
-    "#;
-    let ir = analyze(code, &aot_config(false));
-    assert!(
-        ir.dataflow
-            .as_ref()
-            .unwrap()
-            .root_set()
-            .unwrap()
-            .cell
-            .get()
-            .unwrap()
-            .coarse_func
-            .is_some()
-    );
-    let mut sim = Simulator::new(ir, None);
-    let clk = sim.get_clock("clk").unwrap();
-    let v = |x: u64| Value::new(x, 8, false);
-    sim.set("a", v(3));
-    sim.step(&clk);
-    assert_eq!(sim.get("o").unwrap(), v(4));
-    let mut tick = 0;
-    settle_until_mode(&mut sim, true, &mut tick);
-    // Nothing combinational reads `a`: only the commit says `r` moved.
-    sim.set("a", v(9));
-    sim.step(&clk);
-    assert_eq!(sim.get("o").unwrap(), v(10));
-}
-
-#[test]
-fn idle_settles_do_not_dilute_the_mode_probe() {
-    // Every settle that dirties a cell runs all of them, which the
-    // whole-settle entry does more cheaply; the many settles between them
-    // dirty nothing and cost the same in either mode.
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let code = r#"
-    module Top (
-        a: input  logic<8>,
-        u: input  logic<8>,
-        o: output logic<8>,
-        q: output logic<8>,
-    ) {
-        var x: logic<8>;
-        assign x = a & 8'h0f;
-        assign o = x + 1;
-        assign q = a ^ 8'h55;
-    }
-    "#;
-    let ir = analyze(code, &aot_config(false));
-    let mut sim = Simulator::new(ir, None);
-    let v = |x: u64| Value::new(x, 8, false);
-    for tick in 0..4096u64 {
-        if tick % 64 == 0 {
-            sim.set("a", v(tick / 64));
-        } else {
-            sim.set("u", v(tick & 0xff));
-        }
-        sim.get("q").unwrap();
-    }
-    assert!(sim.ir.dataflow_mode.was_coarse.get());
-}
-
-#[test]
-fn settles_after_a_quiet_commit_stay_in_the_mode_probe() {
-    // The whole-settle entry runs after every commit, even one that changed
-    // nothing a cell reads, so those settles count against it.
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let code = r#"
-    module Top (
-        clk: input  clock   ,
-        a  : input  logic<8>,
-        o  : output logic<8>,
-        q  : output logic<8>,
-    ) {
-        var r: logic<8>;
-        always_ff (clk) { r = a; }
-        var x: logic<8>;
-        assign x = r & 8'h0f;
-        assign o = x + 1;
-        assign q = r ^ 8'h55;
-    }
-    "#;
-    let ir = analyze(code, &aot_config(false));
-    let mut sim = Simulator::new(ir, None);
-    let clk = sim.get_clock("clk").unwrap();
-    let v = |x: u64| Value::new(x, 8, false);
-    for tick in 0..4096u64 {
-        if tick % 64 == 0 {
-            sim.set("a", v(tick / 64));
-        }
-        sim.step(&clk);
-        sim.get("q").unwrap();
-    }
-    assert!(!sim.ir.dataflow_mode.was_coarse.get());
-}
-
-#[test]
-fn whole_settle_entry_leaves_cell_boundaries_in_the_buffer() {
-    // A settle with only the side-effect cells dirty runs the per-cell
-    // dispatch even in whole-settle mode, so those cells must find what the
-    // whole-settle entry wrote.
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
+fn a_print_running_alone_finds_what_the_other_cells_left() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -504,18 +235,11 @@ fn whole_settle_entry_leaves_cell_boundaries_in_the_buffer() {
     }
     "#;
     output_buffer::enable();
-    let ir = analyze(code, &aot_config(false));
-    assert!(ir.dataflow_ready());
+    let ir = analyze(code, &native_config(false));
+    assert!(ir.dataflow.is_some());
     let mut sim = Simulator::new(ir, None);
     let v = |x: u64| Value::new(x, 8, false);
     sim.set("b", v(0));
-    let mut tick = 0u64;
-    while !sim.ir.dataflow_mode.was_coarse.get() {
-        tick += 1;
-        assert!(tick < 8192, "the mode never became coarse");
-        sim.set("a", v(tick & 0x3f));
-        sim.get("o").unwrap();
-    }
     sim.set("a", v(0x50));
     sim.get("o").unwrap();
     output_buffer::take();
@@ -556,14 +280,7 @@ fn readmemh_in_an_event_reaches_its_comb_readers() {
     "#,
         hex.to_str().unwrap().replace('\\', "\\\\")
     );
-    let mut configs = vec![Config {
-        use_jit: true,
-        ..Default::default()
-    }];
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_config(false));
-    }
-    for config in configs {
+    for config in [native_config(false), native_config(true)] {
         let ir = analyze(&code, &config);
         let mut sim = Simulator::new(ir, None);
         let mut trace = vec![];
@@ -586,7 +303,7 @@ fn readmemh_in_an_event_reaches_its_comb_readers() {
 
 #[test]
 fn validate_checks_the_dataflow_settle() {
-    if !crate::tests::dataflow_on() || !crate::backend::aot_c::cc_available() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -597,8 +314,8 @@ fn validate_checks_the_dataflow_settle() {
         assign o = a + 1;
     }
     "#;
-    let ir = analyze(code, &aot_config(true));
-    assert!(ir.dataflow_ready());
+    let ir = analyze(code, &native_config(true));
+    assert!(ir.dataflow.is_some());
     let mut sim = Simulator::new(ir, None);
     sim.set("a", Value::new(1, 8, false));
     assert_eq!(sim.get("o").unwrap().payload_u64(), 2);
@@ -608,21 +325,50 @@ fn validate_checks_the_dataflow_settle() {
     assert!(r.is_err(), "a suppressed mark must fail --backend-validate");
 }
 
+/// The report names a module with statements left to the interpreter, in a
+/// cell or in an event, and none whose statements all compiled.
 #[test]
-fn an_emitter_decline_is_reported() {
-    if !crate::tests::dataflow_on() || !crate::backend::aot_c::cc_available() {
+fn statements_left_to_the_interpreter_are_reported() {
+    if !crate::tests::dataflow_on() || !crate::backend::lir::enabled() {
         return;
     }
-    let name = "DfDeclinedWideDiv";
-    let code = format!(
-        "module {name} (a: input logic<200>, b: input logic<200>, o: output logic<200>) {{ assign o = a / b; }}"
-    );
-    let ir = crate::tests::analyze_top(&code, &aot_config(false), name).unwrap();
-    assert!(ir.dataflow.is_none());
-    assert!(
-        crate::residency::degraded_modules().contains(&format!("dataflow_declined:{name}")),
-        "a module the emitter declines must be listed"
-    );
+    let config = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let left = |name: &str, op: &str| -> Option<usize> {
+        let code = format!(
+            "module {name} (
+                clk: input clock, rst: input reset,
+                a: input logic<200>, b: input logic<200>,
+                o: output logic<200>, q: output logic<200>,
+            ) {{
+                assign o = a {op} b;
+                always_ff {{
+                    if_reset {{ q = 0; }}
+                    else {{ q = b {op} a; }}
+                }}
+            }}"
+        );
+        let mut sim = Simulator::new(
+            crate::tests::analyze_top(&code, &config, name).unwrap(),
+            None,
+        );
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        sim.set("a", Value::new(7, 200, false));
+        sim.set("b", Value::new(7, 200, false));
+        sim.step(&clk);
+        let same = if op == "/" { 1 } else { 14 };
+        assert_eq!(sim.get("o").unwrap().payload_u64(), same);
+        assert_eq!(sim.get("q").unwrap().payload_u64(), same);
+        let all = crate::residency::interpreted_statements();
+        all.into_iter().find(|x| x.0 == name).map(|x| x.1)
+    };
+    assert_eq!(left("InterpLeftNone", "+"), None);
+    // The cell's assignment, and the event's branch with what is in it.
+    assert!(left("InterpLeftWideDiv", "/").is_some_and(|n| n >= 3));
 }
 
 #[test]
@@ -669,7 +415,7 @@ fn a_flop_driven_clock_beside_a_gated_one_fires_on_the_master_step() {
 }
 
 #[test]
-fn without_aot_c_the_cranelift_cells_settle_the_comb() {
+fn the_native_cells_settle_the_comb() {
     if !crate::tests::dataflow_on() {
         return;
     }
@@ -694,15 +440,8 @@ fn without_aot_c_the_cranelift_cells_settle_the_comb() {
         use_jit: true,
         ..Default::default()
     };
-    assert!(!config.aot_c);
     let ir = analyze(code, &config);
-    let df = ir
-        .dataflow
-        .as_ref()
-        .expect("no dataflow without AOT-C")
-        .root_set()
-        .unwrap();
-    assert!(df.jit_only && df.jit.is_some());
+    assert!(ir.dataflow.as_ref().is_some_and(|d| d.root_set().is_some()));
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     let rst = sim.get_reset("rst").unwrap();
@@ -726,42 +465,513 @@ fn without_aot_c_the_cranelift_cells_settle_the_comb() {
 }
 
 #[test]
-fn leaving_the_chunked_settle_reruns_every_cranelift_cell() {
+fn cells_settle_without_compiling_the_chunks() {
     if !crate::tests::dataflow_on() {
         return;
     }
-    let code = r#"
-    module Top (
-        clk: input  clock   ,
-        a  : input  logic<8>,
-        c  : input  logic<8>,
-        o  : output logic<8>,
-        q  : output logic<8>,
-    ) {
-        var r: logic<8>;
-        always_ff (clk) { r = a; }
-        assign o = r + 1;
-        assign q = c + 1;
-    }
-    "#;
     let config = Config {
         use_jit: true,
         ..Default::default()
     };
-    let ir = analyze(code, &config);
-    assert!(ir.dataflow.as_ref().unwrap().root_set().unwrap().jit_only);
+    let mut ir = analyze(TWO_CELLS, &config);
+    // The self-checks run the chunks.
+    ir.skip_settle_converge_check();
+    ir.dataflow_check.set(0);
     let mut sim = Simulator::new(ir, None);
+    for x in 0..4096u64 {
+        let (a, c) = (x & 0xff, x >> 4 & 0xff);
+        sim.set("a", Value::new(a, 8, false));
+        sim.set("c", Value::new(c, 8, false));
+        assert_eq!(sim.get("o").unwrap().payload_u64(), a & 15);
+        assert_eq!(sim.get("q").unwrap().payload_u64(), (c + 1) & 0xff);
+    }
+    assert!(sim.ir.comb_statements.built().is_none());
+}
+
+/// A counter under `validate`, after `tamper` has changed what the
+/// interpreter runs beside it.
+fn run_tampered(tamper: impl Fn(&mut crate::ir::run::reference::Reference)) {
+    let code = r#"
+    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
+        var r: logic<8>;
+        always_ff {
+            if_reset { r = 0; } else { r += 1; }
+        }
+        assign o = r ^ 8'h55;
+    }
+    "#;
+    let config = Config {
+        use_jit: true,
+        validate: true,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(analyze(code, &config), None);
+    tamper(sim.ir.reference.as_mut().unwrap());
     let clk = sim.get_clock("clk").unwrap();
-    let v = |x: u64| Value::new(x, 8, false);
-    sim.set("a", v(3));
-    sim.step(&clk);
-    assert_eq!(sim.get("o").unwrap(), v(4));
-    let mut tick = 0;
-    settle_until_mode(&mut sim, true, &mut tick);
-    // Under the chunked settle the commit marks nothing, so the cells see
-    // `r` move only by rerunning all of them.
-    sim.set("a", v(9));
-    sim.step(&clk);
-    sim.ir.dataflow_mode.restart_period();
-    assert_eq!(sim.get("o").unwrap(), v(10));
+    let rst = sim.get_reset("rst").unwrap();
+    sim.step(&rst);
+    for _ in 0..4 {
+        sim.step(&clk);
+    }
+    assert_eq!(sim.get("o").unwrap().payload_u64(), 4 ^ 0x55);
+}
+
+#[test]
+fn validation_accepts_the_same_code() {
+    run_tampered(|_| ());
+}
+
+#[test]
+#[should_panic(expected = "CHECK MISMATCH")]
+fn validation_sees_a_settle_that_differs() {
+    run_tampered(|r| r.comb.clear());
+}
+
+#[test]
+#[should_panic(expected = "the compiled event differs")]
+fn validation_sees_an_event_that_differs() {
+    run_tampered(|r| r.events.values_mut().for_each(Vec::clear));
+}
+
+/// Two halves that change in turn but read the same rarely changing `k`, a
+/// memory and a print. Tests share settles compiled in one process, so each
+/// passes a `start` of its own.
+#[cfg(not(target_family = "wasm"))]
+fn mixed_code(start: u32) -> String {
+    let mut body = String::new();
+    for i in 0..64 {
+        let (p, q) = match i {
+            0 => ("a".to_string(), "b".to_string()),
+            _ => (format!("x{}", i - 1), format!("y{}", i - 1)),
+        };
+        let i8 = i % 8;
+        body.push_str(&format!(
+            "        var x{i}: logic<32>;\n        var y{i}: logic<32>;\n        \
+             assign x{i} = ({p} ^ ({p} >> 3)) + (k{i8} ^ 32'd{i});\n        \
+             assign y{i} = ({q} ^ ({q} << 5)) - (k{i8} & 32'd{i});\n",
+        ));
+    }
+    let each = |f: &dyn Fn(usize) -> String| (0..8).map(f).collect::<String>();
+    let decls = each(&|i| format!("        var k{i}: logic<32>;\n"));
+    let resets = each(&|i| format!("k{i} = {i}; "));
+    let steps = each(&|i| format!("k{i} = k{i} + x{i}; "));
+    format!(
+        r#"
+    module Top (
+        clk: input  clock    ,
+        rst: input  reset    ,
+        o  : output logic<32>,
+        p  : output logic<32>,
+        r  : output logic<32>,
+    ) {{
+        var a: logic<32>;
+        var b: logic<32>;
+{decls}
+        var n: logic<16>;
+        var m: logic<32> [16];
+{body}
+        always_ff (clk, rst) {{
+            if_reset {{
+                a = {start}; b = 2; n = 0; {resets}
+                for i in 0..16 {{ m[i] = 0; }}
+            }} else {{
+                n = n + 1;
+                if n[0] {{ a = x63; }} else {{ b = y63; }}
+                if n[7:0] == 0 {{ {steps} }}
+                m[n[3:0]] = y11;
+            }}
+        }}
+        always_comb {{
+            if n == 16'd9 {{ $display("nine %h", x63); }}
+        }}
+        assign o = x63;
+        assign p = y63;
+        assign r = m[a[3:0]] + x11 + 32'd{start};
+    }}
+    "#
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_mixed(code: &str, config: &Config, steps: usize) -> (Vec<u64>, String) {
+    output_buffer::enable();
+    crate::backend::cells::cache_clear();
+    let mut sim = Simulator::new(analyze(code, config), None);
+    let clk = sim.get_clock("clk").unwrap();
+    let rst = sim.get_reset("rst").unwrap();
+    sim.step_reset(&clk, &rst);
+    let mut out = Vec::new();
+    for i in 0..steps {
+        sim.step(&clk);
+        if i < 100 || i + 100 > steps {
+            sim.ensure_comb_updated();
+            out.extend(["o", "p", "r"].map(|v| sim.get(v).unwrap().payload_u64()));
+        }
+    }
+    drop(sim);
+    (out, output_buffer::take())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn any_grouping_of_the_units_settles_the_same() {
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    let code = mixed_code(1);
+    for use_4state in [false, true] {
+        let config = |validate| Config {
+            use_4state,
+            ..native_config(validate)
+        };
+        let want = run_mixed(&code, &config(false), 200);
+        assert_eq!(want.1.matches("nine").count(), 1);
+        for seed in 0..12 {
+            TEST_MODE.set(Some(Mode::Random(seed)));
+            let got = run_mixed(&code, &config(seed % 2 == 0), 200);
+            TEST_MODE.set(None);
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_run_leaves_better_cells_for_the_next_build() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let code = mixed_code(3);
+    let config = native_config(false);
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_groups_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+    let cells = || {
+        crate::backend::cells::cache_clear();
+        let ir = analyze(&code, &config);
+        let rt = ir.dataflow.as_ref().and_then(|d| d.root_set()).unwrap();
+        (rt.plan.cells.clone(), rt.laid_out.iter().all(|&l| l))
+    };
+    let before = cells();
+    TEST_MODE.set(Some(Mode::Wait));
+    let short = run_mixed(&code, &config, 200);
+    assert_eq!(cells(), before, "a short run shows nothing");
+    let first = run_mixed(&code, &config, 80_000);
+    let after = cells();
+    assert_ne!(after.0, before.0);
+    assert!(after.1, "the code is laid out by the counts");
+    let second = run_mixed(&code, &config, 80_000);
+    assert_eq!(cells(), after, "the cells still fit");
+    assert_eq!(run_mixed(&code, &config, 200), short);
+    TEST_MODE.set(None);
+    TEST_DIR.with(|d| *d.borrow_mut() = None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(first, second);
+}
+
+/// The instances of a template share the cells their runs asked for.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_run_leaves_better_cells_for_a_template() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let cell = mixed_code(3)
+        .replace(
+            "module Top (",
+            "module Cell (\n        by: input logic<16>,",
+        )
+        .replace("n = n + 1;", "n = n + by;");
+    assert_eq!(cell.matches("by").count(), 2);
+    let mut code = cell;
+    code.push_str("module Top (clk: input clock, rst: input reset, ");
+    code.push_str("o: output logic<32>, p: output logic<32>, r: output logic<32>) {\n");
+    for i in 0..3 {
+        code.push_str(&format!(
+            "var o{i}: logic<32>; var p{i}: logic<32>; var r{i}: logic<32>;\n"
+        ));
+        let by = 2 * i + 1;
+        code.push_str(&format!(
+            "inst c{i}: Cell (by: 16'd{by}, clk, rst, o: o{i}, p: p{i}, r: r{i});\n"
+        ));
+    }
+    for v in ["o", "p", "r"] {
+        code.push_str(&format!(
+            "assign {v} = {v}0 ^ {{{v}1[30:0], {v}1[31]}} ^ {{{v}2[28:0], {v}2[31:29]}};\n"
+        ));
+    }
+    code.push_str("}\n");
+    let flat = native_config(false);
+    let config = Config {
+        hier_templates: Some(1),
+        ..flat.clone()
+    };
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_shared_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+    let cells = || {
+        let ir = analyze(&code, &config);
+        let mut runs = ir.hier_runs.iter().flatten();
+        let cells = &runs.next().expect("no template class runs").cells;
+        assert!(runs.all(|r| std::sync::Arc::ptr_eq(&r.cells, cells)));
+        cells.fingerprint
+    };
+    TEST_MODE.set(Some(Mode::Wait));
+    let before = cells();
+    let first = run_mixed(&code, &config, 30_000);
+    let after = cells();
+    assert_ne!(after, before);
+    let second = run_mixed(&code, &config, 30_000);
+    assert_eq!(cells(), after, "the cells still fit");
+    TEST_MODE.set(Some(Mode::Off));
+    let want = run_mixed(&code, &flat, 30_000);
+    TEST_MODE.set(None);
+    TEST_DIR.with(|d| *d.borrow_mut() = None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(first, want);
+    assert_eq!(second, want);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cells_may_change_during_a_run() {
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let run = |code: &str, config: &Config, mode| {
+        TEST_MODE.set(Some(mode));
+        let out = run_mixed(code, config, 80_000);
+        TEST_MODE.set(None);
+        out
+    };
+    let code = mixed_code(5);
+    for use_4state in [false, true] {
+        let config = |validate_stride| Config {
+            use_4state,
+            validate_stride,
+            ..native_config(validate_stride != 0)
+        };
+        let want = run(&code, &config(0), Mode::Off);
+        for seed in 0..4 {
+            assert_eq!(run(&code, &config(0), Mode::Shuffle(seed)), want);
+        }
+        assert_eq!(run(&code, &config(64), Mode::Shuffle(9)), want);
+        assert_eq!(run(&code, &config(0), Mode::Wait), want);
+        assert_eq!(run(&code, &config(0), Mode::On), want);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_run_takes_better_cells() {
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let code = mixed_code(7);
+    TEST_MODE.set(Some(Mode::Wait));
+    crate::backend::cells::cache_clear();
+    let mut sim = Simulator::new(analyze(&code, &native_config(false)), None);
+    let cells = |sim: &Simulator| {
+        let rt = sim.ir.dataflow.as_ref().and_then(|d| d.root_set()).unwrap();
+        (rt.plan.cells.clone(), rt.laid_out.iter().all(|&l| l))
+    };
+    let clk = sim.get_clock("clk").unwrap();
+    let rst = sim.get_reset("rst").unwrap();
+    sim.step_reset(&clk, &rst);
+    let mut used = vec![cells(&sim)];
+    for _ in 0..200_000 {
+        sim.step(&clk);
+        let now = cells(&sim);
+        if used.last() != Some(&now) {
+            used.push(now);
+        }
+    }
+    TEST_MODE.set(None);
+    // The new cells count, the old ones run meanwhile, and as the design
+    // keeps its habits, the code laid out by the counts stays.
+    let [old, counting, back, new] = &used[..] else {
+        panic!("{} changes", used.len() - 1);
+    };
+    assert_eq!(old, back);
+    assert_ne!(old.0, new.0);
+    assert_eq!(counting.0, new.0);
+    assert!(!old.1 && !counting.1 && new.1);
+}
+
+/// Cells an edit leaves alone keep the code a run laid out; the run after
+/// counts only the others.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_edit_keeps_the_code_laid_out_by_a_run() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::keep::last_build::REUSED;
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_laid_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    TEST_MODE.set(Some(Mode::Wait));
+    let config = native_config(false);
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    // `(outputs, printed, cells, cells laid out when built)`.
+    let run = |code: &str, kept: bool, steps: usize| {
+        output_buffer::enable();
+        crate::backend::cells::cache_clear();
+        let ir = crate::tests::analyze_air(code);
+        let mut session = crate::ir::BuildSession::new(&ir, &config, &[top]);
+        if kept {
+            session.keep_plans("laid".into(), code.into());
+        }
+        let mut sim = Simulator::new(session.build_ir(top).unwrap(), None);
+        let rt = sim.ir.dataflow.as_ref().and_then(|d| d.root_set()).unwrap();
+        let laid = rt.laid_out.iter().filter(|&&l| l).count();
+        let cells = rt.laid_out.len();
+        let (clk, rst) = (sim.get_clock("clk").unwrap(), sim.get_reset("rst").unwrap());
+        sim.step_reset(&clk, &rst);
+        let mut out = Vec::new();
+        for i in 0..steps {
+            sim.step(&clk);
+            if i % 1000 < 3 {
+                sim.ensure_comb_updated();
+                out.push(["o", "p", "r"].map(|v| sim.get(v).unwrap().payload_u64()));
+            }
+        }
+        drop(sim);
+        (out, output_buffer::take(), cells, laid)
+    };
+    let code = mixed_code(3);
+    let edited = code.replacen("(k5 ^ 32'd5)", "(k5 ^ 32'd77)", 1);
+    assert_ne!(code, edited);
+    assert_eq!(run(&code, true, 80_000).3, 0);
+    let before = REUSED.get();
+    let (out, printed, cells, laid) = run(&edited, true, 80_000);
+    assert!(REUSED.get() - before >= cells / 2);
+    assert!(laid >= cells / 2 && laid < cells, "{laid} of {cells}");
+    let expected = run(&edited, false, 80_000);
+    assert_eq!((out, printed), (expected.0, expected.1));
+    let (_, _, cells, laid) = run(&edited, true, 10);
+    assert_eq!(laid, cells);
+    TEST_MODE.set(None);
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Enough registers for a gate over their event, fed by `d` alone.
+fn gated_registers() -> String {
+    let vars: String = (0..80).map(|i| format!("var r{i}: logic<16>;")).collect();
+    let resets: String = (0..80).map(|i| format!("r{i} = 0;")).collect();
+    let steps: String = (0..80)
+        .map(|i| format!("r{i} = if r{} == 16'hffff ? 0 : d ^ {i};", (i + 79) % 80))
+        .collect();
+    let sums: String = (0..80)
+        .map(|i| match i {
+            0 => "var x0: logic<16>; assign x0 = r0;".to_string(),
+            _ => format!("var x{i}: logic<16>; assign x{i} = x{} ^ r{i};", i - 1),
+        })
+        .collect();
+    format!(
+        "module Follow (
+            clk: input clock, rst: input reset,
+            d: input logic<16>, q: output logic<16>, o: output logic<16>,
+        ) {{
+            {vars}
+            always_ff (clk, rst) {{ if_reset {{ {resets} }} else {{ {steps} }} }}
+            assign q = r5;
+            {sums}
+            assign o = x79;
+        }}"
+    )
+}
+
+#[test]
+fn a_store_of_the_testbench_only_an_event_reads_runs_its_gate() {
+    use crate::testbench::{TestResult, run_native_testbench};
+    let code = format!(
+        r#"{}
+        #[test(t)]
+        module t {{
+            inst clk: $tb::clock_gen;
+            inst rst: $tb::reset_gen (clk);
+            var d: logic<16>;
+            var q: logic<16>;
+            var o: logic<16>;
+            inst u: Follow (clk, rst, d, q, o);
+            initial {{
+                d = 1;
+                rst.assert();
+                clk.next(5);
+                d = 100;
+                clk.next(1);
+                $assert(q == 97);
+                d = 7;
+                clk.next(3);
+                $assert(q == 2);
+                $finish();
+            }}
+        }}"#,
+        gated_registers()
+    );
+    let result = analyze_top(&code, &native_config(false), "t")
+        .inspect(|ir| assert!(ir.gated))
+        .map(|ir| run_native_testbench(ir, None, "t".to_string()));
+    assert!(matches!(result, Ok(Ok(TestResult::Pass))), "{result:?}");
+}
+
+#[test]
+fn a_register_changing_only_its_mask_runs_the_gates_reading_it() {
+    let code = format!(
+        "{}
+        module Top (
+            clk: input clock, rst: input reset,
+            a: input logic<16>, q: output logic<16>, o: output logic<16>,
+        ) {{
+            var d: logic<16>;
+            always_ff (clk, rst) {{ if_reset {{ d = 0; }} else {{ d = a; }} }}
+            inst u: Follow (clk, rst, d, q, o);
+        }}",
+        gated_registers()
+    );
+    let run = |use_jit: bool| -> Vec<String> {
+        let config = Config {
+            use_4state: true,
+            use_jit,
+            ..native_config(false)
+        };
+        let ir = analyze(&code, &config);
+        assert!(ir.gated);
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.set("a", Value::new(0, 16, false));
+        sim.step(&rst);
+        let x = |payload| {
+            Value::U64(veryl_analyzer::value::ValueU64 {
+                payload,
+                mask_xz: 0xffff,
+                width: 16,
+                signed: false,
+            })
+        };
+        let zero = Value::new(0, 16, false);
+        let ones = Value::new(0xffff, 16, false);
+        let mut out = Vec::new();
+        for a in [&zero, &x(0), &zero, &ones, &x(0xffff), &ones] {
+            sim.set("a", a.clone());
+            for _ in 0..4 {
+                sim.step(&clk);
+                out.push(format!("{:?}", sim.get("q").unwrap()));
+            }
+        }
+        out
+    };
+    assert_eq!(run(true), run(false));
 }

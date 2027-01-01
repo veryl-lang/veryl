@@ -4,20 +4,12 @@
 //! each qualifying subtree's statements are pulled into a few contiguous runs
 //! by a topological re-sort of the complete hazard graph, so the reorder never
 //! flips a dataflow edge and the positional pass count cannot move.
-//!
-//! Whether the reorder is adopted is a static heuristic: a run counts as a
-//! segment when the bytes that decide whether its inputs moved are few
-//! against the statements it holds, and the order is adopted only when some
-//! run counts.  Nothing compares those bytes at run time; the count decides
-//! only adoption and, through `comb_fusion::adopt_field_defs`, which fused
-//! comb list is kept.
 
 use super::owners::{
-    OwnerInputs, diag, first_ff_span, first_span, has_side_effects, intersect_ranges, merge_ranges,
-    prefix_max_end, subtract_ranges,
+    OwnerInputs, diag, first_ff_span, first_span, has_side_effects, merge_ranges, prefix_max_end,
 };
-use crate::ir::big_array::BigArrayFold;
-use crate::ir::statement::ProtoStatement;
+use crate::ir::analysis::big_array::BigArrayFold;
+use crate::ir::sir;
 use crate::ir::variable::VarOffset;
 
 thread_local! {
@@ -79,26 +71,10 @@ fn report_root_reasons(name: &str, owner: &[(usize, usize, u32)]) {
     }
 }
 
-/// Input bytes the segments may count in total per comb statement.  A
-/// segment needs one statement per 32 of its own input bytes, so this caps
-/// the counted segments at a quarter of what that ratio would admit.
-const COMPARE_BYTES_PER_STMT: usize = 8;
-
-/// The design's total input-byte budget for segments, proportional to the
-/// comb statement count.  An absolute cap would hand the whole budget to
-/// whichever cones the schedule reaches first and leave the rest of the
-/// design unclustered.
-fn compare_budget(comb_stmts: usize) -> usize {
-    comb_stmts.saturating_mul(COMPARE_BYTES_PER_STMT)
-}
-/// A run shorter than this does not count as a segment: a cone that
-/// fragments into short bursts is not clustered.
-const MIN_SEGMENT_STMTS: usize = 64;
 /// A subtree carrying fewer statements than this is not worth a cone of its
 /// own; its statements join an ancestor's, or no cone at all.
 const MIN_CONE_STMTS: usize = 300;
-/// Below this comb statement count the schedule is left alone and only the
-/// cone runs it already contains count as segments (see `schedule`).
+/// Below this comb statement count the schedule is left alone.
 const CLUSTER_MIN_STMTS: usize = 5_000;
 
 pub(crate) struct StmtInfo {
@@ -119,25 +95,11 @@ pub(crate) struct StmtInfo {
     pub(crate) unknown_in: bool,
 }
 
-/// The reorder, with what the segment selection reads back from it.
-pub(crate) struct Schedule {
-    /// Permutation: `order[new_index] = old_index`.
-    pub(crate) order: Vec<u32>,
-    /// `(slot, start, end)` runs of one cone slot in the new order; slot 0 is
-    /// outside every cone, slot `i + 1` is `cones[i]`.
-    pub(crate) bursts: Vec<(usize, usize, usize)>,
-    /// Per statement, in the ORIGINAL order.
-    pub(crate) infos: Vec<StmtInfo>,
-    pub(crate) cones: Vec<u32>,
-    /// Writers of each `comb_owner` span, ascending original positions.
-    pub(crate) writers: Vec<Vec<u32>>,
-}
-
-/// Reorder `stmts` so each qualifying cone forms few contiguous runs.
-/// `None` when no node qualifies.
-pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<Schedule> {
+/// The permutation (`order[new_index] = old_index`) that leaves each
+/// qualifying cone in few contiguous runs.  `None` keeps the incoming order.
+pub fn cone_order(stmts: &[sir::Statement], inputs: &OwnerInputs) -> Option<Vec<u32>> {
     let n = stmts.len();
-    if n == 0 {
+    if n < CLUSTER_MIN_STMTS {
         return None;
     }
     let span_in = |table: &[(usize, usize, u32)], x: usize| -> Option<(usize, usize, u32)> {
@@ -156,7 +118,7 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
     let mut poisoned: Vec<bool> = vec![false; inputs.node_parent.len()];
     let mut ins: Vec<VarOffset> = Vec::new();
     let mut outs: Vec<VarOffset> = Vec::new();
-    // Membership and the compare sets are keyed on owner spans, and a folded
+    // Membership and the hazard edges are keyed on owner spans, and a folded
     // array owns exactly one — `build_inputs` collapses whatever this fold
     // does.  Expanding its elements would resolve that same span once per
     // element, before `merge_ranges` collapsed them back into it.
@@ -360,8 +322,8 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
     };
     let slot: Vec<usize> = infos.iter().map(|i| cone_of(i.node)).collect();
 
-    // -- per-span writer lists, consumed by the segment pricing
-    //    and the clustering re-sort below.  They come out position-ascending
+    // -- per-span writer lists, consumed by the clustering
+    //    re-sort below.  They come out position-ascending
     //    and duplicate-free because the statement loop runs in order and two
     //    owner spans are always either identical or disjoint, so no span is
     //    reachable from two of one statement's merged out ranges.
@@ -378,29 +340,6 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
         }
     }
 
-    // -- Small designs: keep the original order and take the maximal cone
-    //    runs it already contains.  Clustering pulls its extra mass out of
-    //    the schedule's ACTIVE remainder, whose fat compare sets price it out
-    //    until the statement count is well past `CLUSTER_MIN_STMTS`.
-    if n < CLUSTER_MIN_STMTS {
-        let order: Vec<u32> = (0..n as u32).collect();
-        let mut bursts: Vec<(usize, usize, usize)> = Vec::new();
-        let mut start = 0usize;
-        for i in 1..=n {
-            if i == n || slot[i] != slot[start] {
-                bursts.push((slot[start], start, i));
-                start = i;
-            }
-        }
-        return Some(Schedule {
-            order,
-            bursts,
-            infos,
-            cones,
-            writers,
-        });
-    }
-
     // -- Pass-preserving clustering re-sort: an anchored Kahn over the
     //    COMPLETE hazard graph.  Constraint edges cover RAW (a reader stays
     //    after its latest earlier writer), WAR (a reader stays before its
@@ -413,7 +352,7 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
     //    witness, and ANY topological order of it preserves each dataflow
     //    edge's positional direction — the positional pass metric cannot
     //    move.  WAR is what makes that hold: without it a settle back-edge
-    //    can flip, and the extra passes cost more than tighter segments save.
+    //    can flip, and the extra passes cost more than tighter runs save.
     let mut edge_set: crate::HashSet<(u32, u32)> = crate::HashSet::default();
     let mut csucc: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut cdeg: Vec<u32> = vec![0; n];
@@ -524,29 +463,13 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
     // into contiguous runs.  Eager emission stratifies each cone by
     // readiness: its FF-fed (quiet) statements are all ready before any
     // outside statement runs and convene into the first bursts, while
-    // parts chained behind live core logic surface later — so a cone's
+    // parts chained behind live core logic surface later, so a cone's
     // quiet mass is not fused with its active mass.  Pinning the runs
     // the original order already contains would defeat that: their members
-    // block the rest of their cone from convening, shattering one cone into
-    // several fat compare sets.  The runs are instead recovered by
-    // SEGMENTATION below — same-wave members pop in ascending original
-    // position, so a run re-emerges contiguously inside its cone's burst
-    // and the seam split hands it back its own narrow compare set.
+    // block the rest of their cone from convening.
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     let nslots = cones.len() + 1;
-    let mut pinned = vec![false; n];
-    {
-        let mut start = 0usize;
-        for i in 1..=n {
-            if i == n || slot[i] != slot[start] {
-                if slot[start] != 0 && i - start >= MIN_SEGMENT_STMTS {
-                    pinned[start..i].iter_mut().for_each(|p| *p = true);
-                }
-                start = i;
-            }
-        }
-    }
     let mut ready: Vec<BinaryHeap<Reverse<u32>>> = (0..nslots).map(|_| BinaryHeap::new()).collect();
     for i in 0..n {
         if cdeg[i] == 0 {
@@ -582,152 +505,10 @@ pub(crate) fn schedule(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option
             }
         }
     }
-    // (slot, start, end) bursts in the new order, split at pinned↔cluster
-    // seams so a pinned run keeps its own narrow compare set even when a
-    // same-slot cluster burst lands adjacent.
-    let mut bursts: Vec<(usize, usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    for i in 1..=n {
-        let brk = i == n
-            || slot[order[i] as usize] != slot[order[start] as usize]
-            || pinned[order[i] as usize] != pinned[order[start] as usize];
-        if brk {
-            bursts.push((slot[order[start] as usize], start, i));
-            start = i;
-        }
-    }
-    Some(Schedule {
-        order,
-        bursts,
-        infos,
-        cones,
-        writers,
-    })
-}
-
-/// Count the bursts of `sched` that pass the static profitability filter: a
-/// burst is worth keeping contiguous only when the bytes that decide whether
-/// its inputs moved are few against the statements it holds.  Also returns
-/// the bytes spent and the budget they were drawn from.
-pub(crate) fn select_segments(sched: &Schedule, inputs: &OwnerInputs) -> (usize, usize, usize) {
-    let Schedule {
-        order,
-        bursts,
-        infos,
-        cones,
-        writers,
-    } = sched;
-    let n = order.len();
-    let budget = compare_budget(n);
-    let mut in_burst = vec![false; n];
-    let mut segments = 0usize;
-    let mut total_bytes = 0usize;
-    for &(sl, start, end) in bursts {
-        if sl == 0 || end - start < MIN_SEGMENT_STMTS {
-            if diag() && sl != 0 && end - start >= 8 {
-                eprintln!(
-                    "[cone_order] drop too-small [{start}..{end}) stmts={} {}",
-                    end - start,
-                    inputs.node_path[cones[sl - 1] as usize],
-                );
-            }
-            continue;
-        }
-        // Outputs another writer shares: a statement outside the burst (an
-        // FSM's `nxtstate = 0` default split from its conditional
-        // assignments), an event or a component.
-        for &oi in &order[start..end] {
-            in_burst[oi as usize] = true;
-        }
-        let mut shared: Vec<(usize, usize)> = Vec::new();
-        for &oi in &order[start..end] {
-            for &(s, e) in &infos[oi as usize].out_comb {
-                let mut j = first_span(&inputs.comb_owner, s);
-                while j < inputs.comb_owner.len() && inputs.comb_owner[j].0 < e {
-                    let (os, oe, _) = inputs.comb_owner[j];
-                    if oe > s && writers[j].iter().any(|&w| !in_burst[w as usize]) {
-                        shared.push((os.max(s), oe.min(e)));
-                    }
-                    j += 1;
-                }
-            }
-        }
-        for &oi in &order[start..end] {
-            in_burst[oi as usize] = false;
-        }
-        merge_ranges(&mut shared);
-        let mut in_comb: Vec<(usize, usize)> = Vec::new();
-        let mut in_ff: Vec<(usize, usize)> = Vec::new();
-        let mut out_comb: Vec<(usize, usize)> = Vec::new();
-        for &oi in &order[start..end] {
-            let info = &infos[oi as usize];
-            in_comb.extend_from_slice(&info.in_comb);
-            in_ff.extend_from_slice(&info.in_ff);
-            out_comb.extend_from_slice(&info.out_comb);
-        }
-        merge_ranges(&mut in_comb);
-        merge_ranges(&mut in_ff);
-        merge_ranges(&mut out_comb);
-        let ext = subtract_ranges(&in_comb, &out_comb);
-        shared.extend(intersect_ranges(&inputs.event_written_comb, &out_comb));
-        merge_ranges(&mut shared);
-        // Bytes the burst both reads and writes carry its chain state: a read
-        // can precede its writer and consume the previous settle's value.
-        let backedge = subtract_ranges(&intersect_ranges(&in_comb, &out_comb), &shared);
-        let mut comb_cmp = ext;
-        comb_cmp.extend(backedge.iter().copied());
-        merge_ranges(&mut comb_cmp);
-        let comb_cmp = subtract_ranges(&comb_cmp, &shared);
-        let bytes: usize = comb_cmp
-            .iter()
-            .chain(&in_ff)
-            .chain(&shared)
-            .map(|&(s, e)| e - s)
-            .sum();
-        // A run counts only with at least one statement per 32 input bytes.
-        if (end - start) < bytes / 32 || total_bytes + bytes > budget {
-            if diag() {
-                eprintln!(
-                    "[cone_order] drop unprofitable [{start}..{end}) stmts={} bytes={bytes} {}",
-                    end - start,
-                    inputs.node_path[cones[sl - 1] as usize],
-                );
-            }
-            continue;
-        }
-        total_bytes += bytes;
-        segments += 1;
-    }
-    (segments, total_bytes, budget)
-}
-
-/// The cone reorder of a comb schedule.
-pub struct ConeOrder {
-    /// Permutation: `order[new_index] = old_index`.
-    pub order: Vec<u32>,
-    /// Segments the profitability filter kept, never zero.
-    pub segments: usize,
-}
-
-/// The reordered schedule and the number of segments that justified it.
-/// `None` keeps the incoming order.
-pub fn cone_order(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<ConeOrder> {
-    let sched = schedule(stmts, inputs)?;
-    let (segments, total_bytes, budget) = select_segments(&sched, inputs);
     if diag() {
-        eprintln!(
-            "[cone_order] order: stmts={} cones={} segments={segments} compare_bytes={total_bytes}/{budget}",
-            sched.order.len(),
-            sched.cones.len(),
-        );
+        eprintln!("[cone_order] order: stmts={n} cones={}", cones.len());
     }
-    if segments == 0 {
-        return None;
-    }
-    Some(ConeOrder {
-        order: sched.order,
-        segments,
-    })
+    Some(order)
 }
 
 #[cfg(test)]
@@ -736,19 +517,18 @@ mod tests {
     use crate::ir::opt::owners::FfOwner;
 
     /// `dst = src`, one-byte comb variables.
-    fn copy(dst: usize, src: usize) -> ProtoStatement {
-        use crate::ir::{ExpressionContext, ProtoAssignStatement, ProtoExpression};
-        let ctx = ExpressionContext {
+    fn copy(dst: usize, src: usize) -> sir::Statement {
+        let ctx = sir::ExpressionContext {
             width: 8,
             signed: false,
         };
-        ProtoStatement::Assign(ProtoAssignStatement {
+        sir::Statement::Assign(sir::AssignStatement {
             dst: VarOffset::Comb(dst as isize),
             dst_width: 8,
             select: None,
             dynamic_select: None,
             rhs_select: None,
-            expr: ProtoExpression::Variable {
+            expr: sir::Expression::Variable {
                 var_offset: VarOffset::Comb(src as isize),
                 select: None,
                 dynamic_select: None,
@@ -768,7 +548,7 @@ mod tests {
         leaves: usize,
         len: usize,
         interleaved: bool,
-    ) -> (OwnerInputs, Vec<ProtoStatement>) {
+    ) -> (OwnerInputs, Vec<sir::Statement>) {
         let var = |leaf: usize, i: usize| (leaf * (len + 1) + i) * 8;
         let mut node_parent = vec![u32::MAX];
         node_parent.extend(std::iter::repeat_n(0, leaves));
@@ -779,14 +559,15 @@ mod tests {
             }
         }
         let inputs = OwnerInputs {
+            use_4state: false,
             node_path: (0..node_parent.len()).map(|n| format!("n{n}")).collect(),
             node_parent,
             comb_owner,
             ff_owner: FfOwner { runs: vec![] },
             comb_var: Vec::new(),
             ff_node: Vec::new(),
-            event_written_comb: vec![],
             ff_next_alias: Vec::new(),
+            last: Default::default(),
             tour: Default::default(),
         };
         let stmt = |leaf: usize, i: usize| copy(var(leaf, i + 1), var(leaf, i));
@@ -809,31 +590,15 @@ mod tests {
         // The re-sort pulls each interleaved chain together.
         let (inputs, stmts) = chain_design(3, 1_700, true);
         let o = cone_order(&stmts, &inputs).unwrap();
-        assert_eq!(o.segments, 3);
-        assert!(o.order.windows(2).take(1_699).all(|w| w[1] == w[0] + 3));
+        assert!(o.windows(2).take(1_699).all(|w| w[1] == w[0] + 3));
         // Chains already in place keep their order.
-        let (inputs, stmts) = chain_design(3, 400, false);
+        let (inputs, stmts) = chain_design(3, 1_700, false);
         let o = cone_order(&stmts, &inputs).unwrap();
-        assert_eq!(o.segments, 3);
-        assert!(o.order.iter().enumerate().all(|(i, &x)| i == x as usize));
-        // Too little to pay for a compare: the incoming order stays.
-        let (inputs, stmts) = chain_design(2, 100, false);
+        assert!(o.iter().enumerate().all(|(i, &x)| i == x as usize));
+        // Subtrees too small to form a cone, and a design too small to sort.
+        let (inputs, stmts) = chain_design(60, 100, true);
         assert!(cone_order(&stmts, &inputs).is_none());
-    }
-
-    #[test]
-    fn the_compare_budget_tracks_the_design_size() {
-        // Under an absolute cap, replicating a design — a second core — leaves
-        // the copy unclustered while the original stays clustered.
-        assert_eq!(compare_budget(2 * 36_032), 2 * compare_budget(36_032));
-        // And it must stay under what the per-segment rule already implies:
-        // every kept segment brings a statement per 32 compare bytes, so the
-        // sum can never be worth more than `32 * stmts`.
-        for stmts in [1usize, 300, 4_324, 36_032, 1 << 20] {
-            assert!(compare_budget(stmts) < stmts.saturating_mul(32));
-        }
-        // A design large enough to overflow the product saturates rather than
-        // wrapping into a tiny budget.
-        assert_eq!(compare_budget(usize::MAX), usize::MAX);
+        let (inputs, stmts) = chain_design(3, 400, true);
+        assert!(cone_order(&stmts, &inputs).is_none());
     }
 }

@@ -7,7 +7,7 @@ use crate::{AnalyzerError, BigUint, Sign};
 use num_traits::{One, ToPrimitive, Zero};
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     /// **
     Pow,
@@ -954,7 +954,7 @@ impl Op {
             }
             Op::BitAnd => {
                 // LRM 11.8.2: sign-extend operands to the expression width when
-                // the propagated type is signed (matches the arithmetic arms / Cranelift).
+                // the propagated type is signed (matches the arithmetic arms).
                 let x = resize(x, width, signed);
                 let y = resize(y, width, signed);
 

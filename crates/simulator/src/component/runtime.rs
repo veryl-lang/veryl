@@ -6,18 +6,15 @@
 use crate::HashMap;
 use crate::component::host::{ExternalInstance, HostContext, HostValue, PortDir, PortRole};
 use crate::component::loader::{ComponentError, lookup_component_backend};
-use crate::ir::external::OutputTarget;
+use crate::ir::interp::{self, OutputTarget};
 use crate::ir::variable::{VarOffset, read_payload, write_payload};
-use crate::ir::{Event, Expression, Ir};
+use crate::ir::{Event, Ir};
 use num_bigint::BigUint;
 use veryl_analyzer::value::{MaskCache, Value, ValueBigUint, ValueU64};
 use veryl_component_sys as sys;
-use veryl_metadata::{
-    ComponentManifest,
-    component_manifest::{ConnectionFacts, ConnectionTarget, ConnectionViolation},
-};
-use veryl_parser::resource_table;
-use veryl_parser::resource_table::StrId;
+use veryl_metadata::ComponentManifest;
+use veryl_metadata::component_manifest::{ConnectionFacts, ConnectionTarget, ConnectionViolation};
+use veryl_parser::resource_table::{self, StrId};
 
 pub struct RuntimeComponent {
     pub name: String,
@@ -86,7 +83,7 @@ enum InputSource {
         dst_words: *mut u64,
         dst_mask: *mut u64,
     },
-    Expr(Expression),
+    Expr(interp::Expression),
 }
 
 /// A component output written back into DUT storage after hooks. The
@@ -142,8 +139,8 @@ impl OutputBinding {
 }
 
 impl InputSource {
-    fn classify(expr: Expression) -> Self {
-        if let Expression::Variable {
+    fn classify(expr: interp::Expression) -> Self {
+        if let interp::Expression::Variable {
             value,
             native_bytes,
             select: None,

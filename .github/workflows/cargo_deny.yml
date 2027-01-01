@@ -28,13 +28,3 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
         with:
           command: check licenses
-      # The simulator's cranelift and wasmtime must use compatible versions
-      # so cranelift-codegen is compiled only once.
-      - name: Check cranelift/wasmtime version lockstep
-        run: |
-          count=$(grep -c '^name = "cranelift-codegen"$' Cargo.lock || true)
-          if [ "$count" -ne 1 ]; then
-            echo "cranelift-codegen resolved to $count versions;"
-            echo "align the cranelift and wasmtime versions in crates/simulator/Cargo.toml"
-            exit 1
-          fi

@@ -5,7 +5,7 @@ use crate::conv::checker::modport::is_function_defined_in_interface;
 use crate::conv::conv_profiler::{ConvProfile, ConvProfileGuard};
 use crate::conv::instance::{InstanceHistory, InstanceHistoryError, Reach};
 use crate::conv::package_const::{PackageConstCache, PackageConstKey, PackageConstUse};
-use crate::conv::unit_cache::{self, ChildReach, UnitEvent};
+use crate::conv::unit_cache::{self, BodyReads, ChildReach, UnitEvent};
 use crate::ir::{
     Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function,
     InstanceIndex, Interface, IrResult, Rebind, ShapeRef, Signature, Statement, Type, VarId,
@@ -30,6 +30,8 @@ use veryl_parser::veryl_token::Token;
 #[derive(Clone)]
 pub struct Config {
     pub retain_component_body: bool,
+    /// Modules simulated after the analysis, which reads every body below them.
+    pub simulated: Arc<HashSet<StrId>>,
     pub instance_depth_limit: usize,
     pub instance_total_limit: usize,
     pub function_instance_depth_limit: usize,
@@ -147,6 +149,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             retain_component_body: false,
+            simulated: Default::default(),
             instance_depth_limit: 1024,
             instance_total_limit: 1024 * 1024,
             function_instance_depth_limit: 24,
@@ -223,11 +226,9 @@ pub struct Context {
     pub in_generic: bool,
     pub allow_component_as_factor: bool,
     pub in_test_module: bool,
-    /// In a test module and the components its hierarchical references may
-    /// reach: the identifiers of the test module, which name every instance
-    /// such a reference passes. A component instantiated under one of them is
-    /// read whole, so a replayed one is converted whole.
-    pub body_names: Option<Arc<HashSet<StrId>>>,
+    /// What reads the bodies of the components converted from here: a replayed
+    /// one it covers is converted whole.
+    pub body_reads: Option<BodyReads>,
     pub in_dependency: bool,
     pub in_global_func: Option<Token>,
     pub in_if_reset: bool,
@@ -407,7 +408,7 @@ impl Context {
         self.disalbe_const_opt = tgt.disalbe_const_opt;
         self.in_generic = tgt.in_generic;
         self.allow_component_as_factor = tgt.allow_component_as_factor;
-        self.body_names = tgt.body_names.clone();
+        self.body_reads = tgt.body_reads.clone();
         self.config = tgt.config.clone();
         self.profiler = tgt.profiler.clone();
         self.project_name = tgt.project_name.clone();
@@ -426,7 +427,7 @@ impl Context {
         instantiated: bool,
         record: bool,
         suppressed: bool,
-        body_names: Option<Arc<HashSet<StrId>>>,
+        body_reads: Option<BodyReads>,
         f: impl FnOnce(&mut Context) -> T,
     ) -> (T, Option<Vec<UnitEvent>>) {
         let mut unit = Context {
@@ -434,7 +435,7 @@ impl Context {
             profiler: self.profiler.clone(),
             project_name: self.project_name.clone(),
             in_generic: self.in_generic,
-            body_names,
+            body_reads,
             ..Default::default()
         };
         if let Some(x) = self
@@ -505,11 +506,15 @@ impl Context {
         }
     }
 
-    /// The `body_names` of the component instantiated at `site`, when a
-    /// hierarchical reference may read its body.
-    pub fn body_names_at(&self, site: Option<TokenRange>) -> Option<Arc<HashSet<StrId>>> {
-        let names = self.body_names.as_ref()?;
-        names.contains(&site?.beg.text).then(|| Arc::clone(names))
+    /// The `body_reads` of the component instantiated at `site`, when they
+    /// cover its body.
+    pub fn body_reads_at(&self, site: Option<TokenRange>) -> Option<BodyReads> {
+        let reads = self.body_reads.as_ref()?;
+        let covered = match reads {
+            BodyReads::Named(names) => names.contains(&site?.beg.text),
+            BodyReads::All => true,
+        };
+        covered.then(|| reads.clone())
     }
 
     /// Applies a replayed event of a unit whose conversion was skipped. The
@@ -1087,7 +1092,7 @@ impl Context {
                         let instance = InstanceIndex::new(array.position(i), &shared, &replicated);
                         for body in &bodies {
                             let mut body = body.clone();
-                            body.set_instance(&instance);
+                            Arc::make_mut(&mut body).set_instance(&instance);
                             function.functions.push(body);
                         }
                     }
@@ -1289,7 +1294,7 @@ impl Context {
                         &mut called,
                         &mut next_id,
                     );
-                    rebind.function_body(body)?;
+                    rebind.function_body(Arc::make_mut(body))?;
                     function_context
                         .variables
                         .extend(std::mem::take(&mut rebind.locals));

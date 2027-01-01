@@ -1,19 +1,19 @@
-// Dead-store elimination on full-width ProtoStatement::Assign stores.
+// Dead-store elimination on full-width sir::Statement::Assign stores.
 // Drops an earlier write to dst when a later write to the same dst
 // occurs without any intervening read of dst — under SystemVerilog
 // sequential (last-write-wins) semantics the earlier value is
 // unobservable.
 
-use crate::ir::ProtoStatement;
+use crate::ir::sir;
 use crate::ir::variable::VarOffset;
 
-/// Drop an earlier ProtoStatement::Assign whose dst is overwritten by a
+/// Drop an earlier sir::Statement::Assign whose dst is overwritten by a
 /// later same-dst full-width Assign with no intervening read of dst.
 ///
 /// Applied per sibling sequence; recurses into nested structures with
 /// pending state cleared at each boundary.
-pub fn dce_aggressive(stmts: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
-    let mut out: Vec<ProtoStatement> = Vec::with_capacity(stmts.len());
+pub fn dce_aggressive(stmts: Vec<sir::Statement>) -> Vec<sir::Statement> {
+    let mut out: Vec<sir::Statement> = Vec::with_capacity(stmts.len());
     let mut alive: Vec<bool> = Vec::with_capacity(stmts.len());
     // Key must be the full VarOffset (FF/Comb tag + offset), not just
     // the raw offset, because Ff(N) and Comb(N) are distinct storage
@@ -24,37 +24,32 @@ pub fn dce_aggressive(stmts: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
 
     for s in stmts {
         let s = match s {
-            ProtoStatement::SequentialBlock(body) => {
+            sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
                 pending.clear();
-                ProtoStatement::SequentialBlock(dce_aggressive(body))
+                sir::Statement::SequentialBlock(dce_aggressive(body))
             }
-            ProtoStatement::CompiledBlock(mut cb) => {
+            sir::Statement::TemplateCall(cb) => {
                 pending.clear();
-                // A template class runs through its cells, never its copy.
-                if cb.hier.is_none() && !cb.original_stmts.is_empty() {
-                    let owned = std::sync::Arc::make_mut(&mut cb.original_stmts);
-                    *owned = dce_aggressive(std::mem::take(owned));
-                }
-                ProtoStatement::CompiledBlock(cb)
+                sir::Statement::TemplateCall(cb)
             }
-            ProtoStatement::If(mut if_stmt) => {
+            sir::Statement::If(mut if_stmt) => {
                 pending.clear();
                 if_stmt.true_side = dce_aggressive(if_stmt.true_side);
                 if_stmt.false_side = dce_aggressive(if_stmt.false_side);
-                ProtoStatement::If(if_stmt)
+                sir::Statement::If(if_stmt)
             }
-            ProtoStatement::Case(mut case_stmt) => {
+            sir::Statement::Case(mut case_stmt) => {
                 pending.clear();
                 for arm in &mut case_stmt.arms {
                     arm.body = dce_aggressive(std::mem::take(&mut arm.body));
                 }
                 case_stmt.default = dce_aggressive(std::mem::take(&mut case_stmt.default));
-                ProtoStatement::Case(case_stmt)
+                sir::Statement::Case(case_stmt)
             }
-            ProtoStatement::For(mut for_stmt) => {
+            sir::Statement::For(mut for_stmt) => {
                 pending.clear();
                 for_stmt.body = dce_aggressive(for_stmt.body);
-                ProtoStatement::For(for_stmt)
+                sir::Statement::For(for_stmt)
             }
             other => other,
         };
@@ -99,7 +94,7 @@ pub fn dce_aggressive(stmts: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
 
         // Full-width Assign: if there is a pending earlier write to the
         // same dst, mark it dead and replace pending with this one.
-        if let ProtoStatement::Assign(a) = &s
+        if let sir::Statement::Assign(a) = &s
             && a.select.is_none()
             && a.dynamic_select.is_none()
             && a.rhs_select.is_none()

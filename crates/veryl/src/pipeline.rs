@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use thiserror::Error;
 use veryl_analyzer::conv::unit_cache;
 use veryl_analyzer::post_pass1_scope::PostPass1Scope;
@@ -527,6 +528,7 @@ pub fn analyze(
     // they are never simulated. Matching ones stay unskipped for their IR.
     // Skipped files are collected so the filelist can omit their unemitted .sv.
     let mut filelist_excluded: HashSet<PathBuf> = HashSet::new();
+    let mut simulated = HashSet::new();
     if ir_requested {
         let tests = veryl_analyzer::symbol_table::get_tests(&metadata.project.name);
         let mut test_file_ids: HashSet<PathId> = HashSet::new();
@@ -536,8 +538,14 @@ pub fn analyze(
             let name = name.to_string();
             if test_filter.is_none_or(|filter| name.contains(filter)) {
                 matching_file_ids.insert(prop.path);
+                simulated.extend(prop.top.or_else(|| resource_table::get_str_id(name)));
             }
         }
+        simulated.extend(
+            symbol_table::get_doc_tests(&metadata.project.name)
+                .iter()
+                .map(|x| x.module_name),
+        );
         let mut skipped = 0usize;
         for context in contexts.iter_mut() {
             let path_id = resource_table::insert_path(&context.path.src);
@@ -556,9 +564,10 @@ pub fn analyze(
     }
 
     // Components of restored files are replayed from their records instead of
-    // converted. A caller asking for the IR needs every body.
+    // converted, but for the bodies a simulation reads.
+    let simulated = Arc::new(simulated.into_iter().collect());
     match incremental.as_ref() {
-        Some(x) if !ir_requested => {
+        Some(x) => {
             unit_cache::set_recording(true);
             unit_cache::set_reusable_files(Some(
                 x.restored_files()
@@ -566,7 +575,7 @@ pub fn analyze(
                     .collect(),
             ));
         }
-        _ => unit_cache::clear(),
+        None => unit_cache::clear(),
     }
 
     // A local IR when the caller supplied none, so post-pass2's combinational-
@@ -585,6 +594,7 @@ pub fn analyze(
             analyzer_context.instance_history.track_keys();
         }
         analyzer_context.config.set_defines(opts.defines);
+        analyzer_context.config.simulated = Arc::clone(&simulated);
         analyzer_context.enable_conv_profiler();
 
         let mut pass2_errors = Vec::new();
@@ -610,7 +620,12 @@ pub fn analyze(
 
         let errors = Analyzer::analyze_post_pass2(ir_for_pass2);
         if !unit_cache::force_requested() {
-            break (pass2_errors, errors);
+            if !unit_cache::simulates_header_only(ir_for_pass2, &simulated) {
+                break (pass2_errors, errors);
+            }
+            // Simulating a missing body would go wrong silently.
+            debug_assert!(false, "a simulated module lacks a body");
+            unit_cache::set_reusable_files(None);
         }
         // Not `msb_table`: post_pass1 fills it too, and pass2 rewrites its own
         // entries identically.

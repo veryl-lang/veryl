@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{BuildSession, ProtoModuleCache};
+use crate::ir::{BuildSession, ModuleCache};
 use std::sync::Arc;
 use veryl_parser::{resource_table, text_table};
 
@@ -194,8 +194,8 @@ fn dut_reuse_top_caches_are_bound_to_ir_and_config() {
     };
     let first_session = BuildSession::new(&first_ir, &first_config, &tops);
     let second_session = BuildSession::new(&second_ir, &second_config, &tops);
-    let mut first_cache = ProtoModuleCache::new(&first_session);
-    let mut second_cache = ProtoModuleCache::new(&second_session);
+    let mut first_cache = ModuleCache::new(&first_session);
+    let mut second_cache = ModuleCache::new(&second_session);
     // Cold and warm top-cache hits use identical names from different IRs.
     for _ in 0..2 {
         let a = first_cache.build_ir(tops[0]).unwrap();
@@ -270,4 +270,70 @@ fn dut_reuse_keeps_nested_testbench_reset_deasserted() {
         let result = run_native_testbench(built, None, module_name).unwrap();
         assert_eq!(result, TestResult::Pass, "{top}");
     }
+}
+
+/// A session starts from what an earlier one with the same sources kept, and
+/// from nothing else.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_kept_plan_builds_the_same_simulation() {
+    use crate::backend::code_cache::TEST_DIR;
+    if !crate::tests::native_on() {
+        return;
+    }
+    let ir = analyze_air(DESIGN);
+    let config = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_plans_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+    let build = |top: &str, sources: &str, config: &Config| {
+        crate::backend::cells::cache_clear();
+        let top = top.into();
+        let mut session = BuildSession::new(&ir, config, &[top]);
+        session.keep_plans(String::new(), sources.to_string());
+        let built = session.build_ir(top).unwrap();
+        (built, session.kept_plans_used())
+    };
+    let (first, used) = build("First", "a", &config);
+    assert_eq!(used, 0);
+    let (second, used) = build("First", "a", &config);
+    assert_eq!(used, 1);
+    assert_eq!(layout(&first), layout(&second));
+    assert_output(first, 7);
+    assert_output(second, 7);
+    let four = Config {
+        use_4state: true,
+        ..config.clone()
+    };
+    for (top, sources, config) in [
+        ("First", "b", &config),
+        ("Second", "a", &config),
+        ("First", "a", &four),
+    ] {
+        assert_eq!(build(top, sources, config).1, 0, "{top} {sources}");
+    }
+    // An edit too many drops the plan used longest ago, and no other top's.
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+    for (sources, kept) in [("a", 1), ("c", 0), ("a", 1), ("d", 0), ("b", 0), ("a", 1)] {
+        wait();
+        assert_eq!(build("First", sources, &config).1, kept, "{sources}");
+    }
+    wait();
+    assert_eq!(build("Second", "a", &config).1, 1);
+    // A damaged file is as good as none.
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let path = file.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let (again, used) = build("First", "a", &config);
+    TEST_DIR.with(|d| *d.borrow_mut() = None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(used, 0);
+    assert_output(again, 7);
 }

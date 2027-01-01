@@ -1,6 +1,7 @@
 //! Conditions wider than a bit and indices wider than a word: every bit counts.
 
 use super::*;
+use std::str::FromStr;
 
 #[test]
 fn a_wide_condition_counts_every_bit() {
@@ -307,7 +308,7 @@ fn a_wide_select_position_acts_as_a_narrow_one() {
                 };
                 for (narrow, wide) in narrow.iter().flatten().zip(wide.iter().flatten()) {
                     if narrow != wide {
-                        let what = (config.use_jit, config.aot_c, config.use_4state);
+                        let what = (config.use_jit, config.use_4state);
                         wrong.push(format!("{} {what:?} {narrow:?} {:?}", ty(width), wide.2));
                     }
                 }
@@ -315,4 +316,47 @@ fn a_wide_select_position_acts_as_a_narrow_one() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn a_wide_index_with_x_reads_x_and_writes_nothing() {
+    let code = r#"
+    module Top (
+        clk: input  clock,
+        i  : input  logic<100>,
+        g  : output logic<8>,
+        h  : output logic<8>,
+        q  : output logic<32>,
+        p  : output logic<200>,
+    ) {
+        always_ff (clk) {
+            q[i+:8] = 8'ha5;
+            p[i+:8] = 8'ha5;
+        }
+        assign g = q[i+:8];
+        assign h = p[i-:8];
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        for at in 0..25u32 {
+            sim.set("i", Value::new_biguint((at * 8).into(), 100, false));
+            sim.step(&clk);
+        }
+        let held = ["q", "p"].map(|x| sim.get(x).unwrap());
+        assert!(held.iter().all(|x| !x.is_xz()), "{config:?}");
+        for bit in [3usize, 70] {
+            let digits = format!("x{}", "0".repeat(bit));
+            let lost = Value::from_str(&format!("100'b{digits:0>100}")).unwrap();
+            sim.set("i", lost);
+            sim.step(&clk);
+            let got = ["q", "p"].map(|x| sim.get(x).unwrap());
+            assert_eq!(got, held, "bit {bit}, {config:?}");
+            for x in ["g", "h"] {
+                let got = sim.get(x).unwrap();
+                assert_eq!(got, Value::new_x(8, false), "{x}, bit {bit}, {config:?}");
+            }
+        }
+    }
 }

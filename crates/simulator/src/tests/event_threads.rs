@@ -60,10 +60,6 @@ module Top (
 fn run(threads: usize) -> (Vec<u64>, u64) {
     let config = Config {
         use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_min_stmts: 0,
         ..Default::default()
     };
     let ir = analyze(CODE, &config);
@@ -91,7 +87,7 @@ fn run(threads: usize) -> (Vec<u64>, u64) {
 /// threads, beside a master clock event that prints and so stays in order.
 #[test]
 fn threaded_events_match_serial() {
-    if !crate::tests::aot_c_loads() {
+    if !crate::backend::lir::enabled() {
         return;
     }
     let (serial, _) = run(1);

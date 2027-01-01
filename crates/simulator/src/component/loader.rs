@@ -341,8 +341,8 @@ pub fn static_manifest(type_name: &str) -> Option<String> {
 }
 
 /// A statically linked unix binary carries no dynamic loader: `dlopen` is a
-/// stub that fails for every path, so nothing built on it (components, the
-/// AOT-C backend) can work.
+/// stub that fails for every path, so native components cannot
+/// work.
 pub const fn native_loading_supported() -> bool {
     !cfg!(target_family = "wasm") && !cfg!(all(unix, target_feature = "crt-static"))
 }

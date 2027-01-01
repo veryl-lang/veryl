@@ -1461,6 +1461,128 @@ dep = {path = "../dep"}
         assert!(ir_module_names(&ir).iter().any(|x| x == "test_modb"));
     }
 
+    const KEPT_TEST: &str = r#"
+    #[test(test_kept)]
+    module test_kept {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+
+        var cnt: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                cnt = 0;
+            } else {
+                cnt += PackageA::STEP;
+            }
+        }
+        let twice: logic<8> = cnt * 2;
+
+        initial {
+            rst.assert();
+            clk.next (10);
+            $assert (twice == 8'd20);
+            $finish ();
+        }
+    }
+    "#;
+
+    #[test]
+    fn unchanged_sources_are_tested_without_analysis() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let package = |step: u32| format!("package PackageA {{ const STEP: u32 = {step}; }}\n");
+        let (mut metadata, project_path) = write_incremental_project(
+            tempdir.path(),
+            "kept_test",
+            &[("a.veryl", &package(1)), ("t.veryl", KEPT_TEST)],
+        );
+        let mut run = || {
+            Analyzer::new(&metadata).clear();
+            let test = crate::cmd_test::CmdTest::new(crate::OptTest {
+                files: Vec::new(),
+                test: None,
+                sim: None,
+                wave: false,
+                backend: crate::Backend::Native,
+                backend_validate: None,
+                sim_threads: None,
+                disable_ff_opt: false,
+                allow_multi_pass: false,
+                ignored: false,
+                include_ignored: false,
+                define: Vec::new(),
+                no_capture: false,
+                seed: None,
+                runtime_arg: vec![],
+                four_state: false,
+                format: crate::Format::Pretty,
+                format_version: None,
+            });
+            let pass = test.exec(&mut metadata).expect("test run should succeed");
+            // The analysis is what fills the symbol table.
+            let tests = veryl_analyzer::symbol_table::get_tests("kept_test");
+            Analyzer::new(&metadata).clear();
+            (pass, !tests.is_empty())
+        };
+        assert_eq!(run(), (true, true));
+        assert_eq!(
+            run(),
+            (
+                true,
+                !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            )
+        );
+        // The dependency alone changes, and with it the verdict.
+        fs::write(project_path.join("src/a.veryl"), package(2)).unwrap();
+        assert_eq!(run(), (false, true));
+        assert!(!run().0);
+        fs::write(project_path.join("src/a.veryl"), package(1)).unwrap();
+        assert!(run().0);
+    }
+
+    #[test]
+    fn design_key_tells_component_interfaces_apart() {
+        use veryl_metadata::ComponentManifest;
+        let key = |requires: &[&str]| {
+            let manifest = ComponentManifest {
+                requires: requires.iter().map(|x| x.to_string()).collect(),
+                ..Default::default()
+            };
+            crate::incremental::design_key("a", vec![("c".to_string(), manifest)])
+        };
+        assert_eq!(key(&["x"]), key(&["x"]));
+        assert_ne!(key(&["x"]), key(&[]));
+        assert_ne!(key(&[]), crate::incremental::design_key("a", vec![]));
+    }
+
+    #[test]
+    fn sources_key_tells_designs_apart() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, project_path) =
+            create_incremental_project(tempdir.path(), "sources_key");
+        let mut key = |defines: &[&str], incremental: bool| {
+            metadata.build.incremental = incremental;
+            let paths = metadata.paths::<PathBuf>(&[], true, true).unwrap();
+            let defines: Vec<_> = defines.iter().map(|x| x.to_string()).collect();
+            crate::incremental::sources_key(&metadata, &paths, &defines)
+        };
+        let first = key(&[], true).unwrap();
+        assert_eq!(key(&[], true), Some(first.clone()));
+        assert_eq!(key(&[], false), None);
+        let mut keys = vec![first, key(&["X"], true).unwrap()];
+        fs::write(project_path.join("src/t.veryl"), INC_FILE_T).unwrap();
+        keys.push(key(&[], true).unwrap());
+        fs::write(
+            project_path.join("src/t.veryl"),
+            format!("{INC_FILE_T}\n// edited\n"),
+        )
+        .unwrap();
+        keys.push(key(&[], true).unwrap());
+        for (i, a) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(a), "key {i}");
+        }
+    }
+
     #[test]
     fn incremental_test_build_keeps_doc_test_ir() {
         const DOCUMENTED: &str = "/// ```wavedrom,test\n/// {signal: [{name: 'i', wave: '01'}, {name: 'o', wave: '01'}]}\n/// ```\npub module Documented (i: input logic, o: output logic) {\n    assign o = i;\n}\n";

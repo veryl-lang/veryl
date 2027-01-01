@@ -99,17 +99,11 @@ pub fn convert_module_with_library(
         false,
         false,
     );
-    for function in lowered.functions.values_mut() {
-        for body in &mut function.functions {
-            veryl_analyzer::ir::peel::lower_constant_loop_body(
-                &mut analyzer_context,
-                &mut body.statements,
-                usize::MAX,
-                false,
-                false,
-            );
-        }
-    }
+    veryl_analyzer::ir::peel::lower_function_loops(
+        &mut analyzer_context,
+        &mut lowered.functions,
+        false,
+    );
     let module = &lowered;
 
     let timed = module.declarations.len() > 600 && env::var_os("VERYL_SYNTH_TIME").is_some();

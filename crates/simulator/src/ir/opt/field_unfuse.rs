@@ -22,11 +22,10 @@
 //! zero-initial two-state storage are constant zero — are rebuilt as a
 //! concatenation of the per-field words.
 
-use crate::ir::statement::{
-    ProtoAssignStatement, ProtoForBound, ProtoForRange, ProtoStatement, ProtoSystemFunctionCall,
-};
+use crate::ir::Value;
+use crate::ir::sir;
 use crate::ir::variable::{VarOffset, native_bytes, value_size};
-use crate::ir::{ProtoExpression, Value};
+use crate::switches::{Diag, Off};
 use crate::{HashMap, HashSet};
 
 pub fn enabled(use_4state: bool) -> bool {
@@ -34,7 +33,7 @@ pub fn enabled(use_4state: bool) -> bool {
     !use_4state
         && !FORCE_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
         && *ON.get_or_init(|| {
-            std::env::var("VERYL_FIELD_UNFUSE").as_deref() != Ok("0")
+            !Off::FieldUnfuse.on()
                 // The step watcher reads arbitrary variables through their
                 // meta pointers, which a split leaves stale.
                 && std::env::var("VERYL_STEP_WATCH").is_err()
@@ -51,44 +50,12 @@ pub fn force_disable() {
 }
 
 fn diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_FIELD_UNFUSE_DIAG").as_deref() == Ok("1"))
-}
-
-/// `VERYL_FIELD_UNFUSE_EXPLAIN=off1,off2,...`: report why each listed comb
-/// offset was or was not split.  Read-only; the plan is unchanged.
-pub fn explain_offsets() -> &'static [isize] {
-    static V: std::sync::OnceLock<Vec<isize>> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        std::env::var("VERYL_FIELD_UNFUSE_EXPLAIN")
-            .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
-            .unwrap_or_default()
-    })
-}
-
-/// `VERYL_FIELD_UNFUSE_BLOCK=off1,off2,...`: keep the listed offsets packed.
-/// An A/B probe for attributing a whole-run delta to a subset of the split
-/// set; not a tuning surface.
-fn blocked_offsets() -> &'static [isize] {
-    static V: std::sync::OnceLock<Vec<isize>> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        std::env::var("VERYL_FIELD_UNFUSE_BLOCK")
-            .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
-            .unwrap_or_default()
-    })
+    Diag::FieldUnfuse.on()
 }
 
 /// Most fields a single spanning read may gather; past this the concat costs
 /// more than the split saves and the variable is left packed.
-fn gather_limit() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_FIELD_UNFUSE_GATHER")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4)
-    })
-}
+const GATHER_LIMIT: usize = 4;
 
 #[derive(Default, Debug)]
 pub struct RunStats {
@@ -104,7 +71,6 @@ pub struct RunStats {
     pub skip_gather: usize,
     pub skip_blocklist: usize,
     pub skip_self_ref: usize,
-    pub skip_const_writes: usize,
     pub skip_dyn_span: usize,
 }
 
@@ -122,11 +88,6 @@ struct VarInfo {
     /// shape of a reduction-tree net (a leading-zero count, a find-first
     /// chain), where every level feeds the next.
     self_ref: bool,
-    /// A field write whose RHS is not a literal.  When no write sets this,
-    /// the variable is a constant lookup table.
-    nonconst_write: bool,
-    /// First disqualification cause, for `VERYL_FIELD_UNFUSE_EXPLAIN`.
-    disq_why: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -149,14 +110,7 @@ impl Census {
         self.dyn_spans.push((lo + self.shift, hi + self.shift));
     }
     fn disq(&mut self, off: isize) {
-        self.disq_why(off, "dynamic-or-unbounded access");
-    }
-    fn disq_why(&mut self, off: isize, why: &'static str) {
-        let v = self.var(off);
-        v.disqualified = true;
-        if v.disq_why.is_none() {
-            v.disq_why = Some(why);
-        }
+        self.var(off).disqualified = true;
     }
     fn note_width(&mut self, off: isize, w: usize) {
         let v = self.var(off);
@@ -168,7 +122,7 @@ impl Census {
     }
     fn write(&mut self, off: isize, w: usize, sel: Option<(usize, usize)>, poison: bool) {
         if poison {
-            self.disq_why(off, "event/initial write");
+            self.disq(off);
             return;
         }
         self.note_width(off, w);
@@ -176,21 +130,21 @@ impl Census {
             Some((msb, lsb)) if msb >= lsb && msb < w => {
                 self.var(off).write_ranges.push((msb, lsb))
             }
-            Some(_) => self.disq_why(off, "out-of-range write select"),
+            Some(_) => self.disq(off),
             None => self.var(off).whole_write = true,
         }
     }
     fn read(&mut self, off: isize, w: usize, sel: Option<(usize, usize)>, poison: bool) {
         if poison {
-            self.disq_why(off, "event/initial read");
+            self.disq(off);
             return;
         }
         self.note_width(off, w);
         match sel {
             Some((msb, lsb)) if msb >= lsb && msb < w => self.var(off).read_ranges.push((msb, lsb)),
-            Some(_) => self.disq_why(off, "out-of-range read select"),
+            Some(_) => self.disq(off),
             None if w > 0 => self.var(off).read_ranges.push((w - 1, 0)),
-            None => self.disq_why(off, "zero-width read"),
+            None => self.disq(off),
         }
     }
 }
@@ -199,15 +153,15 @@ impl Census {
 /// `gather_variable_offsets` so a new expression variant cannot silently
 /// escape the self-reference check; its extra conservatism (dynamic bases)
 /// is harmless — dyn-overlapping variables are disqualified anyway.
-fn expr_reads_offset(e: &ProtoExpression, off: isize) -> bool {
+fn expr_reads_offset(e: &sir::Expression, off: isize) -> bool {
     let mut ins: Vec<VarOffset> = Vec::new();
     e.gather_variable_offsets(&mut ins);
     ins.contains(&VarOffset::Comb(off))
 }
 
-fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
+fn census_expr(e: &sir::Expression, c: &mut Census, poison: bool) {
     match e {
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select,
             dynamic_select,
@@ -225,11 +179,11 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
                 census_expr(&ds.index_expr, c, poison);
             }
         }
-        ProtoExpression::Value { .. } => {}
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Value { .. } => {}
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             census_expr(x, c, poison)
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             census_expr(x, c, poison);
@@ -237,21 +191,21 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
                 census_expr(&d.index_expr, c, poison);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children() {
                 census_expr(x, c, poison);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             census_expr(x, c, poison);
             census_expr(y, c, poison);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 census_expr(x, c, poison);
             }
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -261,7 +215,7 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
             census_expr(true_expr, c, poison);
             census_expr(false_expr, c, poison);
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             base_offset,
             stride,
             element_native_bytes,
@@ -286,25 +240,20 @@ fn census_expr(e: &ProtoExpression, c: &mut Census, poison: bool) {
             }
         }
         // Resolved before conv; seeing one means the invariant broke.
-        ProtoExpression::HierVariable(_) => c.bail = true,
+        sir::Expression::HierVariable(_) => c.bail = true,
     }
 }
 
-fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
+fn census_stmt(s: &sir::Statement, c: &mut Census, poison: bool) {
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             if let VarOffset::Comb(o) = a.dst {
                 if a.dynamic_select.is_some() {
                     c.disq(o);
                 } else {
                     c.write(o, a.dst_width, a.select, poison);
-                    if !poison {
-                        if expr_reads_offset(&a.expr, o) {
-                            c.var(o).self_ref = true;
-                        }
-                        if !matches!(a.expr, ProtoExpression::Value { .. }) {
-                            c.var(o).nonconst_write = true;
-                        }
+                    if !poison && expr_reads_offset(&a.expr, o) {
+                        c.var(o).self_ref = true;
                     }
                 }
             }
@@ -313,7 +262,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
             }
             census_expr(&a.expr, c, poison);
         }
-        ProtoStatement::AssignDynamic(a) => {
+        sir::Statement::AssignDynamic(a) => {
             if let VarOffset::Comb(o) = a.dst_base {
                 let span = a.dst_stride.unsigned_abs() * a.dst_num_elements.saturating_sub(1)
                     + native_bytes(a.dst_width).max(1);
@@ -327,7 +276,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 census_expr(&ds.index_expr, c, poison);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(cond) = &x.cond {
                 census_expr(cond, c, poison);
             }
@@ -335,7 +284,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 census_stmt(s, c, poison);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &x.arms {
                 census_expr(&arm.cond, c, poison);
                 for s in &arm.body {
@@ -346,17 +295,17 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 census_stmt(s, c, poison);
             }
         }
-        ProtoStatement::For(x) => {
+        sir::Statement::For(x) => {
             if let VarOffset::Comb(o) = x.var_offset {
                 c.disq(o);
             }
             let (start, end) = match &x.range {
-                ProtoForRange::Forward { start, end, .. }
-                | ProtoForRange::Reverse { start, end, .. }
-                | ProtoForRange::Stepped { start, end, .. } => (start, end),
+                sir::ForRange::Forward { start, end, .. }
+                | sir::ForRange::Reverse { start, end, .. }
+                | sir::ForRange::Stepped { start, end, .. } => (start, end),
             };
             for b in [start, end] {
-                if let ProtoForBound::Dynamic(e) = b {
+                if let sir::ForBound::Dynamic(e) = b {
                     census_expr(e, c, poison);
                 }
             }
@@ -364,19 +313,19 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 census_stmt(s, c, poison);
             }
         }
-        ProtoStatement::SequentialBlock(body) => {
+        sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
             for s in body {
                 census_stmt(s, c, poison);
             }
         }
-        ProtoStatement::SystemFunctionCall(x) => match x {
-            ProtoSystemFunctionCall::Display { args, .. }
-            | ProtoSystemFunctionCall::Write { args, .. } => {
+        sir::Statement::SystemFunctionCall(x) => match x {
+            sir::SystemFunctionCall::Display { args, .. }
+            | sir::SystemFunctionCall::Write { args, .. } => {
                 for a in args {
                     census_expr(a, c, poison);
                 }
             }
-            ProtoSystemFunctionCall::Assert {
+            sir::SystemFunctionCall::Assert {
                 condition, args, ..
             } => {
                 census_expr(condition, c, poison);
@@ -384,7 +333,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                     census_expr(a, c, poison);
                 }
             }
-            ProtoSystemFunctionCall::Readmemh {
+            sir::SystemFunctionCall::Readmemh {
                 filename, elements, ..
             } => {
                 census_expr(&filename.0, c, poison);
@@ -394,11 +343,11 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                     }
                 }
             }
-            ProtoSystemFunctionCall::Finish => {}
+            sir::SystemFunctionCall::Finish => {}
         },
         // Executes a pre-compiled artifact with baked offsets; the original
         // statements say what it touches, and none of that may move.
-        ProtoStatement::CompiledBlock(x) => {
+        sir::Statement::TemplateCall(x) => {
             let (stmts, _, comb_delta) = x.unshifted_originals();
             c.shift += comb_delta;
             for s in stmts {
@@ -412,7 +361,7 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
         // component's own state and connects are on the caller's blocklist;
         // in the comb list the call still reaches state the census cannot
         // bound, so it bails there as before.
-        ProtoStatement::TbMethodCall { method, .. } => {
+        sir::Statement::TbMethodCall { method, .. } => {
             for e in method.exprs() {
                 census_expr(e, c, poison);
             }
@@ -420,11 +369,11 @@ fn census_stmt(s: &ProtoStatement, c: &mut Census, poison: bool) {
                 c.bail = true;
             }
         }
-        ProtoStatement::Break => {}
-        ProtoStatement::HierAssign(_) => {
+        sir::Statement::Break => {}
+        sir::Statement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
-        ProtoStatement::HierEvents(_) => {
+        sir::Statement::HierEvents(_) => {
             unreachable!("template events are expanded by expand_hier_events")
         }
     }
@@ -475,16 +424,16 @@ fn field_read(
     msb: usize,
     lsb: usize,
     signed: bool,
-) -> ProtoExpression {
+) -> sir::Expression {
     let (off, fw, select) = rebase(f, msb, lsb);
     let width = msb - lsb + 1;
-    ProtoExpression::Variable {
+    sir::Expression::Variable {
         var_offset: VarOffset::Comb(off),
         select,
         dynamic_select: None,
         width,
         var_full_width: fw,
-        expr_context: crate::ir::expression::ExpressionContext { width, signed },
+        expr_context: sir::ExpressionContext { width, signed },
     }
 }
 
@@ -494,9 +443,9 @@ struct Rewriter<'a> {
 }
 
 impl Rewriter<'_> {
-    fn expr(&mut self, e: &mut ProtoExpression) {
+    fn expr(&mut self, e: &mut sir::Expression) {
         match e {
-            ProtoExpression::Variable {
+            sir::Expression::Variable {
                 var_offset,
                 select,
                 dynamic_select,
@@ -526,12 +475,12 @@ impl Rewriter<'_> {
                 // field owns were never written, so with zero-initial
                 // two-state storage they are constant zero.
                 let signed = expr_context.signed;
-                let zero = |zw: usize| -> (Box<ProtoExpression>, usize, usize) {
+                let zero = |zw: usize| -> (Box<sir::Expression>, usize, usize) {
                     (
-                        Box::new(ProtoExpression::Value {
+                        Box::new(sir::Expression::Value {
                             value: Value::new(0, zw, false),
                             width: zw,
-                            expr_context: crate::ir::expression::ExpressionContext {
+                            expr_context: sir::ExpressionContext {
                                 width: zw,
                                 signed: false,
                             },
@@ -540,7 +489,7 @@ impl Rewriter<'_> {
                         zw,
                     )
                 };
-                let mut elements: Vec<(Box<ProtoExpression>, usize, usize)> = Vec::new();
+                let mut elements: Vec<(Box<sir::Expression>, usize, usize)> = Vec::new();
                 let mut hi = msb; // highest bit not yet emitted
                 let mut done = false;
                 for f in sv.overlapping(msb, lsb).iter().rev() {
@@ -565,16 +514,16 @@ impl Rewriter<'_> {
                     elements.push(zero(hi - lsb + 1));
                 }
                 let w = *width;
-                *e = ProtoExpression::Concatenation {
+                *e = sir::Expression::Concatenation {
                     elements,
                     width: w,
-                    expr_context: crate::ir::expression::ExpressionContext { width: w, signed },
+                    expr_context: sir::ExpressionContext { width: w, signed },
                 };
                 self.stats.gathers += 1;
             }
-            ProtoExpression::Value { .. } => {}
-            ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => self.expr(x),
-            ProtoExpression::StringBytes {
+            sir::Expression::Value { .. } => {}
+            sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => self.expr(x),
+            sir::Expression::StringBytes {
                 x, dynamic_select, ..
             } => {
                 self.expr(x);
@@ -582,21 +531,21 @@ impl Rewriter<'_> {
                     self.expr(&mut d.index_expr);
                 }
             }
-            ProtoExpression::String { op, .. } => {
+            sir::Expression::String { op, .. } => {
                 for x in op.children_mut() {
                     self.expr(x);
                 }
             }
-            ProtoExpression::Binary { x, y, .. } => {
+            sir::Expression::Binary { x, y, .. } => {
                 self.expr(x);
                 self.expr(y);
             }
-            ProtoExpression::Concatenation { elements, .. } => {
+            sir::Expression::Concatenation { elements, .. } => {
                 for (x, _, _) in elements {
                     self.expr(x);
                 }
             }
-            ProtoExpression::Ternary {
+            sir::Expression::Ternary {
                 cond,
                 true_expr,
                 false_expr,
@@ -606,7 +555,7 @@ impl Rewriter<'_> {
                 self.expr(true_expr);
                 self.expr(false_expr);
             }
-            ProtoExpression::DynamicVariable {
+            sir::Expression::DynamicVariable {
                 index_expr,
                 dynamic_select,
                 ..
@@ -616,7 +565,7 @@ impl Rewriter<'_> {
                     self.expr(&mut ds.index_expr);
                 }
             }
-            ProtoExpression::HierVariable(_) => {}
+            sir::Expression::HierVariable(_) => {}
         }
     }
 
@@ -624,7 +573,7 @@ impl Rewriter<'_> {
         matches!(off, VarOffset::Comb(o) if self.map.contains_key(o))
     }
 
-    fn assign(&mut self, a: &mut ProtoAssignStatement) {
+    fn assign(&mut self, a: &mut sir::AssignStatement) {
         if let Some(ds) = &mut a.dynamic_select {
             self.expr(&mut ds.index_expr);
         }
@@ -648,17 +597,17 @@ impl Rewriter<'_> {
         self.stats.writes_rewritten += 1;
     }
 
-    fn stmt(&mut self, s: &mut ProtoStatement) {
+    fn stmt(&mut self, s: &mut sir::Statement) {
         match s {
-            ProtoStatement::Assign(a) => self.assign(a),
-            ProtoStatement::AssignDynamic(a) => {
+            sir::Statement::Assign(a) => self.assign(a),
+            sir::Statement::AssignDynamic(a) => {
                 self.expr(&mut a.dst_index_expr);
                 self.expr(&mut a.expr);
                 if let Some(ds) = &mut a.dynamic_select {
                     self.expr(&mut ds.index_expr);
                 }
             }
-            ProtoStatement::If(x) => {
+            sir::Statement::If(x) => {
                 if let Some(cond) = &mut x.cond {
                     self.expr(cond);
                 }
@@ -666,7 +615,7 @@ impl Rewriter<'_> {
                     self.stmt(s);
                 }
             }
-            ProtoStatement::Case(x) => {
+            sir::Statement::Case(x) => {
                 for arm in &mut x.arms {
                     self.expr(&mut arm.cond);
                     for s in &mut arm.body {
@@ -677,14 +626,14 @@ impl Rewriter<'_> {
                     self.stmt(s);
                 }
             }
-            ProtoStatement::For(x) => {
+            sir::Statement::For(x) => {
                 let (start, end) = match &mut x.range {
-                    ProtoForRange::Forward { start, end, .. }
-                    | ProtoForRange::Reverse { start, end, .. }
-                    | ProtoForRange::Stepped { start, end, .. } => (start, end),
+                    sir::ForRange::Forward { start, end, .. }
+                    | sir::ForRange::Reverse { start, end, .. }
+                    | sir::ForRange::Stepped { start, end, .. } => (start, end),
                 };
                 for b in [start, end] {
-                    if let ProtoForBound::Dynamic(e) = b {
+                    if let sir::ForBound::Dynamic(e) = b {
                         self.expr(e);
                     }
                 }
@@ -692,19 +641,19 @@ impl Rewriter<'_> {
                     self.stmt(s);
                 }
             }
-            ProtoStatement::SequentialBlock(body) => {
+            sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
                 for s in body {
                     self.stmt(s);
                 }
             }
-            ProtoStatement::SystemFunctionCall(x) => match x {
-                ProtoSystemFunctionCall::Display { args, .. }
-                | ProtoSystemFunctionCall::Write { args, .. } => {
+            sir::Statement::SystemFunctionCall(x) => match x {
+                sir::SystemFunctionCall::Display { args, .. }
+                | sir::SystemFunctionCall::Write { args, .. } => {
                     for a in args {
                         self.expr(a);
                     }
                 }
-                ProtoSystemFunctionCall::Assert {
+                sir::SystemFunctionCall::Assert {
                     condition, args, ..
                 } => {
                     self.expr(condition);
@@ -712,37 +661,27 @@ impl Rewriter<'_> {
                         self.expr(a);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { filename, .. } => self.expr(&mut filename.0),
-                ProtoSystemFunctionCall::Finish => {}
+                sir::SystemFunctionCall::Readmemh { filename, .. } => self.expr(&mut filename.0),
+                sir::SystemFunctionCall::Finish => {}
             },
-            ProtoStatement::CompiledBlock(_)
-            | ProtoStatement::TbMethodCall { .. }
-            | ProtoStatement::Break => {}
-            ProtoStatement::HierAssign(_) => {
+            sir::Statement::TemplateCall(_)
+            | sir::Statement::TbMethodCall { .. }
+            | sir::Statement::Break => {}
+            sir::Statement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
-            ProtoStatement::HierEvents(_) => {
+            sir::Statement::HierEvents(_) => {
                 unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
 }
 
-/// Whether the comb fusion may inline single-reader field defs.  Default
-/// off: the extra inlining shrinks cone subtrees below the gate's
-/// profitability thresholds and can cost more gating than the merge saves
-/// (measured on a GPU-class design: an idle FP unit lost its always-skip
-/// segment).
-pub fn inline_fields() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_FIELD_UNFUSE_INLINE").as_deref() == Ok("1"))
-}
-
 /// Digest of the census this pass takes of the event statements, which is all
 /// it reads of them.  Hashing the accesses rather than the statements keeps
 /// per-test `$readmemh` paths and `$display` strings, which cannot change a
 /// split decision, out of the key.
-pub fn event_census_digest(events: &HashMap<crate::ir::Event, Vec<ProtoStatement>>) -> u128 {
+pub fn event_census_digest(events: &HashMap<crate::ir::Event, Vec<sir::Statement>>) -> u128 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut c = Census::default();
@@ -764,7 +703,6 @@ pub fn event_census_digest(events: &HashMap<crate::ir::Event, Vec<ProtoStatement
         v.whole_write.hash(&mut h);
         v.disqualified.hash(&mut h);
         v.self_ref.hash(&mut h);
-        v.nonconst_write.hash(&mut h);
     }
     let mut spans = c.dyn_spans.clone();
     spans.sort_unstable();
@@ -776,16 +714,15 @@ pub fn event_census_digest(events: &HashMap<crate::ir::Event, Vec<ProtoStatement
 /// block included) is scanned, never rewritten: whatever it touches stays
 /// packed.  `blocklist` carries the caller-known externally-visible offsets.
 /// New storage comes from `alloc` and is registered in `comb_reloc` so cone
-/// gating attributes it to the packed variable's owner.  Returns the new
-/// field offsets so the caller can shield them from downstream inlining.
+/// gating attributes it to the packed variable's owner.
 pub fn run(
-    unified: &mut [ProtoStatement],
-    event_statements: &HashMap<crate::ir::Event, Vec<ProtoStatement>>,
+    unified: &mut [sir::Statement],
+    event_statements: &HashMap<crate::ir::Event, Vec<sir::Statement>>,
     blocklist: &HashSet<isize>,
     alloc: &mut dyn FnMut(usize) -> isize,
     comb_reloc: &mut Vec<(isize, isize, usize)>,
     use_4state: bool,
-) -> (RunStats, Vec<isize>) {
+) -> RunStats {
     let mut stats = RunStats::default();
     let mut c = Census::default();
     for s in unified.iter() {
@@ -797,7 +734,7 @@ pub fn run(
         }
     }
     if c.bail {
-        return (stats, Vec::new());
+        return stats;
     }
     // Coalesced into a disjoint cover so each candidate answers with one
     // binary search rather than a scan of every dynamic-access site.
@@ -817,85 +754,32 @@ pub fn run(
         i.checked_sub(1).is_some_and(|i| dyn_cover[i].1 > start)
     };
 
-    let gather_limit = gather_limit();
-    let explain = explain_offsets();
     let mut offsets: Vec<isize> = c.vars.keys().copied().collect();
     offsets.sort_unstable();
     let mut map: HashMap<isize, SplitVar> = HashMap::default();
     'var: for o in offsets {
         let v = &c.vars[&o];
-        let exp = explain.contains(&o);
-        if exp {
-            eprintln!(
-                "[field_unfuse] explain off={o}: w={} writes={} reads={} whole_write={} \
-                 blocklisted={}",
-                v.full_width,
-                v.write_ranges.len(),
-                v.read_ranges.len(),
-                v.whole_write,
-                blocklist.contains(&o),
-            );
-        }
         if v.disqualified || v.width_conflict || v.full_width == 0 {
-            if exp {
-                eprintln!(
-                    "[field_unfuse] explain off={o}: skip_disq why={:?} width_conflict={}",
-                    v.disq_why, v.width_conflict
-                );
-            }
             stats.skip_disq += 1;
             continue;
         }
-        if blocklist.contains(&o) || blocked_offsets().contains(&o) {
-            if exp {
-                eprintln!("[field_unfuse] explain off={o}: skip_blocklist");
-            }
+        if blocklist.contains(&o) {
             stats.skip_blocklist += 1;
             continue;
         }
         if v.whole_write || v.write_ranges.is_empty() {
-            if exp {
-                eprintln!(
-                    "[field_unfuse] explain off={o}: skip_whole_write whole_write={}",
-                    v.whole_write
-                );
-            }
             stats.skip_whole_write += 1;
             continue;
         }
         // A wide reduction tree — every field def reads sibling fields of the
-        // same variable (an lzc, a find-first chain) — loses by splitting:
-        // measured on three designs, splitting the >64-bit trees alone costs
-        // 3-7% of the whole run, active or idle, while the narrow (<=64-bit)
-        // trees win.  The narrow side stays as it was.
+        // same variable (an lzc, a find-first chain) — loses by splitting,
+        // while a narrow (<=64-bit) one wins.
         if v.full_width > 64 && v.self_ref {
-            if exp {
-                eprintln!("[field_unfuse] explain off={o}: skip_self_ref");
-            }
             stats.skip_self_ref += 1;
-            continue;
-        }
-        // A wide constant lookup table (every write stores a literal): the
-        // packed RMWs it would retire were already folded away by the C
-        // compiler, so a split only adds field stores.  Measured next to the
-        // reduction trees above: leaving these packed is worth ~3% of a run.
-        if v.full_width > 64 && !v.nonconst_write {
-            if exp {
-                eprintln!("[field_unfuse] explain off={o}: skip_const_writes");
-            }
-            stats.skip_const_writes += 1;
             continue;
         }
         let footprint = value_size(native_bytes(v.full_width), use_4state) as isize;
         if in_dyn_span(o, o + footprint) {
-            if exp {
-                let hits: Vec<_> = c
-                    .dyn_spans
-                    .iter()
-                    .filter(|&&(s, e)| s < o + footprint && e > o)
-                    .collect();
-                eprintln!("[field_unfuse] explain off={o}: skip_dyn_span hits={hits:?}");
-            }
             stats.skip_dyn_span += 1;
             continue;
         }
@@ -910,20 +794,14 @@ pub fn run(
             }
         }
         if fields.len() < 2 {
-            if exp {
-                eprintln!("[field_unfuse] explain off={o}: skip_few_fields fields={fields:?}");
-            }
             stats.skip_few_fields += 1;
             continue;
         }
         if fields.iter().any(|&(lo, hi)| hi - lo + 1 > 64) {
-            if exp {
-                eprintln!("[field_unfuse] explain off={o}: skip_wide_field fields={fields:?}");
-            }
             stats.skip_wide_field += 1;
             continue;
         }
-        // Every spanning read must gather at most `gather_limit` fields.
+        // Every spanning read must gather at most `GATHER_LIMIT` fields.
         for &(msb, lsb) in &v.read_ranges {
             if fields.iter().any(|&(lo, hi)| lo <= lsb && msb <= hi) {
                 continue;
@@ -932,14 +810,7 @@ pub fn run(
                 .iter()
                 .filter(|&&(lo, hi)| lo <= msb && lsb <= hi)
                 .count();
-            if n > gather_limit {
-                if exp {
-                    eprintln!(
-                        "[field_unfuse] explain off={o}: skip_gather read=({msb},{lsb}) \
-                         fields_touched={n}/{} fields={fields:?}",
-                        fields.len()
-                    );
-                }
+            if n > GATHER_LIMIT {
                 if diag() {
                     eprintln!(
                         "[field_unfuse] skip_gather off={o} w={} read=({msb},{lsb}) \
@@ -951,9 +822,6 @@ pub fn run(
                 stats.skip_gather += 1;
                 continue 'var;
             }
-        }
-        if exp {
-            eprintln!("[field_unfuse] explain off={o}: SPLIT fields={fields:?}");
         }
         let split = SplitVar {
             fields: fields
@@ -974,14 +842,8 @@ pub fn run(
         if diag() {
             eprintln!("[field_unfuse] no candidates: {stats:?}");
         }
-        return (stats, Vec::new());
+        return stats;
     }
-    let mut field_offsets: Vec<isize> = map
-        .values()
-        .flat_map(|sv| sv.fields.iter().map(|&(_, _, off, _)| off))
-        .collect();
-    field_offsets.sort_unstable();
-
     let mut rw = Rewriter {
         map: &map,
         stats: &mut stats,
@@ -1003,24 +865,22 @@ pub fn run(
         );
         eprintln!("[field_unfuse] {stats:?}");
     }
-    (stats, field_offsets)
+    stats
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::statement::ProtoTbMethodKind;
-    use crate::ir::{ExpressionContext, ProtoExpression};
     use veryl_parser::resource_table::StrId;
 
-    fn comb_read(off: isize, w: usize) -> ProtoExpression {
-        ProtoExpression::Variable {
+    fn comb_read(off: isize, w: usize) -> sir::Expression {
+        sir::Expression::Variable {
             var_offset: VarOffset::Comb(off),
             select: None,
             dynamic_select: None,
             width: w,
             var_full_width: w,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: w,
                 signed: false,
             },
@@ -1032,9 +892,9 @@ mod tests {
     /// variable splits out from under the baked interpreter offset.
     #[test]
     fn tb_method_args_poison_their_reads() {
-        let stmt = ProtoStatement::TbMethodCall {
+        let stmt = sir::Statement::TbMethodCall {
             inst: StrId::default(),
-            method: ProtoTbMethodKind::FileWrite {
+            method: sir::TbMethodKind::FileWrite {
                 format_str: "%x".into(),
                 args: vec![comb_read(0x10, 96)],
             },

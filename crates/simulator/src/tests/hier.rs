@@ -209,17 +209,16 @@ fn outputs(sim: &mut Simulator) -> Vec<Value> {
     v
 }
 
-fn check_seeds(seeds: std::ops::Range<u64>, use_4state: bool, chunk_mass: Option<usize>) {
+fn check_seeds(seeds: std::ops::Range<u64>, use_4state: bool) {
     let flat = Config {
         use_jit: true,
         use_4state,
         ..Default::default()
     };
-    check_seeds_with(seeds, flat, chunk_mass);
+    check_seeds_with(seeds, flat);
 }
 
-fn check_seeds_with(seeds: std::ops::Range<u64>, flat: Config, chunk_mass: Option<usize>) {
-    crate::ir::hier::CHUNK_MASS.with(|m| m.set(chunk_mass));
+fn check_seeds_with(seeds: std::ops::Range<u64>, flat: Config) {
     let mut engaged = 0;
     let n = seeds.end - seeds.start;
     for seed in seeds {
@@ -237,17 +236,10 @@ fn check_seeds_with(seeds: std::ops::Range<u64>, flat: Config, chunk_mass: Optio
         if b.hier_shared_blocks > 0 {
             engaged += 1;
             // A root of class calls must still land as compiled cells.
-            if flat.aot_c {
-                let root = b.dataflow.as_ref().and_then(|d| d.root_set());
-                assert!(
-                    root.is_some_and(|r| r.cell.get().is_some()),
-                    "seed {seed}: no AOT-C root cells\n{code}"
-                );
-                assert!(
-                    !b.hier_runs.is_empty()
-                        && b.hier_runs.iter().flatten().all(|r| r.cells.aot_landed()),
-                    "seed {seed}: no AOT-C template cells\n{code}"
-                );
+            if flat.use_jit && crate::tests::native_on() {
+                let root = b.dataflow.as_ref().and_then(|d| d.root.as_ref());
+                assert!(root.is_some(), "seed {seed}: no root cells\n{code}");
+                assert!(!b.hier_runs.is_empty(), "seed {seed}: no runs\n{code}");
             }
         }
         let mut sa = Simulator::new(a, None);
@@ -282,64 +274,307 @@ fn check_seeds_with(seeds: std::ops::Range<u64>, flat: Config, chunk_mass: Optio
 
 #[test]
 fn hier_templates_match_flat_2state() {
-    check_seeds(0..48, false, None);
+    check_seeds(0..48, false);
+}
+
+/// The cells of a template may be cut along any grouping of its units.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn any_grouping_of_a_template_matches_flat() {
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    for seed in 0..4 {
+        TEST_MODE.set(Some(Mode::Random(seed)));
+        check_seeds(0..12, seed % 2 == 1);
+    }
+    TEST_MODE.set(None);
+}
+
+/// Instances independent of each other run a class together, and that changes
+/// no value.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn independent_instances_run_together() {
+    use crate::ir::run::hier::BATCHED;
+    if !crate::backend::lir::enabled() {
+        return;
+    }
+    let before = BATCHED.get();
+    check_seeds(0..8, false);
+    assert!(BATCHED.get() > before);
+}
+
+/// A cell driving one bit of a word of registers stores into the word
+/// without logging, so its class still goes on threads.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_cell_driving_a_bit_of_a_register_word_runs_on_threads() {
+    use crate::ir::run::hier::{BATCHED, POOLED};
+    use crate::sim_threads::{Pool, TEST_POOL};
+    if !crate::backend::lir::enabled() {
+        return;
+    }
+    const N: usize = 6;
+    let mut code = String::from(
+        "module Cell (
+    clk: input clock,
+    rst: input reset,
+    a: input logic<8>,
+    y: output logic<8>,
+    z: output logic<16>,
+) {
+    var v: logic<9>;
+    assign v[0] = ^a;
+    for j in 0..8: g {
+        always_ff {
+            if_reset { v[j + 1] = 0; }
+            else { v[j + 1] = v[j] ^ a[j]; }
+        }
+    }
+    assign y = v[8:1];
+    assign z = {v[7:0], a & v[8:1]};
+}
+module Top (
+    clk: input clock,
+    rst: input reset,
+    i: input logic<8>,
+",
+    );
+    for c in 0..N {
+        code += &format!("    y{c}: output logic<8>,\n    z{c}: output logic<16>,\n");
+    }
+    code += ") {\n";
+    for c in 0..N {
+        code += &format!("    inst c{c}: Cell (clk, rst, a: i + 8'd{c}, y: y{c}, z: z{c});\n");
+    }
+    code += "}\n";
+    let flat = Config {
+        use_jit: true,
+        ..Default::default()
+    };
+    let hier = Config {
+        hier_templates: Some(1),
+        ..flat.clone()
+    };
+    let run = |config: &Config| {
+        let mut sim = Simulator::new(analyze_top(&code, config, "Top").unwrap(), None);
+        assert_eq!(
+            sim.ir.hier_shared_blocks > 0,
+            config.hier_templates.is_some()
+        );
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        let mut seen = Vec::new();
+        for x in [3u64, 3, 0x81, 0xff, 0, 7] {
+            sim.set("i", Value::new(x, 8, false));
+            sim.step(&clk);
+            for c in 0..N {
+                seen.push(sim.get(&format!("y{c}")).unwrap());
+                seen.push(sim.get(&format!("z{c}")).unwrap());
+            }
+        }
+        seen
+    };
+    let expected = run(&flat);
+    let before = BATCHED.get();
+    assert_eq!(run(&hier), expected);
+    assert!(BATCHED.get() > before);
+    let Some(pool) = Pool::start(3) else {
+        return;
+    };
+    TEST_POOL.set(Some(pool));
+    let before = POOLED.get();
+    assert_eq!(run(&hier), expected);
+    TEST_POOL.set(None);
+    assert!(POOLED.get() > before);
+}
+
+/// A cell that does not compile is interpreted for each instance, and the
+/// cells around it still run as code.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_template_cell_that_does_not_compile_is_interpreted() {
+    if !crate::backend::lir::enabled() {
+        return;
+    }
+    const N: usize = 3;
+    let mut code = String::from(
+        "module DivCell (
+    clk: input clock,
+    rst: input reset,
+    a: input logic<200>,
+    y: output logic<200>,
+    z: output logic<200>,
+) {
+    var r: logic<200>;
+    var d: logic<200>;
+    always_ff {
+        if_reset { r = 1; } else { r += a; }
+    }
+    assign d = (r + a) / (a | 1);
+    assign y = d ^ r;
+    assign z = d + a;
+}
+module DivTop (
+    clk: input clock,
+    rst: input reset,
+    i: input logic<200>,
+",
+    );
+    for c in 0..N {
+        code += &format!("    y{c}: output logic<200>,\n    z{c}: output logic<200>,\n");
+    }
+    code += ") {\n";
+    for c in 0..N {
+        code += &format!("    inst c{c}: DivCell (clk, rst, a: i + 200'd{c}, y: y{c}, z: z{c});\n");
+    }
+    code += "}\n";
+    let run = |hier_templates: Option<usize>| {
+        let config = Config {
+            use_jit: true,
+            hier_templates,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(analyze_top(&code, &config, "DivTop").unwrap(), None);
+        if hier_templates.is_some() {
+            let space = sim.ir.dataflow.as_ref().expect("cells");
+            let of = &space.templates[0].jit;
+            assert_eq!(of.interp.len(), 1);
+            assert!(of.loops.is_empty());
+        }
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        let mut seen = Vec::new();
+        for x in [3u64, 3, 0, 0x1234_5678_9abc, 7, 7, 1] {
+            sim.set("i", Value::new(x, 200, false));
+            sim.step(&clk);
+            for c in 0..N {
+                seen.push(sim.get(&format!("y{c}")).unwrap());
+                seen.push(sim.get(&format!("z{c}")).unwrap());
+            }
+        }
+        seen
+    };
+    assert_eq!(run(Some(1)), run(None));
+}
+
+/// Only data orders the calls of different instances: the block `c1`
+/// reads shares `w` with the statement `c2` drives, so keeping the two in the
+/// order of the list would close a loop and put both into one cell.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn calls_of_apart_instances_stay_in_cells_of_their_own() {
+    if !crate::backend::lir::enabled() {
+        return;
+    }
+    let code = r#"
+    module Cell (
+        clk: input  clock   ,
+        rst: input  reset   ,
+        a  : input  logic<8>,
+        y  : output logic<8>,
+    ) {
+        var r: logic<8>;
+        always_ff {
+            if_reset { r = 1; } else { r += a; }
+        }
+        assign y = r ^ a;
+    }
+    module Top (
+        clk: input  clock    ,
+        rst: input  reset    ,
+        i  : input  logic<8> ,
+        o  : output logic<24>,
+    ) {
+        var y0: logic<8> ;
+        var y1: logic<8> ;
+        var y2: logic<8> ;
+        var y3: logic<8> ;
+        var y4: logic<8> ;
+        var w : logic<16>;
+        inst c0: Cell (clk, rst, a: i, y: y0);
+        var p : logic<8> ;
+        always_comb {
+            if i[0] {
+                w[7:0] = y0 + 1;
+                p      = y0;
+            } else {
+                w[7:0] = y0;
+                p      = 3;
+            }
+        }
+        inst c1: Cell (clk, rst, a: p, y: y1);
+        inst c3: Cell (clk, rst, a: i + 3, y: y3);
+        inst c4: Cell (clk, rst, a: y3, y: y4);
+        inst c2: Cell (clk, rst, a: y4, y: y2);
+        assign w[15:8] = y2 + 1;
+        assign o = {w, y1};
+    }
+    "#;
+    let run = |hier_templates: Option<usize>| {
+        let config = Config {
+            use_jit: true,
+            hier_templates,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(analyze_top(code, &config, "Top").unwrap(), None);
+        if hier_templates.is_some() {
+            let root = sim.ir.dataflow.as_ref().and_then(|d| d.root.as_ref());
+            assert!(root.expect("cells").jit.interp.is_empty());
+        }
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        [3u64, 3, 0, 0x81, 0xff, 7].map(|x| {
+            sim.set("i", Value::new(x, 8, false));
+            sim.step(&clk);
+            sim.get("o").unwrap()
+        })
+    };
+    assert_eq!(run(Some(1)), run(None));
 }
 
 #[test]
 fn hier_templates_match_flat_4state() {
-    check_seeds(48..80, true, None);
+    check_seeds(48..80, true);
 }
 
 #[test]
-fn hier_templates_match_flat_small_chunks() {
-    check_seeds(80..128, false, Some(2));
+fn templates_no_marks_can_lead_match_flat() {
+    crate::ir::opt::dataflow::DECLINE.set(true);
+    check_seeds(80..128, false);
+    crate::ir::opt::dataflow::DECLINE.set(false);
 }
 
-/// The root's AOT-C cells run the template classes through a callback.
+/// The instances of a template call one shared body of the native backend.
+#[cfg(not(target_family = "wasm"))]
 #[test]
-fn hier_templates_match_flat_aot_c() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
+fn hier_templates_match_flat_native_events() {
+    use crate::backend::shared_events::BUILT;
+    if !crate::backend::lir::enabled() {
         return;
     }
-    let flat = Config {
-        use_jit: true,
-        aot_c: true,
-        aot_c_async: false,
-        aot_c_min_stmts: 0,
-        ..Default::default()
-    };
-    check_seeds_with(128..136, flat, None);
-}
-
-/// The instances of a template call one shared AOT-C event body.
-#[test]
-fn hier_templates_match_flat_aot_c_events() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
+    for (seeds, use_4state) in [(152..176, false), (176..188, true)] {
+        let flat = Config {
+            use_jit: true,
+            use_4state,
+            ..Default::default()
+        };
+        let before = BUILT.get();
+        check_seeds_with(seeds.clone(), flat.clone());
+        check_nested(seeds.start + 200..seeds.start + 206, flat);
+        assert!(BUILT.get() > before, "no event called a shared body");
     }
-    let flat = Config {
-        use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_min_stmts: 0,
-        ..Default::default()
-    };
-    crate::backend::aot_c::emit::take_event_sources();
-    check_seeds_with(136..152, flat, None);
-    assert!(
-        crate::backend::aot_c::emit::take_event_sources()
-            .iter()
-            .any(|s| s.contains("veryl_tev_")),
-        "no event called a shared template body"
-    );
 }
 
 /// A shared event body storing a wide value into comb storage marks its
 /// readers when only bytes past the first one change.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_shared_event_body_marks_a_wide_store_changing_its_upper_bytes() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
+    use crate::backend::shared_events::BUILT;
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -380,27 +615,18 @@ fn a_shared_event_body_marks_a_wide_store_changing_its_upper_bytes() {
     "#;
     let flat = Config {
         use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_min_stmts: 0,
         ..Default::default()
     };
     let hier = Config {
         hier_templates: Some(1),
         ..flat.clone()
     };
-    crate::backend::aot_c::emit::take_event_sources();
+    let before = BUILT.get();
     let mut sims: Vec<Simulator> = [&flat, &hier]
         .into_iter()
         .map(|c| Simulator::new(analyze_top(code, c, "Top").unwrap(), None))
         .collect();
-    assert!(
-        crate::backend::aot_c::emit::take_event_sources()
-            .iter()
-            .any(|s| s.contains("veryl_tev_")),
-        "no event called a shared template body"
-    );
+    assert!(BUILT.get() > before, "no event called a shared body");
     let ports = ["y0", "y1", "y2", "y3", "z"];
     for sim in sims.iter_mut() {
         let clk = sim.get_clock("clk").unwrap();
@@ -419,9 +645,6 @@ fn a_shared_event_body_marks_a_wide_store_changing_its_upper_bytes() {
     }
 }
 
-/// A parent of template classes rebuilt from the same inputs finds its
-/// dataflow cells by those inputs: the class calls do not keep it from the
-/// index.
 /// Tests building in parallel share one conversion of a template instead of
 /// each converting it.
 #[test]
@@ -449,7 +672,7 @@ fn parallel_tests_share_one_template_conversion() {
                         .spawn_scoped(s, move || {
                             veryl_parser::resource_table::import_tables(resources);
                             veryl_parser::text_table::import_tables(texts);
-                            crate::backend::inst::HIER_CLAIM_STALL
+                            crate::ir::convert::reuse::HIER_CLAIM_STALL
                                 .with(|d| d.set(std::time::Duration::from_millis(200)));
                             session.build_ir(top).unwrap().hier_shared_blocks > 0
                         })
@@ -466,45 +689,6 @@ fn parallel_tests_share_one_template_conversion() {
         break;
     }
     assert!(checked, "no seed built a template");
-}
-
-#[test]
-fn a_rebuilt_template_parent_loads_its_cells_without_emitting() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    let config = Config {
-        use_jit: true,
-        aot_c: true,
-        aot_c_async: false,
-        aot_c_min_stmts: 0,
-        hier_templates: Some(1),
-        ..Default::default()
-    };
-    crate::backend::aot_c::emit::set_test_aot_index(true);
-    let mut checked = false;
-    for seed in 128..136 {
-        let code = emit(&generate(seed));
-        crate::backend::aot_c::emit::take_dataflow_emits();
-        let first = analyze_top(&code, &config, "Top").unwrap();
-        let emitted = crate::backend::aot_c::emit::take_dataflow_emits();
-        if first.hier_shared_blocks == 0 || emitted == 0 {
-            continue;
-        }
-        crate::ir::opt::dataflow::cache_clear();
-        let second = analyze_top(&code, &config, "Top").unwrap();
-        assert_eq!(
-            crate::backend::aot_c::emit::take_dataflow_emits(),
-            0,
-            "seed {seed}: the rebuild emitted its dataflow again\n{code}"
-        );
-        let root = second.dataflow.as_ref().and_then(|d| d.root_set());
-        assert!(root.is_some_and(|r| r.cell.get().is_some()), "seed {seed}");
-        checked = true;
-        break;
-    }
-    crate::backend::aot_c::emit::set_test_aot_index(false);
-    assert!(checked, "no seed built a parent of template classes");
 }
 
 /// A template's async reset, derived inside the parent, asserts with the
@@ -967,17 +1151,6 @@ fn specializations_differing_in_a_value_parameter_share_a_template() {
         ..Default::default()
     };
     assert_eq!(compare_named(code, jit, &["Port"], &["q"], &inputs), (1, 3));
-    if crate::tests::aot_c_loads() {
-        let aot = Config {
-            use_jit: true,
-            aot_c: true,
-            aot_c_event: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        };
-        assert_eq!(compare_named(code, aot, &["Port"], &["q"], &inputs), (1, 3));
-    }
 }
 
 /// A parameter that shapes the code keeps each specialization to itself,
@@ -1042,44 +1215,33 @@ fn two_templates_keep_their_own_runs() {
     "#;
     let top: veryl_parser::resource_table::StrId = "Top".into();
     let air_ir = analyze_air(code);
-    let mut configs = vec![Config {
+    let base = Config {
         use_jit: true,
         ..Default::default()
-    }];
-    if crate::tests::aot_c_loads() {
-        configs.push(Config {
-            use_jit: true,
-            aot_c: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        });
-    }
-    for base in configs {
-        let build = |named: &[&str]| {
-            let config = Config {
-                shared_modules: named.iter().map(|s| s.to_string()).collect(),
-                ..base.clone()
-            };
-            crate::ir::BuildSession::new(&air_ir, &config, &[top])
-                .build_ir(top)
-                .unwrap()
+    };
+    let build = |named: &[&str]| {
+        let config = Config {
+            shared_modules: named.iter().map(|s| s.to_string()).collect(),
+            ..base.clone()
         };
-        let shared = build(&["Inc", "Mix"]);
-        assert!(shared.hier_shared_blocks > 0);
-        let mut flat = Simulator::new(build(&[]), None);
-        let mut sim = Simulator::new(shared, None);
-        let mut rng = Rng(7);
-        for step in 0..16 {
-            let (i, j) = (rng.next() & 0xff, rng.next() & 0xff);
-            for s in [&mut flat, &mut sim] {
-                s.set("i", Value::new(i, 8, false));
-                s.set("j", Value::new(j, 8, false));
-                s.step(&Event::clock(VarId::SYNTHETIC));
-            }
-            for name in ["o", "p", "q"] {
-                assert_eq!(sim.get(name), flat.get(name), "{name} step {step} {base:?}");
-            }
+        crate::ir::BuildSession::new(&air_ir, &config, &[top])
+            .build_ir(top)
+            .unwrap()
+    };
+    let shared = build(&["Inc", "Mix"]);
+    assert!(shared.hier_shared_blocks > 0);
+    let mut flat = Simulator::new(build(&[]), None);
+    let mut sim = Simulator::new(shared, None);
+    let mut rng = Rng(7);
+    for step in 0..16 {
+        let (i, j) = (rng.next() & 0xff, rng.next() & 0xff);
+        for s in [&mut flat, &mut sim] {
+            s.set("i", Value::new(i, 8, false));
+            s.set("j", Value::new(j, 8, false));
+            s.step(&Event::clock(VarId::SYNTHETIC));
+        }
+        for name in ["o", "p", "q"] {
+            assert_eq!(sim.get(name), flat.get(name), "{name} step {step} {base:?}");
         }
     }
 }
@@ -1279,24 +1441,6 @@ fn nested_templates_match_flat_4state() {
     );
 }
 
-#[test]
-fn nested_templates_match_flat_aot_c_events() {
-    if !crate::tests::dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    check_nested(
-        248..256,
-        Config {
-            use_jit: true,
-            aot_c: true,
-            aot_c_event: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        },
-    );
-}
-
 /// A named module instantiating itself is shared at its outermost level only:
 /// a nested specialization of the group being converted would wait on that
 /// conversion.
@@ -1458,4 +1602,463 @@ fn nested_template_async_reset_from_parent_net() {
         sim.step(&clk);
         assert_eq!(sim.get("q").unwrap(), Value::new(0, 4, false), "{named:?}");
     }
+}
+
+/// A session starts from the plan of an earlier one with templates in it, and
+/// finds all of its code; one that named a module in vain is not kept.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_kept_plan_holds_templates() {
+    use crate::backend::code_cache::{TEST_DIR, USES};
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_hier_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    let run = |ir| {
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        let mut rng = Rng(5);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            for k in 0..TOP_IN {
+                sim.set(&format!("i{k}"), Value::new(rng.next() & 0xff, 8, false));
+            }
+            sim.step(&clk);
+            seen.push(outputs(&mut sim));
+        }
+        seen
+    };
+    let (mut shared, mut regrouped) = (0, 0);
+    // Designs no other test builds: the cells one has made at the moment are
+    // shared, and a plan without its own is not kept.
+    for seed in 1000..1012 {
+        let code = emit(&generate(seed));
+        let air_ir = analyze_air(&code);
+        let build = |config: &Config| {
+            crate::backend::cells::cache_clear();
+            let mut session = crate::ir::BuildSession::new(&air_ir, config, &[top]);
+            session.keep_plans(String::new(), format!("seed {seed}"));
+            let built = session.build_ir(top).unwrap();
+            (built, session.kept_plans_used())
+        };
+        let config = Config {
+            use_jit: true,
+            hier_templates: Some(1),
+            ..Default::default()
+        };
+        let (first, used) = build(&config);
+        assert_eq!(used, 0, "seed {seed}");
+        let blocks = first.hier_shared_blocks;
+        shared += (blocks > 0) as usize;
+        let expected = run(first);
+        let saved = USES.get().1;
+        let (second, used) = build(&config);
+        assert_eq!(used, 1, "seed {seed}");
+        assert_eq!(second.hier_shared_blocks, blocks, "seed {seed}");
+        assert_eq!(run(second), expected, "seed {seed}\n{code}");
+        assert_eq!(USES.get().1, saved, "seed {seed}: compiled again\n{code}");
+        // The cells a run asked for are used without planning the rest anew.
+        let cells = |ir: &Ir| {
+            ir.hier_runs
+                .iter()
+                .flatten()
+                .map(|r| r.cells.clone())
+                .next()
+        };
+        TEST_MODE.set(Some(Mode::Shuffle(seed)));
+        let (other, _) = build(&config);
+        TEST_MODE.set(None);
+        if let Some(old) = cells(&other)
+            && let Some(regroup) = &old.source.regroup
+            && let Some(better) = regroup.better(&[], None)
+        {
+            better.save();
+            for _ in 0..2 {
+                let (ir, used) = build(&config);
+                assert_eq!(used, 1, "seed {seed}");
+                let now = cells(&ir).unwrap().source.regroup.clone().unwrap();
+                assert_eq!(now.cell, better.cell, "seed {seed}");
+                assert_eq!(run(ir), expected, "seed {seed} regrouped\n{code}");
+            }
+            regrouped += (better.cell != regroup.cell) as usize;
+        }
+        let in_vain = Config {
+            hier_templates: None,
+            shared_modules: vec!["Nowhere".to_string()],
+            ..config
+        };
+        for _ in 0..2 {
+            assert_eq!(build(&in_vain).1, 0, "seed {seed}");
+        }
+    }
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(shared > 6, "templates in only {shared} designs");
+    assert!(regrouped > 3, "other cells in only {regrouped} designs");
+}
+
+/// Builds of a design edited over and over follow the choices of the one
+/// before, and simulate as a build from nothing does.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_edited_design_follows_its_last_build() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::comb::ordered::TAKEN;
+    use crate::ir::keep::last_build::{FOLLOWED, REUSED};
+    use crate::ir::opt::regroup::{Mode, TEST_MODE};
+    if !crate::tests::native_on() {
+        return;
+    }
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_edit_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    let run = |ir| {
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        let mut rng = Rng(5);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            for k in 0..TOP_IN {
+                sim.set(&format!("i{k}"), Value::new(rng.next() & 0xff, 8, false));
+            }
+            sim.step(&clk);
+            seen.push(outputs(&mut sim));
+        }
+        seen
+    };
+    let mut taken = [0; 2];
+    for seed in 2000..2010 {
+        let mut rng = Rng(seed | 1);
+        let mut design = generate(seed);
+        let mut added: Vec<String> = Vec::new();
+        let mut counted = String::from("y0");
+        // The wiring has no loop as long as an output depends on no more.
+        let most = design.cell.deps();
+        for step in 0..10 {
+            if step > 0 {
+                let n = design.cell.temps.len();
+                match rng.below(8) {
+                    0 => design.cell.temps[rng.below(n)].0.0 = rng.below(4),
+                    1 => {
+                        let mut operand = || rng.below(IN + n);
+                        let (l, r) = (operand(), operand());
+                        design.cell.temps.push(((rng.below(4), l, r), None));
+                    }
+                    2 => drop(added.pop()),
+                    // Orders the instances another way.
+                    6 | 7 => {
+                        let (k, j) = (rng.below(n), rng.below(OUT));
+                        let temp = design.cell.temps[k].0;
+                        let out = design.cell.outs[j];
+                        for _ in 0..8 {
+                            design.cell.temps[k].0.1 = rng.below(IN + k);
+                            design.cell.outs[j] = rng.below(n);
+                            let now = design.cell.deps();
+                            if now.iter().zip(&most).all(|(a, b)| a & !b == 0) {
+                                break;
+                            }
+                            design.cell.temps[k].0 = temp;
+                            design.cell.outs[j] = out;
+                        }
+                    }
+                    // Only a register reads it, which so far may have had no
+                    // place of its own.
+                    3 | 4 => counted = format!("t{}", rng.below(n)),
+                    // A register, and a reader of it ahead of the others.
+                    _ => added.push(format!("a{}", rng.below(IN))),
+                }
+            }
+            let mut code = emit(&design);
+            code = code.replacen("q = q + y0;", &format!("q = q + {counted};"), 1);
+            for (k, a) in added.iter().enumerate() {
+                let new = format!(
+                    "    var e{k}: logic<8>;\n    always_ff {{\n        if_reset {{ e{k} = 0; }}\n        else {{ e{k} = e{k} + {a}; }}\n    }}\n    var u: logic<8>;\n"
+                );
+                code = code.replacen("    var u: logic<8>;\n", &new, 1);
+                code = code.replacen(
+                    "u = a0 + 8'd1;",
+                    &format!("u = a0 + 8'd1;\n        u = u ^ e{k};"),
+                    1,
+                );
+            }
+            let ir = analyze_air(&code);
+            for (flat, hier_templates) in [Some(1), None].into_iter().enumerate() {
+                let config = Config {
+                    use_jit: true,
+                    hier_templates,
+                    ..Default::default()
+                };
+                let before = TAKEN.get();
+                let build = |kept: bool, mode: Option<Mode>| {
+                    crate::backend::cells::cache_clear();
+                    TEST_MODE.set(mode);
+                    let mut session = crate::ir::BuildSession::new(&ir, &config, &[top]);
+                    if kept {
+                        session.keep_plans(format!("{seed}"), code.clone());
+                    }
+                    let built = session.build_ir(top).unwrap();
+                    TEST_MODE.set(None);
+                    run(built)
+                };
+                let expected = build(false, None);
+                // Every other step starts from cells a run might have chosen.
+                let mode = (step % 2 == 0).then_some(Mode::Shuffle(seed + step));
+                assert_eq!(
+                    build(true, mode),
+                    expected,
+                    "seed {seed} step {step}\n{code}"
+                );
+                taken[flat] += TAKEN.get() - before;
+            }
+        }
+    }
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (storage, cells) = FOLLOWED.get();
+    assert!(storage > 1000, "only {storage} variables stayed");
+    assert!(cells > 1000, "only {cells} units kept their cells");
+    assert!(taken.iter().all(|&n| n > 10), "only {taken:?} orders taken");
+    assert!(REUSED.get() > 300, "only {} functions reused", REUSED.get());
+    let patched = crate::ir::comb::ordered::PATCHED.get();
+    assert!(patched > 10, "only {patched} orders patched");
+    let templates = crate::ir::comb::ordered::TEMPLATES.get();
+    assert!(templates > 10, "only {templates} orders of templates taken");
+}
+
+/// An edit in a template that ties one instance to another needs another
+/// order, though the logic around the instances is the same.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_template_reading_more_is_ordered_anew() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::comb::ordered::TAKEN;
+    if !crate::tests::native_on() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("veryl_reorder_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    let config = Config {
+        use_jit: true,
+        hier_templates: Some(1),
+        ..Default::default()
+    };
+    let before = TAKEN.get();
+    // `(what y is, what is added to q, o after one clock, orders taken)`.
+    let steps = [
+        ("q", "a", 2, 0),
+        ("q", "a + 8'd1", 3, 1),
+        ("q + a", "a", 24, 1),
+        ("a + q", "a", 24, 2),
+    ];
+    for (y, add, o, taken) in steps {
+        let code = format!(
+            "module Cell (clk: input clock, rst: input reset, a: input logic<8>, y: output logic<8>) {{
+                var q: logic<8>;
+                var p: logic<8>;
+                always_ff {{ if_reset {{ q = 1; }} else {{ q = q + {add}; }} }}
+                assign p = {y};
+                assign y = p;
+            }}
+            module Top (clk: input clock, rst: input reset, i: input logic<8>, o: output logic<8>) {{
+                var w: logic<8>;
+                inst c0: Cell (clk, rst, a: w, y: o);
+                inst c1: Cell (clk, rst, a: i, y: w);
+            }}"
+        );
+        let ir = analyze_air(&code);
+        crate::backend::cells::cache_clear();
+        let mut session = crate::ir::BuildSession::new(&ir, &config, &[top]);
+        session.keep_plans("reorder".into(), code.clone());
+        let mut sim = Simulator::new(session.build_ir(top).unwrap(), None);
+        assert_eq!(session.hier_conversions(), 1);
+        let (clk, rst) = (sim.get_clock("clk").unwrap(), sim.get_reset("rst").unwrap());
+        sim.step_reset(&clk, &rst);
+        sim.set("i", Value::new(7, 8, false));
+        sim.step(&clk);
+        assert_eq!(sim.get("o"), Some(Value::new(o, 8, false)), "{y}, {add}");
+        assert_eq!(TAKEN.get() - before, taken, "{y}, {add}");
+    }
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A template's cell that an edit leaves alone may gain a reader, which its
+/// code of the last build knows nothing of.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_template_cell_marks_a_reader_an_edit_added() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::ir::keep::last_build::REUSED;
+    if !crate::tests::native_on() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("veryl_reader_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    let config = Config {
+        use_jit: true,
+        hier_templates: Some(1),
+        ..Default::default()
+    };
+    let mut reused = Vec::new();
+    // Whether `z` reads `p`, and its values.
+    for (k, reads) in [("b", false), ("(b ^ p)", true)] {
+        let many = |f: &dyn Fn(usize) -> String| (0..12).map(f).collect::<String>();
+        let code = format!(
+            "module Cell (clk: input clock, rst: input reset, a: input logic<32>, b: input logic<32>, y: output logic<32>, z: output logic<32>) {{
+                var p: logic<32>;
+                {}
+                assign p = a * a;
+                always_comb {{ y = p; {} }}
+                always_comb {{ z = {k}; {} }}
+            }}
+            module Top (clk: input clock, rst: input reset, a: input logic<32>, b: input logic<32>, y0: output logic<32>, z0: output logic<32>, y1: output logic<32>, z1: output logic<32>) {{
+                inst c0: Cell (clk, rst, a, b, y: y0, z: z0);
+                inst c1: Cell (clk, rst, a: b, b: b, y: y1, z: z1);
+                {}
+            }}",
+            many(&|i| format!("var ra{i}: logic<32>; var rb{i}: logic<32>; always_ff {{ if_reset {{ ra{i} = {i}; rb{i} = {i}; }} else {{ ra{i} = ra{i}; rb{i} = rb{i}; }} }}\n")),
+            many(&|i| format!("if ra{i} == 32'd77 {{ y = y * ra{i} + p; }} ")),
+            many(&|i| format!("if rb{i} == 32'd77 {{ z = z * rb{i} + b; }} ")),
+            // Nothing happens here, so that few cells run in a settle.
+            (0..40).map(|i| format!("var y_{i}: logic<32>; var z_{i}: logic<32>; inst idle_{i}: Cell (clk, rst, a: b, b: b, y: y_{i}, z: z_{i});\n")).collect::<String>(),
+        );
+        let ir = analyze_air(&code);
+        crate::backend::cells::cache_clear();
+        let before = REUSED.get();
+        let mut session = crate::ir::BuildSession::new(&ir, &config, &[top]);
+        session.keep_plans("reader".into(), code.clone());
+        let mut sim = Simulator::new(session.build_ir(top).unwrap(), None);
+        assert_eq!(session.hier_conversions(), 1);
+        reused.push(REUSED.get() - before);
+        let (clk, rst) = (sim.get_clock("clk").unwrap(), sim.get_reset("rst").unwrap());
+        sim.step_reset(&clk, &rst);
+        sim.set("b", Value::new(9, 32, false));
+        // The first settles run every cell.
+        for a in 0..200u64 {
+            // No clock, whose registers would run the reader too.
+            sim.set("a", Value::new(a, 32, false));
+            sim.ensure_comb_updated();
+            let z = if reads { 9 ^ (a * a) } else { 9 };
+            assert_eq!(sim.get("y0"), Some(Value::new(a * a, 32, false)), "{k}");
+            assert_eq!(sim.get("z0"), Some(Value::new(z, 32, false)), "{k}, {a}");
+        }
+    }
+    assert!(reused[1] > 0);
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each edit brings a reader of `w`, or moves the writer of one, that the
+/// order of the last build has no place for.
+#[test]
+fn an_edit_leaves_every_reader_its_value() {
+    use crate::backend::code_cache::TEST_DIR;
+    use crate::output_buffer;
+    if !crate::tests::native_on() {
+        return;
+    }
+    let sub = |body: &str| {
+        let ports = "clk: input clock, rst: input reset, a: input logic<8>, b: input logic<8>, \
+                     y: output logic<8>, z: output logic<8>, q: output logic<8>";
+        format!(
+            "module Sub ({ports}) {{ {body} }}
+            module Top ({ports}) {{ inst s: Sub (clk, rst, a, b, y, z, q); }}"
+        )
+    };
+    let reg = |w: &str, next: &str| {
+        sub(&format!(
+            "{w} assign z = a & b;
+            always_ff {{ if_reset {{ q = 0; }} else {{ {next} }} }}"
+        ))
+    };
+    let folded = "var w: logic<8>; assign w = a + b; assign y = w ^ 8'h55;";
+    let shown = |w: &str| {
+        let w = format!(
+            "var w: logic<8>; assign w = {w}; assign y = a ^ 8'h55;
+            always_comb {{ if a[0] {{ $display(\"%h\", w); }} }}"
+        );
+        reg(&w, "q = q + a;")
+    };
+    let step = |k: usize, from: &str| {
+        format!("always_comb {{ c{k} = {from} * b; if {from}[1] {{ c{k} = {from} + a; }} }}")
+    };
+    let chain = |w: &str| {
+        let steps: String = (1..4).map(|k| step(k, &format!("c{}", k - 1))).collect();
+        let w = format!(
+            "var c0: logic<8>; var c1: logic<8>; var c2: logic<8>; var c3: logic<8>;
+            var w: logic<8>; assign w = {w}; assign y = c3 ^ c2 ^ c1;
+            always_comb {{ if a[0] {{ $display(\"%h\", w); }} }}
+            {}{steps}",
+            step(0, "a")
+        );
+        reg(&w, "q = q + w;")
+    };
+    let field = "var w: logic<80>; assign w[7:0] = a + b; assign w[71:8] = 64'd0;
+        assign w[79:72] = w[7:0] ^ 8'h0f; assign y = w[79:72];";
+    let edits = [
+        [
+            reg(folded, "q = q + a;"),
+            reg(folded, "q = q + a; $display(\"%h\", w);"),
+        ],
+        [shown("a + b"), shown("a - b")],
+        [chain("a + b"), chain("c3 + b")],
+        [reg(field, "q = a;"), reg(field, "q = w[7:0];")],
+        [reg(field, "q = a;"), reg(field, "q = w[79:72];")],
+    ];
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_reader_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.set(Some(dir.clone()));
+    let top: veryl_parser::resource_table::StrId = "Top".into();
+    for (n, codes) in edits.iter().enumerate() {
+        for (code, use_4state) in codes.iter().flat_map(|c| [(c, false), (c, true)]) {
+            let ir = analyze_air(code);
+            let config = Config {
+                use_jit: true,
+                use_4state,
+                ..Default::default()
+            };
+            let run = |kept: bool| {
+                crate::backend::cells::cache_clear();
+                let mut session = crate::ir::BuildSession::new(&ir, &config, &[top]);
+                if kept {
+                    session.keep_plans(format!("reader{n}"), code.clone());
+                }
+                let mut sim = Simulator::new(session.build_ir(top).unwrap(), None);
+                output_buffer::enable();
+                let clk = sim.get_clock("clk").unwrap();
+                let rst = sim.get_reset("rst").unwrap();
+                sim.step_reset(&clk, &rst);
+                let mut rng = Rng(77);
+                let mut seen = Vec::new();
+                for _ in 0..12 {
+                    for p in ["a", "b"] {
+                        sim.set(p, Value::new((rng.next() >> 3) & 0xff, 8, false));
+                    }
+                    sim.step(&clk);
+                    seen.extend(["y", "z", "q"].map(|o| format!("{:?}", sim.get(o))));
+                }
+                (seen, output_buffer::take())
+            };
+            let fresh = run(false);
+            assert_eq!(run(true), fresh, "edit {n}, 4-state {use_4state}: {code}");
+        }
+    }
+    TEST_DIR.set(None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

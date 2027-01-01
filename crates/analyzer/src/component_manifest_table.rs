@@ -23,6 +23,11 @@ pub fn get(key: StrId) -> Option<Rc<ComponentManifest>> {
     TABLE.with(|f| f.borrow().get(&key).cloned())
 }
 
+/// Every manifest with its key.
+pub fn all() -> Vec<(StrId, Rc<ComponentManifest>)> {
+    TABLE.with(|f| f.borrow().iter().map(|(k, v)| (*k, v.clone())).collect())
+}
+
 pub fn clear() {
     TABLE.with(|f| f.borrow_mut().clear())
 }

@@ -25,6 +25,7 @@ use crate::symbol::SymbolKind;
 use crate::symbol_table;
 use crate::value::Value;
 use crate::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Most statement and expression nodes one peeled loop may emit, counting
 /// what nested bodies hold, so that the copies stay as small as a small
@@ -289,7 +290,7 @@ fn bound_reads_written(range: &ForRange, written: &HashSet<VarId>) -> bool {
 /// With `lets`, each iteration also reads a `let` it declares with a constant
 /// as that constant, so an index computed through one stays constant.  Only
 /// for a body whose assignments are blocking.
-pub fn lower_constant_loop_body(
+fn lower_constant_loop_body(
     context: &mut Context,
     stmts: &mut Vec<Statement>,
     statement_limit: usize,
@@ -413,6 +414,23 @@ pub fn lower_constant_loop_body(
     } else {
         false
     }
+}
+
+/// `lower_constant_loop_body` for the bodies of `functions`. Those without
+/// a loop stay shared.
+pub fn lower_function_loops(
+    context: &mut Context,
+    functions: &mut HashMap<VarId, Function>,
+    lets: bool,
+) -> bool {
+    let mut changed = false;
+    for body in functions.values_mut().flat_map(|x| &mut x.functions) {
+        if contains_for(&body.statements) {
+            let stmts = &mut Arc::make_mut(body).statements;
+            changed |= lower_constant_loop_body(context, stmts, usize::MAX, false, lets);
+        }
+    }
+    changed
 }
 
 /// Peels the decided loops of the `always_comb` declarations in `decls`, a

@@ -11,12 +11,15 @@
 //! with the same label vector across all instances form one class; ordering
 //! classes by that label keeps the parent's block graph acyclic.
 
-use crate::backend::registry::compile_chunks_parallel;
-use crate::backend::{ChunkArtifact, CompileCtx};
-use crate::ir::big_array::BigArrayFold;
-use crate::ir::context::Context;
-use crate::ir::statement::{CompiledBlockStatement, ProtoStatement};
+pub(crate) mod cells;
+
+use crate::ir::analysis::big_array::BigArrayFold;
+use crate::ir::comb::ordered::Ordered;
+use crate::ir::convert::context::Context;
+use crate::ir::keep::last_build::LastBuild;
+use crate::ir::sir;
 use crate::ir::variable::VarOffset;
+use crate::switches::Diag;
 use crate::{HashMap, HashSet};
 use daggy::petgraph::Graph;
 use daggy::petgraph::algo::tarjan_scc;
@@ -34,10 +37,10 @@ pub(crate) struct HierSummary {
     dynamic_reads: Vec<(bool, isize, isize, usize)>,
     dynamic_writes: Vec<(VarOffset, isize, usize)>,
     pub(crate) mass: usize,
-    dep_ins: Vec<crate::ir::deps::Dep>,
-    dep_outs: Vec<crate::ir::deps::Dep>,
-    range_reads: Vec<crate::ir::opt::event_gate::Range>,
-    range_writes: Vec<crate::ir::opt::event_gate::Range>,
+    dep_ins: Vec<crate::ir::analysis::deps::Dep>,
+    dep_outs: Vec<crate::ir::analysis::deps::Dep>,
+    range_reads: Vec<crate::ir::opt::ranges::Range>,
+    range_writes: Vec<crate::ir::opt::ranges::Range>,
     pub(crate) write_spans: Vec<(isize, isize)>,
     pub(crate) dynamic_spans: Vec<(isize, isize)>,
 }
@@ -59,12 +62,12 @@ fn dedup_offsets(mut v: Vec<VarOffset>) -> Vec<VarOffset> {
 }
 
 impl HierSummary {
-    pub(crate) fn new(stmts: &[ProtoStatement]) -> Self {
+    pub(crate) fn new(stmts: &[sir::Statement], planes: usize) -> Self {
         let none = BigArrayFold::default();
         let (mut ins, mut outs) = (Vec::new(), Vec::new());
         let mut arrays = BigArrayFold::default();
         let (mut dyn_reads, mut dyn_writes) = (Vec::new(), Vec::new());
-        let mut deps = crate::ir::deps::StmtDeps::default();
+        let mut deps = crate::ir::analysis::deps::StmtDeps::default();
         let (mut r_reads, mut r_writes) = (Vec::new(), Vec::new());
         let (mut base_ins, mut base_outs) = (Vec::new(), Vec::new());
         let mut mass = 0;
@@ -73,17 +76,17 @@ impl HierSummary {
             st.collect_big_arrays(&mut arrays);
             st.gather_dynamic_read_ranges(&mut dyn_reads);
             st.gather_dynamic_write_spans(&mut dyn_writes);
-            crate::ir::deps::collect_stmt_deps(st, &mut deps);
-            crate::ir::opt::event_gate::stmt_ranges(st, &mut r_reads, &mut r_writes);
+            crate::ir::analysis::deps::collect_stmt_deps(st, &mut deps);
+            crate::ir::opt::ranges::stmt_ranges(st, planes, &mut r_reads, &mut r_writes);
             st.gather_variable_offsets(&mut base_ins, &mut base_outs);
             mass += st.statement_mass();
         }
         let mut write_spans = Vec::new();
         let mut dynamic_spans = Vec::new();
-        crate::ir::comb_layout::collect_write_spans(stmts, &mut write_spans);
-        crate::ir::comb_layout::collect_dynamic_spans(stmts, &mut dynamic_spans);
-        let dep_key = |d: &crate::ir::deps::Dep| (offset_key(d.off), d.bytes);
-        let dedup_deps = |mut v: Vec<crate::ir::deps::Dep>| {
+        crate::ir::comb::layout::collect_write_spans(stmts, &mut write_spans);
+        crate::ir::comb::layout::collect_dynamic_spans(stmts, &mut dynamic_spans);
+        let dep_key = |d: &crate::ir::analysis::deps::Dep| (offset_key(d.off), d.bytes);
+        let dedup_deps = |mut v: Vec<crate::ir::analysis::deps::Dep>| {
             v.sort_unstable_by_key(dep_key);
             v.dedup_by_key(|d| dep_key(d));
             v
@@ -109,13 +112,13 @@ impl HierSummary {
         }
     }
 
-    fn shift(cb: &CompiledBlockStatement, off: VarOffset) -> VarOffset {
+    fn shift(cb: &sir::TemplateCall, off: VarOffset) -> VarOffset {
         off.adjust(cb.ff_delta_bytes, cb.comb_delta_bytes)
     }
 
     pub(crate) fn gather_expanded(
         &self,
-        cb: &CompiledBlockStatement,
+        cb: &sir::TemplateCall,
         fold: &BigArrayFold,
         inputs: &mut Vec<VarOffset>,
         outputs: &mut Vec<VarOffset>,
@@ -153,8 +156,8 @@ impl HierSummary {
 
     /// The shifted views against the same walks over `cb`'s copy.
     #[cfg(debug_assertions)]
-    pub(crate) fn debug_check(&self, cb: &CompiledBlockStatement) {
-        let walked = Self::new(&cb.originals());
+    pub(crate) fn debug_check(&self, cb: &sir::TemplateCall, planes: usize) {
+        let walked = Self::new(&cb.originals(), planes);
         let shifted =
             |v: &[VarOffset]| dedup_offsets(v.iter().map(|&o| Self::shift(cb, o)).collect());
         debug_assert_eq!(shifted(&self.expanded_ins), walked.expanded_ins);
@@ -165,9 +168,9 @@ impl HierSummary {
         let mut r = Vec::new();
         self.dynamic_reads(cb, &mut r);
         debug_assert_eq!(sorted_dedup(r), walked.dynamic_reads);
-        let mut deps = crate::ir::deps::StmtDeps::default();
+        let mut deps = crate::ir::analysis::deps::StmtDeps::default();
         self.deps(cb, &mut deps);
-        let key = |v: &[crate::ir::deps::Dep]| {
+        let key = |v: &[crate::ir::analysis::deps::Dep]| {
             sorted_dedup(
                 v.iter()
                     .map(|d| (offset_key(d.off), d.bytes))
@@ -189,7 +192,7 @@ impl HierSummary {
         debug_assert_eq!(self.mass, walked.mass);
     }
 
-    pub(crate) fn collect_big_arrays(&self, cb: &CompiledBlockStatement, fold: &mut BigArrayFold) {
+    pub(crate) fn collect_big_arrays(&self, cb: &sir::TemplateCall, fold: &mut BigArrayFold) {
         for &span in &self.big_arrays {
             let delta = if span.0 {
                 cb.ff_delta_bytes
@@ -202,7 +205,7 @@ impl HierSummary {
 
     pub(crate) fn dynamic_reads(
         &self,
-        cb: &CompiledBlockStatement,
+        cb: &sir::TemplateCall,
         out: &mut Vec<(bool, isize, isize, usize)>,
     ) {
         out.extend(self.dynamic_reads.iter().map(|&(is_ff, a, b, n)| {
@@ -217,7 +220,7 @@ impl HierSummary {
 
     pub(crate) fn dynamic_writes(
         &self,
-        cb: &CompiledBlockStatement,
+        cb: &sir::TemplateCall,
         out: &mut Vec<(VarOffset, isize, usize)>,
     ) {
         out.extend(
@@ -227,8 +230,12 @@ impl HierSummary {
         );
     }
 
-    pub(crate) fn deps(&self, cb: &CompiledBlockStatement, deps: &mut crate::ir::deps::StmtDeps) {
-        let shift = |d: &crate::ir::deps::Dep| crate::ir::deps::Dep {
+    pub(crate) fn deps(
+        &self,
+        cb: &sir::TemplateCall,
+        deps: &mut crate::ir::analysis::deps::StmtDeps,
+    ) {
+        let shift = |d: &crate::ir::analysis::deps::Dep| crate::ir::analysis::deps::Dep {
             off: Self::shift(cb, d.off),
             bytes: d.bytes,
         };
@@ -238,11 +245,11 @@ impl HierSummary {
 
     pub(crate) fn ranges(
         &self,
-        cb: &CompiledBlockStatement,
-        reads: &mut Vec<crate::ir::opt::event_gate::Range>,
-        writes: &mut Vec<crate::ir::opt::event_gate::Range>,
+        cb: &sir::TemplateCall,
+        reads: &mut Vec<crate::ir::opt::ranges::Range>,
+        writes: &mut Vec<crate::ir::opt::ranges::Range>,
     ) {
-        let shift = |&(is_ff, a, b): &crate::ir::opt::event_gate::Range| {
+        let shift = |&(is_ff, a, b): &crate::ir::opt::ranges::Range| {
             let d = if is_ff {
                 cb.ff_delta_bytes
             } else {
@@ -257,7 +264,7 @@ impl HierSummary {
     pub(crate) fn spans(
         &self,
         spans: &[(isize, isize)],
-        cb: &CompiledBlockStatement,
+        cb: &sir::TemplateCall,
         out: &mut Vec<(isize, isize)>,
     ) {
         let d = cb.comb_delta_bytes;
@@ -267,7 +274,7 @@ impl HierSummary {
     /// Every comb offset the class reads, shifted to `cb`'s instance.
     pub(crate) fn comb_reads<'a>(
         &'a self,
-        cb: &'a CompiledBlockStatement,
+        cb: &'a sir::TemplateCall,
     ) -> impl Iterator<Item = isize> + 'a {
         self.expanded_ins
             .iter()
@@ -280,7 +287,7 @@ impl HierSummary {
     /// Every comb offset the class writes, shifted to `cb`'s instance.
     pub(crate) fn comb_writes<'a>(
         &'a self,
-        cb: &'a CompiledBlockStatement,
+        cb: &'a sir::TemplateCall,
     ) -> impl Iterator<Item = isize> + 'a {
         self.expanded_outs
             .iter()
@@ -292,7 +299,7 @@ impl HierSummary {
 }
 
 pub(crate) fn diag() -> bool {
-    std::env::var("VERYL_HIER_DIAG").is_ok()
+    Diag::Hier.on()
 }
 
 /// The templates `template_set` chose.
@@ -512,33 +519,30 @@ pub(crate) fn template_set(
     set
 }
 
-/// One compiled run of a class, in the reference instance's coordinates.
-struct SharedChunk {
-    stmts: Arc<Vec<ProtoStatement>>,
-    artifact: Option<Arc<ChunkArtifact>>,
-    inputs: Vec<VarOffset>,
-    outputs: Vec<VarOffset>,
-}
-
-/// Dataflow cells over a template's statements, and the comb offsets its
-/// events write.
-type CellsPlan = (Vec<Vec<u32>>, HashSet<isize>);
+/// Dataflow cells over a template's statements, the comb offsets its events
+/// write, and what the cells were planned from.
+type CellsPlan = (
+    crate::ir::opt::dataflow::DataflowPlan,
+    HashSet<isize>,
+    Arc<crate::ir::opt::owners::OwnerInputs>,
+);
 
 /// A template's one-pass comb schedule, in the reference instance's
 /// coordinates, and its compiled classes per partition.
 pub(crate) struct HierTemplate {
     name: StrId,
-    sorted: Vec<ProtoStatement>,
+    sorted: Arc<Vec<sir::Statement>>,
     /// The reference instance's comb bytes: an instance moves through the
     /// comb relayout as one unit, so code shared by the instances finds
     /// every comb variable at the same place relative to its delta.
     comb_region: (isize, isize),
     fingerprint: u128,
-    compiled: Mutex<HashMap<u64, Arc<Vec<Vec<SharedChunk>>>>>,
     /// The dataflow plan's cells over `sorted`, and the comb offsets the
     /// template's events write; `None` when the plan declined.
     cells_plan: std::sync::OnceLock<Option<CellsPlan>>,
-    cells: Mutex<HashMap<u64, Option<Arc<crate::ir::hier_cells::HierCells>>>>,
+    /// See `fingerprint`; taken once the cells are planned.
+    identity: std::sync::OnceLock<u128>,
+    cells: Mutex<HashMap<u64, Option<Arc<crate::ir::hier::cells::HierCells>>>>,
 }
 
 #[derive(Clone)]
@@ -564,7 +568,7 @@ pub(crate) fn fingerprint(instances: &[HierInstance]) -> u128 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for i in instances {
-        i.template.fingerprint.hash(&mut h);
+        i.template.fingerprint().hash(&mut h);
         i.ff_delta.hash(&mut h);
         i.comb_delta.hash(&mut h);
     }
@@ -573,19 +577,19 @@ pub(crate) fn fingerprint(instances: &[HierInstance]) -> u128 {
 
 /// Remove the template nodes of nested instances from `events`.
 pub(crate) fn take_nested_events(
-    events: &mut HashMap<crate::ir::Event, Vec<ProtoStatement>>,
-) -> HashMap<crate::ir::Event, Vec<ProtoStatement>> {
-    let mut out: HashMap<crate::ir::Event, Vec<ProtoStatement>> = HashMap::default();
+    events: &mut HashMap<crate::ir::Event, Vec<sir::Statement>>,
+) -> HashMap<crate::ir::Event, Vec<sir::Statement>> {
+    let mut out: HashMap<crate::ir::Event, Vec<sir::Statement>> = HashMap::default();
     for (event, stmts) in events.iter_mut() {
         if !stmts
             .iter()
-            .any(|s| matches!(s, ProtoStatement::HierEvents(_)))
+            .any(|s| matches!(s, sir::Statement::HierEvents(_)))
         {
             continue;
         }
         let (nodes, rest): (Vec<_>, Vec<_>) = std::mem::take(stmts)
             .into_iter()
-            .partition(|s| matches!(s, ProtoStatement::HierEvents(_)));
+            .partition(|s| matches!(s, sir::Statement::HierEvents(_)));
         *stmts = rest;
         out.insert(event.clone(), nodes);
     }
@@ -598,7 +602,7 @@ pub(crate) fn take_nested_events(
 /// all, as aliasing would; a nested one, which already reads its own ports
 /// from nets here, follows those nets that are ports of this template.
 pub(crate) fn read_from_parent(
-    h: &mut crate::ir::ProtoHierEvents,
+    h: &mut sir::HierEvents,
     map: &HashMap<VarOffset, VarOffset>,
     inputs: &[(VarOffset, VarOffset)],
 ) {
@@ -614,7 +618,7 @@ pub(crate) fn read_from_parent(
 }
 
 /// The FF bytes `stmt` reads and writes, as `(reads, writes)`.
-fn ff_io(stmt: &ProtoStatement) -> (Vec<isize>, Vec<isize>) {
+fn ff_io(stmt: &sir::Statement) -> (Vec<isize>, Vec<isize>) {
     let fold = BigArrayFold::default();
     let mut ins = Vec::new();
     let mut outs = Vec::new();
@@ -628,7 +632,7 @@ fn ff_io(stmt: &ProtoStatement) -> (Vec<isize>, Vec<isize>) {
     (ff(ins), ff(outs))
 }
 
-fn comb_io(stmt: &ProtoStatement, reads: &mut Vec<isize>, writes: &mut Vec<isize>) {
+fn comb_io(stmt: &sir::Statement, reads: &mut Vec<isize>, writes: &mut Vec<isize>) {
     let fold = BigArrayFold::default();
     let mut ins = Vec::new();
     let mut outs = Vec::new();
@@ -643,6 +647,79 @@ fn comb_io(stmt: &ProtoStatement, reads: &mut Vec<isize>, writes: &mut Vec<isize
     writes.dedup();
 }
 
+/// The statements of the template `name`, ordered for one pass, with the
+/// temporaries that takes: as the build that left `last` did it if it was
+/// given the same.
+fn in_order(
+    context: &mut Context,
+    last: LastBuild,
+    name: StrId,
+    stmts: Vec<sir::Statement>,
+) -> Result<Vec<sir::Statement>, Vec<sir::Statement>> {
+    let total = context.comb_total_bytes;
+    #[cfg(not(target_family = "wasm"))]
+    let key = crate::ir::comb::ordered::key(context, &stmts, total);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(order) = key.and_then(|key| crate::ir::comb::ordered::load_template(last, key)) {
+        context.comb_total_bytes += order.temp_bytes;
+        context.comb_reloc.extend(order.temp_reloc);
+        return Ok(order.stmts);
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = last;
+    let relocs = context.comb_reloc.len();
+    let stmts = sort(context, name, stmts)?;
+    let order = Ordered {
+        stmts,
+        passes: 1,
+        temp_bytes: context.comb_total_bytes - total,
+        temp_reloc: context.comb_reloc[relocs..].to_vec(),
+        ..Default::default()
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(key) = key {
+        crate::ir::comb::ordered::save_template(last, key, &order);
+    }
+    Ok(order.stmts)
+}
+
+fn sort(
+    context: &mut Context,
+    name: StrId,
+    stmts: Vec<sir::Statement>,
+) -> Result<Vec<sir::Statement>, Vec<sir::Statement>> {
+    let backup = stmts.clone();
+    let use_4state = context.config.use_4state;
+    let comb_total = &mut context.comb_total_bytes;
+    // A temp is recorded as a relocation of the variable it serves, so
+    // the owner tables adopt it (see `Context::comb_reloc`).
+    let comb_reloc = &mut context.comb_reloc;
+    let mut alloc = |width: usize, from: isize| -> isize {
+        let nb = crate::ir::variable::native_bytes(width);
+        let vs = crate::ir::variable::value_size(nb, use_4state);
+        let off = *comb_total as isize;
+        *comb_total += vs;
+        comb_reloc.push((from, off, vs));
+        off
+    };
+    // Whole blocks conflate their I/O, which the parent would read as
+    // loops through the template.
+    let Ok((sorted, hint, _)) = crate::ir::comb::order::analyze_dependency_split(stmts, &mut alloc)
+    else {
+        return Err(backup);
+    };
+    let passes = hint.unwrap_or_else(|| {
+        crate::ir::comb::order::passes::compute_required_passes("template", &sorted)
+    });
+    if passes != 1 {
+        if diag() {
+            eprintln!("[hier] {name}: template needs {passes} passes");
+        }
+        return Err(sorted);
+    }
+    Ok(sorted)
+}
+
 impl HierTemplate {
     /// Schedule `stmts` (the reference instance's comb statements, in its
     /// region) for one pass.  Rename temps are allocated inside the region, so
@@ -651,43 +728,12 @@ impl HierTemplate {
     pub(crate) fn build(
         context: &mut Context,
         name: StrId,
-        mut stmts: Vec<ProtoStatement>,
+        stmts: Vec<sir::Statement>,
+        last: LastBuild,
         ff_start: isize,
         comb_start: isize,
-    ) -> Result<Arc<HierTemplate>, Vec<ProtoStatement>> {
-        crate::ir::comb_layout::expand_compiled_blocks(&mut stmts);
-        let backup = stmts.clone();
-        let use_4state = context.config.use_4state;
-        let comb_total = &mut context.comb_total_bytes;
-        // A temp is recorded as a relocation of the variable it serves, so
-        // the owner tables adopt it (see `Context::comb_reloc`).
-        let comb_reloc = &mut context.comb_reloc;
-        let mut alloc = |width: usize, from: isize| -> isize {
-            let nb = crate::ir::variable::native_bytes(width);
-            let vs = crate::ir::variable::value_size(nb, use_4state);
-            let off = *comb_total as isize;
-            *comb_total += vs;
-            comb_reloc.push((from, off, vs));
-            off
-        };
-        // Whole blocks conflate their I/O, which the parent would read as
-        // loops through the template.
-        let sorted = match crate::ir::module::analyze_dependency_split(stmts, &mut alloc) {
-            Ok((sorted, hint, _)) => {
-                let sorted = crate::ir::module::reorder_by_level(sorted);
-                let passes = hint.unwrap_or_else(|| {
-                    crate::ir::module::compute_required_passes("template", &sorted)
-                });
-                if passes != 1 {
-                    if diag() {
-                        eprintln!("[hier] {name}: template needs {passes} passes");
-                    }
-                    return Err(sorted);
-                }
-                sorted
-            }
-            Err(_) => return Err(backup),
-        };
+    ) -> Result<Arc<HierTemplate>, Vec<sir::Statement>> {
+        let sorted = in_order(context, last, name, stmts)?;
         let ff_end = context.ff_total_bytes as isize;
         let comb_end = context.comb_total_bytes as isize;
         let fold = BigArrayFold::default();
@@ -712,50 +758,64 @@ impl HierTemplate {
                 return Err(sorted);
             }
         }
-        let fingerprint = crate::backend::registry::comb_list_fingerprint(use_4state, &sorted, 0);
+        let use_4state = context.config.use_4state;
+        let fingerprint = crate::ir::comb::cache::comb_list_fingerprint(use_4state, &sorted, 0);
         if diag() {
             eprintln!("[hier] {name}: template of {} statements", sorted.len());
         }
         Ok(Arc::new(HierTemplate {
             name,
-            sorted,
+            sorted: Arc::new(sorted),
             comb_region: (comb_start, comb_end),
             fingerprint,
-            compiled: Mutex::default(),
             cells_plan: std::sync::OnceLock::new(),
+            identity: std::sync::OnceLock::new(),
             cells: Mutex::default(),
         }))
     }
 
+    /// Of the statements and the cells they are cut into, which a run may
+    /// have changed since another build of the same: the parent's cells mark
+    /// them by number.
     pub(crate) fn fingerprint(&self) -> u128 {
-        self.fingerprint
+        *self.identity.get_or_init(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let plan = self.cells_plan.get().and_then(Option::as_ref);
+            plan.map(|(p, ..)| &p.cells).hash(&mut h);
+            self.fingerprint ^ u128::from(h.finish())
+        })
     }
 
     /// Plan the template's dataflow cells from the reference instance's
     /// metadata and events.
     pub(crate) fn plan_cells(
         &self,
-        name: &str,
-        variable_meta: &HashMap<veryl_analyzer::ir::VarId, crate::ir::variable::VariableMeta>,
-        children: &[crate::ir::variable::ModuleVariableMeta],
-        events: &HashMap<crate::ir::Event, Vec<ProtoStatement>>,
-        comb_reloc: &[(isize, isize, usize)],
-        use_4state: bool,
+        compiler: &crate::backend::Compiler,
+        inputs: crate::ir::opt::owners::OwnerInputs,
+        events: &HashMap<crate::ir::Event, Vec<sir::Statement>>,
     ) {
-        let plan = crate::ir::module::collect_event_written_comb(events).and_then(|evt| {
-            let inputs = crate::ir::opt::owners::build_inputs(
-                name,
-                variable_meta,
-                children,
-                &evt,
-                comb_reloc,
-                use_4state,
-            );
-            crate::ir::opt::dataflow::plan(&self.sorted, &inputs).map(|p| (p.cells, evt))
+        let plan =
+            crate::ir::analysis::event_access::collect_event_written_comb(events).and_then(|evt| {
+                let plan = crate::ir::opt::dataflow::plan(&self.sorted, &inputs)?;
+                Some((plan, evt))
+            });
+        // Cells no marks can lead all run with their class.
+        let plan = plan.or_else(|| {
+            let whole = crate::ir::opt::dataflow::whole(&self.sorted, |s| compiler.takes(s));
+            compiler.compiles().then(|| (whole, HashSet::default()))
         });
+        let plan = plan.map(|(plan, evt)| (plan, evt, Arc::new(inputs)));
         if diag() {
             match &plan {
-                Some((c, _)) => eprintln!("[hier] {}: {} dataflow cells", self.name, c.len()),
+                Some((p, ..)) => {
+                    let whole = if p.whole { ", all run" } else { "" };
+                    eprintln!(
+                        "[hier] {}: {} dataflow cells{whole}",
+                        self.name,
+                        p.cells.len()
+                    )
+                }
                 None => eprintln!("[hier] {}: no dataflow cells", self.name),
             }
         }
@@ -791,7 +851,7 @@ struct TemplateIo {
 }
 
 impl TemplateIo {
-    fn new(sorted: &[ProtoStatement]) -> Self {
+    fn new(sorted: &[sir::Statement]) -> Self {
         let mut reads = Vec::new();
         let mut writes = Vec::new();
         let mut written: HashMap<isize, u32> = HashMap::default();
@@ -965,7 +1025,7 @@ impl TemplateIo {
 /// The parent's comb statements as a bipartite statement/offset graph, in
 /// topological order of its strongly connected components.
 struct Glue {
-    stmts: Vec<ProtoStatement>,
+    stmts: Vec<sir::Statement>,
     node_of: HashMap<isize, u32>,
     /// Offset nodes first (`0..offsets`), then statements.
     offsets: usize,
@@ -976,7 +1036,7 @@ struct Glue {
 }
 
 impl Glue {
-    fn new(stmts: Vec<ProtoStatement>) -> Self {
+    fn new(stmts: Vec<sir::Statement>) -> Self {
         let mut node_of: HashMap<isize, u32> = HashMap::default();
         let mut io: Vec<(Vec<isize>, Vec<isize>)> = Vec::with_capacity(stmts.len());
         let mut reads = Vec::new();
@@ -1108,231 +1168,8 @@ fn partition(group: &Group) -> Result<(Vec<u32>, Vec<u32>), String> {
     Ok((class_of, order))
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Chunk budget override, so small designs exercise the ordering reads.
-    pub(crate) static CHUNK_MASS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-/// One compile group of a class.
-struct Planned {
-    stmts: Vec<ProtoStatement>,
-    jit: bool,
-    /// An offset only earlier groups write, read to keep this group after
-    /// the previous one where both write some offset: the parent's analysis
-    /// drops a block's read of what it writes itself.
-    after: Option<isize>,
-}
-
-/// Cut one class into compile groups by mass.  Jittable and interpreted runs
-/// meet only where no offset has writers on both sides (an interpreted
-/// statement cannot carry the ordering read); a group that would need one
-/// keeps both kinds and stays interpreted.
-fn plan_class(context: &Context, stmts: Vec<ProtoStatement>) -> Vec<Planned> {
-    #[cfg(test)]
-    let max_mass = CHUNK_MASS
-        .with(|m| m.get())
-        .unwrap_or_else(crate::ir::module::jit_chunk_size);
-    #[cfg(not(test))]
-    let max_mass = crate::ir::module::jit_chunk_size();
-    let mut reads = Vec::new();
-    let mut writes = Vec::new();
-    let mut last_writer: HashMap<isize, usize> = HashMap::default();
-    let mut first_writer: HashMap<isize, usize> = HashMap::default();
-    let mut writes_of: Vec<Vec<isize>> = Vec::with_capacity(stmts.len());
-    let mut reads_of: Vec<Vec<isize>> = Vec::with_capacity(stmts.len());
-    for (i, s) in stmts.iter().enumerate() {
-        comb_io(s, &mut reads, &mut writes);
-        for &o in &writes {
-            first_writer.entry(o).or_insert(i);
-            last_writer.insert(o, i);
-        }
-        writes_of.push(writes.clone());
-        reads_of.push(reads.clone());
-    }
-    // `fixed[i]`: something before `i` reads an offset written again from
-    // `i` on.  The later group drops that read (the parent orders a reader
-    // after every writer), so the cut needs the ordering read as well.
-    let mut war_until = vec![0usize; stmts.len() + 1];
-    for (i, r) in reads_of.iter().enumerate() {
-        for o in r {
-            if let Some(&l) = last_writer.get(o)
-                && l > i
-            {
-                war_until[i] = war_until[i].max(l);
-            }
-        }
-    }
-    let mut fixed = vec![false; stmts.len() + 1];
-    let mut reach = 0usize;
-    for i in 0..stmts.len() {
-        if i > 0 && reach >= i {
-            fixed[i] = true;
-        }
-        reach = reach.max(war_until[i]);
-    }
-    // `blocked[i]`: some offset has writers both before and from `i` on.
-    let mut open_until = vec![0usize; stmts.len() + 1];
-    for (o, &f) in &first_writer {
-        let l = last_writer[o];
-        if l > f {
-            open_until[f] = open_until[f].max(l);
-        }
-    }
-    let mut blocked = vec![false; stmts.len() + 1];
-    let mut reach = 0usize;
-    for i in 0..stmts.len() {
-        if i > 0 && reach >= i {
-            blocked[i] = true;
-        }
-        reach = reach.max(open_until[i]);
-    }
-    let mut out: Vec<Planned> = Vec::new();
-    let mut cur: Vec<ProtoStatement> = Vec::new();
-    let mut cur_jit = true;
-    let mut mixed = false;
-    let mut mass = 0usize;
-    let mut after = None;
-    // An offset whose last writer is in `cur`.
-    let mut token: Option<isize> = None;
-    for (i, s) in stmts.into_iter().enumerate() {
-        let jit = context.backends.any_supports_stmt(&s);
-        let m = s.statement_mass();
-        if !cur.is_empty() {
-            let spanned = blocked[i] || fixed[i];
-            let kind_cut = jit != cur_jit && !spanned;
-            let mass_cut = jit == cur_jit && cur_jit && !mixed && mass + m > max_mass;
-            let next_after = if spanned { token } else { None };
-            if kind_cut || (mass_cut && (!spanned || token.is_some())) {
-                out.push(Planned {
-                    stmts: std::mem::take(&mut cur),
-                    jit: cur_jit && !mixed,
-                    after,
-                });
-                after = next_after;
-                mass = 0;
-                mixed = false;
-                token = None;
-            }
-        }
-        if cur.is_empty() {
-            cur_jit = jit;
-        } else if jit != cur_jit {
-            mixed = true;
-        }
-        if let Some(&o) = writes_of[i].iter().find(|o| last_writer[*o] == i) {
-            token = Some(o);
-        }
-        mass += m;
-        cur.push(s);
-    }
-    if !cur.is_empty() {
-        out.push(Planned {
-            stmts: cur,
-            jit: cur_jit && !mixed,
-            after,
-        });
-    }
-    out
-}
-
-fn compile_classes(
-    context: &mut Context,
-    template: &HierTemplate,
-    class_of: &[u32],
-    classes: usize,
-) -> Option<Arc<Vec<Vec<SharedChunk>>>> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    class_of.hash(&mut h);
-    let key = h.finish();
-    if let Some(c) = template.compiled.lock().unwrap().get(&key) {
-        return Some(Arc::clone(c));
-    }
-    let mut per_class: Vec<Vec<ProtoStatement>> = vec![Vec::new(); classes];
-    for (s, &c) in template.sorted.iter().zip(class_of) {
-        per_class[c as usize].push(s.clone());
-    }
-    let mut plans: Vec<(usize, Planned)> = Vec::new();
-    for (c, stmts) in per_class.into_iter().enumerate() {
-        for p in plan_class(context, stmts) {
-            plans.push((c, p));
-        }
-    }
-    let to_compile: Vec<&[ProtoStatement]> = plans
-        .iter()
-        .filter(|p| p.1.jit)
-        .map(|p| p.1.stmts.as_slice())
-        .collect();
-    let artifacts = {
-        let ctx = CompileCtx {
-            config: &context.config,
-            use_4state: context.config.use_4state,
-            contains_compiled_block: false,
-            df_marks: None,
-        };
-        compile_chunks_parallel(&mut context.backends, &ctx, &to_compile)
-    };
-    let mut artifacts = artifacts.into_iter();
-    let mut out: Vec<Vec<SharedChunk>> = (0..classes).map(|_| Vec::new()).collect();
-    let mut reads = Vec::new();
-    let mut writes = Vec::new();
-    // Group writing each offset last; a group reading an offset that a later
-    // group writes again reads the earlier value, ordered by the chain.
-    let mut last_group: HashMap<isize, (usize, usize)> = HashMap::default();
-    for (idx, (c, p)) in plans.iter().enumerate() {
-        for s in &p.stmts {
-            comb_io(s, &mut reads, &mut writes);
-            for &o in &writes {
-                last_group.insert(o, (*c, idx));
-            }
-        }
-    }
-    for (idx, (c, Planned { stmts, jit, after })) in plans.into_iter().enumerate() {
-        let artifact = if jit {
-            artifacts.next().flatten()
-        } else {
-            None
-        };
-        // Interpreted statements cannot carry the ordering read.
-        if after.is_some() && artifact.is_none() {
-            return None;
-        }
-        let mut written: HashSet<isize> = HashSet::default();
-        let mut read: Vec<isize> = Vec::new();
-        for s in &stmts {
-            comb_io(s, &mut reads, &mut writes);
-            read.extend(reads.iter().copied());
-            written.extend(writes.iter().copied());
-        }
-        read.sort_unstable();
-        read.dedup();
-        read.retain(|o| {
-            !written.contains(o) && last_group.get(o).is_none_or(|&(gc, g)| gc != c || g < idx)
-        });
-        read.extend(after);
-        let mut outputs: Vec<isize> = written.into_iter().collect();
-        outputs.sort_unstable();
-        out[c].push(SharedChunk {
-            stmts: Arc::new(stmts),
-            artifact,
-            inputs: read.into_iter().map(VarOffset::Comb).collect(),
-            outputs: outputs.into_iter().map(VarOffset::Comb).collect(),
-        });
-    }
-    let out = Arc::new(out);
-    template
-        .compiled
-        .lock()
-        .unwrap()
-        .insert(key, Arc::clone(&out));
-    Some(out)
-}
-
-/// The template's pieces depend on their order where several write one
-/// offset; a sequential block keeps that order through the parent's analysis.
 fn push_flat(
-    unified: &mut Vec<ProtoStatement>,
+    unified: &mut Vec<sir::Statement>,
     template: &HierTemplate,
     ff_delta: isize,
     comb_delta: isize,
@@ -1346,14 +1183,14 @@ fn push_flat(
             c
         })
         .collect();
-    unified.push(ProtoStatement::SequentialBlock(body));
+    unified.push(sir::Statement::SequentialBlock(body));
 }
 
 /// Add every instance's comb logic to the parent's list: as shared compiled
 /// blocks when the partition holds, else as relocated statements.
 pub(crate) fn inject(
     context: &mut Context,
-    unified: &mut Vec<ProtoStatement>,
+    unified: &mut Vec<sir::Statement>,
     instances: &[HierInstance],
     names: Option<&HashMap<VarOffset, String>>,
 ) {
@@ -1382,7 +1219,7 @@ pub(crate) fn inject(
     }
     // A template whose classes do not hold runs flat; the others are planned
     // again around its statements.
-    let (partitions, with_cells, compiled_all) = loop {
+    let (partitions, with_cells) = loop {
         if let Err(why) = plan_all(unified, &mut groups, names) {
             if diag() {
                 eprintln!("[hier] flat fallback: {why}");
@@ -1407,26 +1244,16 @@ pub(crate) fn inject(
             }
         }
         let mut with_cells = Vec::new();
-        let mut compiled_all = Vec::with_capacity(groups.len());
         if failed.is_empty() {
-            for (g, (class_of, order)) in groups.iter().zip(&partitions) {
-                with_cells.push(template_cells(context, g.template, class_of, order));
-            }
-            for (gi, ((g, (class_of, order)), cells)) in
-                groups.iter().zip(&partitions).zip(&with_cells).enumerate()
-            {
-                if cells.is_some() {
-                    compiled_all.push(Arc::new(Vec::new()));
-                    continue;
-                }
-                match compile_classes(context, g.template, class_of, order.len()) {
-                    Some(c) => compiled_all.push(c),
-                    None => failed.push((gi, "a chunk did not compile".to_string())),
+            for (gi, (g, (class_of, order))) in groups.iter().zip(&partitions).enumerate() {
+                match template_cells(context, g.template, class_of, order) {
+                    Some(cells) => with_cells.push(cells),
+                    None => failed.push((gi, "no cells".to_string())),
                 }
             }
         }
         if failed.is_empty() {
-            break (partitions, with_cells, compiled_all);
+            break (partitions, with_cells);
         }
         let all = failed.len() == groups.len();
         for &(gi, ref why) in failed.iter().rev() {
@@ -1444,6 +1271,11 @@ pub(crate) fn inject(
                 // The others stay shared, so the build is not redone without
                 // templates: say which one runs flat.
                 log::warn!("[test] shared_modules: {why}, run flat");
+                // The next build has to say so too.
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    context.keep_as = None;
+                }
             }
         }
         if all {
@@ -1452,82 +1284,12 @@ pub(crate) fn inject(
     };
     let t1 = std::time::Instant::now();
     let mut runs = 0u32;
-    for (((g, (class_of, order)), compiled), cells) in groups
-        .iter()
-        .zip(partitions)
-        .zip(compiled_all)
-        .zip(with_cells)
-    {
-        if let Some(cells) = cells {
-            emit_cells(unified, g, &class_of, &order, &cells, &mut runs);
-            continue;
-        }
-        if diag() {
-            let chunks: usize = compiled.iter().map(|c| c.len()).sum();
-            let interpreted: usize = compiled
-                .iter()
-                .flatten()
-                .filter(|c| c.artifact.is_none())
-                .map(|c| c.stmts.len())
-                .sum();
-            eprintln!(
-                "[hier] {}: {} instances, {} classes, {chunks} chunks, {interpreted} interpreted statements",
-                g.template.name,
-                g.deltas.len(),
-                order.len(),
-            );
-        }
-        for (j, &(ff_delta, comb_delta)) in g.deltas.iter().enumerate() {
-            // Within one instance its classes run by their label there.
-            let mut inst_order = order.clone();
-            let first_label = |c: u32| -> u32 {
-                class_of
-                    .iter()
-                    .position(|&x| x == c)
-                    .map(|s| g.labels[j][s])
-                    .unwrap_or(0)
-            };
-            let label_of: HashMap<u32, u32> =
-                inst_order.iter().map(|&c| (c, first_label(c))).collect();
-            inst_order.sort_by_key(|c| label_of[c]);
-            for c in inst_order {
-                for chunk in &compiled[c as usize] {
-                    let originals: Vec<ProtoStatement> = chunk
-                        .stmts
-                        .iter()
-                        .map(|s| {
-                            let mut s = s.clone();
-                            s.adjust_offsets(ff_delta, comb_delta);
-                            s
-                        })
-                        .collect();
-                    match &chunk.artifact {
-                        Some(artifact) => {
-                            let adjust = |v: &[VarOffset]| -> Vec<VarOffset> {
-                                v.iter().map(|o| o.adjust(ff_delta, comb_delta)).collect()
-                            };
-                            unified.push(ProtoStatement::CompiledBlock(CompiledBlockStatement {
-                                artifact: Arc::clone(artifact),
-                                ff_delta_bytes: ff_delta,
-                                comb_delta_bytes: comb_delta,
-                                input_offsets: adjust(&chunk.inputs),
-                                output_offsets: adjust(&chunk.outputs),
-                                ff_canonical_offsets: Vec::new(),
-                                stmt_deps: Arc::new(Vec::new()),
-                                original_stmts: Arc::new(originals),
-                                shared: true,
-                                hier: None,
-                            }));
-                        }
-                        None => unified.push(ProtoStatement::SequentialBlock(originals)),
-                    }
-                }
-            }
-        }
+    for ((g, (class_of, order)), cells) in groups.iter().zip(partitions).zip(with_cells) {
+        emit_cells(unified, g, &class_of, &order, &cells, &mut runs);
     }
     if diag() {
         eprintln!(
-            "[hier] plan and compile {:.1}s, emit {:.1}s",
+            "[hier] plan {:.1}s, emit {:.1}s",
             (t1 - t0).as_secs_f64(),
             t1.elapsed().as_secs_f64()
         );
@@ -1540,8 +1302,11 @@ fn template_cells(
     template: &HierTemplate,
     class_of: &[u32],
     order: &[u32],
-) -> Option<Arc<crate::ir::hier_cells::HierCells>> {
-    let (plan_cells, event_written) = template.cells_plan.get()?.as_ref()?;
+) -> Option<Arc<crate::ir::hier::cells::HierCells>> {
+    if !context.compiler.compiles() {
+        return None;
+    }
+    let (plan, event_written, inputs) = template.cells_plan.get()?.as_ref()?;
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     class_of.hash(&mut h);
@@ -1550,14 +1315,18 @@ fn template_cells(
     if let Some(c) = template.cells.lock().unwrap().get(&key) {
         return c.clone();
     }
-    let cells = crate::ir::hier_cells::build(
-        context,
-        &template.sorted,
-        plan_cells,
-        class_of,
-        order,
-        event_written,
-    );
+    let source = crate::ir::hier::cells::HierSource {
+        stmts: Arc::clone(&template.sorted),
+        cells: plan.cells.clone(),
+        whole: plan.whole,
+        #[cfg(not(target_family = "wasm"))]
+        regroup: plan.regroup.clone(),
+        class_of: class_of.to_vec(),
+        class_order: order.to_vec(),
+        event_written: event_written.clone(),
+        inputs: Arc::clone(inputs),
+    };
+    let cells = crate::ir::hier::cells::build(context.config.use_4state, source).map(Arc::new);
     if diag() {
         match &cells {
             Some(c) => eprintln!("[hier] {}: {}", template.name, c.summary()),
@@ -1570,26 +1339,18 @@ fn template_cells(
 
 /// One atomic block per class and instance, run through the cells.
 fn emit_cells(
-    unified: &mut Vec<ProtoStatement>,
+    unified: &mut Vec<sir::Statement>,
     g: &Group,
     class_of: &[u32],
     order: &[u32],
-    cells: &Arc<crate::ir::hier_cells::HierCells>,
+    cells: &Arc<crate::ir::hier::cells::HierCells>,
     runs: &mut u32,
 ) {
     let classes = order.len();
-    let mut per_class: Vec<Vec<&ProtoStatement>> = vec![Vec::new(); classes];
+    let mut per_class: Vec<Vec<&sir::Statement>> = vec![Vec::new(); classes];
     for (s, &c) in g.template.sorted.iter().zip(class_of) {
         per_class[c as usize].push(s);
     }
-    let class_stmts: Vec<Arc<Vec<ProtoStatement>>> = per_class
-        .iter()
-        .map(|stmts| Arc::new(stmts.iter().map(|&s| s.clone()).collect()))
-        .collect();
-    let summaries: Vec<Arc<HierSummary>> = class_stmts
-        .iter()
-        .map(|stmts| Arc::new(HierSummary::new(stmts)))
-        .collect();
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     let io: Vec<(Vec<VarOffset>, Vec<VarOffset>)> = per_class
@@ -1628,23 +1389,15 @@ fn emit_cells(
             .collect();
         inst_order.sort_by_key(|c| label_of[c]);
         for c in inst_order {
-            let Some(artifact) = cells.class_artifact(c) else {
-                continue;
-            };
             let adjust = |v: &[VarOffset]| -> Vec<VarOffset> {
                 v.iter().map(|o| o.adjust(ff_delta, comb_delta)).collect()
             };
-            unified.push(ProtoStatement::CompiledBlock(CompiledBlockStatement {
-                artifact,
+            unified.push(sir::Statement::TemplateCall(sir::TemplateCall {
                 ff_delta_bytes: ff_delta,
                 comb_delta_bytes: comb_delta,
                 input_offsets: adjust(&io[c as usize].0),
                 output_offsets: adjust(&io[c as usize].1),
-                ff_canonical_offsets: Vec::new(),
-                stmt_deps: Arc::new(Vec::new()),
-                original_stmts: Arc::new(Vec::new()),
-                shared: true,
-                hier: Some(crate::ir::statement::HierRef {
+                hier: sir::HierRef {
                     cells: Arc::clone(cells),
                     class: c,
                     partition: u32::MAX,
@@ -1652,14 +1405,14 @@ fn emit_cells(
                         *runs += 1;
                         *runs - 1
                     },
-                    summary: Arc::clone(&summaries[c as usize]),
+                    summary: Arc::clone(&cells.class_view(c).1),
                     region: g.template.comb_region,
-                    class_stmts: Arc::clone(&class_stmts[c as usize]),
-                }),
+                    class_stmts: Arc::clone(&cells.class_view(c).0),
+                },
             }));
             #[cfg(debug_assertions)]
-            if let Some(ProtoStatement::CompiledBlock(cb)) = unified.last() {
-                summaries[c as usize].debug_check(cb);
+            if let Some(sir::Statement::TemplateCall(cb)) = unified.last() {
+                cells.class_view(c).1.debug_check(cb, cells.planes());
             }
         }
     }
@@ -1667,11 +1420,13 @@ fn emit_cells(
 
 /// Iterate glue levels and template labels to a fixed point.
 fn plan_all(
-    unified: &[ProtoStatement],
+    unified: &[sir::Statement],
     groups: &mut [Group],
     names: Option<&HashMap<VarOffset, String>>,
 ) -> Result<(), String> {
-    let glue = Glue::new(crate::ir::module::split_for_analysis(unified.to_vec()));
+    let glue = Glue::new(crate::ir::comb::order::split::split_for_analysis(
+        unified.to_vec(),
+    ));
     let nodes = glue.preds.len();
     let mut level = vec![0u32; nodes];
     // Glue nodes of every instance's template-written offsets, per group.
@@ -1932,6 +1687,27 @@ fn trace_loop(
                 eprintln!("[hier] trace: lost in the parent");
                 return;
             }
+        }
+    }
+}
+
+/// Lays one event's template nodes out in place, but for those that `keep`
+/// wants whole.
+pub(crate) fn expand_unless(
+    stmts: &mut Vec<sir::Statement>,
+    mut keep: impl FnMut(&sir::HierEvents) -> bool,
+) {
+    if !stmts
+        .iter()
+        .any(|s| matches!(s, sir::Statement::HierEvents(_)))
+    {
+        return;
+    }
+    let taken = std::mem::take(stmts);
+    for s in taken {
+        match s {
+            sir::Statement::HierEvents(h) if !keep(&h) => stmts.extend(h.expand()),
+            other => stmts.push(other),
         }
     }
 }

@@ -71,7 +71,7 @@ pub struct SystemFunctionCall {
     pub comptime: Comptime,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AssertKind {
     Fatal,
     Continue,

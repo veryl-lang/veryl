@@ -644,7 +644,7 @@ fn gated_clock_pre_commit_consistency() {
 /// analyzer flattens it and folds the element stride + field offset into the
 /// dynamic-select index as an absolute bit position. `build_dynamic_bit_select`
 /// used to re-apply the element stride (kind_width = struct width), corrupting
-/// the bit/element under the dual-slot FF path (`--disable-ff-opt`; cranelift
+/// the bit/element under the dual-slot FF path (`--disable-ff-opt`; the native backend
 /// also panicked pushing the wide write-log entry). Every element's `.sr` and
 /// `.vsr` must read back its own value on every backend.
 #[test]

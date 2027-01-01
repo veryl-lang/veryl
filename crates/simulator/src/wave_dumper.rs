@@ -1,5 +1,6 @@
 use crate::HashMap;
 use crate::ir::{ModuleVariables, Value, Variable, read_native_value};
+use crate::switches::{Check, Off};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -179,17 +180,12 @@ pub fn note_direct_write() {
     DIRECT_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `VERYL_WAVE_GATE=0` compares every granule as before; `VERYL_WAVE_GATE_CHECK=1`
+/// `VERYL_SIM_OFF=wave-gate` compares every granule as before; `VERYL_SIM_CHECK=wave`
 /// fails on a variable that moved without its granule marked, which is what
 /// proves the write log describes every move of the FF arena.
 fn wave_gate() -> (bool, bool) {
     static MODE: OnceLock<(bool, bool)> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        (
-            std::env::var("VERYL_WAVE_GATE").as_deref() != Ok("0"),
-            std::env::var("VERYL_WAVE_GATE_CHECK").as_deref() == Ok("1"),
-        )
-    })
+    *MODE.get_or_init(|| (!Off::WaveGate.on(), Check::Wave.on()))
 }
 
 enum WaveDumperKind {

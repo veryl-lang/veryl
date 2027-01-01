@@ -232,9 +232,6 @@ fn compile(name: &str, design: &Design, config: &Config) -> Result<Box<dyn Backe
 
 fn label(config: &Config) -> String {
     let mut label = String::from(if config.use_jit { "jit" } else { "interpret" });
-    if config.aot_c {
-        label.push_str("+cc");
-    }
     if config.disable_ff_opt {
         label.push_str("-ffopt");
     }

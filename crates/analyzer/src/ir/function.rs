@@ -14,6 +14,7 @@ use crate::value::{Value, ValueBigUint};
 use crate::{AnalyzerError, HashMap, ir_error};
 use indent::indent_all_by;
 use std::fmt;
+use std::sync::Arc;
 use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
 
@@ -73,7 +74,8 @@ pub struct Function {
     pub arity: usize,
     pub args: Vec<FuncArg>,
     pub is_const: bool,
-    pub functions: Vec<FunctionBody>,
+    /// One of each element; shared, as every call takes one.
+    pub functions: Vec<Arc<FunctionBody>>,
     pub token: TokenRange,
 }
 
@@ -86,11 +88,11 @@ impl Function {
 
     pub fn set_instance(&mut self, instance: &InstanceIndex) {
         for x in &mut self.functions {
-            x.set_instance(instance);
+            Arc::make_mut(x).set_instance(instance);
         }
     }
 
-    pub fn get_function(&self, index: &[usize]) -> Option<FunctionBody> {
+    pub fn get_function(&self, index: &[usize]) -> Option<Arc<FunctionBody>> {
         let index = self.array.calc_index(index)?;
         self.functions.get(index).cloned()
     }

@@ -1,4 +1,5 @@
 use crate::simulator_error::SimulatorError;
+use crate::switches::Off;
 use crate::{HashMap, HashSet};
 use std::fmt;
 use veryl_analyzer::ir as air;
@@ -8,7 +9,7 @@ use veryl_analyzer::value::Value;
 use veryl_parser::resource_table::StrId;
 
 /// Typed variable offset that encodes buffer identity (FF or Comb).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum VarOffset {
     Ff(isize),
     Comb(isize),
@@ -81,25 +82,6 @@ pub fn native_bytes(width: usize) -> usize {
 /// one can name a position the analyzer's bounds check never evaluated.
 pub fn clip_select_to_width(beg: usize, end: usize, width: usize) -> Option<(usize, usize)> {
     (end < width && beg >= end).then(|| (beg.min(width - 1), end))
-}
-
-/// The single authority for register-vs-pointer representation: a value wider
-/// than a native register (`native_bytes > 16`, i.e. > 128 bit) is materialised
-/// as a pointer into flat LE-u64 storage rather than an I64/I128 scalar.  Both
-/// the IR-layer `builds_wide_pointer` predicate and the Cranelift backend key
-/// their pointer/scalar dispatch on this, so they cannot drift apart.
-pub fn is_wide_ptr(width: usize) -> bool {
-    native_bytes(width) > 16
-}
-
-/// Inst-boundary cache-line padding for FF storage.  When
-/// `VERYL_FF_CACHELINE_PAD=1`, each child module's FF allocation is
-/// rounded up to the next 64-byte boundary, eliminating false sharing
-/// between sibling Inst FF regions at the cost of ~32B per Inst.
-pub fn ff_cacheline_pad_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VERYL_FF_CACHELINE_PAD").ok().as_deref() == Some("1"))
 }
 
 #[inline]
@@ -273,7 +255,7 @@ impl fmt::Display for Variable {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VariableElement {
     /// Native storage width in bytes (4 or 8)
     pub native_bytes: usize,
@@ -297,9 +279,10 @@ impl VariableElement {
 /// The part of a variable's metadata that does not depend on where it is
 /// stored.  Relocating a subtree or relaying out the comb buffer rewrites only
 /// `VariableMeta::elements`, so the copies share this.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VariableShape {
     pub path: VarPath,
+    #[serde(with = "crate::ir::keep::encode::storage_type")]
     pub r#type: Type,
     pub width: usize,
     pub native_bytes: usize,
@@ -317,9 +300,10 @@ pub struct VariableShape {
     pub nodump: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VariableMeta {
     pub shape: std::sync::Arc<VariableShape>,
+    #[serde(with = "crate::ir::keep::encode::runs")]
     pub elements: Vec<VariableElement>,
 }
 
@@ -362,8 +346,7 @@ impl VariableMeta {
 }
 
 pub(crate) fn packed_arrays_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VERYL_AOT_C_PACKED_ARRAYS").as_deref() != Ok("0"))
+    !Off::PackedArrays.on()
 }
 
 /// Compute offset-based VariableMeta for each variable using native-width byte storage.
@@ -611,14 +594,6 @@ pub fn create_variable_meta(
     let mut src_sorted: Vec<_> = src.iter().collect();
     src_sorted.sort_by_key(|(k, _)| **k);
 
-    // Temporary diagnostic (VERYL_VARMETA_DUMP=1): print VarId -> path in
-    // allocation order to localize run-to-run VarId permutations.
-    if std::env::var("VERYL_VARMETA_DUMP").as_deref() == Ok("1") {
-        for (k, v) in &src_sorted {
-            eprintln!("[varmeta] {:?} {:?}", k, v.path);
-        }
-    }
-
     let mut variables = HashMap::default();
 
     for (k, v) in src_sorted {
@@ -803,7 +778,7 @@ pub fn create_variable_meta(
 
 /// Hierarchical variable metadata tree: each module has its own variable_meta
 /// and a list of child modules.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModuleVariableMeta {
     pub name: StrId,
     /// Generate-block prefix addressing this node (e.g. `["g_leaf[0]"]`), from

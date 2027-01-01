@@ -1,19 +1,7 @@
 use super::*;
 
 fn configurations() -> Vec<Config> {
-    let mut configs: Vec<_> = Config::all().into_iter().filter(|c| c.use_4state).collect();
-    #[cfg(not(target_family = "wasm"))]
-    if crate::backend::aot_c::cc_available() {
-        configs.push(Config {
-            use_4state: true,
-            use_jit: true,
-            aot_c: true,
-            aot_c_async: false,
-            aot_c_validate: true,
-            ..Default::default()
-        });
-    }
-    configs
+    Config::all().into_iter().filter(|c| c.use_4state).collect()
 }
 
 fn expected_equality(a: &str, b: &str, invert: bool) -> Value {

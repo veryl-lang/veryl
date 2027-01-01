@@ -759,17 +759,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cranelift"
-version = "0.138.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f96e064ca0ad0eaff50a074b9e5b5872281cfbec65f5a52afc43e0f7fabf5e3"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-module",
-]
-
-[[package]]
 name = "cranelift-assembler-x64"
 version = "0.138.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -897,18 +886,6 @@ name = "cranelift-isle"
 version = "0.138.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2979ad82be7544eac09e1390588a954c874052bd506469baa79a53fb264b0cd"
-
-[[package]]
-name = "cranelift-module"
-version = "0.138.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ba3f29579a9e4b686c053c4bcb8c2a3f5163e1590f8ff1b494cd5b8ac48b9b9"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-control",
- "hashbrown 0.17.2",
-]
 
 [[package]]
 name = "cranelift-native"
@@ -6577,12 +6554,9 @@ dependencies = [
  "celox-test-suite",
  "clap",
  "codspeed-criterion-compat",
- "cranelift",
- "cranelift-native",
  "daggy",
  "fst-writer",
  "fxhash",
- "indent",
  "libc",
  "libloading",
  "log",
@@ -6591,12 +6565,13 @@ dependencies = [
  "mimalloc",
  "num-bigint",
  "num-traits",
+ "postcard",
  "pprof",
  "rand",
  "rand_pcg",
+ "serde",
  "serde_json",
  "smallvec",
- "target-lexicon",
  "thiserror",
  "toml",
  "twox-hash",

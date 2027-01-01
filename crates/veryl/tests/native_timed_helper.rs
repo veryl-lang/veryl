@@ -66,7 +66,7 @@ four_state = true
             SOURCE.replace("CALL();", call),
         )
         .unwrap();
-        for backend in ["interpret", "cranelift", "cc"] {
+        for backend in ["interpret", "native"] {
             let output = Command::new(env!("CARGO_BIN_EXE_veryl"))
                 .current_dir(dir.path())
                 .env("VERYL_DUT_REUSE", "0")

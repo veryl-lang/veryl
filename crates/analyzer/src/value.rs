@@ -189,7 +189,7 @@ pub fn biguint_from_le_bytes(buf: &[u8]) -> BigUint {
     BigUint::from_slice(&digits)
 }
 
-// repr(C) is necessary for pointer access from Cranelift
+// repr(C) is necessary for pointer access from compiled code
 #[repr(C)]
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ValueU64 {

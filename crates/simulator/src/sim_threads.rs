@@ -30,8 +30,19 @@ pub(crate) fn threads() -> usize {
 /// The process's pool, or `None` when `threads` is under two or no worker
 /// could be started.
 pub(crate) fn pool() -> Option<&'static Pool> {
+    #[cfg(test)]
+    if let Some(pool) = TEST_POOL.get() {
+        return Some(pool);
+    }
     static POOL: std::sync::OnceLock<Option<&'static Pool>> = std::sync::OnceLock::new();
     *POOL.get_or_init(|| Pool::start(threads()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pool of simulators run by this test.
+    pub(crate) static TEST_POOL: std::cell::Cell<Option<&'static Pool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A value the tasks of a batch may share although it holds raw pointers:

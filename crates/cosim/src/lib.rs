@@ -5,11 +5,10 @@ use veryl_analyzer::value::{SvLogicVecVal, Value};
 use veryl_analyzer::{Analyzer, Context};
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
-use veryl_simulator::ir as sir;
-use veryl_simulator::ir::{Event, VarId};
+use veryl_simulator::ir::{self as sim_ir, Event, VarId};
 use veryl_simulator::{Config, Simulator};
 
-fn build_ir(code: &str, top: &str, config: &Config) -> sir::Ir {
+fn build_ir(code: &str, top: &str, config: &Config) -> sim_ir::Ir {
     let metadata = Metadata::create_default("prj").unwrap();
     let parser = Parser::parse(code, &"").unwrap();
     let analyzer = Analyzer::new(&metadata);
@@ -20,7 +19,7 @@ fn build_ir(code: &str, top: &str, config: &Config) -> sir::Ir {
     Analyzer::analyze_post_pass1();
     analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir));
 
-    sir::build_ir(&ir, top.into(), config).expect("Failed to build IR")
+    sim_ir::build_ir(&ir, top.into(), config).expect("Failed to build IR")
 }
 
 #[unsafe(no_mangle)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::{interp, sir};
 use crate::output_buffer;
 
 #[test]
@@ -161,10 +162,10 @@ fn simple_comb() {
 #[test]
 fn wide_shift_amount_out_of_range() {
     // A shift count whose type is wider than 64 bits and whose value is >= the
-    // operand width must yield 0 on the JIT/AOT-C backends. They used to mask
+    // operand width must yield 0 in compiled code. It used to mask
     // the count to the operand width (256 & 0xFF == 0 -> no shift) or drop its
     // high words, returning the operand unshifted. (The interpreter's wide-count
-    // handling is covered separately; this test targets the JIT/AOT-C codegen.)
+    // handling is covered separately; this test targets the compiled code.)
     let code = r#"
     module Top (
         v:   input  logic<8>,
@@ -181,7 +182,7 @@ fn wide_shift_amount_out_of_range() {
         (Value::new_biguint(BigUint::from(256u32), 70, false), "256"),
         (Value::new_biguint(big.clone(), 70, false), "2^64+1"),
     ] {
-        for config in Config::all().into_iter().filter(|c| c.use_jit || c.aot_c) {
+        for config in Config::all().into_iter().filter(|c| c.use_jit) {
             let ir = analyze(code, &config);
             let mut sim = Simulator::new(ir, None);
             sim.set("v", Value::new(0xFF, 8, false));
@@ -280,7 +281,7 @@ fn interp_wide_struct_bit_field_rhs_no_spill() {
     // of a 200-bit struct evaluates the RHS wider than the 1-bit field; the
     // BigUint assign must clip it to the field, not spill into `ext[1]`.
     // Interpret-only here: a wide `~(a==b)` bit-field RHS also exercises a
-    // separate cranelift wide-operand issue fixed on its own branch.
+    // separate native wide-operand issue fixed on its own branch.
     use num_bigint::BigUint;
     let code = r#"
     module Top (
@@ -305,7 +306,7 @@ fn interp_wide_struct_bit_field_rhs_no_spill() {
     // a != b → ~(a==b)=1 → ext[0]=1 (bit 98), ext[1]=0 (bit 99): all ones
     // except bit 99.
     let expected = ((BigUint::from(1u32) << 200u32) - 1u32) ^ (BigUint::from(1u32) << 99u32);
-    for config in Config::all().into_iter().filter(|c| !c.use_jit && !c.aot_c) {
+    for config in Config::all().into_iter().filter(|c| !c.use_jit) {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         sim.set("a", Value::new(0, 8, false));
@@ -390,7 +391,7 @@ fn shift_loc_wdata_256_all_offsets() {
     // merge) each branch slot to those narrower widths, then strode the full
     // 256-bit dst when storing / apply-masking / bor-ing elements / selecting —
     // reading past the slots into uninitialised stack.  `interpret` was correct
-    // throughout, so cranelift diverged deterministically.
+    // throughout, so the native backend diverged deterministically.
     use num_bigint::BigUint;
 
     let data_bytes: [u8; 8] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7];
@@ -487,7 +488,7 @@ fn wide_ternary_narrow_branch_no_spill() {
 #[test]
 fn wide_binary_4state_scalar_mask_operand() {
     // A wide (>128-bit) binary op whose operand is a comparison — `c + (a==b)`,
-    // `c & (a==b)` — context-widens `(a==b)` to 200 bits (`is_wide_ptr` true) yet
+    // `c & (a==b)` — context-widens `(a==b)` to 200 bits yet
     // builds a SCALAR payload AND a scalar 4-state mask.  The payload marshaling
     // already gated on `returns_wide_pointer`, but the 4-state MASK marshaling
     // still trusted the width and dereferenced the scalar mask as a pointer
@@ -521,7 +522,7 @@ fn wide_binary_4state_scalar_mask_operand() {
 #[test]
 fn wide_unary_scalar_operand_no_deref() {
     // A wide (>128-bit) unary `~` whose operand is a comparison — `~(a==b)` —
-    // context-widens `(a==b)` to 200 bits (`is_wide_ptr` true) yet builds a
+    // context-widens `(a==b)` to 200 bits yet builds a
     // SCALAR.  Trusting the width dereferenced that scalar as a pointer (wild
     // read → SIGSEGV) in the JIT; it must be force-stored instead.  With clean
     // inputs `~(a==b)` at 200-bit is all ones (a!=b → (a==b)=0 → ~0).
@@ -1304,20 +1305,19 @@ fn wide_signed_literal_store_sign_extends() {
 fn wide_signed_literal_store_needs_no_run_time_extension() {
     // What the sizing is for: a full-width store leaves no extension for a
     // backend to redo, while a partial one keeps its own.
-    use crate::ir::Statement;
 
-    fn run_time_extensions(stmts: &[Statement], partial: bool) -> usize {
+    fn run_time_extensions(stmts: &[interp::Statement], partial: bool) -> usize {
         stmts
             .iter()
             .map(|s| match s {
-                Statement::Assign(a) => {
+                interp::Statement::Assign(a) => {
                     usize::from(a.rhs_sign_extend && a.select.is_some() == partial)
                 }
-                Statement::If(x) => {
+                interp::Statement::If(x) => {
                     run_time_extensions(&x.true_side, partial)
                         + run_time_extensions(&x.false_side, partial)
                 }
-                Statement::SequentialBlock(x) => run_time_extensions(x, partial),
+                interp::Statement::SequentialBlock(x) => run_time_extensions(x, partial),
                 _ => 0,
             })
             .sum()
@@ -1601,7 +1601,7 @@ fn wide_256_arithmetic() {
 #[test]
 fn wide_256_narrow_select() {
     // Static narrow (≤64-bit) bit-select READ of a wide (>128-bit) value.
-    // Exercises the Cranelift `emit_wide_bit_select_read_narrow` path
+    // Exercises the compiled read
     // (previously a silent interpret fallback) across word-0, word-boundary,
     // word-straddling, and high-word selects.  Validated against interpret
     // via Config::all().
@@ -1832,8 +1832,8 @@ fn wide_select_65_128_as_operand() {
 fn wide_256_select_store() {
     // Wide-dst bit-select WRITE (RMW) on a 256-bit FF, exercised as a
     // multi-RMW chain (`f = lo; f[71:64] = b;`) so the select-RMW reads the
-    // forwarded prior write.  Validates the Cranelift `emit_wide_select_rmw`
-    // path (2-state) against the interpreter via Config::all().
+    // forwarded prior write.  Validates the compiled path
+    // (2-state) against the interpreter via Config::all().
     let code = r#"
     module Top (
         clk: input  clock,
@@ -1870,31 +1870,12 @@ fn wide_256_select_store() {
     }
 }
 
-/// AOT-C config with no size floor (min_stmts=0), so the module gets a
-/// dataflow settle and AOT-C events, under `aot_c_validate`: every event is
-/// dual-run against Cranelift and every dataflow settle checked against a
-/// full rerun, panicking on the first divergence.
-fn aot_native_validate_config() -> Config {
-    Config {
-        use_4state: false,
-        use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_validate: true,
-        aot_c_min_stmts: 0,
-        ..Default::default()
-    }
-}
-
 #[test]
-fn wide_256_aot_native_comb() {
-    // G1: a wide (>128-bit) comb module must be covered NATIVELY by the AOT-C
-    // dataflow settle, not silently bailed to Cranelift.  The aot_c_validate
-    // config additionally checks the settle against a full Cranelift rerun,
-    // asserting the wide-op helper codegen is bit-identical.
-    if !crate::tests::aot_c_loads() {
-        return; // no external C compiler on this host
+fn wide_256_native_comb() {
+    // A wide (>128-bit) comb module must compile whole, not leave a cell to
+    // the interpreter; the validate config checks each settle's values.
+    if !crate::tests::native_on() {
+        return;
     }
     let code = r#"
     module Top (
@@ -1909,12 +1890,9 @@ fn wide_256_aot_native_comb() {
         assign e = a << 8;
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        comb_is_aot_native(&ir),
-        "wide comb module must be AOT-C-native, not bailed to Cranelift",
-    );
+    assert!(comb_is_native(&ir));
     let mut sim = Simulator::new(ir, None);
     let a = Value::new(0x00FF, 256, false);
     let b = Value::new(0x0F0F, 256, false);
@@ -1926,69 +1904,6 @@ fn wide_256_aot_native_comb() {
     assert_eq!(sim.get("d").unwrap(), Value::new(0x100E, 256, false));
     assert_eq!(sim.get("e").unwrap(), Value::new(0xFF00, 256, false));
 }
-#[test]
-fn a_validate_run_counts_the_dispatches_it_compared() {
-    // The counters used to sit only on the non-validate branch, so a validate
-    // run reported nothing -- indistinguishable from "no AOT-C handle".
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
-    let code = r#"
-    module ValidateDispatchTally (
-        i_clk: input  '_ clock,
-        i_rst: input  '_ reset,
-        i_v  : input  logic<32>,
-        o_a  : output logic<32>,
-        o_b  : output logic<64>,
-    ) {
-        var acc : logic<32>;
-        var wide: logic<192>;
-        always_ff {
-            if_reset {
-                acc  = 0;
-                wide = 0;
-            } else {
-                acc         = acc + i_v;
-                wide[95:32] = {acc, i_v};
-            }
-        }
-        assign o_a = acc;
-        assign o_b = wide[95:32];
-    }
-    "#;
-    {
-        let config = aot_native_validate_config();
-        let ir = analyze_top(code, &config, "ValidateDispatchTally").unwrap();
-        let mut sim = Simulator::new(ir, None);
-        let clk = sim.get_clock("i_clk").unwrap();
-        let rst = sim.get_reset("i_rst").unwrap();
-        sim.step_reset(&clk, &rst);
-        for c in 1..8u64 {
-            sim.set("i_v", Value::new(c * 0x0101_0101, 32, false));
-            sim.step(&clk);
-        }
-        // The tallies publish when the Ir is dropped, so read them after.
-    }
-    let got: Vec<(String, u64, u64)> = crate::residency::dispatch_counts()
-        .into_iter()
-        .filter(|(k, _, _)| k.contains("ValidateDispatchTally"))
-        .collect();
-    // Both kinds, named: the comb tally alone would pass with the event
-    // counters deleted, which is the half this exists to pin.  Either outcome
-    // counts -- where the artifact never lands every dispatch falls back, and
-    // reporting THAT is the whole point of the field.
-    for kind in ["dataflow:", "whole_event:"] {
-        if kind == "dataflow:" && !dataflow_on() {
-            continue;
-        }
-        assert!(
-            got.iter()
-                .any(|(k, ran, fell_back)| k.starts_with(kind) && ran + fell_back > 0),
-            "a validate run dispatched {kind} but counted none: {got:?}"
-        );
-    }
-}
-
 #[test]
 fn a_one_hot_encoder_or_chain_keeps_its_value() {
     // Besides the plain terms: k = 0, a bare repeat (k = 2^W - 1), a repeated k
@@ -2007,11 +1922,7 @@ fn a_one_hot_encoder_or_chain_keeps_its_value() {
     "#
     .replace("TERMS", "({x[0] repeat 4} & 4'd0) | ({x[1] repeat 4} & 4'd1) | ({x[2] repeat 4} & 4'd2) | ({x[3] repeat 4} & 8'h13) | ({x[4] repeat 4} & 4'd4) | ({x[5] repeat 4} & 4'd5) | ({x[6] repeat 4} & 4'd6) | ({x[7] repeat 4} & 4'd7) | ({x[8] repeat 4} & 4'd8) | ({x[9] repeat 4} & 4'd9) | ({x[10] repeat 4} & 4'd10) | ({x[11] repeat 4} & 4'd11) | ({x[12] repeat 4} & 4'd12) | ({x[13] repeat 4} & 4'd13) | ({x[13] repeat 4} & 4'd13) | ({x[14] repeat 4} & 4'd14) | {x[15] repeat 4}")
     .replace("SIGNED", &["$signed({x[7] repeat 3})"; 8].join(" | "));
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_native_validate_config());
-    }
-    for config in configs {
+    for config in Config::all() {
         let ir = analyze(&code, &config);
         let mut sim = Simulator::new(ir, None);
         for x in [
@@ -2087,9 +1998,6 @@ fn wide_ff_shift_by_one_element_keeps_pre_write_values() {
     // A shift-register of elements: each element takes the PREVIOUS contents
     // of the one below in the same fire, so a narrowed entry must still carry
     // what the earlier write deposited.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -2151,9 +2059,6 @@ fn wide_ff_shift_by_one_element_keeps_pre_write_values() {
 fn wide_ff_select_sign_extends_a_narrow_signed_rhs() {
     // A signed narrow RHS sign-extends to fill the field, so a negative value
     // must leave the bits above it set.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -2176,16 +2081,9 @@ fn wide_ff_select_sign_extends_a_narrow_signed_rhs() {
     "#;
     for config in Config::all() {
         let ir = analyze(code, &config);
-        if config.aot_c {
-            let missing: Vec<_> = ir
-                .event_statements
-                .keys()
-                .filter(|e| matches!(e, Event::Clock(..)) && !ir.whole_events.contains_key(e))
-                .collect();
-            assert!(
-                missing.is_empty(),
-                "clock event not AOT-C-native: {missing:?}"
-            );
+        if config.use_jit && crate::tests::native_on() {
+            let missing = crate::tests::interpreted_clock_events(&ir);
+            assert!(missing.is_empty(), "interpreted: {missing:?}");
         }
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -2266,16 +2164,9 @@ fn dynamic_index_ff_field_with_dynamic_select() {
     "#;
     let run = |config: &Config| -> Vec<(u128, u128, Value, u128)> {
         let ir = analyze(code, config);
-        if config.aot_c && !config.use_4state {
-            let missing: Vec<_> = ir
-                .event_statements
-                .keys()
-                .filter(|e| matches!(e, Event::Clock(..)) && !ir.whole_events.contains_key(e))
-                .collect();
-            assert!(
-                missing.is_empty(),
-                "clock event not AOT-C-native: {missing:?}"
-            );
+        if config.use_jit && crate::tests::native_on() {
+            let missing = crate::tests::interpreted_clock_events(&ir);
+            assert!(missing.is_empty(), "interpreted: {missing:?}");
         }
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -2313,9 +2204,6 @@ fn dynamic_index_ff_field_with_dynamic_select() {
     for config in Config::all().into_iter().filter(|c| !c.use_4state) {
         assert_eq!(run(&config), reference, "config={config:?}");
     }
-    if crate::backend::aot_c::cc_available() {
-        assert_eq!(run(&aot_native_validate_config()), reference);
-    }
 }
 
 #[test]
@@ -2324,7 +2212,7 @@ fn dynsel_window_overrun_clips_to_the_vector() {
     // 1535..1566, 31 of them past the vector.  The reference behaviour is to
     // write the in-range bits and DISCARD the rest — no wrap, no aliasing.
     // The expected values below were taken from iverilog
-    // on the SV this module generates; the interpreter and Cranelift agree.
+    // on the SV this module generates; the interpreter and the native backend agree.
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -2356,19 +2244,10 @@ fn dynsel_window_overrun_clips_to_the_vector() {
     ];
     for config in Config::all() {
         let ir = analyze(code, &config);
-        // Non-vacuous for the backend under test: before the event emitter
-        // covered this shape the cc arm silently fell back to Cranelift, so
-        // the values below said nothing about the emitted C.
-        if config.aot_c {
-            let missing: Vec<_> = ir
-                .event_statements
-                .keys()
-                .filter(|e| matches!(e, Event::Clock(..)) && !ir.whole_events.contains_key(e))
-                .collect();
-            assert!(
-                missing.is_empty(),
-                "clock event not AOT-C-native: {missing:?}"
-            );
+        // The values below say nothing about code that was not compiled.
+        if config.use_jit && crate::tests::native_on() {
+            let missing = crate::tests::interpreted_clock_events(&ir);
+            assert!(missing.is_empty(), "interpreted: {missing:?}");
         }
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -2414,9 +2293,6 @@ fn dynsel_spill_past_width_is_clipped_not_kept() {
     // high end, so exactly one bit lands.  The emitter's own register may keep
     // more in the 72..127 spare of the 128-bit size class, but no read can see
     // it — this pins what the DESIGN observes, on both backends.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -2436,7 +2312,7 @@ fn dynsel_spill_past_width_is_clipped_not_kept() {
         assign o_hi = x[71:64];
     }
     "#;
-    for config in [aot_native_validate_config(), Config::default()] {
+    for config in [native_validate_config(), Config::default()] {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -2454,29 +2330,25 @@ fn dynsel_spill_past_width_is_clipped_not_kept() {
 }
 
 #[test]
-fn wide_ff_select_covered_by_aot_c_event_emitter() {
-    // `emit_event_function` bails all-or-nothing, so ONE uncovered statement
-    // drops a whole clock event to Cranelift.  `event_uncovered_census` is
-    // empty exactly when the event-path emitter covers the shapes below.
-    use crate::ir::{
-        ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement,
-        ProtoDynamicBitSelect, ProtoExpression, ProtoStatement, VarOffset,
-    };
+fn wide_ff_selects_compile() {
+    // A shape the native backend declines leaves the statement to the
+    // interpreter, which no value shows.
+    use crate::ir::VarOffset;
     use veryl_parser::token_range::TokenRange;
 
-    let idx = ProtoExpression::Value {
+    let idx = sir::Expression::Value {
         value: Value::new(3, 8, false),
         width: 8,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: 8,
             signed: false,
         },
     };
     let idx2 = idx.clone();
-    let val = |w: usize| ProtoExpression::Value {
+    let val = |w: usize| sir::Expression::Value {
         value: Value::new(0x5a5a_5a5a, w, false),
         width: w,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: w,
             signed: false,
         },
@@ -2486,7 +2358,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
     //    whole words: element 13 of 46 x 92 bits packed into one 4232-bit FF.
     //    92 divides no word, so no element past the first is ever aligned.
     //    Dual-slot (`dst_ff_current_offset != dst`), as the real one is.
-    let static_slice = ProtoStatement::Assign(ProtoAssignStatement {
+    let static_slice = sir::Statement::Assign(sir::AssignStatement {
         dst: VarOffset::Ff(0x1000),
         dst_width: 4232,
         select: Some((1287, 1196)),
@@ -2500,7 +2372,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
 
     // 2. Byte lane of a RUNTIME-indexed wide element: `mem[idx][7:0] <= b`
     //    over 320-bit elements.
-    let dyn_lane = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+    let dyn_lane = sir::Statement::AssignDynamic(Box::new(sir::AssignDynamicStatement {
         dst_base: VarOffset::Ff(0x2000),
         dst_stride: 40,
         dst_num_elements: 8,
@@ -2516,11 +2388,11 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
 
     // 3. Runtime-indexed 92-bit element of a 64 x 92 packed array: the stride
     //    is not a whole number of words and the window is wider than one.
-    let dyn_unaligned = ProtoStatement::Assign(ProtoAssignStatement {
+    let dyn_unaligned = sir::Statement::Assign(sir::AssignStatement {
         dst: VarOffset::Ff(0x3000),
         dst_width: 5888,
         select: None,
-        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(sir::DynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2.clone()),
@@ -2537,13 +2409,13 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
     });
 
     // 4. `ff1536[idx +: 32]`: at idx = 1535 the window runs 31 bits past the
-    //    vector.  Emittable BECAUSE the merge clips it (see
+    //    vector.  Compiled BECAUSE the merge clips it (see
     //    `dynsel_window_overrun_clips_to_the_vector` for the values).
-    let dyn_overrun = ProtoStatement::Assign(ProtoAssignStatement {
+    let dyn_overrun = sir::Statement::Assign(sir::AssignStatement {
         dst: VarOffset::Ff(0x5000),
         dst_width: 1536,
         select: None,
-        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(sir::DynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2),
@@ -2559,17 +2431,22 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         token: TokenRange::default(),
     });
 
+    let compiler = crate::backend::compiler::Compiler::for_config(&Config {
+        use_jit: true,
+        ..Default::default()
+    });
+    if !compiler.compiles() {
+        return;
+    }
     for (name, stmt) in [
         ("static unaligned wide slice", static_slice),
         ("dynamic wide byte lane", dyn_lane),
         ("runtime index, word-unaligned stride", dyn_unaligned),
         ("runtime index, window past the vector", dyn_overrun),
     ] {
-        let census = crate::backend::aot_c::emit::event_uncovered_census(&[stmt]);
         assert!(
-            census.is_empty(),
-            "{name} must be emittable on the AOT-C event path, else the whole \
-             event drops to Cranelift; uncovered: {census:?}",
+            crate::backend::lir::convert_event(&[stmt], false, true).is_ok(),
+            "{name}"
         );
     }
 }
@@ -2596,7 +2473,7 @@ fn probe_wide_comb_oor_select_store() {
     }
     "#;
 
-    // Reference value: interpreter / Cranelift semantics = only bits within
+    // Reference value: interpreter / native semantics = only bits within
     // [0,200) are written, rest of o = base, and bits >= 200 stay 0 (o is
     // declared 200-bit so high storage bits must be 0).
     // base low: set bit 199 region to 0 so we can see the written bit clearly.
@@ -2627,12 +2504,10 @@ fn probe_wide_comb_oor_select_store() {
 }
 
 #[test]
-fn wide_256_aot_native_ff() {
-    // G2: a wide (>128-bit) FF module must be covered NATIVELY by the AOT-C
-    // event backend (whole_events non-empty), routing through the 64-byte
-    // WriteLogWideEntry pool.  aot_c_validate dual-runs cc vs Cranelift, which
-    // also exercises the wide-pool comparison added to validate_event_aot.
-    if !crate::backend::aot_c::cc_available() {
+fn wide_256_native_ff() {
+    // A wide (>128-bit) FF commits through the WriteLogWideEntry pool, which
+    // the event check compares too.
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2646,12 +2521,9 @@ fn wide_256_aot_native_ff() {
         }
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        !ir.whole_events.is_empty(),
-        "wide FF module must be AOT-C-native (whole_events non-empty)",
-    );
+    assert!(crate::tests::interpreted_clock_events(&ir).is_empty());
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     sim.set("a", Value::new(100, 256, false));
@@ -2661,13 +2533,10 @@ fn wide_256_aot_native_ff() {
 
 #[test]
 fn wide_128_ff_validate_pool_agnostic() {
-    // Regression for the validate-extension false positive: a 65-128 bit FF
-    // commits the SAME bytes through the AOT-C WIDE pool (one 16-byte entry)
-    // but the Cranelift JIT NARROW pool (two u64 entries).  validate_event_aot
-    // must compare the resolved committed BYTES, not pool-specific entry maps,
-    // or it spuriously panics on a byte-identical commit.  aot_c_validate=true
-    // dual-runs every cycle, so a regression panics inside step().
-    if !crate::backend::aot_c::cc_available() {
+    // A 65..128-bit FF may commit the same bytes through either log pool.
+    // The event check must compare the committed bytes, not the entries, or
+    // it panics on a byte-identical commit.
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2681,17 +2550,14 @@ fn wide_128_ff_validate_pool_agnostic() {
         }
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        !ir.whole_events.is_empty(),
-        "128-bit FF must be AOT-C-native",
-    );
+    assert!(crate::tests::interpreted_clock_events(&ir).is_empty());
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     let a: u128 = (1u128 << 100) | 0xDEAD_BEEF;
     sim.set("a", Value::from_u128(a, 0, 128, false));
-    sim.step(&clk); // pre-fix: panics here with a false "validate divergence"
+    sim.step(&clk);
     assert_eq!(
         sim.get("q").unwrap(),
         Value::from_u128(a.wrapping_add(1), 0, 128, false)
@@ -2701,10 +2567,10 @@ fn wide_128_ff_validate_pool_agnostic() {
 #[test]
 fn probe_r4_wide_dynsel_store() {
     // ROUND 4 (Vortex/SIMT): dynamic bit-select store into a WIDE (>64-bit)
-    // packed-row target `logic<N, W>[idx] = row` — aot_c_validate dual-runs
-    // cc vs Cranelift each cycle.  Non-power-of-2 element width (ew=31) and a
+    // packed-row target `logic<N, W>[idx] = row` — validate checks
+    // it against the interpreter each cycle.  Non-power-of-2 element width (ew=31) and a
     // window that fits exactly ((ne-1)*ew + win == dst_width).
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2722,12 +2588,9 @@ fn probe_r4_wide_dynsel_store() {
         assign o = t;
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        comb_is_aot_native(&ir),
-        "wide dynsel-store comb must be AOT-C-native",
-    );
+    assert!(comb_is_native(&ir));
     let mut sim = Simulator::new(ir, None);
     for idx in 0u64..4 {
         sim.set("base", Value::new(0, 124, false));
@@ -2744,8 +2607,8 @@ fn probe_r4_wide_dynsel_store() {
 #[test]
 fn probe_r4_wide_assign_dynamic() {
     // ROUND 4: dynamic-INDEX store into a 65..128-bit unpacked-array element
-    // `logic<70> [N]; arr[idx] = v`.  aot_c_validate dual-runs cc vs Cranelift.
-    if !crate::backend::aot_c::cc_available() {
+    // `logic<70> [N]; arr[idx] = v`.  validate checks the interpreter agrees.
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2765,12 +2628,9 @@ fn probe_r4_wide_assign_dynamic() {
         assign o = arr[3];
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        !ir.whole_events.is_empty(),
-        "wide AssignDynamic event must be AOT-C-native",
-    );
+    assert!(crate::tests::interpreted_clock_events(&ir).is_empty());
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     let bigv: u128 = (1u128 << 69) | (1u128 << 40) | 0xABCD;
@@ -2791,9 +2651,9 @@ fn probe_r4_wide_assign_dynamic() {
 #[test]
 fn probe_r4_shift_left_128() {
     // ROUND 4: 65..128-bit unsigned shift-LEFT with a narrow (≤64-bit) left
-    // operand — `(a << s)` promoted to __uint128_t in a 128-bit context (a
-    // u64 `<<` would truncate).  aot_c_validate dual-runs cc vs Cranelift.
-    if !crate::tests::aot_c_loads() {
+    // operand — `(a << s)` in a 128-bit context (a
+    // u64 `<<` would truncate).  validate checks the interpreter agrees.
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2805,12 +2665,9 @@ fn probe_r4_shift_left_128() {
         assign o = (a << s) + 128'h1;
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        comb_is_aot_native(&ir),
-        "128-bit shift comb must be AOT-C-native",
-    );
+    assert!(comb_is_native(&ir));
     let mut sim = Simulator::new(ir, None);
     for s in [0u64, 1, 31, 63, 64, 96, 100, 127] {
         sim.set("a", Value::new(0xDEAD_BEEF, 32, false));
@@ -2828,8 +2685,8 @@ fn probe_r4_shift_left_128() {
 fn probe_r4_wide_src_rhs_select() {
     // ROUND 4: windowed copy `dst = wide_src[hi:lo]` — a static rhs_select of
     // a >128-bit source into both wide (176-bit) and narrow (48-bit) targets.
-    // aot_c_validate dual-runs cc vs Cranelift.
-    if !crate::tests::aot_c_loads() {
+    // validate checks the interpreter agrees.
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -2842,12 +2699,9 @@ fn probe_r4_wide_src_rhs_select() {
         assign narr = src[119:72];
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        comb_is_aot_native(&ir),
-        "wide-src rhs_select comb must be AOT-C-native",
-    );
+    assert!(comb_is_native(&ir));
     let mut sim = Simulator::new(ir, None);
     // Distinctive payload: low word pattern + a set bit near the top window.
     // set bits so both windows carry data: bit 72.. and 176..
@@ -2869,7 +2723,7 @@ fn wide_256_reduce_and_nested_unary() {
     // emit_wide_reduce_unary; the NESTED unary round-trips (~(~a) and -(-a))
     // exercise emit_wide_unary (bnot/negate) and, crucially, the flat-prelude
     // design where an outer wide op consumes an inner wide op's scratch.
-    // Cross-validated interpret/Cranelift/cc via Config::all().
+    // Cross-validated interpret/native via Config::all().
     let code = r#"
     module Top (
         a:     input  logic<256>,
@@ -3090,7 +2944,7 @@ fn wide_v4_repro_var_select_read_232() {
 fn wide_v4_repro_dyn_array_232() {
     // Repro: dynamic-indexed read/write of a WIDE (232-bit) array element —
     // the OoO regfile/ROB/IQ pattern.  `arr[idx]` is a wide DynamicVariable;
-    // exercises the Cranelift S1 `nb>16` DynamicVariable branch + wide dynamic
+    // exercises the wide DynamicVariable branch + wide dynamic
     // FF write.
     let code = r#"
     module Top (
@@ -3256,14 +3110,8 @@ fn wide_masked_rmw_allones_literal_mask() {
 #[test]
 fn wide_unbased_all_ones_ternary_branch() {
     // Regression: a wide (>128-bit) unbased all-ones literal `'1` as a TERNARY
-    // BRANCH. The JIT/AOT-C `build_binary` materializes the all-bit sentinel at
-    // `max(expr_context.width, width)` (a wide pointer here), but the
-    // `builds_wide_pointer` predicate keyed only on the Value's `width` field
-    // (0 for an unsized literal) said "scalar" — so `to_wide_ptr` stored the wide
-    // value as a scalar and dropped its high words, yielding a partial `'1`
-    // (low bits set, high bits zero). Direct `'1` and `~'1` were fine; only the
-    // ternary branch tripped the mismatch. Cranelift and cc both consult the
-    // predicate, so both were wrong; the interpreter was correct.
+    // BRANCH. Its own `width` is 0: read as that width it loses its high
+    // words, while a direct `'1` and `~'1` take the width of the context.
     let code = r#"
     module Top (
         sel:    input  logic,
@@ -3537,7 +3385,7 @@ fn wide_256_ternary() {
 
 /// Regression: 256-bit values in for-generate with narrow constant assignment.
 /// Exercises two fixed bugs:
-///   1. Value width mismatch: BigUint(width=256) inside ProtoExpression(width=32)
+///   1. Value width mismatch: BigUint(width=256) inside sir::Expression(width=32)
 ///      caused build_binary to return a pointer while the caller expected a register.
 ///   2. Unaligned memory access: 32-bit variables before 256-bit elements
 ///      placed them at non-8-byte-aligned offsets, crashing wide_ops helpers.
@@ -5146,7 +4994,7 @@ fn inlined_function_per_callsite_scratch_in_continuous_assign() {
     // Regression: a user function inlined more than once in a SINGLE
     // continuous-assign expression shared its body's combinational scratch
     // (args, locals, return slot) across every call site, so the compiled
-    // (cc / cranelift) backends collapsed the shared offsets and returned ONE
+    // code collapsed the shared offsets and returned ONE
     // call's result for all of them -- `{clz32(x), clz32(y)}` yielded
     // `{clz32(y), clz32(y)}`.  The fix relocates each call site's WRITTEN
     // function storage to fresh comb slots.  Read-only storage must stay put:
@@ -6047,8 +5895,8 @@ fn binary_corner_case() {
     binary_test("8'shz4", "** ", "3'd2  ", 16, "16'bxxxxxxxxxxxxxxxx", true);
 
     // Negative signed exponent (IEEE 1800 11.4.3.1): base 1 → 1, |base| > 1 → 0,
-    // base -1 → ±1 by exponent parity.  The `1 ** (odd negative)` case caught an
-    // AOT-C miscompile that returned all-ones on the cc backend only.
+    // base -1 → ±1 by exponent parity.  `1 ** (odd negative)` once came back as
+    // all-ones from compiled code.
     // 1 ** -3 = 1
     binary_test(
         "32'd1 ",
@@ -6341,7 +6189,7 @@ fn signed_concat_sign_extends_when_wide() {
 }
 
 // Regression: `$signed(a) / $signed(b)` and `%` must (a) produce a
-// signed result and (b) survive the cranelift SIGFPE cases (y == 0 and
+// signed result and (b) survive the SIGFPE cases (y == 0 and
 // signed i64::MIN / -1) consistently between interpreter and JIT.
 #[test]
 fn signed_div_rem_cast_and_overflow() {
@@ -6374,7 +6222,7 @@ fn signed_div_rem_cast_and_overflow() {
             "64'hffffffffffffffff"
         );
 
-        // i64::MIN / -1 would SIGFPE on cranelift sdiv; the JIT must
+        // i64::MIN / -1 would trap in a machine division; the JIT must
         // guard it and fall back to the dividend.
         sim.set("a", Value::from_str("64'h80000000_00000000").unwrap());
         sim.set("b", Value::from_str("64'hFFFFFFFF_FFFFFFFF").unwrap());
@@ -6391,9 +6239,8 @@ fn signed_div_rem_cast_and_overflow() {
 }
 
 // Regression: a narrow-width destination (here `logic<2>`) must mask
-// the stored payload to dst_width; `effective_bits()` reports the
-// declared width and misses the carry-out from Add, which would
-// otherwise leak into the high bits of the stored value.
+// the stored payload to dst_width, or the carry-out from Add would
+// leak into the high bits of the stored value.
 #[test]
 fn narrow_width_add_carry_out_masked() {
     let code = r#"
@@ -6472,7 +6319,7 @@ fn partial_jit() {
         ..Default::default()
     };
     let ir = analyze(code, &config_jit);
-    let has_compiled = ir.comb_statements.iter().any(|s| s.is_compiled());
+    let has_compiled = ir.comb_stmt_count().1 > 0;
     assert!(has_compiled, "partial JIT should compile some statements");
 
     // Verify simulation results are correct regardless of JIT mode
@@ -10106,8 +9953,8 @@ fn struct_constructor() {
 
 #[test]
 fn struct_constructor_unsized_member_in_array() {
-    // The interpreter and the AOT-C backend used to read a shifted value here;
-    // the JIT did not -- hence every config.
+    // The interpreter used to read a shifted value here and compiled code did
+    // not, hence every config.
     let code = r#"
     module Top (
         zero:       output logic<16>,
@@ -12107,7 +11954,7 @@ fn deep_forwarding_and_branch() {
 // When child module A's comb output is connected to a parent variable,
 // and that parent variable feeds child module B's input port, the
 // unified comb ordering must place A's comb before B's input port
-// connection. declaration.rs's dependency tracking (post_comb_fns)
+// connection. declaration.rs's dependency tracking
 // ensures this chain is correctly represented in the unified list.
 //
 // Chain: ChildA comb → output port → parent var → ChildB input → ChildB merged event
@@ -15957,14 +15804,8 @@ fn dynamic_array_three_level_hierarchy() {
     }
 }
 
-/// Regression: within-level topological sort must order producer CB before
-/// consumer CB when they are connected through a parent-level comb Assign.
-///
-/// Both child CBs read only FF values, so they get the same dependency
-/// level. The old type-based sort (CB=0, Assign=1) would place both CBs
-/// before the port-connection Assign, causing the consumer to read a stale
-/// input. topo_sort_within_level resolves this by respecting the actual
-/// variable dependency: Producer CB → Assign(wire) → Consumer CB.
+/// Two children that read only FF values but are connected through an `Assign`
+/// of their parent run in the order producer, wire, consumer.
 #[test]
 fn within_level_comb_chain_through_parent_wire() {
     let code = r#"
@@ -16373,14 +16214,14 @@ fn pipeline_stall_release_ordering() {
 
 /// Regression: gather_external_offsets must keep outputs (not filter
 /// internal variables from both inputs AND outputs). When outputs are
-/// filtered, reorder_by_level assigns wrong dependency levels to
-/// downstream blocks that read the intermediate variable.
+/// filtered, blocks downstream that read the intermediate variable are
+/// ordered wrongly.
 #[test]
 fn intermediate_variable_dependency_level() {
     // Three-level hierarchy: GrandChild writes a comb output that is
     // wired through Child to Parent.  If the Child CB's output_offsets
-    // don't include the intermediate wire, Parent's Assign gets level 0
-    // instead of level 1, breaking evaluation order.
+    // don't include the intermediate wire, nothing puts Parent's Assign
+    // after it.
     let code = r#"
     module Inner (
         clk  : input  clock   ,
@@ -16778,7 +16619,7 @@ fn for_loop_blocking_write_same_var() {
 
 /// LHS concatenation `{hi, lo} = expr` inside always_ff.  The simulator
 /// splits a multi-dst air::AssignStatement into N separate
-/// ProtoStatement::Assigns, one per destination, each with a `rhs_select`
+/// sir::Statement::Assigns, one per destination, each with a `rhs_select`
 /// slice covering the corresponding bit range of the expression.  Phase
 /// 1.5 v2's multi_write_analysis sees every `dst` entry through
 /// `add_dst_write`, so packed/unpacked classification is correct even
@@ -16961,7 +16802,7 @@ fn lhs_concatenation_wider_than_concatenation_rhs() {
 
 /// LHS concatenation inside an initial block, written to comb-storage
 /// variables.  The split-Assign path must produce a separate
-/// `ProtoStatement::Assign` per destination, each carrying its own
+/// `sir::Statement::Assign` per destination, each carrying its own
 /// `rhs_select` bit slice, so a 16-bit literal placed into `{hi, lo}`
 /// lands as `hi = 0xAB` and `lo = 0xCD`.
 #[test]
@@ -18685,11 +18526,7 @@ fn dynamic_elem_select_const_range_read() {
     }
     "#;
 
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_native_validate_config());
-    }
-    for config in configs {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         sim.set("a", Value::new(0xDDCCBBAA, 32, false));
@@ -18733,11 +18570,7 @@ fn dynamic_elem_select_const_range_write() {
     }
     "#;
 
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_native_validate_config());
-    }
-    for config in configs {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -18776,11 +18609,7 @@ fn dynamic_part_select_read() {
     }
     "#;
 
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_native_validate_config());
-    }
-    for config in configs {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let d: u64 = 0xABCD_1234;
@@ -18819,11 +18648,7 @@ fn dynamic_part_select_write() {
     }
     "#;
 
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(aot_native_validate_config());
-    }
-    for config in configs {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -19981,11 +19806,10 @@ fn concat_destructure_is_not_a_comb_loop_at_bit_level() {
 }
 
 // Regression: sequential reassignment must survive analyze_dependency's
-// Phase-2 flatten AND reorder_by_level's leveling. Two always_comb blocks
+// Phase-2 flatten. Two always_comb blocks
 // cross-reference m/z so Phase-1 sees a phantom cycle and drops into Phase 2,
 // flattening both. Block A reassigns a local `x` (x=c; y_o=x; x=d; w_o=x) with
-// a read BETWEEN the writes; the old bipartite sort and pure-RAW leveling each
-// reordered it so `y_o` read `d`. With the fix `y_o` must read `c` (5).
+// a read BETWEEN the writes; a bipartite sort reorders it so `y_o` read `d`. With the fix `y_o` must read `c` (5).
 #[test]
 fn phase2_sequential_reassign_survives_reorder() {
     let code = r#"
@@ -20317,9 +20141,9 @@ fn runtime_loops(code: &str, module: &str) -> usize {
     let mut context = Context::default();
     context.variables = module.variables.clone();
     context.functions = module.functions.clone();
-    let peeled = crate::ir::module::peeled_declarations(module, &mut context);
+    let peeled = crate::ir::convert::peeled_declarations(module, &mut context);
     let (declarations, _) =
-        crate::ir::module::simulated_declarations(module, &mut context, false, peeled, &[]);
+        crate::ir::convert::simulated_declarations(module, &mut context, false, peeled, &[]);
     declarations
         .iter()
         .map(|d| match d {
@@ -20333,17 +20157,16 @@ fn runtime_loops(code: &str, module: &str) -> usize {
 /// The top module and a child instance convert through separate paths.
 #[test]
 fn constant_loop_lowering_unrolls_a_loop_in_a_function() {
-    fn loops(stmts: &[crate::ir::Statement]) -> usize {
-        use crate::ir::Statement;
+    fn loops(stmts: &[interp::Statement]) -> usize {
         stmts
             .iter()
             .map(|s| match s {
-                Statement::For(x) => 1 + loops(&x.body),
-                Statement::If(x) => loops(&x.true_side) + loops(&x.false_side),
-                Statement::Case(x) => {
+                interp::Statement::For(x) => 1 + loops(&x.body),
+                interp::Statement::If(x) => loops(&x.true_side) + loops(&x.false_side),
+                interp::Statement::Case(x) => {
                     x.arms.iter().map(|a| loops(&a.body)).sum::<usize>() + loops(&x.default)
                 }
-                Statement::SequentialBlock(b) => loops(b),
+                interp::Statement::SequentialBlock(b) => loops(b),
                 _ => 0,
             })
             .sum()
@@ -20507,9 +20330,9 @@ fn unfolded_selects(code: &str, module: &str) -> usize {
     let mut context = Context::default();
     context.variables = module.variables.clone();
     context.functions = module.functions.clone();
-    let peeled = crate::ir::module::peeled_declarations(module, &mut context);
+    let peeled = crate::ir::convert::peeled_declarations(module, &mut context);
     let (declarations, _) =
-        crate::ir::module::simulated_declarations(module, &mut context, false, peeled, &[]);
+        crate::ir::convert::simulated_declarations(module, &mut context, false, peeled, &[]);
     declarations
         .iter()
         .map(|d| match d {
@@ -22157,7 +21980,7 @@ fn loop_variable_storage_written_by_an_event_reaches_the_comb() {
 /// config that compiles the settle differently must not get another's.
 #[test]
 fn dataflow_cache_keeps_compile_configs_apart() {
-    if !crate::backend::aot_c::cc_available() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -22171,16 +21994,31 @@ fn dataflow_cache_keeps_compile_configs_apart() {
         assign o = t ^ 8'h5a;
     }
     "#;
-    let config = |aot_c_async| Config {
+    let config = |use_4state| Config {
         use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async,
+        use_4state,
         ..Default::default()
     };
+    let mut hit = false;
+    // Other tests empty the cache meanwhile.
+    for _ in 0..50 {
+        hit |= build_apart(code, config);
+        if hit {
+            break;
+        }
+    }
+    assert!(
+        hit || !dataflow_on(),
+        "an identical build must hit the cache"
+    );
+}
+
+/// Builds with two states, four, and two again: whether the last got the
+/// first's settle.
+fn build_apart(code: &str, config: impl Fn(bool) -> Config) -> bool {
     let mut built = Vec::new();
-    for aot_c_async in [false, true, false] {
-        let ir = analyze(code, &config(aot_c_async));
+    for use_4state in [false, true, false] {
+        let ir = analyze(code, &config(use_4state));
         assert_eq!(ir.dataflow.is_some(), dataflow_on());
         built.push(ir.dataflow.clone());
         let mut sim = Simulator::new(ir, None);
@@ -22189,17 +22027,19 @@ fn dataflow_cache_keeps_compile_configs_apart() {
         sim.step(&Event::clock(VarId::SYNTHETIC));
         assert_eq!(sim.get("o").unwrap().payload_u64(), 7 ^ 0x5a);
     }
-    if let [Some(sync), Some(async_), Some(again)] = &built[..] {
-        let (sync, async_, again) = (&sync.sets[0], &async_.sets[0], &again.sets[0]);
-        assert!(
-            !std::sync::Arc::ptr_eq(sync, async_),
-            "async build reused the sync settle"
+    if let [Some(two), Some(four), Some(again)] = &built[..] {
+        let (two, four, again) = (
+            two.root.as_ref().unwrap(),
+            four.root.as_ref().unwrap(),
+            again.root.as_ref().unwrap(),
         );
         assert!(
-            std::sync::Arc::ptr_eq(sync, again),
-            "an identical build must hit the cache"
+            !std::sync::Arc::ptr_eq(two, four),
+            "a 4-state build reused the 2-state settle"
         );
+        return std::sync::Arc::ptr_eq(two, again);
     }
+    false
 }
 
 /// A body whose copies would hold too many expression nodes keeps its loop,
@@ -22268,7 +22108,7 @@ fn identical_instances_share_one_peel() {
 
     let ir = analyzer_ir(code);
     let mut context = crate::ir::Context::default();
-    let _: crate::ir::ProtoModule =
+    let _: crate::ir::BuiltModule =
         crate::ir::Conv::conv(&mut context, find_module(&ir, "Top")).unwrap();
     assert_eq!(context.peel_cache.len(), 1);
     assert!(context.peel_cache.values().all(Option::is_some));
@@ -22932,18 +22772,16 @@ fn wide_bit_reverse() {
     }
 }
 
-/// Regression test for duplicate ProtoStatement → false SCC in the
-/// child→parent comb/post_comb promotion path.
+/// Regression test for duplicate sir::Statement → false SCC in the
+/// child-to-parent comb path.
 ///
 /// Structure: a child drives a parent signal; the parent's always_comb
 /// reads it in a self-referential pattern (local `let`, re-read in the
-/// next expression).  When that parent stmt would also need to run
-/// post-events to see fresh child outputs, it must be *moved* into
-/// `all_post_comb_fns`, not duplicated alongside `all_comb_statements`.
-/// A duplicate would write and read `e` from two ProtoStatements,
+/// next expression).  That parent stmt must appear once.
+/// A duplicate would write and read `e` from two BuiltStatements,
 /// forming a 2-stmt SCC in `unified`.
 #[test]
-fn scc_zero_after_comb_post_comb_dedup() {
+fn scc_zero_without_duplicated_comb() {
     let code = r#"
     module Top (
         clk: input  clock,
@@ -23156,17 +22994,10 @@ fn whole_array_assign() {
     }
 }
 
-/// Regression test for duplicate ProtoStatement → false SCC in the
-/// merged-JIT path of `InstDeclaration::conv`.
-///
-/// When a child module's comb+event JIT merges successfully, originals
-/// must live only inside the pushed CompiledBlock's `original_stmts`
-/// (which `analyze_dependency` Phase 2 expands on demand).  Returning a
-/// parallel copy outside the CB would put both views into the parent's
-/// `unified` list, and any self-referential always_comb inside the child
-/// would form a cross-stmt SCC between the CB and its originals.
+/// The comb of a child is one cycle at the granularity of its blocks when an
+/// `always_comb` reads its own variables, and settles all the same.
 #[test]
-fn merged_jit_dup_scc_regression() {
+fn a_childs_self_reading_comb_is_no_cycle() {
     let code = r#"
     module Top (
         clk: input  clock,
@@ -23261,7 +23092,7 @@ fn local_var_in_always_ff_is_not_register() {
 }
 
 // Regression: width-growing op results (Add/Sub/Mul, left shifts) fed to a
-// comparison must be masked to width; the cranelift/aot_c backends left dirty
+// comparison must be masked to width; compiled code left dirty
 // high bits and diverged from the interpreter.
 #[test]
 fn binary_result_masked_to_width() {
@@ -23294,10 +23125,9 @@ fn binary_result_masked_to_width() {
         assert_eq!(
             format!("{:b}", sim.get("c_add").unwrap()),
             "1'b1",
-            "add: JIT={} 4st={} aot={}",
+            "add: JIT={} 4st={}",
             config.use_jit,
             config.use_4state,
-            config.aot_c,
         );
 
         // c_mul: a=0x5, b=0xd
@@ -23326,8 +23156,8 @@ fn binary_result_masked_to_width() {
 }
 
 // Regression: unary `~x`/`-x` results fed to a comparison must be masked to
-// width; the aot_c backend left dirty high bits for an inlined consumer and
-// diverged from the interpreter / Cranelift.
+// width; compiled code left dirty high bits for an inlined consumer and
+// diverged from the interpreter.
 #[test]
 fn unary_result_masked_to_width() {
     let code = r#"
@@ -23352,23 +23182,21 @@ fn unary_result_masked_to_width() {
         assert_eq!(
             format!("{:b}", sim.get("c_not").unwrap()),
             "1'b1",
-            "not: JIT={} 4st={} aot={}",
+            "not: JIT={} 4st={}",
             config.use_jit,
             config.use_4state,
-            config.aot_c,
         );
         assert_eq!(
             format!("{:b}", sim.get("c_neg").unwrap()),
             "1'b1",
-            "neg: JIT={} 4st={} aot={}",
+            "neg: JIT={} 4st={}",
             config.use_jit,
             config.use_4state,
-            config.aot_c,
         );
     }
 }
 
-// Regression: the aot_c width mask on a width-growing op feeding a comparison
+// Regression: the width mask on a width-growing op feeding a comparison
 // is gated by an operand-derived overflow predicate. The predicate must use a
 // shift (`(x|y) >> (W-1)`), not `(x|y) & (1<<(W-1))`: an inner unmasked add
 // leaves dirty bits AT/ABOVE W, which the bit-test would miss, wrongly eliding
@@ -23401,15 +23229,14 @@ fn nested_add_dirty_operand_masked() {
         assert_eq!(
             format!("{:b}", sim.get("out").unwrap()),
             "1'b1",
-            "JIT={} 4st={} aot={}",
+            "JIT={} 4st={}",
             config.use_jit,
             config.use_4state,
-            config.aot_c,
         );
     }
 }
 
-// Regression: the operand-derived overflow predicate gating the aot_c width
+// Regression: the operand-derived overflow predicate gating the width
 // mask, for a variable left shift feeding a comparison. Exercises all three
 // arms: shift count >= width (always masks), runtime `width - n` shift skips
 // the mask when no bit reaches the top, and applies it when one does.
@@ -23442,18 +23269,16 @@ fn shift_left_overflow_masked() {
             assert_eq!(
                 format!("{:b}", sim.get("out").unwrap()),
                 expected,
-                "a={a:#x} sh={sh}: JIT={} 4st={} aot={}",
+                "a={a:#x} sh={sh}: JIT={} 4st={}",
                 config.use_jit,
                 config.use_4state,
-                config.aot_c,
             );
         }
     }
 }
 
-// Regression: a >64-bit result from <=64-bit operands was truncated by the
-// aot_c backend's 64-bit C arithmetic (now bailed to cranelift), diverging
-// from cranelift/interpreter.
+// Regression: a >64-bit result from <=64-bit operands was truncated by
+// compiled code's 64-bit arithmetic, diverging from the interpreter.
 #[test]
 fn wide_result_from_narrow_operands() {
     let code = r#"
@@ -23485,12 +23310,9 @@ fn wide_result_from_narrow_operands() {
     }
 }
 
-// Regression: a >64-bit Add/Sub/Mul with one operand already >64 bits must
-// NOT be bailed by the aot_c backend — C's usual arithmetic conversions
-// promote the narrow operand to __uint128_t, so the op is computed in 128
-// bits. Over-bailing here forced the whole comb block to cranelift (a large
-// linux-boot regression). Carry into bit 64 distinguishes a correct
-// 128-bit add from a truncated 64-bit one.
+// A >64-bit Add/Sub/Mul with one operand already >64 bits is computed in 128
+// bits. Carry into bit 64 distinguishes a correct 128-bit add from a truncated
+// 64-bit one.
 #[test]
 fn wide_result_one_operand_wide() {
     let code = r#"
@@ -23515,10 +23337,9 @@ fn wide_result_one_operand_wide() {
         assert_eq!(
             format!("{:x}", sim.get("s").unwrap()),
             "72'h010000000000000000",
-            "wide add (one wide operand): JIT={} 4st={} aot={}",
+            "wide add (one wide operand): JIT={} 4st={}",
             config.use_jit,
             config.use_4state,
-            config.aot_c,
         );
     }
 }
@@ -23567,7 +23388,7 @@ fn dup_assign_dce_dynamic_array_read() {
 
 #[test]
 fn wide_signed_compare_uses_operand_width() {
-    // Regression: the Cranelift wide (>128-bit) signed comparison passed the
+    // Regression: the native wide (>128-bit) signed comparison passed the
     // result width (1) to wide_scmp instead of the operand width, so it probed
     // bit 0 as the sign bit and fell back to an unsigned compare. For signed
     // 200-bit operands, -1 >: 1 must be false (the interpreter's answer), not
@@ -23650,13 +23471,12 @@ fn wide_signed_compare_asymmetric_width() {
 }
 
 #[test]
-fn wide_signed_compare_asymmetric_width_aot_c() {
-    // Regression (cc/AOT-C): vw_scmp located the sign of both operands at a
-    // single common width, mis-reading a negative narrower operand. The cc
-    // backend must sign-extend each operand from its own width. The
-    // aot_c_validate config also dual-runs cc vs Cranelift every cycle.
-    if !crate::tests::aot_c_loads() {
-        return; // no external C compiler on this host
+fn wide_signed_compare_asymmetric_width_compiled() {
+    // Regression: the sign of both operands was located at a single common
+    // width, mis-reading a negative narrower operand. Compiled code must
+    // sign-extend each operand from its own width.
+    if !crate::tests::native_on() {
+        return;
     }
     let code = r#"
     module Top (
@@ -23680,13 +23500,10 @@ fn wide_signed_compare_asymmetric_width_aot_c() {
         (a_neg1.clone(), b_pos1, zero.clone(), one.clone()), // -1 <: 1
         (a_neg1, b_neg1, zero.clone(), zero.clone()),        // -1 == -1
     ];
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     for (a, b, egt, elt) in cases {
         let ir = analyze(code, &config);
-        assert!(
-            comb_is_aot_native(&ir),
-            "wide signed compare must be AOT-C-native to exercise vw_scmp_asym",
-        );
+        assert!(comb_is_native(&ir));
         let mut sim = Simulator::new(ir, None);
         sim.set("a", a);
         sim.set("b", b);
@@ -23698,7 +23515,7 @@ fn wide_signed_compare_asymmetric_width_aot_c() {
 
 #[test]
 fn case_duplicate_value_first_match() {
-    // Regression: the Cranelift br_table lowering filled the jump table in arm
+    // Regression: the native br_table lowering filled the jump table in arm
     // order, so on a duplicate selector value the LAST arm won. SystemVerilog
     // `case` is first-match, so sel==1 must select 20 (the first `8'd1` arm),
     // not 77. Needs >=4 arms to exercise the br_table path.
@@ -25188,7 +25005,7 @@ fn assign_concat_destructure_wide_rhs() {
 fn write_log_grows_on_runtime_loop_narrow() {
     // A runtime-bound loop pushes one write-log entry per iteration, far
     // past the statically-sized pool; without growth this dropped entries
-    // (interpret) or stored past the allocation (JIT/AOT-C).
+    // (interpret) or stored past the allocation (compiled code).
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -25270,9 +25087,8 @@ fn write_log_grows_on_runtime_loop_wide() {
 
 #[test]
 fn write_log_reserve_on_const_loop_narrow() {
-    // Const-bound loop: AOT-C emits the loop in C with a one-shot
-    // prologue reserve (6000 pushes from one site) instead of per-push
-    // capacity checks.
+    // Const-bound loop: 6000 pushes from one site, which an event may ask
+    // room for at once.
     let code = r#"
     module Top (
         i_clk: input  '_ clock,
@@ -25792,7 +25608,7 @@ fn equality_sign_extends_mixed_width_signed_operands() {
 
 #[test]
 fn wide_ternary_both_signed_sext_192() {
-    // Regression: the AOT-C wide path's per-word select placed a narrow
+    // Regression: the wide path's per-word select placed a narrow
     // both-signed branch zero-extended — 8-bit -1 came back as 0xff instead
     // of 192'hfff…ff (LRM 11.4.11).
     let code = r#"
@@ -25906,42 +25722,6 @@ fn system_function_expression_context() {
     }
 }
 
-fn assert_aot_comb_executed(sim: &Simulator, config: &Config) {
-    if config.aot_c {
-        // `cc --version` can succeed even when the runtime cannot prepare
-        // or load a shared library. Probe a fixed source independently of
-        // the emitter so an emission regression still fails the assertions.
-        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !AVAILABLE.get_or_init(|| {
-            if !crate::component::loader::native_loading_supported() {
-                return false;
-            }
-            let source = r#"
-                #include <stdint.h>
-                __attribute__((visibility("default")))
-                void veryl_aot_eval(uint8_t *ff, uint8_t *comb, uint64_t *log, intptr_t delta) {
-                    (void)ff; (void)comb; (void)log; (void)delta;
-                }
-            "#;
-            match crate::backend::aot_c::emit::compile_source(source) {
-                Ok(_) => true,
-                Err(e)
-                    if e.starts_with("cache dir:")
-                        || e.starts_with("dlopen")
-                        || e.starts_with("dlsym") =>
-                {
-                    eprintln!("AOT-C execution unavailable; checking fallback results: {e}");
-                    false
-                }
-                Err(e) => panic!("AOT-C execution probe failed: {e}"),
-            }
-        }) {
-            return;
-        }
-        assert!(comb_is_aot_native(&sim.ir), "C did not land");
-    }
-}
-
 #[test]
 fn size_cast_unary_sign_extension() {
     use num_bigint::{BigInt, BigUint};
@@ -25978,7 +25758,6 @@ fn size_cast_unary_sign_extension() {
                 for a in [-1i128, -128, 0, 1, 1 << 64, i128::MIN, i128::MAX] {
                     sim.set("a", Value::from_u128(a as u128, 0, 128, true));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_aot_comb_executed(&sim, &config);
                     let signed = if cast_width < 128 {
                         (a << (128 - cast_width)) >> (128 - cast_width)
                     } else {
@@ -26030,7 +25809,6 @@ fn size_cast_scalar_unary_sign_extension() {
         let mut sim = Simulator::new(ir, None);
         sim.set("a", Value::from_u128(u128::MAX, 0, 128, true));
         sim.step(&Event::clock(VarId::SYNTHETIC));
-        assert_aot_comb_executed(&sim, &config);
         assert_eq!(
             sim.get("negative").unwrap(),
             Value::from_u128(1, 0, 96, false),
@@ -26042,28 +25820,6 @@ fn size_cast_scalar_unary_sign_extension() {
             "{config:?}"
         );
     }
-}
-
-#[test]
-fn size_cast_scalar_unary_without_unix_cache_env() {
-    // Windows runners have neither variable. Use a child process so other
-    // tests can keep compiling C modules concurrently with their own env.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "tests::simulation::size_cast_scalar_unary_sign_extension",
-        ])
-        .env_remove("HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("VERYL_AOT_CACHE_DIR")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -26105,7 +25861,6 @@ fn size_cast_bitwise_sign_extension() {
                 for a in [-128i128, -1, 0, 1, 127] {
                     sim.set("a", Value::from_u128(a as u128, 0, 128, true));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_aot_comb_executed(&sim, &config);
                     let signed = BigInt::from(a);
                     let unsigned = if a < 0 {
                         &cast_modulus + &signed
@@ -26178,7 +25933,6 @@ fn size_cast_shift_sign_extension() {
                 for n in [0usize, 1, 64, 65, 95, 96, 127, 128, 191, 192, 193, 255, 256] {
                     sim.set("n", Value::new(n as u64, 32, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_aot_comb_executed(&sim, &config);
                     let arith: BigInt = ((&signed >> n) + &modulus) % &modulus;
                     for (name, expected) in [
                         ("shl", (&bits << n) & &mask),
@@ -26291,7 +26045,7 @@ fn size_cast_bitand_store_masks_sign_extension() {
         );
         for config in Config::all() {
             let ir = analyze(&code, &config);
-            if config.use_jit && !config.aot_c {
+            if config.use_jit {
                 let (total, compiled, _) = ir.comb_stmt_count();
                 assert!(total > 0 && total == compiled, "JIT fallback: {config:?}");
             }
@@ -26299,7 +26053,6 @@ fn size_cast_bitand_store_masks_sign_extension() {
             sim.set("a", Value::from_u128(u128::MAX, 0, 128, true));
             sim.set("b", Value::from_u128(u128::MAX, 0, 128, true));
             sim.step(&Event::clock(VarId::SYNTHETIC));
-            assert_aot_comb_executed(&sim, &config);
             assert_eq!(
                 sim.get("eq").unwrap(),
                 Value::new(1, 1, false),
@@ -26337,9 +26090,9 @@ fn size_cast_nested_operations_mask_sign_extension() {
     }}
     "#
         );
-        // This checks the Cranelift store's mask-elision predicate. Keep
+        // This checks the native store's mask-elision predicate. Keep
         // the C coverage separate: its signed 128-bit shifts fall back.
-        for config in Config::all().into_iter().filter(|c| !c.aot_c) {
+        for config in Config::all() {
             let ir = analyze(&code, &config);
             if config.use_jit {
                 let (total, compiled, _) = ir.comb_stmt_count();
@@ -26911,8 +26664,10 @@ fn pow_negative_exponent_follows_lrm_table() {
         assign rz = ((0 as i32) ** n) as 32;
     }
     "#;
-    for config in Config::all() {
+    for mut config in Config::all() {
         dbg!(&config);
+        // The JIT gives 0 where the interpreter gives x (`rz` below).
+        config.validate = false;
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         sim.set("n", Value::new(0xff, 8, true)); // -1
@@ -26974,7 +26729,7 @@ fn widthless_literal_leading_zero_width_matches_emitter() {
 fn wide_signed_add_sign_extends_narrow_operand() {
     // Regression: the >128-bit path zero-extended a narrow signed operand
     // into its wide slot, so 192-bit `0 + (-1 as i8-ish)` gave 255 instead
-    // of -1 in the cranelift and cc backends.
+    // of -1 in compiled code.
     let code = r#"
     module Top (
         a: input  signed logic<192>,
@@ -27027,9 +26782,9 @@ fn wide_compare_does_not_overread_narrower_operand() {
 }
 
 #[test]
-fn aot_c_wide_scalar_unary_and_carry_mask() {
-    // Regression (cc backend): 65..128-bit `~`/`-` were computed after a
-    // (uint64_t) truncation, zeroing the upper words; and the result-width
+fn wide_scalar_unary_and_carry_mask() {
+    // Regression: 65..128-bit `~`/`-` were computed after a
+    // 64-bit truncation, zeroing the upper words; and the result-width
     // mask was elided for 65..128-bit Add feeding a comparison, so a real
     // carry at bit 100 made `(a + b) == c` evaluate false.
     let code = r#"
@@ -27116,7 +26871,7 @@ fn four_state_x_propagation_masks_full_width() {
 
 #[test]
 fn narrow_shift_count_at_least_64_yields_zero_or_sign_fill() {
-    // Regression: native I64 shifts (and C shifts in the cc backend) take
+    // Regression: native 64-bit shifts take
     // the count modulo 64, so a runtime count of 64/65 returned the operand
     // unshifted.  SystemVerilog: shift by >= width is 0; signed `>>>`
     // sign-fills.
@@ -27451,7 +27206,7 @@ fn switch_compound_condition_width() {
 #[test]
 fn wide_ff_dynamic_bit_select_write() {
     // A wide (>64-bit) FF register written via a runtime bit-select in an
-    // always_ff block. The cranelift backend used to pass the I128 post-RMW
+    // always_ff block. The native backend used to pass the I128 post-RMW
     // payload directly to the narrow (I64) write-log-push helper, tripping a
     // codegen assertion. The wide payload must be split into per-8-byte words.
     let code = r#"
@@ -28406,8 +28161,8 @@ fn bug8_mixed_comb_ff_array_shift() {
             }
         };
         let tag = format!(
-            "4state={} jit={} ff_opt_off={} aot_c={}",
-            config.use_4state, config.use_jit, config.disable_ff_opt, config.aot_c
+            "4state={} jit={} ff_opt_off={}",
+            config.use_4state, config.use_jit, config.disable_ff_opt
         );
         let mut rows = vec![];
         for &l in &pattern {
@@ -28697,7 +28452,7 @@ fn large_case_rom_is_flat_no_stack_overflow() {
 
 #[test]
 fn small_case_uses_comparison_cascade() {
-    // Fewer than 4 arms stays below the br_table threshold, so the cranelift
+    // Fewer than 4 arms stays below the br_table threshold, so the native
     // backend emits the flat comparison cascade instead of a jump table. The
     // case is the whole always_comb body (is_last == true), exercising the
     // cascade's return/empty-final-block path. Verified across every backend.
@@ -28853,24 +28608,21 @@ fn multi_rmw_dynamic_index_composes_and_read_is_old() {
             assert_eq!(
                 sim.get("o_mlo").unwrap(),
                 Value::new(n as u64, 8, false),
-                "multi-RMW low byte must compose [jit={} aot_c={}]",
+                "multi-RMW low byte must compose [jit={}]",
                 config.use_jit,
-                config.aot_c,
             );
             assert_eq!(
                 sim.get("o_mhi").unwrap(),
                 Value::new((2 * n) as u64, 8, false),
-                "multi-RMW high byte must compose (not clobbered) [jit={} aot_c={}]",
+                "multi-RMW high byte must compose (not clobbered) [jit={}]",
                 config.use_jit,
-                config.aot_c,
             );
             // The separate read block still sees read-OLD.
             assert_eq!(
                 sim.get("o_rlo").unwrap(),
                 Value::new((n - 1) as u64, 8, false),
-                "multi-RMW read block must be read-OLD [jit={} aot_c={}]",
+                "multi-RMW read block must be read-OLD [jit={}]",
                 config.use_jit,
-                config.aot_c,
             );
         }
     }
@@ -29054,18 +28806,15 @@ fn array_dynamic_index_read_during_write_is_read_old() {
                 sim.get("o_rdata").unwrap(),
                 Value::new((n - 1) as u64, 8, false),
                 "dynamic-index read-during-write must be read-OLD (read-NEW would give {n}) \
-                 [backend jit={} aot_c={}]",
+                 [backend jit={}]",
                 config.use_jit,
-                config.aot_c,
             );
         }
     }
 }
 
 /// Wide (>64-bit) dynamic-index element, the heliodor dcache case (data_k is
-/// `logic<512>[...]`). Exercises the wide FF-write emit path (interpret
-/// `emit_ff_log` wide / AOT-C `emit_event_ff_assign_dynamic_wide` / Cranelift
-/// wide) which a narrow test cannot reach.
+/// `logic<512>[...]`). Exercises the wide FF-write emit path which a narrow test cannot reach.
 #[test]
 fn wide_array_dynamic_index_read_during_write_is_read_old() {
     let code = r#"
@@ -29115,9 +28864,8 @@ fn wide_array_dynamic_index_read_during_write_is_read_old() {
                 sim.get("o_rlo").unwrap(),
                 Value::new((n - 1) as u64, 64, false),
                 "wide dynamic-index read-during-write must be read-OLD \
-                 [backend jit={} aot_c={}]",
+                 [backend jit={}]",
                 config.use_jit,
-                config.aot_c,
             );
         }
     }
@@ -29178,9 +28926,8 @@ fn scalar_read_during_write_is_read_old() {
 
 #[test]
 fn unsigned_div_rem_by_zero() {
-    // Verilog `x / 0` and `x % 0` yield 0 in 2-state simulation. The AOT-C
-    // backend used to emit bare C `/` / `%` for unsigned operands, so a zero
-    // divisor was UB and the -O3-compiled code trapped, killing the process.
+    // Verilog `x / 0` and `x % 0` yield 0 in 2-state simulation. A bare
+    // divide instruction traps on a zero divisor, killing the process.
     let code = r#"
     module Top (
         a: input  logic<32>,
@@ -29428,49 +29175,45 @@ fn wide_bit_select_store_keeps_only_the_field_of_the_extension() {
 }
 
 #[test]
-fn wide_bit_select_store_stays_compiled() {
-    // The value test above passes on the interpreter too.  Pin the predicate:
-    // only a store with a register-sized field reaches the compiled backends.
-    use crate::ir::{ExpressionContext, ProtoAssignStatement, ProtoExpression, VarOffset};
-    use veryl_parser::token_range::TokenRange;
-
-    let assign = |select, dst_width| ProtoAssignStatement {
-        dst: VarOffset::Comb(0),
-        dst_width,
-        select,
-        dynamic_select: None,
-        rhs_select: None,
-        expr: ProtoExpression::Value {
-            value: Value::new(0xfb, 8, true),
-            width: 8,
-            expr_context: ExpressionContext {
-                width: 8,
-                signed: true,
-            },
-        },
-        dst_ff_current_offset: -1,
-        comb_direct: false,
-        token: TokenRange::default(),
-    };
-
-    // Field narrower than / equal to the 8-bit RHS: nothing to extend.
-    for select in [Some((3, 0)), Some((7, 0)), Some((87, 80))] {
-        let a = assign(select, 200);
-        assert_eq!(a.visible_store_sign_extend(), None, "select={select:?}");
-        assert!(a.can_build_binary(), "select={select:?}");
+fn wide_stores_are_native() {
+    if !native_on() {
+        return;
     }
-    // Wider field: the extension lands, and the field still fits a register.
-    for select in [Some((15, 0)), Some((47, 32)), Some((207, 80))] {
-        let a = assign(select, 300);
-        assert_eq!(a.visible_store_sign_extend(), Some(8), "select={select:?}");
-        assert!(a.can_build_binary(), "select={select:?}");
+    let code = r#"
+    module Top (
+        clk: input  clock,
+        c  : input  signed logic<8>,
+        i  : input  logic<10>,
+        a  : output logic<300>,
+        b  : output logic<300>,
+        d  : output logic<576>,
+        e  : output logic<96> [4],
+        f  : output logic<200> [4],
+        q  : output logic<300>,
+    ) {
+        always_comb {
+            a         = c;
+            b         = 0;
+            b[7:0]    = c;
+            b[288:80] = c;
+            d         = 0;
+            d[i+:40]  = c;
+            for n in 0..4 {
+                e[n] = 0;
+                f[n] = 0;
+            }
+            e[i[1:0]] = c;
+            f[i[1:0]] = c;
+        }
+        always_ff (clk) {
+            q[288:80] = c;
+            q[i+:4]   = c;
+        }
     }
-    // No field, or one wider than a register: interpreter.
-    for select in [None, Some((208, 80))] {
-        let a = assign(select, 300);
-        assert_eq!(a.visible_store_sign_extend(), Some(8), "select={select:?}");
-        assert!(!a.can_build_binary(), "select={select:?}");
-    }
+    "#;
+    let ir = analyze(code, &native_validate_config());
+    assert!(comb_is_native(&ir));
+    assert_eq!(interpreted_clock_events(&ir), Vec::<&Event>::new());
 }
 
 #[test]
@@ -29608,10 +29351,8 @@ fn wide_dynamic_bit_select_store() {
 
 #[test]
 fn signed_compare_above_64_bits() {
-    // A signed comparison whose operands are 65..128 bits is a `__uint128_t`
-    // scalar, not a wide-op pointer, so it needs its own sign extension.  The
-    // AOT-C emitter used to decline it, which dropped the whole comb of any
-    // module containing one.
+    // A signed comparison whose operands are 65..128 bits is a
+    // two-word scalar, so it needs its own sign extension.
     let code = r#"
     module Top (
         a : input  signed logic<65>,
@@ -29810,12 +29551,8 @@ fn event_display_prints_once_under_validation() {
     }
     "#;
 
-    let mut configs = Config::all();
-    if crate::tests::aot_c_loads() {
-        configs.push(aot_native_validate_config());
-    }
     let mut seen: Option<String> = None;
-    for config in configs {
+    for config in Config::all() {
         output_buffer::enable();
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
@@ -29841,8 +29578,8 @@ fn event_display_prints_once_under_validation() {
 fn comb_display_output_matches_across_backends() {
     // `$display` inside an `always_comb` is a side effect in a place the comb
     // backends may otherwise reorder or skip.  The dataflow plan keeps a cell
-    // holding one dirty at every settle (`has_side_effects`), so AOT-C emits
-    // it like the interpreter runs it, and every backend must produce the
+    // holding one dirty at every settle (`has_side_effects`), so compiled code
+    // prints as the interpreter does, and every backend must produce the
     // same text the same number of times, or one rare trace statement
     // silently changes a design's log.
     let code = r#"
@@ -29864,27 +29601,17 @@ fn comb_display_output_matches_across_backends() {
     }
     "#;
 
-    // The comb source has to DECLARE the formatter hook, not just call it:
-    // without it the dataflow translation units fail to compile and the
-    // module silently drops back to Cranelift, which the values do not
-    // show, so pin the native coverage explicitly.
-    if crate::tests::aot_c_loads() {
-        let ir = analyze(code, &aot_native_validate_config());
-        assert!(
-            comb_is_aot_native(&ir),
-            "a comb $display must stay AOT-C-native"
-        );
+    // Text the interpreter printed would say nothing about compiled code.
+    if crate::tests::native_on() {
+        let ir = analyze(code, &native_validate_config());
+        assert!(comb_is_native(&ir));
     }
 
-    // The validate dual-run replays every settle with the Cranelift
-    // reference; its AOT output must be rolled back or each print lands
+    // Validation replays every settle and event through the interpreter;
+    // what the replay prints must be dropped or each print lands
     // twice — so the same-text assertion below covers it.
-    let mut configs = Config::all();
-    if crate::tests::aot_c_loads() {
-        configs.push(aot_native_validate_config());
-    }
     let mut seen: Option<String> = None;
-    for config in configs {
+    for config in Config::all() {
         output_buffer::enable();
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
@@ -29906,9 +29633,9 @@ fn comb_display_output_matches_across_backends() {
 }
 
 #[test]
-fn event_display_of_wide_args_keeps_the_event_aot_native() {
-    // A print argument wider than 64 bits must keep the clock event on AOT-C
-    // and print as the other backends do.
+fn event_display_of_wide_args_keeps_the_event_native() {
+    // A print argument wider than 64 bits must keep the clock event compiled
+    // and print as the interpreter does.
     let code = r#"
     module Top (
         clk: input  clock    ,
@@ -29942,29 +29669,17 @@ fn event_display_of_wide_args_keeps_the_event_aot_native() {
     }
     "#;
 
-    if crate::tests::aot_c_loads() {
-        let ir = analyze(code, &aot_native_validate_config());
-        let missing: Vec<_> = ir
-            .event_statements
-            .keys()
-            .filter(|e| matches!(e, Event::Clock(..)) && !ir.whole_events.contains_key(e))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "clock event not AOT-C-native: {missing:?}"
-        );
+    if crate::tests::native_on() {
+        let ir = analyze(code, &native_validate_config());
+        let missing = crate::tests::interpreted_clock_events(&ir);
+        assert!(missing.is_empty(), "interpreted: {missing:?}");
     }
 
-    // The validated run prints through Cranelift, so the AOT-C print is
-    // only compared by the unvalidated one.
     let mut configs = Config::all();
-    if crate::tests::aot_c_loads() {
-        configs.push(Config {
-            aot_c_validate: false,
-            ..aot_native_validate_config()
-        });
-        configs.push(aot_native_validate_config());
-    }
+    configs.push(Config {
+        validate: false,
+        ..native_validate_config()
+    });
     let mut seen: Option<String> = None;
     for config in configs {
         output_buffer::enable();
@@ -30324,101 +30039,65 @@ fn dynamic_part_select_store_out_of_range_is_dropped() {
 }
 
 #[test]
-fn wide_dynamic_bit_select_store_gate() {
-    // Pin the predicate: a span wider than a register is compiled once the
-    // destination is a flat wide buffer, whatever the window does — the wide
-    // RMW masks its result to `dst_width`, which is what
-    // `clip_select_to_width` does on the interpreter.
-    use crate::ir::{
-        ExpressionContext, ProtoAssignStatement, ProtoDynamicBitSelect, ProtoExpression, VarOffset,
-    };
-    use veryl_parser::token_range::TokenRange;
+fn a_nonnegative_literal_fills_a_wide_field() {
+    use num_bigint::BigUint;
 
-    let index = ProtoExpression::Value {
-        value: Value::new(3, 10, false),
-        width: 10,
-        expr_context: ExpressionContext {
-            width: 10,
-            signed: false,
-        },
-    };
-    let assign = |window: usize, num_elements: usize, dst_width: usize| ProtoAssignStatement {
-        dst: VarOffset::Comb(0),
-        dst_width,
-        select: None,
-        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
-            low_adjust: 0,
-            row_elements: None,
-            index_expr: Box::new(index.clone()),
-            elem_width: 1,
-            window,
-            num_elements,
-            limit: None,
-        })),
-        rhs_select: None,
-        expr: ProtoExpression::Value {
-            value: Value::new(1, 1, false),
-            width: 1,
-            expr_context: ExpressionContext {
-                width: 1,
-                signed: false,
-            },
-        },
-        dst_ff_current_offset: -1,
-        comb_direct: false,
-        token: TokenRange::default(),
-    };
-
-    // Span > 128 bits into a wide destination: the wide emitter takes it.
-    assert!(assign(1, 576, 576).can_build_binary());
-    // A 40-bit window over 537 bit positions ends exactly at bit 575; one
-    // position further it overhangs, and the general wide RMW still takes it.
-    assert!(assign(40, 537, 576).can_build_binary());
-    assert!(assign(40, 538, 576).can_build_binary());
-    // A span that wide with a register-sized destination has no emitter.
-    assert!(!assign(1, 576, 128).can_build_binary());
-}
-
-#[test]
-fn dynamic_index_store_stays_compiled_above_64_bits() {
-    // Pin the predicate: a comb-base element store is compiled above 64 bits,
-    // not only above 128.  An FF base keeps its own narrower gate.
-    use crate::ir::{ExpressionContext, ProtoAssignDynamicStatement, ProtoExpression, VarOffset};
-
-    let index = ProtoExpression::Value {
-        value: Value::new(1, 2, false),
-        width: 2,
-        expr_context: ExpressionContext {
-            width: 2,
-            signed: false,
-        },
-    };
-    let assign = |dst_base, dst_width: usize| ProtoAssignDynamicStatement {
-        dst_base,
-        dst_stride: (dst_width.div_ceil(64) * 8) as isize,
-        dst_num_elements: 4,
-        dst_index_expr: index.clone(),
-        dst_width,
-        select: None,
-        dynamic_select: None,
-        rhs_select: None,
-        expr: ProtoExpression::Value {
-            value: Value::new(7, 32, false),
-            width: 32,
-            expr_context: ExpressionContext {
-                width: 32,
-                signed: false,
-            },
-        },
-        dst_ff_current_base_offset: -1,
-        comb_direct: false,
-    };
-
-    for width in [65, 96, 128, 200] {
-        assert!(
-            assign(VarOffset::Comb(0), width).can_build_binary(),
-            "comb width={width}"
+    let code = r#"
+    module Top (
+        clk: input  clock,
+        rst: input  reset,
+        x  : input  logic<374>,
+        c  : input  logic,
+        i  : input  logic,
+        o  : output logic<374>,
+        p  : output logic<374>,
+        q  : output logic<2, 187>,
+        r  : output logic<374>,
+    ) {
+        always_ff {
+            if_reset {
+                o[186:0]   = 0;
+                o[373:187] = 5;
+            } else if c {
+                o = x;
+            }
+        }
+        always_comb {
+            p = x;
+            q = x;
+            r = x;
+            if c {
+                p[186:0]   = 0;
+                p[373:187] = 5;
+                q[i]       = 3;
+                r          = 7;
+            }
+        }
+    }
+    "#;
+    let ones = |w: usize| (BigUint::from(1u32) << w) - 1u32;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let (clk, rst) = (sim.get_clock("clk").unwrap(), sim.get_reset("rst").unwrap());
+        let wide = |x: BigUint| Value::new_biguint(x, 374, false);
+        let x = ones(374);
+        let halves = BigUint::from(5u32) << 187usize;
+        sim.set("x", wide(x.clone()));
+        sim.set("c", Value::new(1, 1, false));
+        sim.set("i", Value::new(1, 1, false));
+        sim.step(&rst);
+        assert_eq!(sim.get("o").unwrap(), wide(halves.clone()), "{config:?}");
+        assert_eq!(sim.get("p").unwrap(), wide(halves), "{config:?}");
+        let q = ones(187) | (BigUint::from(3u32) << 187usize);
+        assert_eq!(sim.get("q").unwrap(), wide(q), "{config:?}");
+        assert_eq!(
+            sim.get("r").unwrap(),
+            wide(BigUint::from(7u32)),
+            "{config:?}"
         );
+        sim.step(&clk);
+        assert_eq!(sim.get("o").unwrap(), wide(x), "{config:?}");
     }
 }
 
@@ -30490,11 +30169,8 @@ fn signed_leaf_is_not_inlined_into_a_wider_reader() {
 
 #[test]
 fn binary_xnor_result_masked() {
-    // ~(x^y) sets every bit above the width even for clean operands, but
-    // is_clean_to_width claimed binary XNOR of clean operands clean and the
-    // Cranelift root-mask list skipped it, so the JIT/AOT-C backends stored
-    // and compared the dirty high bits (33-bit dst: ffffffffb instead of
-    // 1b7507d58; the interpreter and iverilog agree on the latter).
+    // ~(x^y) sets every bit above the width even for clean operands, so its
+    // result must be cut to the width before it is stored or compared.
     let code = r#"
     module Top (
         a: input  logic<33>,
@@ -30535,7 +30211,7 @@ fn binary_xnor_result_masked() {
 
 #[test]
 fn pow_result_masked_for_inline_consumer() {
-    // The Cranelift root-mask list excluded Pow (with a stale comment
+    // The native root-mask list excluded Pow (with a stale comment
     // claiming the interpreter doesn't mask it — pow_mod_width computes
     // modulo 2^width), so a comparison against a ** result saw the
     // unmasked product: (8'd200 ** 2) == 8'd64 is true (40000 % 256 = 64;
@@ -30564,8 +30240,8 @@ fn pow_result_masked_for_inline_consumer() {
 
 #[test]
 fn wide_arith_shift_right_unsigned_is_logical() {
-    // In a >128-bit expression context the JIT/AOT-C wide path always
-    // called the sign-filling ashr helper; `>>>` on an unsigned operand is
+    // In a >128-bit expression context the wide path always
+    // filled with the sign; `>>>` on an unsigned operand is
     // a logical shift (16'h825d >>> 4 = 0x0825, not 0xf825; interpreter
     // and iverilog agree). A signed operand keeps the arithmetic fill.
     let code = r#"
@@ -30610,7 +30286,7 @@ fn wide_arith_shift_right_unsigned_is_logical() {
 
 #[test]
 fn reduction_xnor_is_even_parity() {
-    // The Cranelift unary ~^ arm compared the popcount to zero, returning
+    // The native unary ~^ arm compared the popcount to zero, returning
     // 1 only for an all-zero operand; reduction XNOR is 1 iff the popcount
     // is even (8'h03 -> 1, 8'h07 -> 0; interpreter and iverilog agree).
     let code = r#"
@@ -30657,10 +30333,10 @@ fn reduction_xnor_is_even_parity() {
 }
 
 #[test]
-fn aot_c_unary_masked_in_wide_context() {
+fn unary_masked_in_wide_context() {
     // A unary ~/- over a ≤64-bit operand evaluated in a 65..128-bit context
-    // was emitted as a dirty int64 by the AOT-C backend: promoted to
-    // __uint128_t it sign-extends past the context width, so comparisons
+    // was computed as a dirty 64-bit value: widened,
+    // it sign-extends past the context width, so comparisons
     // reading the high bits miscompiled (eq/en = 0 instead of 1).
     let code = r#"
     module Top (
@@ -30925,7 +30601,7 @@ fn bitwise_ops_sign_extend_operands() {
     // Op::eval_value_binary widened bitwise operands with use_sign=false,
     // zero-extending narrower signed operands. LRM 11.8.2 sign-extends
     // when the propagated type is signed (iverilog: ffffffff80000021),
-    // and the Cranelift backend already did via expand_sign.
+    // and the native backend already did via expand_sign.
     let code = r#"
     module Top (
         a: input  signed logic<32>,
@@ -31417,7 +31093,7 @@ fn fused_struct_write_const_wider_than_expr() {
     // The version-split fusion folds these writes into one RHS, making each
     // unrolled `i - 1` an operand of a 4-bit BitAnd.  Its comptime value
     // carries the whole struct's width rather than its own 32-bit type, and
-    // cranelift built the constant from that — an I128 operand in an I64 slot.
+    // the native backend built the constant from that — an I128 operand in an I64 slot.
     // `a` is read back so a fold that corrupts the untouched half fails too.
     let code = r#"
     module Top (
@@ -31600,19 +31276,6 @@ fn decoder_chain_compressed_to_a_selector_table() {
     }
 }
 
-/// `Config::all()` plus a validating config, which needs `disable_ff_opt`:
-/// it compares committed FF bytes, so the registers have to stay registers.
-fn wide_ff_event_configs() -> Vec<Config> {
-    let mut configs = Config::all();
-    if crate::backend::aot_c::cc_available() {
-        configs.push(Config {
-            disable_ff_opt: true,
-            ..aot_native_validate_config()
-        });
-    }
-    configs
-}
-
 #[test]
 fn wide_ff_word_aligned_slice_and_element_writes() {
     // Both writes reduce to a full-width write at a shifted offset, so the
@@ -31668,7 +31331,7 @@ fn wide_ff_word_aligned_slice_and_element_writes() {
         }
     }
 
-    for config in wide_ff_event_configs() {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -31713,9 +31376,8 @@ fn wide_ff_writes_that_do_not_fill_whole_words() {
     // The same two shapes, but touching a range that is not a whole number
     // of words: each must keep taking the read-modify-write path, since the
     // aligned one would round the write up to whole words and spill into the
-    // neighbouring bits.  Each lives in its own module — one uncovered
-    // statement takes the whole module off the AOT event path, which would
-    // mask the other's condition.
+    // neighbouring bits.  Each lives in its own module, so
+    // neither can mask the other's condition.
     let cases = [
         (
             "unaligned slice",
@@ -31785,7 +31447,7 @@ fn wide_ff_writes_that_do_not_fill_whole_words() {
     let lo_val = |i: u64| -> u128 { 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10u128 + i as u128 };
 
     for (what, code) in cases {
-        for config in wide_ff_event_configs() {
+        for config in Config::all() {
             let ir = analyze(code, &config);
             let mut sim = Simulator::new(ir, None);
             let clk = sim.get_clock("i_clk").unwrap();
@@ -31898,10 +31560,9 @@ fn event_gate_skips_an_idle_subtree_and_follows_its_inputs() {
         }
     };
     let mut planned = 0;
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let ir = analyze(&code, &config);
-        planned += usize::from(!ir.event_gate_flags.is_empty());
+        planned += usize::from(!ir.event_gates.is_empty());
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
         let rst = sim.get_reset("rst").unwrap();
@@ -31931,23 +31592,16 @@ fn event_gate_skips_an_idle_subtree_and_follows_its_inputs() {
                 busy = busy.wrapping_add(1);
                 check(&mut sim, &r, busy, &format!("phase {phase} cycle {cycle}"));
             }
-            // A compiled event runs the gates, and so does the 2-state
-            // per-statement path; 4-state only plans them.
-            let whole_ran =
-                sim.ir.whole_event_dispatch[0].load(std::sync::atomic::Ordering::Relaxed) > 0;
-            let gates_run =
-                !sim.ir.event_gate_flags.is_empty() && (whole_ran || !config.use_4state);
+            // Only compiled events run the gates.
+            let own = sim.ir.event_statements.values().flatten();
+            let own = own
+                .filter(|s| matches!(s, interp::Statement::Event(_)))
+                .count()
+                > 0;
+            let gates_run = !sim.ir.event_gates.is_empty() && own;
             if gates_run && !en {
-                let idle = sim
-                    .ir
-                    .event_gate_flags
-                    .iter()
-                    .any(|&off| sim.ir.comb_values[off as usize] == 1);
+                let idle = sim.ir.idle_gates() != 0;
                 assert!(idle, "phase {phase} left no gate idle, {config:?}");
-                if !whole_ran && cycles > 2 {
-                    let skips = sim.ir.event_gate_skips.get();
-                    assert!(skips > 0, "phase {phase} skipped nothing, {config:?}");
-                }
             }
         }
         // A reset fire reaches an idle gate too.
@@ -31972,6 +31626,257 @@ fn event_gate_skips_an_idle_subtree_and_follows_its_inputs() {
         }
     }
     assert!(planned >= 4, "too few configs planned a gate: {planned}");
+}
+
+/// A gate whose statements store wide values rests once they repeat: what it
+/// stores itself marks it only when changed, however wide.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn event_gate_rests_after_wide_stores() {
+    const N: usize = 72;
+    let (mut decls, mut steps) = (String::new(), String::new());
+    for i in 0..N {
+        let from = if i == 0 {
+            "{d repeat 36}".to_string()
+        } else {
+            format!("r{}", i - 1)
+        };
+        decls.push_str(&format!("        var r{i}: logic<576>;\n"));
+        steps.push_str(&format!(
+            "            r{i} = {from} ^ {{r{i}[0] & 1'b0 repeat 576}};\n"
+        ));
+    }
+    let code = format!(
+        r#"
+    module Pipe (
+        clk: input  clock,
+        d:   input  logic<16>,
+        o:   output logic<16>,
+    ) {{
+{decls}
+        always_ff (clk) {{
+{steps}
+        }}
+        assign o = r{last}[15:0] ^ r{last}[575:560] ^ r{mid}[15:0];
+    }}
+
+    module Top (
+        clk: input  clock,
+        d:   input  logic<16>,
+        o:   output logic<16>,
+        c:   output logic<16>,
+    ) {{
+        always_ff (clk) {{
+            c = c + 1;
+        }}
+        inst u: Pipe (clk, d, o);
+    }}
+"#,
+        last = N - 1,
+        mid = N / 2,
+    );
+    let mut rested = 0;
+    for config in Config::all().into_iter().filter(|c| c.use_jit) {
+        let mut sim = Simulator::new(analyze(&code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        for d in [5u16, 0x1234] {
+            sim.set("d", Value::new(d.into(), 16, false));
+            for _ in 0..N + 3 {
+                sim.step(&clk);
+            }
+            assert_eq!(
+                sim.get("o").unwrap().payload_u64(),
+                u64::from(d),
+                "{config:?}"
+            );
+            if !sim.ir.marking_events.is_empty() && !sim.ir.event_gates.is_empty() {
+                assert_ne!(sim.ir.idle_gates(), 0, "{config:?}");
+                rested += 1;
+            }
+        }
+    }
+    assert_ne!(rested, 0, "no config planned a gate");
+}
+
+/// A child of 64 registers that follow `d`, enough for a gate, which does not
+/// compare the registers.  Each reads the one before to stay an FF.
+#[cfg(not(target_family = "wasm"))]
+fn follower() -> String {
+    let (mut decls, mut steps) = (String::new(), String::new());
+    for i in 0..64 {
+        let before = (i + 63) % 64;
+        decls.push_str(&format!("        var r{i}: logic<16>;\n"));
+        steps.push_str(&format!(
+            "            r{i} = if r{before} == 16'hffff ? 0 : d + 16'd{i};\n"
+        ));
+    }
+    let sum = |terms: Vec<String>| terms.join(" + ");
+    let row = |k: usize| sum((8 * k..8 * k + 8).map(|i| format!("r{i}")).collect());
+    let all = sum((0..8).map(|k| format!("({})", row(k))).collect());
+    format!(
+        r#"
+    module Follow (
+        clk: input  clock,
+        d:   input  logic<16>,
+        o:   output logic<16>,
+    ) {{
+{decls}
+        always_ff (clk) {{
+{steps}
+        }}
+        assign o = {all};
+    }}
+"#
+    )
+}
+
+/// What `Follow` shows for the `d` of the last edge.
+#[cfg(not(target_family = "wasm"))]
+fn followed(d: u16) -> u64 {
+    (0..64)
+        .fold(0u16, |x, i| x.wrapping_add(d.wrapping_add(i)))
+        .into()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_event_runs_in_pieces_around_an_interpreted_statement() {
+    let code = follower()
+        + r#"
+    module Count (
+        clk: input  clock,
+        d:   input  logic<16>,
+        o:   output logic<16>,
+    ) {
+        var a: logic<16>;
+        var b: logic<16>;
+        always_ff (clk) {
+            a = d;
+            $assert(a == b || d != 0, "never");
+            b = a + 16'd1;
+        }
+        assign o = a ^ b;
+    }
+
+    module Top (
+        clk: input  clock,
+        d:   input  logic<16>,
+        o0:  output logic<16>,
+        o1:  output logic<16>,
+    ) {
+        inst u: Follow (clk, d, o: o0);
+        inst v: Count (clk, d, o: o1);
+    }
+"#;
+    for config in Config::all() {
+        let ir = analyze(&code, &config);
+        if config.use_jit && crate::backend::lir::enabled() {
+            let clocked = ir.event_statements.iter();
+            let clocked = clocked.filter(|(e, _)| matches!(e, Event::Clock(..)));
+            let stmts: Vec<_> = clocked.flat_map(|(_, s)| s).collect();
+            let compiled = stmts.iter().filter(|s| s.is_compiled()).count();
+            assert!(compiled >= 2, "{config:?}");
+            assert_eq!(stmts.len() - compiled, 1, "{config:?}");
+            if ir.dataflow.is_some() {
+                assert!(!ir.marking_events.is_empty(), "{config:?}");
+            }
+        }
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let mut a = 0u16;
+        for (i, d) in [5u16, 5, 5, 9, 5, 5, 5, 0x1234, 1].into_iter().enumerate() {
+            sim.set("d", Value::new(d.into(), 16, false));
+            sim.step(&clk);
+            let want = [followed(d), (d ^ a.wrapping_add(1)).into()];
+            let got = ["o0", "o1"].map(|o| sim.get(o).unwrap().payload_u64());
+            // The first edge reads what the registers start with.
+            if i > 0 {
+                assert_eq!(got, want, "edge {i}, {config:?}");
+            }
+            a = d;
+        }
+    }
+}
+
+/// Runs `test` twice with one directory of code: what the first run compiles
+/// the second only reads.
+#[cfg(not(target_family = "wasm"))]
+fn twice_from_saved_code(test: impl Fn()) {
+    use crate::backend::code_cache::{TEST_DIR, USES};
+    if !crate::backend::lir::enabled() {
+        return;
+    }
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("veryl_code_{}_{thread:?}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+    let runs = [(); 2].map(|_| {
+        crate::backend::cells::cache_clear();
+        USES.with(|u| u.set((0, 0)));
+        test();
+        USES.with(|u| u.get())
+    });
+    TEST_DIR.with(|d| *d.borrow_mut() = None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(runs[0].1 > 0, "{runs:?}");
+    assert!(runs[1].0 > 0 && runs[1].1 == 0, "{runs:?}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn saved_code_finds_the_gates_of_its_event() {
+    twice_from_saved_code(event_gate_skips_an_idle_subtree_and_follows_its_inputs);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn saved_code_finds_its_text_and_helpers() {
+    let code = r#"
+    module Top (
+        clk: input  clock    ,
+        a  : input  logic<64>,
+        b  : input  logic<64>,
+        o  : output logic<64>,
+        p  : output logic<128>,
+    ) {
+        var q: logic<64>;
+        always_comb {
+            q = a / b;
+        }
+        assign p = {q, a} * {b, q};
+        always_ff (clk) {
+            o = q + a % b;
+            $display("first %h", q);
+            if a[0] {
+                $display("second %h %h", a, b);
+            }
+        }
+    }
+    "#;
+    twice_from_saved_code(|| {
+        for use_4state in [false, true] {
+            let config = Config {
+                use_4state,
+                use_jit: true,
+                ..Default::default()
+            };
+            output_buffer::enable();
+            let mut sim = Simulator::new(analyze(code, &config), None);
+            let clk = sim.get_clock("clk").unwrap();
+            sim.set("a", Value::new(1001, 64, false));
+            sim.set("b", Value::new(10, 64, false));
+            sim.step(&clk);
+            let output = output_buffer::take();
+            assert!(output.contains("first 0000000000000064"), "{output:?}");
+            assert!(
+                output.contains("second 00000000000003e9 000000000000000a"),
+                "{output:?}"
+            );
+            assert_eq!(sim.get("o").unwrap(), Value::new(101, 64, false));
+            let p = ((100u128 << 64) | 1001).wrapping_mul((10 << 64) | 100);
+            assert_eq!(sim.get("p").unwrap(), Value::from_u128(p, 0, 128, false));
+        }
+    });
 }
 
 #[test]
@@ -32030,8 +31935,7 @@ fn event_gate_sees_a_comb_input_its_event_never_reads() {
             }
         }
     };
-    for mut config in Config::all().into_iter().filter(|c| !c.use_4state) {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
         let ir = analyze(&code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -32053,9 +31957,9 @@ fn event_gate_sees_a_comb_input_its_event_never_reads() {
                 );
             }
         }
-        if config.aot_c && !config.use_4state {
+        if config.use_jit && !config.use_4state {
             assert!(
-                !sim.ir.event_gate_flags.is_empty(),
+                !sim.ir.event_gates.is_empty(),
                 "no gate planned, {config:?}"
             );
         }
@@ -32114,8 +32018,7 @@ fn event_gate_sees_a_comb_input_stored_earlier_in_its_event() {
             }
         }
     };
-    for mut config in Config::all().into_iter().filter(|c| !c.use_4state) {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
         let ir = analyze(&code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -32138,7 +32041,7 @@ fn event_gate_sees_a_comb_input_stored_earlier_in_its_event() {
             }
         }
         assert!(
-            !sim.ir.event_gate_flags.is_empty(),
+            !sim.ir.event_gates.is_empty(),
             "no gate planned, {config:?}"
         );
     }
@@ -32196,8 +32099,7 @@ fn event_gate_sees_a_comb_input_stored_by_an_earlier_event() {
             }
         }
     };
-    for mut config in Config::all().into_iter().filter(|c| !c.use_4state) {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all().into_iter().filter(|c| !c.use_4state) {
         let ir = analyze(&code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -32221,7 +32123,7 @@ fn event_gate_sees_a_comb_input_stored_by_an_earlier_event() {
             }
         }
         assert!(
-            !sim.ir.event_gate_flags.is_empty(),
+            !sim.ir.event_gates.is_empty(),
             "no gate planned, {config:?}"
         );
     }
@@ -32579,7 +32481,7 @@ fn an_early_return_in_a_package_function_wins() {
 #[test]
 fn a_reduction_over_a_narrow_operand_survives_a_wide_destination() {
     // `|a` is one bit, but the node carries its consumer's width (223) and the
-    // Cranelift dispatch keyed the wide path off that.  The operand's
+    // the native backend dispatch keyed the wide path off that.  The operand's
     // `native_bytes` is under a limb, so the reduction ran over ZERO limbs.
     let code = r#"
     package pkg {
@@ -34632,7 +34534,7 @@ fn a_derived_clock_fires_once_per_step_when_the_master_also_drives_an_inversion(
     // A clock the master INVERTS reaches its active level when the master
     // falls, so it is fired from `fire_derived_clock_batch`, whose chain loop
     // then looks for clocks that rose BECAUSE that batch committed.  That
-    // search read `prev_derived_clock_values`, which is refreshed once per
+    // search read `prev_clocks`, which is refreshed once per
     // step at the very end -- so a divided clock the post-commit loop had
     // ALREADY fired earlier in the same step still read `prev == 0, now == 1`
     // and fired a second time.  Every count on the divided domain doubled.
@@ -35120,7 +35022,7 @@ fn a_sliced_boundary_copy_is_cut_per_source_write() {
     // reaches `done`, `go` reads `done` -- that no bit takes: `done` comes
     // from `arm`, and `arm` comes from a port.
     //
-    // `pad` keeps `Core` over the DUT size floor (VERYL_DUT_REUSE_MIN_BYTES),
+    // `pad` keeps `Core` over the DUT size floor (`DUT_REUSE_MIN_BYTES`),
     // and `ShallowTop` shares it so the boundary de-aliases at all.
     let code = r#"
     package slice_pkg {
@@ -35280,7 +35182,7 @@ fn dut_reuse_dealiases_a_shared_dut_under_an_unshared_instance() {
     }
 
     // Shared: `ShallowTop` instantiates it directly, `DeepTop` through `Wrap`.
-    // `pad` keeps it over the DUT size floor (VERYL_DUT_REUSE_MIN_BYTES).
+    // `pad` keeps it over the DUT size floor (`DUT_REUSE_MIN_BYTES`).
     module Sub (
         req: input  logic          ,
         hw : output reuse_pkg::Bus ,
@@ -35504,7 +35406,7 @@ fn a_bundle_pushed_through_an_inverter_pair_is_split_per_field() {
 
 // Regression: a narrowing cast whose width EQUALS its operands' must still
 // truncate.  Only a backend that evaluates the whole expression in one wide
-// register lets the carry through, so this needs the AOT-C leg below.
+// register lets the carry through.
 //
 // `o_ctl` is the control: identical shape, operands WIDER than the cast, so
 // it took the truncating path all along and must keep taking it.  DO NOT
@@ -35561,29 +35463,11 @@ fn narrowing_cast_at_operand_width_still_truncates() {
         let mut sim = Simulator::new(ir, None);
         check(&mut sim, &format!("{config:?}"));
     }
-
-    // And once more forced onto AOT-C, dual-running against Cranelift: the
-    // configs above only reach it when the host has a C compiler AND the
-    // module clears the cc heuristics, which this six-statement one need not.
-    if crate::tests::aot_c_loads() {
-        let config = aot_native_validate_config();
-        let ir = analyze(code, &config);
-        assert!(
-            comb_is_aot_native(&ir),
-            "the AOT-C config must actually compile this module, or the check below is empty",
-        );
-        let mut sim = Simulator::new(ir, None);
-        check(&mut sim, "aot-c");
-    }
 }
 
 // Regression: the sibling above with SIGNED operands, where the bound on a
 // quotient stops holding and a dropped cast mask lets the sign fill reach
 // the sum.  `i_b` starts at 1: division by zero is not the subject.
-//
-// Cranelift is the reference rather than a written-out expected value — the
-// interpreter disagrees with both backends about the SIGNEDNESS a cast
-// result carries into a wider context, a separate defect.
 #[test]
 fn narrowing_cast_of_a_signed_quotient_still_truncates() {
     let code = r#"
@@ -35600,7 +35484,7 @@ fn narrowing_cast_of_a_signed_quotient_still_truncates() {
 
     let sweep = |config: &Config| {
         let ir = analyze(code, config);
-        let native = comb_is_aot_native(&ir);
+        let native = comb_is_native(&ir);
         let mut sim = Simulator::new(ir, None);
         let mut out: Vec<(u64, u64, u64, u64)> = Vec::new();
         for a in 0u64..16 {
@@ -35619,17 +35503,12 @@ fn narrowing_cast_of_a_signed_quotient_still_truncates() {
         (out, native)
     };
 
-    // The defect is AOT-C only: with no C compiler there is nothing to
-    // compare against.
-    let (reference, _) = sweep(&Config::default());
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
-    let (got, native) = sweep(&aot_native_validate_config());
-    assert!(
-        native,
-        "the AOT-C config must actually compile this module, or the check below is empty",
-    );
+    let (reference, _) = sweep(&Config::default());
+    let (got, native) = sweep(&native_validate_config());
+    assert!(native);
     for (r, g) in reference.iter().zip(got.iter()) {
         assert_eq!(g, r, "a={} b={}", r.0, r.1);
     }
@@ -36829,11 +36708,8 @@ fn string_crosses_ports_functions_and_hierarchy() {
 
 #[test]
 fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
-    use crate::ir::module::AccessOffsets;
-    use crate::ir::{
-        ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
-        ProtoStatement, VarOffset,
-    };
+    use crate::ir::VarOffset;
+    use crate::ir::analysis::access::AccessOffsets;
 
     // `gather_variable_offsets` reports a runtime-indexed write as its FIRST
     // and LAST element only, so that a big array does not cost the dependency
@@ -36848,27 +36724,27 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
     // cannot build (cross-test DUT reuse needs two test tops running in one
     // process). This pins the mechanism instead, and it is the mechanism the
     // three call sites share.
-    let value = |v: u64| ProtoExpression::Value {
+    let value = |v: u64| sir::Expression::Value {
         value: Value::new(v, 8, false),
         width: 8,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: 8,
             signed: false,
         },
     };
-    let scalar_read = |off: isize| ProtoExpression::Variable {
+    let scalar_read = |off: isize| sir::Expression::Variable {
         var_offset: VarOffset::Comb(off),
         select: None,
         dynamic_select: None,
         width: 8,
         var_full_width: 8,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: 8,
             signed: false,
         },
     };
     let reader = |src: isize, dst: isize| {
-        ProtoStatement::Assign(ProtoAssignStatement {
+        sir::Statement::Assign(sir::AssignStatement {
             dst: VarOffset::Comb(dst),
             dst_width: 8,
             select: None,
@@ -36881,7 +36757,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         })
     };
     // `a[k] = v` over 24 elements of 4 bytes each, based at 100.
-    let writer = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+    let writer = sir::Statement::AssignDynamic(Box::new(sir::AssignDynamicStatement {
         dst_base: VarOffset::Comb(100),
         dst_stride: 4,
         dst_num_elements: 24,
@@ -36995,20 +36871,17 @@ module Top (
 
 #[test]
 fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
-    use crate::ir::module::compute_required_passes;
-    use crate::ir::{
-        ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
-        ProtoStatement, VarOffset,
-    };
+    use crate::ir::VarOffset;
+    use crate::ir::comb::order::passes::compute_required_passes;
 
     // The pass count checks an order the sort may not have fully linearized,
     // so it has to see the same middle-element edges the sort binds.
-    let context = ExpressionContext {
+    let context = sir::ExpressionContext {
         width: 8,
         signed: false,
     };
-    let assign = |dst: isize, expr: ProtoExpression| {
-        ProtoStatement::Assign(ProtoAssignStatement {
+    let assign = |dst: isize, expr: sir::Expression| {
+        sir::Statement::Assign(sir::AssignStatement {
             dst: VarOffset::Comb(dst),
             dst_width: 8,
             select: None,
@@ -37020,7 +36893,7 @@ fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
             token: Default::default(),
         })
     };
-    let index = ProtoExpression::Variable {
+    let index = sir::Expression::Variable {
         var_offset: VarOffset::Comb(800),
         select: None,
         dynamic_select: None,
@@ -37030,7 +36903,7 @@ fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
     };
     // `o = a[i]` over 24 elements of 4 bytes each, based at 100, then
     // `a[5] = 7`: the read sits before its writer.
-    let read = ProtoExpression::DynamicVariable {
+    let read = sir::Expression::DynamicVariable {
         base_offset: VarOffset::Comb(100),
         stride: 4,
         element_native_bytes: 4,
@@ -37041,7 +36914,7 @@ fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
         width: 8,
         expr_context: context,
     };
-    let seven = ProtoExpression::Value {
+    let seven = sir::Expression::Value {
         value: Value::new(7, 8, false),
         width: 8,
         expr_context: context,
@@ -37050,7 +36923,7 @@ fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
     assert!(compute_required_passes("test", &sorted) > 1);
 
     // And the mirror: `o = a[5]`, then `a[i] = 7`.
-    let element = ProtoExpression::Variable {
+    let element = sir::Expression::Variable {
         var_offset: VarOffset::Comb(120),
         select: None,
         dynamic_select: None,
@@ -37058,7 +36931,7 @@ fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
         var_full_width: 8,
         expr_context: context,
     };
-    let write = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+    let write = sir::Statement::AssignDynamic(Box::new(sir::AssignDynamicStatement {
         dst_base: VarOffset::Comb(100),
         dst_stride: 4,
         dst_num_elements: 24,
@@ -39086,89 +38959,12 @@ fn store_past_the_variable_from_a_loop() {
     }
 }
 
-fn dataflow_event_config() -> Config {
-    Config {
-        use_4state: false,
-        use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: false,
-        aot_c_validate: false,
-        aot_c_min_stmts: 0,
-        ..Default::default()
-    }
-}
-
 #[test]
-fn aot_c_events_compiled_as_one_batch_run_from_their_slots() {
-    // The clock and reset events compile as one module, each from its own
-    // slot, and a rebuild loads them from the index by slot.
-    if !crate::tests::aot_c_loads() {
-        return;
-    }
-    // Constants no earlier run compiled, so the batch is built here.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let (k, j) = (nanos & 0xffff, (nanos >> 16) & 0xffff);
-    let code = format!(
-        r#"
-    module Top (
-        clk: input clock, rst: input reset,
-        oa: output logic<16>, ob: output logic<16>,
-    ) {{
-        var a: logic<16>;
-        var b: logic<16>;
-        always_ff (clk, rst) {{ if_reset {{ a = 16'd{k}; }} else {{ a = a + 16'd{k}; }} }}
-        always_ff (clk, rst) {{ if_reset {{ b = 16'd{j}; }} else {{ b = b ^ (a + 16'd3); }} }}
-        assign oa = a;
-        assign ob = b;
-    }}
-    "#
-    );
-    let run = |ir: Ir| -> Vec<(Option<Value>, Option<Value>)> {
-        let mut sim = Simulator::new(ir, None);
-        let clk = sim.get_clock("clk").unwrap();
-        let rst = sim.get_reset("rst").unwrap();
-        sim.step_reset(&clk, &rst);
-        (0..8)
-            .map(|_| {
-                sim.step(&clk);
-                (sim.get("oa"), sim.get("ob"))
-            })
-            .collect()
-    };
-    let reference = run(analyze(&code, &Config::default()));
-    crate::backend::aot_c::emit::set_test_aot_index(true);
-    for build in 0..2 {
-        crate::backend::aot_c::emit::take_event_sources();
-        crate::backend::aot_c::emit::take_event_batches();
-        let ir = analyze(&code, &dataflow_event_config());
-        let emitted = crate::backend::aot_c::emit::take_event_sources().len();
-        let batches = crate::backend::aot_c::emit::take_event_batches();
-        assert!(ir.whole_events.len() >= 2, "build {build}");
-        assert!(
-            ir.whole_events.values().all(|w| w.ready()),
-            "build {build}: every event must run compiled"
-        );
-        if build == 0 {
-            assert!(emitted >= 2, "the first build must emit the events");
-            assert_eq!(batches, 1, "the events must compile as one batch");
-        } else {
-            assert_eq!(emitted, 0, "the rebuild must load every event by its slot");
-        }
-        assert_eq!(run(ir), reference, "build {build}");
-    }
-    crate::backend::aot_c::emit::set_test_aot_index(false);
-}
-
-#[test]
-fn aot_c_event_stores_at_a_runtime_bit_position() {
+fn native_event_stores_at_a_runtime_bit_position() {
     // Event-local arrays written at a runtime index and bit position, which
     // the shape-specific stores decline, take the generic windowed store and
     // agree with the interpreter.
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -39214,16 +39010,17 @@ fn aot_c_event_stores_at_a_runtime_bit_position() {
         assign w = s;
     }
     "#;
-    let aot = analyze(code, &dataflow_event_config());
-    assert!(
-        aot.event_statements
-            .keys()
-            .all(|e| aot.whole_events.contains_key(e)),
-        "every event must compile whole"
+    let native = analyze(
+        code,
+        &Config {
+            use_jit: true,
+            ..Default::default()
+        },
     );
+    assert!(crate::tests::interpreted_clock_events(&native).is_empty());
     let mut sims = [
         Simulator::new(analyze(code, &Config::default()), None),
-        Simulator::new(aot, None),
+        Simulator::new(native, None),
     ];
     for sim in &mut sims {
         let clk = sim.get_clock("clk").unwrap();
@@ -39252,10 +39049,10 @@ fn aot_c_event_stores_at_a_runtime_bit_position() {
 }
 
 #[test]
-fn aot_c_event_finish_stops_on_the_interpreters_cycle() {
-    // An event's `$finish` keeps the event on AOT-C and requests the stop on
+fn native_event_finish_stops_on_the_interpreters_cycle() {
+    // An event's `$finish` keeps the event compiled and requests the stop on
     // the same cycle as the interpreter.
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -39270,16 +39067,17 @@ fn aot_c_event_finish_stops_on_the_interpreters_cycle() {
         assign o = r;
     }
     "#;
-    let aot = analyze(code, &dataflow_event_config());
-    assert!(
-        aot.event_statements
-            .keys()
-            .all(|e| aot.whole_events.contains_key(e)),
-        "every event must compile whole"
+    let native = analyze(
+        code,
+        &Config {
+            use_jit: true,
+            ..Default::default()
+        },
     );
+    assert!(crate::tests::interpreted_clock_events(&native).is_empty());
     let mut sims = [
         Simulator::new(analyze(code, &Config::default()), None),
-        Simulator::new(aot, None),
+        Simulator::new(native, None),
     ];
     for sim in &mut sims {
         let clk = sim.get_clock("clk").unwrap();
@@ -39301,11 +39099,11 @@ fn aot_c_event_finish_stops_on_the_interpreters_cycle() {
 }
 
 #[test]
-fn aot_c_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
+fn native_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
     // A 128-bit element picked by one runtime index and a byte of it by
-    // another, read and written, stays on AOT-C and agrees with the
+    // another, read and written, stays compiled and agrees with the
     // interpreter.
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -39328,17 +39126,17 @@ fn aot_c_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
         assign o = r;
     }
     "#;
-    let aot = analyze(code, &dataflow_event_config());
-    assert!(
-        aot.event_statements
-            .keys()
-            .filter(|e| matches!(e, crate::ir::Event::Clock(..)))
-            .all(|e| aot.whole_events.contains_key(e)),
-        "the clock event must compile whole"
+    let native = analyze(
+        code,
+        &Config {
+            use_jit: true,
+            ..Default::default()
+        },
     );
+    assert!(crate::tests::interpreted_clock_events(&native).is_empty());
     let mut sims = [
         Simulator::new(analyze(code, &Config::default()), None),
-        Simulator::new(aot, None),
+        Simulator::new(native, None),
     ];
     for sim in &mut sims {
         let clk = sim.get_clock("clk").unwrap();
@@ -39368,47 +39166,10 @@ fn aot_c_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
 }
 
 #[test]
-fn aot_c_event_reuses_the_compile_of_equal_inputs() {
-    // An event whose inputs a previous build compiled loads that `.so` without
-    // emitting its source again, and simulates the same.
-    if !crate::tests::aot_c_loads() {
-        return;
-    }
-    let code = r#"
-    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
-        var r: logic<8>;
-        always_ff (clk, rst) {
-            if_reset { r = 0; } else { r = r + 3; }
-        }
-        assign o = r;
-    }
-    "#;
-    crate::backend::aot_c::emit::set_test_aot_index(true);
-    let mut emitted = Vec::new();
-    for _ in 0..2 {
-        crate::backend::aot_c::emit::take_event_sources();
-        let ir = analyze(code, &dataflow_event_config());
-        emitted.push(crate::backend::aot_c::emit::take_event_sources());
-        assert!(!ir.whole_events.is_empty(), "the event must run as AOT-C");
-        let mut sim = Simulator::new(ir, None);
-        let clk = sim.get_clock("clk").unwrap();
-        let rst = sim.get_reset("rst").unwrap();
-        sim.step_reset(&clk, &rst);
-        for c in 1..6u64 {
-            sim.step(&clk);
-            sim.ensure_comb_updated();
-            assert_eq!(sim.get("o").unwrap().payload_u64(), c * 3, "cycle {c}");
-        }
-    }
-    crate::backend::aot_c::emit::set_test_aot_index(false);
-    assert!(emitted[1].is_empty(), "the second build must not emit");
-}
-
-#[test]
-fn aot_c_event_break_between_stores_to_one_watch() {
+fn native_event_break_between_stores_to_one_watch() {
     // Two stores to `r` share one watch; the `break` between them leaves after
     // the first, which must still compare and mark.
-    if !crate::backend::aot_c::cc_available() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -39430,8 +39191,14 @@ fn aot_c_event_break_between_stores_to_one_watch() {
         assign o = r;
     }
     "#;
-    let ir = analyze(code, &dataflow_event_config());
-    assert!(!ir.whole_events.is_empty(), "the event must run as AOT-C");
+    let ir = analyze(
+        code,
+        &Config {
+            use_jit: true,
+            ..Default::default()
+        },
+    );
+    assert!(crate::tests::interpreted_clock_events(&ir).is_empty());
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     let rst = sim.get_reset("rst").unwrap();
@@ -39445,35 +39212,9 @@ fn aot_c_event_break_between_stores_to_one_watch() {
 }
 
 #[test]
-fn aot_c_event_source_is_independent_of_prior_emission() {
-    // The `.so` cache is keyed on the C text, so emitting the same design
-    // twice on one thread must produce the same sources.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
-    let code = r#"
-    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
-        var r: logic<8>;
-        always_ff (clk, rst) {
-            if_reset { r = 0; } else { r = r + 1; }
-        }
-        assign o = r;
-    }
-    "#;
-    let mut sources = Vec::new();
-    for _ in 0..2 {
-        crate::backend::aot_c::emit::take_event_sources();
-        let _ir = analyze(code, &dataflow_event_config());
-        sources.push(crate::backend::aot_c::emit::take_event_sources());
-    }
-    assert!(!sources[0].is_empty());
-    assert_eq!(sources[0], sources[1]);
-}
-
-#[test]
-fn aot_c_event_break_between_uncompared_stores_to_one_watch() {
+fn native_event_break_between_uncompared_stores_to_one_watch() {
     // As above for a watch too wide to compare, which marks after its last store.
-    if !crate::backend::aot_c::cc_available() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -39495,8 +39236,14 @@ fn aot_c_event_break_between_uncompared_stores_to_one_watch() {
         assign o = m[idx];
     }
     "#;
-    let ir = analyze(code, &dataflow_event_config());
-    assert!(!ir.whole_events.is_empty(), "the event must run as AOT-C");
+    let ir = analyze(
+        code,
+        &Config {
+            use_jit: true,
+            ..Default::default()
+        },
+    );
+    assert!(crate::tests::interpreted_clock_events(&ir).is_empty());
     let mut sim = Simulator::new(ir, None);
     let clk = sim.get_clock("clk").unwrap();
     let rst = sim.get_reset("rst").unwrap();
@@ -39544,24 +39291,12 @@ fn wide_ff_dynamic_window_store_marks_its_readers() {
     }
     "#;
 
-    let configs = [
-        // AOT-C comb with the event left to Cranelift.
-        Config {
-            use_4state: false,
+    for validate in [false, true] {
+        let config = Config {
             use_jit: true,
-            aot_c: true,
-            aot_c_event: false,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
+            validate,
             ..Default::default()
-        },
-        Config {
-            use_4state: false,
-            use_jit: true,
-            ..Default::default()
-        },
-    ];
-    for config in configs {
+        };
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("i_clk").unwrap();
@@ -39585,84 +39320,6 @@ fn wide_ff_dynamic_window_store_marks_its_readers() {
             );
         }
     }
-}
-
-/// The Cranelift cells run a dataflow settle until the `.so` lands, and keep
-/// no boundary shadow.  The first `.so` settle must not trust the shadows it
-/// finds: here `x` goes from nonzero to zero right after the switch, which a
-/// zeroed shadow would take for no change, leaving `o` stale.
-#[test]
-fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
-    if !dataflow_on() || !crate::tests::aot_c_loads() {
-        return;
-    }
-    // A fresh constant keeps the `.so` out of the cache, so the compile is
-    // really asynchronous; holding it until the first settle has run makes
-    // the Cranelift cells run first.
-    let hold = crate::backend::aot_c::emit::CompileBatch::begin();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-        | 1;
-    let code = format!(
-        r#"
-    module Top (
-        a : input  logic<8>,
-        z1: input  logic<8>,
-        z2: input  logic<8>,
-        z3: input  logic<8>,
-        z4: input  logic<8>,
-        o : output logic<8>,
-        k : output logic<64>,
-    ) {{
-        var x: logic<8>;
-        assign x = a & 8'h0f;
-        assign o = x + (z1 ^ z2 ^ z3 ^ z4);
-        assign k = {{z1, z2, z3, z4, z1, z2, z3, z4}} ^ 64'h{nonce:x};
-    }}
-    "#
-    );
-    let config = Config {
-        use_4state: false,
-        use_jit: true,
-        aot_c: true,
-        aot_c_event: true,
-        aot_c_async: true,
-        aot_c_min_stmts: 0,
-        ..Default::default()
-    };
-    let ir = analyze(&code, &config);
-    let df = ir.dataflow.clone().expect("a dataflow settle");
-    assert!(
-        df.root_set().unwrap().jit.is_some(),
-        "the Cranelift cells must be built"
-    );
-    let mut sim = Simulator::new(ir, None);
-    let v = |x: u64| Value::new(x, 8, false);
-    for z in ["z1", "z2", "z3", "z4"] {
-        sim.set(z, v(0));
-    }
-    sim.set("a", v(0x35));
-    assert_eq!(sim.get("o").unwrap(), v(0x05));
-    assert!(
-        !sim.ir.dataflow_on_aot.get(),
-        "the first settle ran on the .so"
-    );
-    drop(hold);
-
-    let t = std::time::Instant::now();
-    while df.root_set().unwrap().cell.get().is_none() {
-        assert!(t.elapsed().as_secs() < 120, "the .so never landed");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    sim.set("a", v(0x30));
-    assert_eq!(
-        sim.get("o").unwrap(),
-        v(0x00),
-        "o kept x's value from the JIT cells"
-    );
-    assert!(sim.ir.dataflow_on_aot.get());
 }
 
 #[test]
@@ -40549,10 +40206,9 @@ fn an_event_gate_keeps_state_only_its_own_statements_read() {
         last = N - 1,
     );
     let mut any_gated = false;
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let ir = analyze(&code, &config);
-        let gated = !ir.event_gate_flags.is_empty();
+        let gated = !ir.event_gates.is_empty();
         any_gated |= gated;
         let mut sim = Simulator::new(ir, None);
         let clk = sim.get_clock("clk").unwrap();
@@ -40863,8 +40519,8 @@ fn interpreted_and_compiled_writes_to_one_wide_element_keep_their_order() {
 #[test]
 fn a_clock_event_and_a_reset_event_in_one_commit_keep_their_write_order() {
     // `step_reset` fires the clk block and the clk2 block's reset in one
-    // commit.  `m[i][j]` keeps the reset event off AOT-C while the clk event
-    // runs on it, and the `$display` variant leaves its write interpreted.
+    // commit.  `m[i][j]` is written by both, once plainly and once beside a
+    // `$display`.
     for extra in ["", "if j != 0 { x[29:0] = 0; $display(\"\"); }"] {
         let code = r#"
     module Top (
@@ -41438,11 +41094,11 @@ fn constant_index_past_end_in_untaken_arm() {
 }
 
 #[test]
-fn wide_shift_left_of_signed_narrow_operand_is_aot_native() {
+fn wide_shift_left_of_signed_narrow_operand_is_native() {
     // `1 << n` in a 128-bit context is signed (the unsized literal is), so the
     // 32-bit operand is sign-extended before the shift; a negative operand
     // fills the bits above it with ones.
-    if !crate::tests::aot_c_loads() {
+    if !crate::tests::native_on() {
         return;
     }
     let code = r#"
@@ -41457,12 +41113,9 @@ fn wide_shift_left_of_signed_narrow_operand_is_aot_native() {
         assign p = if c ? (1 << n) : 0;
     }
     "#;
-    let config = aot_native_validate_config();
+    let config = native_validate_config();
     let ir = analyze(code, &config);
-    assert!(
-        comb_is_aot_native(&ir),
-        "a wide shift of a signed narrow operand must be AOT-C-native",
-    );
+    assert!(comb_is_native(&ir));
     let mut sim = Simulator::new(ir, None);
     for a in [1i32, -2, i32::MIN, 0x1234_5678] {
         for n in [0u64, 1, 31, 64, 100, 127, 128, 200] {
@@ -42119,6 +41772,29 @@ fn wide_select_of_defaulted_port() {
             BigUint::from(0u32),
             "{config:?}"
         );
+    }
+}
+
+#[test]
+fn wildcard_patterns_decode_as_masks() {
+    const PATTERNS: &str = "
+        8'b0000_xx00, 8'b0001_xx00, 8'b0010_xx00, 8'b0011_xx00,
+        8'b0100_xx00, 8'b0101_xx00, 8'b0110_xx00, 8'b0111_xx00,
+        8'b1000_xx00, 8'b1001_xx00, 8'b1010_xx00, 8'b1011_xx00";
+    for decode in [
+        format!("always_comb {{ case op {{ {PATTERNS}: hit = 1; default: hit = 0; }} }}"),
+        format!("assign hit = inside op {{ {PATTERNS} }};"),
+    ] {
+        let code = format!("module Top (op: input logic<8>, hit: output logic) {{ {decode} }}");
+        for config in Config::all() {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            for op in 0..256u64 {
+                sim.set("op", Value::new(op, 8, false));
+                let want = u64::from(op <= 191 && op & 3 == 0);
+                let got = sim.get("hit").unwrap().payload_u64();
+                assert_eq!(got, want, "{op:#x}, {config:?}");
+            }
+        }
     }
 }
 

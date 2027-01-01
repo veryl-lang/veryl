@@ -5,7 +5,7 @@
 use serde_json::Value as Json;
 use std::collections::HashMap;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ManifestPort {
     pub name: String,
     pub dir: String,
@@ -21,7 +21,7 @@ pub struct ManifestPort {
 /// interface is rejected. `interface` is the path as the component-defining
 /// project sees it (e.g. `"$std::axi4_if"`), resolved to a symbol at
 /// connection time.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ManifestGroup {
     pub name: String,
     pub interface: String,
@@ -32,7 +32,7 @@ pub struct ManifestGroup {
 
 /// One interface member a group binds; the connected interface must
 /// provide it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ManifestMember {
     pub member: String,
     pub dir: String,
@@ -116,7 +116,7 @@ impl ConnectionTarget<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ManifestParam {
     pub name: String,
     pub ty: String,
@@ -156,7 +156,7 @@ impl ManifestParam {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ManifestMethod {
     pub name: String,
     pub args: Vec<ManifestParam>,
@@ -244,7 +244,7 @@ impl WidthExpr {
 
 /// One type's declared interface. Parsed leniently: unknown fields are
 /// ignored, so a manifest can gain fields without breaking existing readers.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ComponentManifest {
     /// Declared shape (`clocked`/`method_only`), injected into the sidecar
     /// from the vtable at extraction time; absent in the embedded JSON.

@@ -46,10 +46,6 @@ fn designs(items: &str, body: &str) -> [(String, &'static [&'static str]); 3] {
 
 fn configs() -> Vec<Config> {
     let mut ret = Config::all();
-    // Small designs stay off AOT-C otherwise.
-    for config in &mut ret {
-        config.aot_c_min_stmts = 0;
-    }
     for i in 0..ret.len() {
         ret.push(Config {
             hier_templates: Some(1),
@@ -84,10 +80,9 @@ fn check(items: &str, body: &str, expect: &[Expect]) {
                         let got = sim.get_var(&path).unwrap();
                         if got != expected {
                             stale.push(format!(
-                                "{path} x={x:#x}: {got:x} != {expected:x}, jit={} aot_c={} \
+                                "{path} x={x:#x}: {got:x} != {expected:x}, jit={} \
                                  4state={} no_ff_opt={} hier={}",
                                 config.use_jit,
-                                config.aot_c,
                                 config.use_4state,
                                 config.disable_ff_opt,
                                 config.hier_templates.is_some(),

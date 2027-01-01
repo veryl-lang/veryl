@@ -1392,11 +1392,11 @@ fn conv_function(
             c.record_function_statement_writes(&statements.0);
             c.finish_function_effect();
 
-            vec![ir::FunctionBody {
+            vec![Arc::new(ir::FunctionBody {
                 ret: ret_id,
                 arg_map,
                 statements: statements.0,
-            }]
+            })]
         } else {
             c.finish_function_effect();
             vec![]

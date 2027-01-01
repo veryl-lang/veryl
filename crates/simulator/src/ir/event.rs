@@ -4,7 +4,7 @@ use crate::ir::VarId;
 /// `VarId` with N independent nets, so the element carries the second half
 /// of the identity; without it every `always_ff (clk[k])` of one array
 /// collapses onto a single event and fires on its siblings' edges.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Clock(VarId, u32),
     Reset(VarId, u32),

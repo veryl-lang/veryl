@@ -1596,7 +1596,7 @@ impl<'a, 's> ProcedureAnalysis<'a, 's> {
         };
 
         let summary = FunctionSummary {
-            arg_map: body.arg_map,
+            arg_map: body.arg_map.clone(),
             graph,
             result,
             repeatable: this.repeatable
@@ -1952,17 +1952,15 @@ impl<'a, 's> ProcedureAnalysis<'a, 's> {
         if !visited.insert(summary_key.clone()) {
             return;
         }
-        let Some(statements) = self
-            .module
-            .functions
-            .get(&call.id)
-            .and_then(|function| function.get_function(call.index.as_deref().unwrap_or_default()))
-            .map(|body| body.statements)
+        let Some(body) =
+            self.module.functions.get(&call.id).and_then(|function| {
+                function.get_function(call.index.as_deref().unwrap_or_default())
+            })
         else {
             visited.remove(&summary_key);
             return;
         };
-        self.collect_statement_write_footprint(&statements, keys, visited);
+        self.collect_statement_write_footprint(&body.statements, keys, visited);
         // The actual expressions and output destinations above remain
         // call-site-specific and are always visited. The selected function
         // body is identical for every later call with the same summary key,

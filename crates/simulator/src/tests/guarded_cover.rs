@@ -1,8 +1,5 @@
-use crate::ir::declaration::stable_topo_sort_with_blocks;
-use crate::ir::{
-    ExpressionContext, Op, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
-    ProtoIfStatement, ProtoStatement, VarOffset,
-};
+use crate::ir::comb::order::topo::stable_topo_sort_with_blocks;
+use crate::ir::{Op, VarOffset, sir};
 
 const GUARD: VarOffset = VarOffset::Comb(8);
 const TEMP: VarOffset = VarOffset::Comb(24);
@@ -14,22 +11,22 @@ const MASK: VarOffset = VarOffset::Comb(56);
 const ARRAY: VarOffset = VarOffset::Comb(64);
 const MIDDLE: VarOffset = VarOffset::Comb(72);
 
-fn read(var_offset: VarOffset) -> ProtoExpression {
-    ProtoExpression::Variable {
+fn read(var_offset: VarOffset) -> sir::Expression {
+    sir::Expression::Variable {
         var_offset,
         select: None,
         dynamic_select: None,
         width: 8,
         var_full_width: 8,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: 8,
             signed: false,
         },
     }
 }
 
-fn assign(dst: VarOffset, src: VarOffset) -> ProtoStatement {
-    ProtoStatement::Assign(ProtoAssignStatement {
+fn assign(dst: VarOffset, src: VarOffset) -> sir::Statement {
+    sir::Statement::Assign(sir::AssignStatement {
         dst,
         dst_width: 8,
         select: None,
@@ -42,20 +39,20 @@ fn assign(dst: VarOffset, src: VarOffset) -> ProtoStatement {
     })
 }
 
-fn branch(guard: VarOffset, body: Vec<ProtoStatement>, take_true: bool) -> ProtoStatement {
+fn branch(guard: VarOffset, body: Vec<sir::Statement>, take_true: bool) -> sir::Statement {
     let (true_side, false_side) = if take_true {
         (body, vec![])
     } else {
         (vec![], body)
     };
-    ProtoStatement::If(ProtoIfStatement {
+    sir::Statement::If(sir::IfStatement {
         cond: Some(read(guard)),
         true_side,
         false_side,
     })
 }
 
-fn pieces(take_true: bool) -> Vec<ProtoStatement> {
+fn pieces(take_true: bool) -> Vec<sir::Statement> {
     vec![
         branch(GUARD, vec![assign(TEMP, INPUT)], take_true),
         branch(GUARD, vec![assign(OUTPUT, TEMP)], take_true),
@@ -63,7 +60,7 @@ fn pieces(take_true: bool) -> Vec<ProtoStatement> {
     ]
 }
 
-fn hint(statements: Vec<ProtoStatement>) -> Option<usize> {
+fn hint(statements: Vec<sir::Statement>) -> Option<usize> {
     let blocks = vec![0; statements.len()];
     stable_topo_sort_with_blocks(statements, &blocks).1
 }
@@ -89,7 +86,7 @@ fn changed_guard_does_not_cover_a_read() {
     assert_ne!(hint(statements), Some(1));
     for piece in [0, 1] {
         let mut statements = pieces(true);
-        let ProtoStatement::If(conditional) = &mut statements[piece] else {
+        let sir::Statement::If(conditional) = &mut statements[piece] else {
             unreachable!()
         };
         conditional.true_side.push(assign(GUARD, OTHER));
@@ -102,7 +99,7 @@ fn dynamic_write_to_an_interior_guard_does_not_prove_cover() {
     let mut statements = pieces(true);
     statements.insert(
         1,
-        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+        sir::Statement::AssignDynamic(Box::new(sir::AssignDynamicStatement {
             dst_base: VarOffset::Comb(0),
             dst_stride: 8,
             dst_num_elements: 3,
@@ -123,10 +120,10 @@ fn dynamic_write_to_an_interior_guard_does_not_prove_cover() {
 fn different_guard_bits_do_not_prove_cover() {
     let mut statements = pieces(true);
     for (piece, bit) in [(0, 0), (1, 1)] {
-        let ProtoStatement::If(conditional) = &mut statements[piece] else {
+        let sir::Statement::If(conditional) = &mut statements[piece] else {
             unreachable!()
         };
-        let Some(ProtoExpression::Variable {
+        let Some(sir::Expression::Variable {
             select,
             width,
             expr_context,
@@ -145,7 +142,7 @@ fn different_guard_bits_do_not_prove_cover() {
 #[test]
 fn opposite_branch_read_is_not_guarded_by_the_write() {
     let mut statements = pieces(true);
-    let ProtoStatement::If(conditional) = &mut statements[1] else {
+    let sir::Statement::If(conditional) = &mut statements[1] else {
         unreachable!()
     };
     conditional.false_side.push(assign(OUTPUT, TEMP));
@@ -155,10 +152,10 @@ fn opposite_branch_read_is_not_guarded_by_the_write() {
 #[test]
 fn partial_or_optional_write_does_not_cover_the_whole_read() {
     let mut statements = pieces(true);
-    let ProtoStatement::If(conditional) = &mut statements[0] else {
+    let sir::Statement::If(conditional) = &mut statements[0] else {
         unreachable!()
     };
-    let ProtoStatement::Assign(write) = &mut conditional.true_side[0] else {
+    let sir::Statement::Assign(write) = &mut conditional.true_side[0] else {
         unreachable!()
     };
     write.select = Some((3, 0));
@@ -178,11 +175,11 @@ fn guarded_partial_writes_can_cover_the_whole_read() {
     let mut statements = pieces(true);
     let mut low = assign(TEMP, INPUT);
     let mut high = assign(TEMP, INPUT);
-    let ProtoStatement::Assign(write) = &mut low else {
+    let sir::Statement::Assign(write) = &mut low else {
         unreachable!()
     };
     write.select = Some((3, 0));
-    let ProtoStatement::Assign(write) = &mut high else {
+    let sir::Statement::Assign(write) = &mut high else {
         unreachable!()
     };
     write.select = Some((7, 4));
@@ -200,15 +197,15 @@ fn reading_the_guard_itself_is_not_covered_by_its_body() {
     assert_ne!(hint(statements), Some(1));
 }
 
-fn context() -> ExpressionContext {
-    ExpressionContext {
+fn context() -> sir::ExpressionContext {
+    sir::ExpressionContext {
         width: 8,
         signed: false,
     }
 }
 
-fn read_element(index: VarOffset) -> ProtoExpression {
-    ProtoExpression::DynamicVariable {
+fn read_element(index: VarOffset) -> sir::Expression {
+    sir::Expression::DynamicVariable {
         base_offset: ARRAY,
         stride: 8,
         element_native_bytes: 8,
@@ -221,8 +218,8 @@ fn read_element(index: VarOffset) -> ProtoExpression {
     }
 }
 
-fn masked_guard() -> ProtoExpression {
-    ProtoExpression::Binary {
+fn masked_guard() -> sir::Expression {
+    sir::Expression::Binary {
         x: Box::new(read(GUARD)),
         op: Op::BitAnd,
         y: Box::new(read(MASK)),
@@ -231,8 +228,8 @@ fn masked_guard() -> ProtoExpression {
     }
 }
 
-fn guarded(cond: ProtoExpression, true_side: Vec<ProtoStatement>) -> ProtoStatement {
-    ProtoStatement::If(ProtoIfStatement {
+fn guarded(cond: sir::Expression, true_side: Vec<sir::Statement>) -> sir::Statement {
+    sir::Statement::If(sir::IfStatement {
         cond: Some(cond),
         true_side,
         false_side: vec![],
@@ -255,7 +252,7 @@ fn compound_guard_covers_until_an_input_is_rewritten() {
     assert_ne!(hint(statements), Some(1));
 
     let mut statements = compound();
-    let ProtoStatement::If(conditional) = &mut statements[0] else {
+    let sir::Statement::If(conditional) = &mut statements[0] else {
         unreachable!()
     };
     conditional.true_side.push(assign(MASK, OTHER));
@@ -271,7 +268,7 @@ fn guard_with_another_operand_does_not_prove_cover() {
 
 #[test]
 fn runtime_indexed_guard_covers_until_any_element_is_rewritten() {
-    let pieces = |between: Vec<ProtoStatement>| {
+    let pieces = |between: Vec<sir::Statement>| {
         let mut statements = vec![guarded(read_element(OTHER), vec![assign(TEMP, INPUT)])];
         statements.extend(between);
         statements.push(guarded(read_element(OTHER), vec![assign(OUTPUT, TEMP)]));
@@ -282,8 +279,8 @@ fn runtime_indexed_guard_covers_until_any_element_is_rewritten() {
     // The middle element is not one of the two the offset gather names.
     assert_ne!(hint(pieces(vec![assign(MIDDLE, INPUT)])), Some(1));
     assert_ne!(
-        hint(pieces(vec![ProtoStatement::AssignDynamic(Box::new(
-            ProtoAssignDynamicStatement {
+        hint(pieces(vec![sir::Statement::AssignDynamic(Box::new(
+            sir::AssignDynamicStatement {
                 dst_base: ARRAY,
                 dst_stride: 8,
                 dst_num_elements: 3,
@@ -305,10 +302,10 @@ fn runtime_indexed_guard_covers_until_any_element_is_rewritten() {
 fn opposite_arm_runtime_index_reads_the_temporary() {
     let statements = vec![
         branch(GUARD, vec![assign(MIDDLE, INPUT)], true),
-        ProtoStatement::If(ProtoIfStatement {
+        sir::Statement::If(sir::IfStatement {
             cond: Some(read(GUARD)),
             true_side: vec![assign(OUTPUT, MIDDLE)],
-            false_side: vec![ProtoStatement::Assign(ProtoAssignStatement {
+            false_side: vec![sir::Statement::Assign(sir::AssignStatement {
                 dst: OUTPUT,
                 dst_width: 8,
                 select: None,

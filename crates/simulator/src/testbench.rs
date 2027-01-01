@@ -1,9 +1,7 @@
 use crate::HashMap;
-use crate::ir::{
-    ComponentArg, Event, Expression, Ir, RuntimeArgOp, RuntimeForRange, Statement,
-    SystemFunctionCall, TbMethodKind, Text, Value, VarId, extend_to_i64, for_bound_reached,
-    format_assert_message, format_output, write_native_value,
-};
+use crate::ir::interp::{extend_to_i64, for_bound_reached, format_assert_message, format_output};
+use crate::ir::{Event, Ir, Value, VarId, write_native_value};
+use crate::ir::{interp, sir};
 use crate::simulator::Simulator;
 use crate::simulator_error::SimulatorError;
 use crate::wave_dumper::WaveDumper;
@@ -14,11 +12,11 @@ use veryl_parser::resource_table::StrId;
 
 pub enum TestbenchStatement {
     /// Normal simulator statement (assign, $display, etc.)
-    Stmt(Statement),
+    Stmt(interp::Statement),
     /// clk.next(N)
     ClockNext {
         clock: Event,
-        count: Option<Expression>,
+        count: Option<interp::Expression>,
         high_time: u64,
         low_time: u64,
     },
@@ -27,7 +25,7 @@ pub enum TestbenchStatement {
         /// The clock's instance name, for the cycle-limit failure message.
         inst: StrId,
         clock: Event,
-        max_cycles: Option<Expression>,
+        max_cycles: Option<interp::Expression>,
         high_time: u64,
         low_time: u64,
     },
@@ -42,22 +40,22 @@ pub enum TestbenchStatement {
     /// $assert / $assert_continue
     Assert {
         kind: AssertKind,
-        condition: Expression,
+        condition: interp::Expression,
         format_str: String,
-        args: Vec<Expression>,
+        args: Vec<interp::Expression>,
     },
     /// `f.open(name)` / `f.append(name)` — `handle` is the `$tb::file`
     /// variable's name, used as the file-table key.
     FileOpen {
         handle: StrId,
-        path: crate::ir::Text,
+        path: interp::Text,
         append: bool,
     },
     /// `f.write(format, ...)`.
     FileWrite {
         handle: StrId,
         format_str: String,
-        args: Vec<Expression>,
+        args: Vec<interp::Expression>,
     },
     /// `f.close()`.
     FileClose { handle: StrId },
@@ -68,51 +66,54 @@ pub enum TestbenchStatement {
     ComponentMethod {
         inst: StrId,
         method: StrId,
-        args: Vec<ComponentArg>,
+        args: Vec<interp::ComponentArg>,
         /// Assignment form: destination variable for the return value.
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// `r.seed(v)` — `handle` is the `$tb::random` variable's name (RNG key).
-    RandomSeed { handle: StrId, value: Expression },
+    RandomSeed {
+        handle: StrId,
+        value: interp::Expression,
+    },
     /// `x = r.get()`.
     RandomGet {
         handle: StrId,
         width: u32,
         signed: bool,
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// `x = r.get_range(min, max)`.
     RandomGetRange {
         handle: StrId,
-        min: Expression,
-        max: Expression,
+        min: interp::Expression,
+        max: interp::Expression,
         width: u32,
         signed: bool,
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// `x = r.get_seed()`.
     RandomGetSeed {
         handle: StrId,
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// `$tb::queue` method — `handle` is the queue variable's name.
     Queue {
         handle: StrId,
         op: QueueOp,
-        value: Option<Expression>,
+        value: Option<interp::Expression>,
         elem: crate::queue_table::Element,
         capacity: u32,
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// `$tb::runtime_args` method.
     RuntimeArg {
-        name: Text,
-        op: RuntimeArgOp,
-        ret: Option<(VarId, crate::ir::RetWidthCheck)>,
+        name: interp::Text,
+        op: interp::RuntimeArgOp,
+        ret: Option<(VarId, sir::RetWidthCheck)>,
     },
     /// if-else (may contain next inside)
     If {
-        condition: Expression,
+        condition: interp::Expression,
         then_block: Vec<TestbenchStatement>,
         else_block: Vec<TestbenchStatement>,
     },
@@ -132,7 +133,7 @@ pub struct LoopVariable {
     pub use_4state: bool,
     pub width: usize,
     pub signed: bool,
-    pub range: RuntimeForRange,
+    pub range: interp::RuntimeForRange,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -176,26 +177,26 @@ fn compute_half_periods(period: u64) -> (u64, u64) {
     (p.div_ceil(2), p / 2)
 }
 
-fn collect_clock_periods(stmts: &[Statement], periods: &mut HashMap<StrId, u64>) {
+fn collect_clock_periods(stmts: &[interp::Statement], periods: &mut HashMap<StrId, u64>) {
     for stmt in stmts {
         match stmt {
-            Statement::TbMethodCall { inst, method } => {
-                if let TbMethodKind::ClockNext { period, .. }
-                | TbMethodKind::ClockStart { period, .. } = method
+            interp::Statement::TbMethodCall { inst, method } => {
+                if let interp::TbMethodKind::ClockNext { period, .. }
+                | interp::TbMethodKind::ClockStart { period, .. } = method
                     && let Some(expr) = period
                 {
                     let val = expr.eval(&mut MaskCache::default());
                     periods.entry(*inst).or_insert(val.payload_u64());
                 }
             }
-            Statement::For(for_stmt) => {
+            interp::Statement::For(for_stmt) => {
                 collect_clock_periods(&for_stmt.body, periods);
             }
-            Statement::If(if_stmt) => {
+            interp::Statement::If(if_stmt) => {
                 collect_clock_periods(&if_stmt.true_side, periods);
                 collect_clock_periods(&if_stmt.false_side, periods);
             }
-            Statement::Case(case_stmt) => {
+            interp::Statement::Case(case_stmt) => {
                 for arm in &case_stmt.arms {
                     collect_clock_periods(&arm.body, periods);
                 }
@@ -207,7 +208,7 @@ fn collect_clock_periods(stmts: &[Statement], periods: &mut HashMap<StrId, u64>)
 }
 
 pub fn build_clock_periods(
-    event_statements: &HashMap<Event, Vec<Statement>>,
+    event_statements: &HashMap<Event, Vec<interp::Statement>>,
 ) -> HashMap<StrId, u64> {
     let mut periods = HashMap::default();
     for stmts in event_statements.values() {
@@ -222,7 +223,7 @@ pub fn build_clock_periods(
 /// For clock_gen instances, the value is `Event::Clock`.
 /// For reset_gen instances, the value is `Event::Reset`.
 pub fn convert_initial_to_testbench(
-    stmts: &[Statement],
+    stmts: &[interp::Statement],
     event_map: &HashMap<StrId, Event>,
     clock_periods: &HashMap<StrId, u64>,
     default_reset_duration: u64,
@@ -240,15 +241,15 @@ pub fn convert_initial_to_testbench(
 }
 
 fn convert_stmt(
-    stmt: &Statement,
+    stmt: &interp::Statement,
     event_map: &HashMap<StrId, Event>,
     clock_periods: &HashMap<StrId, u64>,
     default_reset_duration: u64,
 ) -> TestbenchStatement {
     match stmt {
-        Statement::TbMethodCall { inst, method } => match method {
-            TbMethodKind::ClockNext { count, period }
-            | TbMethodKind::ClockStart {
+        interp::Statement::TbMethodCall { inst, method } => match method {
+            interp::TbMethodKind::ClockNext { count, period }
+            | interp::TbMethodKind::ClockStart {
                 max_cycles: count,
                 period,
             } => {
@@ -260,7 +261,7 @@ fn convert_stmt(
                     2
                 };
                 let (high_time, low_time) = compute_half_periods(p);
-                if matches!(method, TbMethodKind::ClockNext { .. }) {
+                if matches!(method, interp::TbMethodKind::ClockNext { .. }) {
                     TestbenchStatement::ClockNext {
                         clock,
                         count: count.clone(),
@@ -277,7 +278,7 @@ fn convert_stmt(
                     }
                 }
             }
-            TbMethodKind::ResetAssert { clock, duration } => {
+            interp::TbMethodKind::ResetAssert { clock, duration } => {
                 let reset = event_map.get(inst).cloned().unwrap_or(Event::Initial);
                 let clock_event = event_map.get(clock).cloned().unwrap_or(Event::Initial);
                 let dur = if let Some(expr) = duration {
@@ -296,35 +297,39 @@ fn convert_stmt(
                     low_time,
                 }
             }
-            TbMethodKind::FileOpen { path, append } => TestbenchStatement::FileOpen {
+            interp::TbMethodKind::FileOpen { path, append } => TestbenchStatement::FileOpen {
                 handle: *inst,
                 path: path.clone(),
                 append: *append,
             },
-            TbMethodKind::FileWrite { format_str, args } => TestbenchStatement::FileWrite {
+            interp::TbMethodKind::FileWrite { format_str, args } => TestbenchStatement::FileWrite {
                 handle: *inst,
                 format_str: format_str.clone(),
                 args: args.clone(),
             },
-            TbMethodKind::FileClose => TestbenchStatement::FileClose { handle: *inst },
-            TbMethodKind::FileFlush => TestbenchStatement::FileFlush { handle: *inst },
-            TbMethodKind::Component { method, args, ret } => TestbenchStatement::ComponentMethod {
-                inst: *inst,
-                method: *method,
-                args: args.clone(),
-                ret: *ret,
-            },
-            TbMethodKind::RandomSeed { value } => TestbenchStatement::RandomSeed {
+            interp::TbMethodKind::FileClose => TestbenchStatement::FileClose { handle: *inst },
+            interp::TbMethodKind::FileFlush => TestbenchStatement::FileFlush { handle: *inst },
+            interp::TbMethodKind::Component { method, args, ret } => {
+                TestbenchStatement::ComponentMethod {
+                    inst: *inst,
+                    method: *method,
+                    args: args.clone(),
+                    ret: *ret,
+                }
+            }
+            interp::TbMethodKind::RandomSeed { value } => TestbenchStatement::RandomSeed {
                 handle: *inst,
                 value: value.clone(),
             },
-            TbMethodKind::RandomGet { width, signed, ret } => TestbenchStatement::RandomGet {
-                handle: *inst,
-                width: *width,
-                signed: *signed,
-                ret: *ret,
-            },
-            TbMethodKind::RandomGetRange {
+            interp::TbMethodKind::RandomGet { width, signed, ret } => {
+                TestbenchStatement::RandomGet {
+                    handle: *inst,
+                    width: *width,
+                    signed: *signed,
+                    ret: *ret,
+                }
+            }
+            interp::TbMethodKind::RandomGetRange {
                 min,
                 max,
                 width,
@@ -338,11 +343,11 @@ fn convert_stmt(
                 signed: *signed,
                 ret: *ret,
             },
-            TbMethodKind::RandomGetSeed { ret } => TestbenchStatement::RandomGetSeed {
+            interp::TbMethodKind::RandomGetSeed { ret } => TestbenchStatement::RandomGetSeed {
                 handle: *inst,
                 ret: *ret,
             },
-            TbMethodKind::Queue {
+            interp::TbMethodKind::Queue {
                 op,
                 value,
                 width,
@@ -362,13 +367,13 @@ fn convert_stmt(
                 capacity: *capacity,
                 ret: *ret,
             },
-            TbMethodKind::RuntimeArg { name, op, ret } => TestbenchStatement::RuntimeArg {
+            interp::TbMethodKind::RuntimeArg { name, op, ret } => TestbenchStatement::RuntimeArg {
                 name: name.clone(),
                 op: op.clone(),
                 ret: *ret,
             },
         },
-        Statement::SystemFunctionCall(SystemFunctionCall::Assert {
+        interp::Statement::SystemFunctionCall(interp::SystemFunctionCall::Assert {
             kind,
             condition,
             format_str,
@@ -379,8 +384,10 @@ fn convert_stmt(
             format_str: format_str.clone(),
             args: args.clone(),
         },
-        Statement::SystemFunctionCall(SystemFunctionCall::Finish) => TestbenchStatement::Finish,
-        Statement::If(if_stmt) => {
+        interp::Statement::SystemFunctionCall(interp::SystemFunctionCall::Finish) => {
+            TestbenchStatement::Finish
+        }
+        interp::Statement::If(if_stmt) => {
             let then_block = convert_stmts(
                 &if_stmt.true_side,
                 event_map,
@@ -404,7 +411,7 @@ fn convert_stmt(
                 TestbenchStatement::Stmt(stmt.clone())
             }
         }
-        Statement::For(for_stmt) => {
+        interp::Statement::For(for_stmt) => {
             let body = for_stmt
                 .body
                 .iter()
@@ -426,7 +433,7 @@ fn convert_stmt(
         // Lower a `case` to a nested `TestbenchStatement::If` chain so lifted
         // operations (clock/reset/assert/finish) inside its arms are still
         // recognised. Test-side `case`s are small, so the nesting is harmless.
-        Statement::Case(case_stmt) if !case_stmt.arms.is_empty() => {
+        interp::Statement::Case(case_stmt) if !case_stmt.arms.is_empty() => {
             let mut else_block = convert_stmts(
                 &case_stmt.default,
                 event_map,
@@ -449,7 +456,7 @@ fn convert_stmt(
 }
 
 fn convert_stmts(
-    stmts: &[Statement],
+    stmts: &[interp::Statement],
     event_map: &HashMap<StrId, Event>,
     clock_periods: &HashMap<StrId, u64>,
     default_reset_duration: u64,
@@ -521,7 +528,7 @@ fn derive_testbench(
     let clock_periods = build_clock_periods(&sim.ir.event_statements);
 
     let token = sim.ir.token;
-    let mut initials: Vec<(u32, &Vec<Statement>)> = sim
+    let mut initials: Vec<(u32, &Vec<interp::Statement>)> = sim
         .ir
         .event_statements
         .iter()
@@ -1606,14 +1613,16 @@ enum RuntimeArgValue {
 
 fn exec_runtime_arg(
     sim: &mut Simulator,
-    name: &Text,
-    op: &RuntimeArgOp,
+    name: &interp::Text,
+    op: &interp::RuntimeArgOp,
 ) -> Result<RuntimeArgValue, String> {
     let name = name.eval(&mut sim.mask_cache);
     let arg = crate::runtime_arg::find(&sim.ir.runtime_args, &name).cloned();
     let value = match op {
-        RuntimeArgOp::Exists => RuntimeArgValue::Bits(Value::new(arg.is_some() as u64, 1, false)),
-        RuntimeArgOp::GetInt(default) => match arg {
+        interp::RuntimeArgOp::Exists => {
+            RuntimeArgValue::Bits(Value::new(arg.is_some() as u64, 1, false))
+        }
+        interp::RuntimeArgOp::GetInt(default) => match arg {
             None => RuntimeArgValue::Bits(default.eval(&mut sim.mask_cache)),
             Some(arg) => {
                 let Some(text) = arg.value else {
@@ -1629,7 +1638,7 @@ fn exec_runtime_arg(
                 RuntimeArgValue::Int(x, name)
             }
         },
-        RuntimeArgOp::GetString(default) => {
+        interp::RuntimeArgOp::GetString(default) => {
             let text = match arg {
                 None => default.eval(&mut sim.mask_cache),
                 Some(arg) => {
@@ -1760,14 +1769,14 @@ fn exec_simple(sim: &mut Simulator, stmt: &TestbenchStatement) -> ExecResult {
             let mut host_args = Vec::with_capacity(args.len());
             for arg in args {
                 match arg {
-                    ComponentArg::Text(x) => host_args.push(
+                    interp::ComponentArg::Text(x) => host_args.push(
                         crate::component::host::HostValue::Str(x.eval(&mut sim.mask_cache)),
                     ),
-                    ComponentArg::Expr(e) => {
+                    interp::ComponentArg::Expr(e) => {
                         let value = e.eval(&mut sim.mask_cache);
                         host_args.push(crate::component::runtime::host_value_from(&value));
                     }
-                    ComponentArg::Ref { kind, connects } => {
+                    interp::ComponentArg::Ref { kind, connects } => {
                         match sim.hand_over_component_refs(*inst, *kind, connects) {
                             Ok(value) => host_args.push(value),
                             Err(msg) => return ExecResult::Fail(msg),
@@ -1780,12 +1789,12 @@ fn exec_simple(sim: &mut Simulator, stmt: &TestbenchStatement) -> ExecResult {
                     if let Some((ret, check)) = ret {
                         if let crate::component::host::HostValue::Bits { width, .. } = &value {
                             match check {
-                                crate::ir::RetWidthCheck::Exact(w) if width != w => {
+                                sir::RetWidthCheck::Exact(w) if width != w => {
                                     return ExecResult::Fail(format!(
                                         "component method `{method}` declares a {w}-bit return value but returned {width} bits"
                                     ));
                                 }
-                                crate::ir::RetWidthCheck::Max64 if *width > 64 => {
+                                sir::RetWidthCheck::Max64 if *width > 64 => {
                                     return ExecResult::Fail(format!(
                                         "component method `{method}` returned {width} bits; the expression form carries at most 64 — assign it directly (`x = inst.{method}(...);`) or declare the width with #[ret_width(..)]"
                                     ));

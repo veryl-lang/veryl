@@ -1,9 +1,12 @@
 mod conditional_const_array;
 mod equality_unknown;
+mod operator_signs;
 mod wide_array_slice;
 
 use crate::ir::Ir;
-use crate::ir::{Config, ModuleVariables, build_ir, parse_hex_content};
+use crate::ir::interp;
+use crate::ir::interp::parse_hex_content;
+use crate::ir::{Config, ModuleVariables, build_ir};
 use crate::ir::{Event, Value};
 use crate::simulator::Simulator;
 use crate::simulator_error::SimulatorError;
@@ -18,15 +21,41 @@ use veryl_analyzer::{Analyzer, AnalyzerError, Context, symbol_table};
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
 
-/// Whether the comb runs as AOT-C code, i.e. the dataflow settle's `.so`.
-/// With dataflow off the comb has no AOT-C path, so this holds vacuously.
-pub(crate) fn comb_is_aot_native(ir: &Ir) -> bool {
-    !dataflow_on()
-        || ir
-            .dataflow
-            .as_ref()
-            .and_then(|d| d.root_set())
-            .is_some_and(|r| r.cell.get().is_some())
+/// Whether the native backend runs a dataflow settle of its own code here.
+pub(crate) fn native_on() -> bool {
+    !cfg!(target_family = "wasm") && dataflow_on() && crate::backend::lir::enabled()
+}
+
+/// Whether every cell of the comb's dataflow settle is compiled.
+pub(crate) fn comb_is_native(ir: &Ir) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return ir
+        .dataflow
+        .as_ref()
+        .and_then(|d| d.root_set())
+        .is_some_and(|r| r.jit.interp.is_empty() && r.jit.funcs.iter().all(Option::is_some));
+    #[cfg(target_family = "wasm")]
+    return ir.dataflow.is_some();
+}
+
+/// The clock events with statements left to the interpreter.
+pub(crate) fn interpreted_clock_events(ir: &Ir) -> Vec<&Event> {
+    ir.event_statements
+        .iter()
+        .filter(|(e, _)| matches!(e, Event::Clock(..)))
+        .filter(|(_, s)| !s.iter().all(|s| matches!(s, interp::Statement::Event(_))))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// The native backend with every settle and every event checked against the
+/// interpreter.
+pub(crate) fn native_validate_config() -> Config {
+    Config {
+        use_jit: true,
+        validate: true,
+        ..Default::default()
+    }
 }
 
 pub(crate) fn dataflow_on() -> bool {
@@ -57,32 +86,6 @@ impl Rng {
             items.swap(i, self.below(i + 1));
         }
     }
-}
-
-/// Whether the AOT-C comb can land on this host. A C compiler is not enough:
-/// where the shared object builds but does not load, the comb silently stays
-/// on Cranelift, so a test asserting native coverage must skip there.
-pub(crate) fn aot_c_loads() -> bool {
-    static LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOADS.get_or_init(|| {
-        if !crate::backend::aot_c::cc_available() {
-            return false;
-        }
-        let code = r#"
-        module Top (a: input logic<8>, b: output logic<8>) {
-            assign b = a + 1;
-        }
-        "#;
-        let config = Config {
-            use_4state: false,
-            use_jit: true,
-            aot_c: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        };
-        comb_is_aot_native(&analyze(code, &config))
-    })
 }
 
 #[track_caller]
@@ -128,7 +131,7 @@ fn analyze_with_defines(code: &str, config: &Config, defines: &[&str]) -> Ir {
 /// one design (cross-test DUT reuse keys on `Arc<Component>` identity, which
 /// only holds within a single `air::Ir`).
 #[track_caller]
-fn analyze_air(code: &str) -> air::Ir {
+pub(crate) fn analyze_air(code: &str) -> air::Ir {
     symbol_table::clear();
 
     let metadata = Metadata::create_default("prj").unwrap();
@@ -448,9 +451,11 @@ impl DualSimulator {
         // arms transform their storage independently (the JIT arm's
         // compiled-block structure keys a different schedule / different
         // defs disappear), so byte-identical buffers are no longer expected
-        // — compare per-variable through each arm's own meta instead.
-        if crate::ir::comb_layout::enabled(self.jit.ir.use_4state)
+        // — compare per-variable through each arm's own meta instead.  Nor
+        // do dataflow cells store what they alone read.
+        if crate::ir::comb::layout::enabled(self.jit.ir.use_4state)
             || crate::ir::opt::comb_fusion::enabled(self.jit.ir.use_4state)
+            || self.jit.ir.dataflow.is_some()
         {
             self.compare_vars_recursive(
                 &self.jit.ir.module_variables,
@@ -482,20 +487,27 @@ impl DualSimulator {
             "child module counts differ between the arms",
         );
         // Storage the fusion pass retired is never written again, and the two
-        // arms retire different defs (only the interp arm is CompiledBlock
+        // arms retire different defs (only the interp arm is TemplateCall
         // free), so skip any element whose pointer lands in either arm's
         // fused set.
+        // Dataflow cells may keep cell-local values out of the buffer.
         let fused = |ir: &crate::ir::Ir, ptr: *mut u8| -> bool {
-            if ir.fused_comb_offsets.is_empty() {
-                return false;
-            }
             let base = ir.comb_values.as_ptr() as usize;
             let addr = ptr as usize;
             if addr < base || addr >= base + ir.comb_values.len() {
                 return false;
             }
             let off = (addr - base) as isize;
-            ir.fused_comb_offsets.contains(&off)
+            let localized = ir
+                .dataflow
+                .as_ref()
+                .and_then(|d| d.root_set())
+                .is_some_and(|d| {
+                    d.localized
+                        .iter()
+                        .any(|&(o, n)| o <= off && off < o + n as isize)
+                });
+            localized || ir.fused_comb_offsets.contains(&off)
         };
         let mut ids: Vec<_> = jit.variables.keys().collect();
         ids.sort();
@@ -630,9 +642,11 @@ mod hier;
 mod hier_ref;
 mod interface_body;
 mod simulation;
+mod statement_gate;
 mod test_module_storage;
 mod testbench;
 mod wide_condition;
+mod wide_window;
 
 mod selection_regressions;
 

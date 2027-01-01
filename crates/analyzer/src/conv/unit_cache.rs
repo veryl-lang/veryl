@@ -12,7 +12,7 @@ use crate::HashMap;
 use crate::HashSet;
 use crate::comb_loop_detect::UnitAnalysis;
 use crate::fragment_cache::FileWindow;
-use crate::ir::{Component, Declaration, Signature};
+use crate::ir::{Component, Declaration, Ir, Signature};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -22,6 +22,15 @@ use veryl_parser::resource_table::{PathId, StrId, TokenId};
 use veryl_parser::text_table;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_token::{Token, TokenSource};
+
+/// Which bodies are read below a component, by its simulation or by the
+/// hierarchical references of a test.
+#[derive(Clone)]
+pub enum BodyReads {
+    /// Those of the instances under these names.
+    Named(Arc<HashSet<StrId>>),
+    All,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum UnitEvent {
@@ -102,14 +111,17 @@ struct UnitCache {
     windows: HashMap<PathId, FileWindow>,
     /// Files whose units changed this run.
     dirty: HashSet<PathId>,
-    /// Converted from the header alone this run, their analysis replayed.
+    /// Replayed this run, with their analysis: from the header alone unless
+    /// in `whole`.
     stubs: HashMap<Signature, String>,
-    /// Stubs converted whole since, for a reader of their bodies.
+    /// Converted whole, for a reader of their bodies.
     whole: HashSet<Signature>,
     /// The header-alone components themselves, by address: a parent keeps the
     /// one it was given after the memo moves on to a whole conversion. Held
     /// so the addresses stay theirs.
     stub_components: HashMap<usize, Arc<Component>>,
+    /// Those with no header-alone component below them, held as well.
+    whole_components: HashMap<usize, Arc<Component>>,
     /// Units to convert rather than replay: a replay is missing a result.
     forced: HashSet<String>,
     requested: HashSet<String>,
@@ -329,19 +341,26 @@ fn replayable(
     ret
 }
 
-pub fn register_stub(signature: Signature, key: String, component: &Arc<Component>) {
+/// Notes that the module `signature` was replayed; `stub` is its component
+/// when made from the header alone.
+pub fn register_replayed(signature: Signature, key: String, stub: Option<&Arc<Component>>) {
     UNIT_CACHE.with(|f| {
         let mut f = f.borrow_mut();
+        if let Some(component) = stub {
+            f.stub_components
+                .insert(Arc::as_ptr(component) as usize, Arc::clone(component));
+            f.whole.remove(&signature);
+        } else {
+            f.whole.insert(signature.clone());
+        }
         f.stubs.insert(signature, key);
-        f.stub_components
-            .insert(Arc::as_ptr(component) as usize, Arc::clone(component));
     });
 }
 
 /// Components replayed from the header alone in the current pass, for
 /// tests.
 pub fn stub_count() -> usize {
-    UNIT_CACHE.with(|f| f.borrow().stubs.len())
+    UNIT_CACHE.with(|f| f.borrow().stub_components.len())
 }
 
 /// Whether the memo holds the header alone of `signature`.
@@ -356,30 +375,61 @@ pub fn mark_whole(signature: Signature) {
     UNIT_CACHE.with(|f| f.borrow_mut().whole.insert(signature));
 }
 
-/// Whether `component`, or anything instantiated below it under `names`,
-/// holds a header alone, as a test reading those bodies would find.
-pub fn has_header_only_under(component: &Arc<Component>, names: &HashSet<StrId>) -> bool {
+/// Whether `component`, or anything instantiated below it that `reads`
+/// covers, holds a header alone, as a reader of those bodies would find.
+pub fn has_header_only_under(component: &Arc<Component>, reads: &BodyReads) -> bool {
     fn visit(
+        f: &mut UnitCache,
         component: &Arc<Component>,
-        names: &HashSet<StrId>,
+        reads: &BodyReads,
         visited: &mut HashSet<usize>,
     ) -> bool {
         let address = Arc::as_ptr(component) as usize;
-        if !visited.insert(address) {
+        if f.whole_components.contains_key(&address) || !visited.insert(address) {
             return false;
         }
-        if UNIT_CACHE.with(|f| f.borrow().stub_components.contains_key(&address)) {
+        if f.stub_components.contains_key(&address) {
             return true;
         }
         let Component::Module(module) = component.as_ref() else {
             return false;
         };
-        module.declarations.iter().any(|x| match x {
-            Declaration::Inst(x) if names.contains(&x.name) => visit(&x.component, names, visited),
+        let below = module.declarations.iter().any(|x| match x {
+            Declaration::Inst(x) => {
+                let read = match reads {
+                    BodyReads::Named(names) => names.contains(&x.name),
+                    BodyReads::All => true,
+                };
+                read && visit(f, &x.component, reads, visited)
+            }
             _ => false,
-        })
+        });
+        if below {
+            return true;
+        }
+        if matches!(reads, BodyReads::All) {
+            f.whole_components.insert(address, Arc::clone(component));
+        }
+        false
     }
-    visit(component, names, &mut HashSet::default())
+    UNIT_CACHE.with(|f| {
+        let f = &mut *f.borrow_mut();
+        !f.stub_components.is_empty() && visit(f, component, reads, &mut HashSet::default())
+    })
+}
+
+/// Whether a module of `ir` named in `simulated` instantiates, at any depth,
+/// a component converted from its header alone.
+pub fn simulates_header_only(ir: &Ir, simulated: &HashSet<StrId>) -> bool {
+    ir.components.iter().any(|x| match x {
+        Component::Module(module) if simulated.contains(&module.name) => {
+            module.declarations.iter().any(|x| match x {
+                Declaration::Inst(x) => has_header_only_under(&x.component, &BodyReads::All),
+                _ => false,
+            })
+        }
+        _ => false,
+    })
 }
 
 /// The key of `component` if it is a header alone, which a reader of its
@@ -460,6 +510,7 @@ pub fn begin_pass() {
         f.stubs.clear();
         f.whole.clear();
         f.stub_components.clear();
+        f.whole_components.clear();
         f.requested.clear();
         f.replayed_types.clear();
     });

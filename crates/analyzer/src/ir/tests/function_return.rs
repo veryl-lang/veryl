@@ -149,7 +149,7 @@ fn unconditional_return_in_runtime_loop() {
     );
 }
 
-fn runtime_function(code: &str) -> (Context, crate::ir::FunctionBody, Ir) {
+fn runtime_function(code: &str) -> (Context, std::sync::Arc<crate::ir::FunctionBody>, Ir) {
     symbol_table::clear();
     attribute_table::clear();
     let metadata = Metadata::create_default("prj").unwrap();

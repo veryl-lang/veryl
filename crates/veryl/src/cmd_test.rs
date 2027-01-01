@@ -1,20 +1,22 @@
 use crate::cmd_build::{CmdBuild, EmitPolicy};
+use crate::incremental::{self, KnownTests};
 use crate::runner::{Cocotb, CocotbSource, Dsim, Vcs, Verilator, Vivado};
 use crate::{Format, OptBuild, OptTest, check_format_version};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use miette::Result;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use veryl_analyzer::symbol::TestType;
+use veryl_analyzer::symbol::{TestProperty, TestType};
 use veryl_analyzer::symbol_table;
 use veryl_metadata::WaveFormFormat;
 use veryl_metadata::{ComponentBackendKind, FilelistType, Metadata, SimType, WaveFormTarget};
-use veryl_parser::resource_table::{self, PathId};
+use veryl_parser::resource_table::{self, PathId, StrId};
 use veryl_parser::text_table;
+use veryl_path::PathSet;
 use veryl_simulator::component::loader::native_loading_supported;
 use veryl_simulator::ir::{
-    BuildSession, ComponentLibrary, Config, Ir, ProtoModuleCache, build_ir_cached,
+    BuildSession, ComponentLibrary, Config, Ir, KeptPlans, ModuleCache, build_ir_cached,
 };
 use veryl_simulator::output_buffer;
 use veryl_simulator::runtime_arg::{self, RuntimeArg};
@@ -67,32 +69,27 @@ fn random_seed() -> u64 {
 struct TestSuiteReport {
     /// Bump on any breaking change to the report shape.
     format_version: u32,
-    /// The backend that was asked for; see `degraded_modules` for what ran.
+    /// The backend that was asked for.
     backend: String,
-    /// `kind:module` for every module that fell back AT LEAST ONCE.  Empty is
-    /// exact; non-empty is not a measure -- compare timings on `dispatch`.
+    /// `kind:module` for every module that runs a slower way than it could:
+    /// `dataflow_declined` settles all of its comb every time.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     degraded_modules: Vec<String>,
-    /// Per-module dispatch tallies for the dataflow / whole-event handles:
-    /// how many dispatches ran the requested artifact vs fell back.  Present
-    /// only for modules that held such a handle.
+    /// Modules with statements no backend compiled, which the interpreter
+    /// runs and which slow the simulation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    dispatch: Vec<DispatchReport>,
+    interpreted: Vec<InterpretedReport>,
     passed: i32,
     failed: i32,
     ignored: usize,
     tests: Vec<TestReport>,
 }
 
-/// One module's AOT-C dispatch tally; see `TestSuiteReport::dispatch`.
+/// See `TestSuiteReport::interpreted`.
 #[derive(serde::Serialize)]
-struct DispatchReport {
-    /// `kind:module`, matching the `degraded_modules` spelling.
+struct InterpretedReport {
     module: String,
-    /// Dispatches that ran the requested artifact.
-    ran: u64,
-    /// Dispatches that found it unavailable and fell back.
-    fell_back: u64,
+    statements: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -105,15 +102,15 @@ struct TestReport {
     runtime_s: f64,
     /// Simulation-only wall time: the memory preload and the cycle loop.  What
     /// the elaborated design alone determines stays out of it, whether that is
-    /// the IR build and AOT compile before the run or the per-run build inside
+    /// the IR build before the run or the per-run build inside
     /// it; `runtime_s` covers those.
     /// `None` for non-native tests and native tests that never reached execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     sim_s: Option<f64>,
     /// The build work `sim_s` excludes but the run still did: constructing and
     /// initialising the simulator and deriving the testbench from the IR,
-    /// redone on every invocation even where the IR build and the AOT compile
-    /// are cached.  Diagnostic; `sim_s + derive_s` is the whole run span.
+    /// redone on every invocation even where the generated code
+    /// is cached.  Diagnostic; `sim_s + derive_s` is the whole run span.
     /// Reported whenever `sim_s` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     derive_s: Option<f64>,
@@ -270,15 +267,6 @@ fn create_wave_dumper(
     Ok(dumper.with_path(path))
 }
 
-/// A guard, so the handoff also runs when `exec` fails or panics.
-struct DetachPendingCompiles;
-
-impl Drop for DetachPendingCompiles {
-    fn drop(&mut self) {
-        veryl_simulator::backend::aot_c::detach_pending_compiles();
-    }
-}
-
 impl CmdTest {
     pub fn new(opt: OptTest) -> Self {
         Self {
@@ -293,15 +281,56 @@ impl CmdTest {
         self
     }
 
+    /// The tests `--ignored` and its like leave.
+    fn by_ignored(&self, tests: Vec<(StrId, TestProperty)>) -> Vec<(StrId, TestProperty)> {
+        let selected = |(_, x): &(StrId, TestProperty)| {
+            self.opt.include_ignored || x.ignored == self.opt.ignored
+        };
+        tests.into_iter().filter(selected).collect()
+    }
+
+    /// The tests of the project and the plans of those to run, when an
+    /// earlier run of the same sources left them all.
+    fn kept_build(
+        &self,
+        metadata: &Metadata,
+        sources: &str,
+        paths: &[PathSet],
+        config: &Config,
+        build_components: &impl Fn(&Metadata),
+    ) -> Option<(Vec<(StrId, TestProperty)>, KeptPlans)> {
+        let filter = self.opt.test.as_deref();
+        let tests = KnownTests::load(metadata, sources, filter)?.into_properties();
+        build_components(metadata);
+        let design = incremental::design_key(sources, metadata.collect_component_manifests());
+        let mut tops: Vec<StrId> = Vec::new();
+        for (name, property) in self.by_ignored(tests.clone()) {
+            if filter.is_none_or(|x| name.to_string().contains(x)) {
+                tops.push(property.top.unwrap_or(name));
+            }
+        }
+        // They are all in memory at once, as they are when each has a worker.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if tops.is_empty() || tops.len() > workers {
+            return None;
+        }
+        for path in paths {
+            text_table::set_current_text(text_table::TextInfo {
+                text: std::fs::read_to_string(&path.src).ok()?,
+                path: resource_table::insert_path(&path.src),
+            });
+        }
+        Some((tests, KeptPlans::load(&design, config, &tops)?))
+    }
+
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
-        let _detach = DetachPendingCompiles;
         // A dump wants every comb word.  These passes leave the words no later
         // reader needs holding stale or initial values, so waveforms would
         // disagree with a full settle while the run still passes.  Before
         // analysis: the blocklist is computed during conv and the decisions are
         // baked into the memoised pipeline.
         if self.opt.wave {
-            veryl_simulator::backend::aot_c::force_disable_localize();
+            veryl_simulator::backend::cell_locals::force_disable();
             veryl_simulator::ir::force_disable_comb_fusion();
             veryl_simulator::ir::force_disable_field_unfuse();
             veryl_simulator::ir::force_disable_dead_var_dce();
@@ -346,15 +375,20 @@ impl CmdTest {
             }
         };
         let built_libraries = Rc::new(RefCell::new(None));
-        let build = if !metadata.components.is_empty() || !dependency_components.is_empty() {
+        let has_components = !metadata.components.is_empty() || !dependency_components.is_empty();
+        let build_components = {
             let built_libraries = built_libraries.clone();
-            build.with_component_build(move |metadata| {
+            Rc::new(move |metadata: &Metadata| {
                 // The analysis may start over; the components build once.
-                if built_libraries.borrow().is_none() {
+                if has_components && built_libraries.borrow().is_none() {
                     *built_libraries.borrow_mut() =
                         Some(build_component_libraries(metadata, &dependency_components));
                 }
             })
+        };
+        let build = if has_components {
+            let build_components = build_components.clone();
+            build.with_component_build(move |metadata| build_components(metadata))
         } else {
             build
         };
@@ -363,35 +397,79 @@ impl CmdTest {
         // time takes seconds on a large design.
         let leave = self.leave_builds_to_os;
         let mut ir = Teardown::new(veryl_analyzer::ir::Ir::default(), leave);
-        build.exec(
-            metadata,
-            true,
-            false,
-            Some(&mut *ir),
-            self.opt.test.as_deref(),
-            &combined_defines,
-            EmitPolicy::SkipIfNativeOnly,
-        )?;
+        let paths = metadata.paths(&self.opt.files, true, true)?;
+        let sources = incremental::sources_key(metadata, &paths, &combined_defines);
+        if let Some(n) = self.opt.sim_threads {
+            veryl_simulator::set_threads(n);
+        }
 
+        use crate::Backend;
+        let validate = self.opt.backend_validate.is_some();
+        let validate_stride = self.opt.backend_validate.unwrap_or(0);
+        let use_jit = matches!(self.opt.backend, Backend::Native);
+        let mut config = Config {
+            use_jit,
+            disable_ff_opt: self.opt.disable_ff_opt,
+            allow_multi_pass: self.opt.allow_multi_pass,
+            validate: use_jit && validate,
+            validate_stride,
+            seed: self
+                .opt
+                .seed
+                .or(metadata.test.seed)
+                .unwrap_or_else(random_seed),
+            use_4state: self.opt.four_state || metadata.test.four_state,
+            shared_modules: metadata.test.shared_modules.clone(),
+            abstract_reset_active_high: matches!(
+                metadata.build.reset_type,
+                veryl_metadata::ResetType::AsyncHigh | veryl_metadata::ResetType::SyncHigh
+            ),
+            abstract_reset_sync: matches!(
+                metadata.build.reset_type,
+                veryl_metadata::ResetType::SyncHigh | veryl_metadata::ResetType::SyncLow
+            ),
+            runtime_args: std::sync::Arc::new(runtime_args),
+            ..Config::default()
+        };
+        config.apply_env();
+        // Exported descriptions are made during the analysis.
+        let known_sources = sources.as_deref().filter(|_| metadata.exports.is_empty());
+        let filter = self.opt.test.as_deref();
+        let known = known_sources
+            .and_then(|x| self.kept_build(metadata, x, &paths, &config, &*build_components));
+        let (tests, doc_tests, kept_plans) = if let Some((tests, plans)) = known {
+            debug!("Skipped analysis (nothing changed)");
+            (tests, Vec::new(), Some(plans))
+        } else {
+            build.exec(
+                metadata,
+                true,
+                false,
+                Some(&mut *ir),
+                filter,
+                &combined_defines,
+                EmitPolicy::SkipIfNativeOnly,
+            )?;
+            let tests = symbol_table::get_tests(&metadata.project.name);
+            let doc_tests = symbol_table::get_doc_tests(&metadata.project.name);
+            (tests, doc_tests, None)
+        };
         let component_libraries = built_libraries.borrow_mut().take();
-
-        let tests = symbol_table::get_tests(&metadata.project.name);
-        let doc_tests = symbol_table::get_doc_tests(&metadata.project.name);
+        // A file saved while it was read leaves the design between two states.
+        let sources = sources.filter(|x| {
+            kept_plans.is_some()
+                || incremental::sources_key(metadata, &paths, &combined_defines).as_ref() == Some(x)
+        });
+        if let Some(sources) = &sources
+            && kept_plans.is_none()
+            && metadata.exports.is_empty()
+            && doc_tests.is_empty()
+        {
+            KnownTests::save(metadata, sources, filter, &tests);
+        }
 
         let total_tests = tests.len();
-        let tests: Vec<_> = if self.opt.include_ignored {
-            tests
-        } else if self.opt.ignored {
-            tests
-                .into_iter()
-                .filter(|(_, property)| property.ignored)
-                .collect()
-        } else {
-            tests
-                .into_iter()
-                .filter(|(_, property)| !property.ignored)
-                .collect()
-        };
+        let tests = self.by_ignored(tests);
         let ignored_count = total_tests - tests.len();
 
         if ignored_count > 0 {
@@ -424,81 +502,17 @@ impl CmdTest {
             (tests, doc_tests)
         };
 
-        if let Some(n) = self.opt.sim_threads {
-            veryl_simulator::set_threads(n);
-        }
-
         let sim_type = if let Some(x) = self.opt.sim {
             x.into()
         } else {
             metadata.test.simulator
         };
 
-        // `cc` keeps use_jit=true so Cranelift covers stmts it can't emit;
-        // --backend-validate forces the synchronous dual-run.
-        use crate::Backend;
-        let validate = self.opt.backend_validate.is_some();
-        let validate_stride = self.opt.backend_validate.unwrap_or(0);
-        let (use_jit, aot_c) = match self.opt.backend {
-            Backend::Interpret => (false, false),
-            Backend::Cranelift => (true, false),
-            Backend::Cc => (true, true),
-        };
-        let mut config = Config {
-            use_jit,
-            disable_ff_opt: self.opt.disable_ff_opt,
-            allow_multi_pass: self.opt.allow_multi_pass,
-            aot_c,
-            aot_c_event: aot_c,
-            aot_c_async: aot_c && !validate,
-            aot_c_validate: aot_c && validate,
-            aot_c_validate_stride: validate_stride,
-            // No size floor: the compile pool (emit.rs) now caps concurrent
-            // `cc`, so the old 256 flood workaround is obsolete — and a small
-            // module that runs long benefits from `cc` too.  Override with
-            // VERYL_AOT_C_MIN_STMTS to restore a floor.
-            aot_c_min_stmts: 0,
-            seed: self
-                .opt
-                .seed
-                .or(metadata.test.seed)
-                .unwrap_or_else(random_seed),
-            use_4state: self.opt.four_state || metadata.test.four_state,
-            shared_modules: metadata.test.shared_modules.clone(),
-            abstract_reset_active_high: matches!(
-                metadata.build.reset_type,
-                veryl_metadata::ResetType::AsyncHigh | veryl_metadata::ResetType::SyncHigh
-            ),
-            abstract_reset_sync: matches!(
-                metadata.build.reset_type,
-                veryl_metadata::ResetType::SyncHigh | veryl_metadata::ResetType::SyncLow
-            ),
-            runtime_args: std::sync::Arc::new(runtime_args),
-            ..Config::default()
-        };
-        config.apply_env();
-        // Both fallbacks are otherwise silent. A statically linked build
-        // cannot load what it compiles, so a present compiler changes nothing.
-        #[cfg(not(target_family = "wasm"))]
-        if config.aot_c && !native_loading_supported() {
-            warn!(
-                "--backend cc: {}; falling back to the Cranelift JIT backend",
-                static_build_reason()
-            );
-            config.fall_back_to_cranelift();
-        } else if config.aot_c && !veryl_simulator::backend::aot_c::cc_available() {
-            warn!(
-                "--backend cc: no C compiler found (set VERYL_AOT_CC, or install cc/gcc); \
-                 falling back to the Cranelift JIT backend"
-            );
-            config.fall_back_to_cranelift();
-        }
         check_format_version(self.opt.format, self.opt.format_version)?;
         let json = matches!(self.opt.format, Format::Json);
         let backend_name = match self.opt.backend {
             Backend::Interpret => "interpret",
-            Backend::Cranelift => "cranelift",
-            Backend::Cc => "cc",
+            Backend::Native => "native",
         };
         // Native workers push concurrently, so guard the per-test results.
         let reports = std::sync::Mutex::new(Vec::<TestReport>::new());
@@ -526,6 +540,11 @@ impl CmdTest {
 
         if !pending_native.is_empty() {
             info!("Test seed: {} (reproduce with --seed)", config.seed);
+            if config.use_jit && !veryl_simulator::backend::native::enabled() {
+                warn!(
+                    "No machine code can be generated on this system: interpreting, which is slow"
+                );
+            }
             if !config.runtime_args.is_empty() {
                 let args: Vec<_> = self.opt.runtime_arg.iter().map(String::as_str).collect();
                 info!("Runtime args: {}", args.join(" "));
@@ -539,7 +558,6 @@ impl CmdTest {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(pending_native.len());
-            veryl_simulator::backend::aot_c::set_sim_threads(num_threads);
             // Buffer `$display` output to keep concurrent tests from interleaving.
             // A single worker can't interleave, so stream live; `--no-capture`
             // forces streaming even in parallel.
@@ -572,7 +590,19 @@ impl CmdTest {
                         .or_else(|| resource_table::get_str_id(p.test_name.clone()))
                 })
                 .collect();
-            let session = BuildSession::new(&ir, &config, &tops);
+            let session = match kept_plans {
+                Some(plans) => BuildSession::from_plans(&ir, &config, plans),
+                None => {
+                    let mut session = BuildSession::new(&ir, &config, &tops);
+                    if let Some(sources) = sources {
+                        let manifests = incremental::analyzed_manifests();
+                        let design = metadata.project_path().display().to_string();
+                        let sources = incremental::design_key(&sources, manifests);
+                        session.keep_plans(design, sources);
+                    }
+                    session
+                }
+            };
             for name in session.unmatched_shared_modules() {
                 warn!("[test] shared_modules: no test instantiates {name} more than once");
             }
@@ -617,7 +647,7 @@ impl CmdTest {
                                 text_table::import_tables(text_snap);
                                 // Per-thread cache avoids locking; cross-test
                                 // reuse is rare since each top name is unique.
-                                let mut thread_cache = ProtoModuleCache::new(session_ref);
+                                let mut thread_cache = ModuleCache::new(session_ref);
                                 let (mut tally_pass, mut tally_fail) = (0, 0);
                                 let mut tally_waves: Vec<PathBuf> = Vec::new();
                                 let mut tally_timings: Vec<(String, f64)> = Vec::new();
@@ -628,7 +658,7 @@ impl CmdTest {
                                         output_buffer::enable();
                                     }
                                     // With the `profile` feature, report the build
-                                    // (IR build + conv/AOT/dlopen) vs run (Simulator::new
+                                    // (IR build + code generation) vs run (Simulator::new
                                     // + hex + cycle sim) split.  The run boundary matches
                                     // what a warm Verilator binary re-runs (model build
                                     // mtime-skipped), so the two are comparable.  Zero
@@ -669,7 +699,7 @@ impl CmdTest {
                                                 info!("Executing test ({})", pending.test_name);
                                             }
                                             // Time the run (not the build) — the build is
-                                            // amortized by the cross-test chunk cache, so
+                                            // amortized by the cross-test caches, so
                                             // run time is the stable per-test cost that
                                             // longest-first scheduling sorts on.
                                             let t_run_sched = std::time::Instant::now();
@@ -801,9 +831,6 @@ impl CmdTest {
             }
             // Persist this run's per-test times for the next run's ordering.
             save_test_timings(&timings_path, &prior_timings, &fresh_timings);
-            // Per-op wide-helper call counts (no-op unless VERYL_WIDE_OP_PROFILE=1),
-            // for attributing wide-value run cost by op.
-            veryl_simulator::wide_ops::dump_wide_op_profile();
         }
 
         for (test, property) in non_native_tests {
@@ -850,7 +877,7 @@ impl CmdTest {
 
         let doc_tops: Vec<_> = doc_tests.iter().map(|dt| dt.module_name).collect();
         let doc_session = BuildSession::new(&ir, &config, &doc_tops);
-        let mut proto_cache = ProtoModuleCache::new(&doc_session);
+        let mut module_cache = ModuleCache::new(&doc_session);
         for dt in &doc_tests {
             let module_name = dt.module_name.to_string();
             info!("Executing doc test ({module_name})");
@@ -863,7 +890,7 @@ impl CmdTest {
                 self.opt.wave,
                 dt.path,
                 metadata,
-                &mut proto_cache,
+                &mut module_cache,
             );
             let runtime_s = t0.elapsed().as_secs_f64();
             let (status, message) = match result {
@@ -913,13 +940,9 @@ impl CmdTest {
                 format_version: 1,
                 backend: backend_name.to_string(),
                 degraded_modules: veryl_simulator::residency::degraded_modules(),
-                dispatch: veryl_simulator::residency::dispatch_counts()
+                interpreted: veryl_simulator::residency::interpreted_statements()
                     .into_iter()
-                    .map(|(module, ran, fell_back)| DispatchReport {
-                        module,
-                        ran,
-                        fell_back,
-                    })
+                    .map(|(module, statements)| InterpretedReport { module, statements })
                     .collect(),
                 passed: success,
                 failed: failure,
@@ -1437,7 +1460,7 @@ fn prepare_native_test(
     opt: &OptTest,
     test_path: PathId,
     metadata: &Metadata,
-    cache: &mut ProtoModuleCache<'_>,
+    cache: &mut ModuleCache<'_>,
 ) -> std::result::Result<NativeTestJob, SimulatorError> {
     let top_name = if let Some(top_str) = top {
         top_str.to_string()
@@ -1474,7 +1497,7 @@ fn run_doc_test(
     wave: bool,
     source_path: PathId,
     metadata: &Metadata,
-    cache: &mut ProtoModuleCache<'_>,
+    cache: &mut ModuleCache<'_>,
 ) -> std::result::Result<Option<PathBuf>, SimulatorError> {
     let mut scenario = parse_wavedrom(wavedrom_json).map_err(|e| SimulatorError::TestFailed {
         message: format!("WaveDrom parse error in {module_name}: {e}"),

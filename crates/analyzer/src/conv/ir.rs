@@ -2,6 +2,7 @@ use crate::conv::checker::alias::{AliasType, check_alias_target};
 use crate::conv::checker::generic::check_generic_bound;
 use crate::conv::checker::import::check_file_scope_import;
 use crate::conv::checker::proto::check_proto;
+use crate::conv::unit_cache::BodyReads;
 use crate::conv::utils::{
     check_module_with_unevaluable_generic_parameters, get_component, get_component_body,
     identifiers_in,
@@ -67,7 +68,13 @@ impl Conv<&Veryl> for ir::Ir {
                                     top_level_memo_sig(context, decl.identifier.as_ref())
                                 {
                                     let token: TokenRange = decl.identifier.as_ref().into();
-                                    if let Ok(component) = get_component_body(context, &sig, token)
+                                    let simulated = &context.config.simulated;
+                                    context.body_reads = simulated
+                                        .contains(&decl.identifier.text())
+                                        .then_some(BodyReads::All);
+                                    let component = get_component_body(context, &sig, token);
+                                    context.body_reads = None;
+                                    if let Ok(component) = component
                                         && let ir::Component::Module(m) = component.as_ref()
                                     {
                                         let mut component = m.clone();
@@ -243,7 +250,10 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             context.push_namespace(symbol.found.inner_namespace());
             context.in_test_module = x.test.is_some() || x.testbench;
             if context.in_test_module {
-                context.body_names = Some(std::sync::Arc::new(identifiers_in(module_declaration)));
+                // Its hierarchical references name every instance they pass.
+                context.body_reads.get_or_insert_with(|| {
+                    BodyReads::Named(Arc::new(identifiers_in(module_declaration)))
+                });
             }
             if let Some(x) = x.default_clock {
                 let path = VarPath::new(symbol_table::get(x).unwrap().token.text);
@@ -356,9 +366,9 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
         context.pop_namespace();
         let tb_handles = std::mem::take(&mut context.tb_handles);
         // A test module's names are its own, not those of the modules after it.
-        let body_names = upper_context.body_names.take();
+        let body_reads = upper_context.body_reads.take();
         upper_context.inherit(&mut context);
-        upper_context.body_names = body_names;
+        upper_context.body_reads = body_reads;
 
         Ok(ir::Module {
             name: module_declaration.identifier.text(),

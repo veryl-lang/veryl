@@ -3,14 +3,15 @@
 //! the planners that consume them share.
 
 use crate::HashMap;
-use crate::ir::statement::ProtoStatement;
+use crate::ir::sir;
 use crate::ir::variable::{ModuleVariableMeta, VariableElement, VariableMeta, value_size};
+use crate::switches::Diag;
 use veryl_analyzer::ir::VarId;
 
 /// FF-buffer ownership, held per uniformly strided RUN of elements rather
 /// than per element: memory arrays make the element count grow with the
 /// modelled depth while the array count does not.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FfOwner {
     /// `(start, stride, count, bytes)`, sorted by `start` and disjoint.  The
     /// run covers `[start, start + count * stride)`, of which each element
@@ -96,9 +97,10 @@ impl Tour {
 }
 
 /// Node tables of the module-instance tree plus storage-ownership intervals,
-/// prepared by the caller (`ProtoModule::conv`) from `ModuleVariableMeta`.
-#[derive(Clone)]
+/// prepared by the caller (`BuiltModule::conv`) from `ModuleVariableMeta`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct OwnerInputs {
+    pub use_4state: bool,
     /// Parent per node; the root's parent is `u32::MAX`.
     pub node_parent: Vec<u32>,
     /// Hierarchical path per node (diagnostics).
@@ -114,29 +116,28 @@ pub struct OwnerInputs {
     /// elements: `comb_owner` leaves the padding between a padded array's
     /// elements to nobody, and the event gates need every read covered.
     pub comb_var: Vec<(usize, usize, u32)>,
-    /// Merged comb byte ranges any event statement can write.
-    pub event_written_comb: Vec<(usize, usize)>,
     /// `(next slot, current slot)` of every dual-slot FF element: an event
     /// names the next slot, the readers the current one.
     pub ff_next_alias: Vec<(usize, usize)>,
+    /// What the last build cut into cells.
+    pub last: crate::ir::keep::last_build::LastBuild,
     /// Construct it empty: it derives from `node_parent` and nothing else.
     /// Living here means the re-conversions of one DUT share it, since they
     /// take these inputs from the pipeline cache.
+    #[serde(skip)]
     pub(crate) tour: std::sync::OnceLock<Tour>,
 }
 
-/// `VERYL_CONE_ORDER_DIAG=1` reports how the owner tables and the cone
+/// `VERYL_SIM_DIAG=owners` reports how the owner tables and the cone
 /// reorder came out.
 pub(crate) fn diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_CONE_ORDER_DIAG").as_deref() == Ok("1"))
+    Diag::Owners.on()
 }
 
-/// Above this, a variable is owned as ONE span instead of one per element: the
-/// `cone_order` segment test prices a run reading this many bytes as
-/// unprofitable unless it holds thousands of statements, so per-element spans
-/// buy precision that is almost never used.  Absolute on purpose: this caps
-/// ELABORATION cost, which grows with the modelled depth, not with the logic.
+/// Above this, a variable is owned as ONE span instead of one per element: a
+/// statement indexing it reads the whole array either way.  Absolute on
+/// purpose: this caps ELABORATION cost, which grows with the modelled depth,
+/// not with the logic.
 pub(crate) const MAX_ELEMENT_OWNER_BYTES: usize = 256 << 10;
 
 /// Sort ownership intervals into the exact `sort_unstable()` (lexicographic
@@ -229,8 +230,8 @@ fn fold_ff_runs(elems: &[(usize, usize)], out: &mut Vec<(usize, usize, usize, us
 
 /// The comb bytes one variable contributes, and the range they span.
 ///
-/// The bytes are what the `cone_order` segment test prices.  The span is what
-/// [`crate::ir::big_array::BigArrayFold`] weighs, and `cone_order` reads
+/// The bytes are weighed against [`MAX_ELEMENT_OWNER_BYTES`], the span is what
+/// [`crate::ir::analysis::big_array::BigArrayFold`] weighs, and `cone_order` reads
 /// offsets through that fold, so a variable the fold collapses has to collapse
 /// here too.
 fn comb_extent(elements: &[VariableElement], use_4state: bool) -> (usize, usize) {
@@ -309,7 +310,7 @@ impl OwnerInputs {
     /// FF storage is never relaid.  A byte the schedule leaves unplaced is
     /// storage no statement references, and keeping it at its old offset
     /// would claim whatever unit now sits there.
-    pub fn relayout(&mut self, sched: &crate::ir::comb_layout::CombLayoutSchedule) {
+    pub fn relayout(&mut self, sched: &crate::ir::comb::layout::CombLayoutSchedule) {
         let valid = |v: Vec<(isize, isize)>| {
             v.into_iter()
                 .filter(|&(ns, ne)| ns >= 0 && ne > ns)
@@ -325,12 +326,6 @@ impl OwnerInputs {
             out.sort_unstable();
             *owned = out;
         }
-        let mut written = Vec::with_capacity(self.event_written_comb.len());
-        for &(s, e) in &self.event_written_comb {
-            written.extend(valid(sched.placed_range(s as isize, e as isize)));
-        }
-        merge_ranges(&mut written);
-        self.event_written_comb = written;
     }
 
     /// Own comb storage allocated after `build_inputs`, given as
@@ -351,13 +346,10 @@ impl OwnerInputs {
 }
 
 /// Assemble the node tables from the pre-instantiation variable-meta tree.
-/// `event_written` holds every comb offset the event statements can write
-/// (element-expanded); it becomes `OwnerInputs::event_written_comb`.
 pub fn build_inputs(
     top_name: &str,
     top_vars: &HashMap<VarId, VariableMeta>,
     children: &[ModuleVariableMeta],
-    event_written: &crate::HashSet<isize>,
     comb_reloc: &[(isize, isize, usize)],
     use_4state: bool,
 ) -> OwnerInputs {
@@ -379,14 +371,12 @@ pub fn build_inputs(
                     ff_next_alias: &mut Vec<(usize, usize)>| {
         for vm in vars.values() {
             ff_elems.clear();
-            // A variable past `MAX_ELEMENT_OWNER_BYTES` is priced out of almost
-            // every segment, so per-element owners cost a span, a sort key and
-            // a writer list each for a precision hardly ever used.  One span
-            // keeps the lookup exact and makes the table a function of the
-            // design's variables rather than its array lengths.
+            // Per-element owners cost a span, a sort key and a writer list
+            // each.  One span keeps the lookup exact and makes the table a
+            // function of the design's variables rather than its array lengths.
             let (comb_bytes, comb_span_bytes) = comb_extent(&vm.elements, use_4state);
             let fold_var = comb_bytes > MAX_ELEMENT_OWNER_BYTES
-                || comb_span_bytes > crate::ir::big_array::FOLD_SPAN_BYTES;
+                || comb_span_bytes > crate::ir::analysis::big_array::FOLD_SPAN_BYTES;
             let mut comb_span: Option<(usize, usize)> = None;
             let mut ff_ext: Option<(usize, usize)> = None;
             let mut comb_ext: Option<(usize, usize)> = None;
@@ -495,61 +485,49 @@ pub fn build_inputs(
             .all(|w| w[0].0 + w[0].1 * w[0].2 <= w[1].0),
         "FF runs overlap"
     );
-    let mut event_written_comb: Vec<(usize, usize)> = Vec::new();
-    for &off in event_written {
-        if off < 0 {
-            continue;
-        }
-        let x = off as usize;
-        let i = comb_owner.partition_point(|&(s, _, _)| s <= x);
-        if let Some(i) = i.checked_sub(1)
-            && comb_owner[i].0 <= x
-            && x < comb_owner[i].1
-        {
-            event_written_comb.push((comb_owner[i].0, comb_owner[i].1));
-        }
-    }
-    merge_ranges(&mut event_written_comb);
     ff_next_alias.sort_unstable();
     OwnerInputs {
+        use_4state,
         node_parent,
         node_path,
         comb_owner,
         ff_owner: FfOwner { runs: ff_runs },
         ff_node,
         comb_var,
-        event_written_comb,
         ff_next_alias,
+        last: Default::default(),
         tour: std::sync::OnceLock::new(),
     }
 }
 
 /// Does the statement (recursively) have effects a skip could lose?
-pub(crate) fn has_side_effects(s: &ProtoStatement) -> bool {
+pub(crate) fn has_side_effects(s: &sir::Statement) -> bool {
     match s {
-        ProtoStatement::Assign(_) | ProtoStatement::AssignDynamic(_) | ProtoStatement::Break => {
+        sir::Statement::Assign(_) | sir::Statement::AssignDynamic(_) | sir::Statement::Break => {
             false
         }
-        ProtoStatement::If(x) => x
+        sir::Statement::If(x) => x
             .true_side
             .iter()
             .chain(x.false_side.iter())
             .any(has_side_effects),
-        ProtoStatement::Case(x) => x
+        sir::Statement::Case(x) => x
             .arms
             .iter()
             .flat_map(|a| a.body.iter())
             .chain(x.default.iter())
             .any(has_side_effects),
-        ProtoStatement::For(x) => x.body.iter().any(has_side_effects),
-        ProtoStatement::SequentialBlock(b) => b.iter().any(has_side_effects),
-        ProtoStatement::SystemFunctionCall(_)
-        | ProtoStatement::CompiledBlock(_)
-        | ProtoStatement::TbMethodCall { .. } => true,
-        ProtoStatement::HierAssign(_) => {
+        sir::Statement::For(x) => x.body.iter().any(has_side_effects),
+        sir::Statement::SequentialBlock(b) | sir::Statement::Gated(_, b) => {
+            b.iter().any(has_side_effects)
+        }
+        sir::Statement::SystemFunctionCall(_)
+        | sir::Statement::TemplateCall(_)
+        | sir::Statement::TbMethodCall { .. } => true,
+        sir::Statement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
-        ProtoStatement::HierEvents(h) => h.stmts.iter().any(has_side_effects),
+        sir::Statement::HierEvents(h) => h.stmts.iter().any(has_side_effects),
     }
 }
 
@@ -606,48 +584,6 @@ pub(crate) fn merge_ranges(v: &mut Vec<(usize, usize)>) {
     *v = out;
 }
 
-pub(crate) fn subtract_ranges(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut bi = 0;
-    for &(mut s, e) in a {
-        while s < e {
-            while bi < b.len() && b[bi].1 <= s {
-                bi += 1;
-            }
-            match b.get(bi) {
-                Some(&(bs, be)) if bs < e => {
-                    if s < bs {
-                        out.push((s, bs));
-                    }
-                    s = be.max(s);
-                }
-                _ => {
-                    out.push((s, e));
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn intersect_ranges(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let (mut ai, mut bi) = (0, 0);
-    while ai < a.len() && bi < b.len() {
-        let (s, e) = (a[ai].0.max(b[bi].0), a[ai].1.min(b[bi].1));
-        if s < e {
-            out.push((s, e));
-        }
-        if a[ai].1 < b[bi].1 {
-            ai += 1;
-        } else {
-            bi += 1;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,24 +595,24 @@ mod tests {
         // moves to [0, 8).  The dead temp at [8, 16), adopted by node 3, is
         // placed nowhere and must not claim node 1's new bytes.
         let mut ci = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0, 0],
             node_path: vec![String::new(); 4],
             comb_owner: vec![(0, 8, 1), (8, 16, 3), (16, 24, 2)],
             ff_owner: FfOwner { runs: Vec::new() },
             ff_node: Vec::new(),
             comb_var: vec![(0, 8, 1), (8, 16, 3), (16, 24, 2)],
-            event_written_comb: vec![(0, 24)],
             ff_next_alias: Vec::new(),
+            last: Default::default(),
             tour: std::sync::OnceLock::new(),
         };
-        let sched = crate::ir::comb_layout::CombLayoutSchedule::from_units(
+        let sched = crate::ir::comb::layout::CombLayoutSchedule::from_units(
             vec![(0, 8, 8), (16, 24, 0)],
             16,
         );
         ci.relayout(&sched);
         assert_eq!(ci.comb_owner, vec![(0, 8, 2), (8, 16, 1)]);
         assert_eq!(ci.comb_var, vec![(0, 8, 2), (8, 16, 1)]);
-        assert_eq!(ci.event_written_comb, vec![(0, 16)]);
     }
 
     #[test]
@@ -735,26 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn range_algebra_is_exact() {
+    fn merge_ranges_joins_what_touches() {
         let mut v = vec![(10, 20), (0, 5), (18, 25), (5, 8)];
         merge_ranges(&mut v);
         assert_eq!(v, vec![(0, 8), (10, 25)]);
-
-        // Subtraction has to split a range a hole falls inside, drop one it
-        // covers entirely, and leave one it misses.
-        assert_eq!(
-            subtract_ranges(&[(0, 100)], &[(10, 20), (30, 40)]),
-            vec![(0, 10), (20, 30), (40, 100)]
-        );
-        assert_eq!(subtract_ranges(&[(10, 20)], &[(0, 100)]), vec![]);
-        assert_eq!(subtract_ranges(&[(10, 20)], &[(20, 30)]), vec![(10, 20)]);
-        assert_eq!(subtract_ranges(&[], &[(0, 10)]), vec![]);
-
-        assert_eq!(
-            intersect_ranges(&[(0, 10), (20, 30)], &[(5, 25)]),
-            vec![(5, 10), (20, 25)]
-        );
-        assert_eq!(intersect_ranges(&[(0, 10)], &[(10, 20)]), vec![]);
     }
 
     #[test]
@@ -789,14 +709,14 @@ mod tests {
     }
 
     #[test]
-    fn comb_extent_measures_the_compare_set_and_the_fold() {
+    fn comb_extent_measures_the_bytes_and_the_fold() {
         let el = |nb: usize, off: VarOffset| VariableElement {
             native_bytes: nb,
             current: off,
             next_offset: 0,
         };
         // FF elements gate through `FfOwner`, and a negative offset is not
-        // storage at all; neither joins a comb compare set.
+        // storage at all; neither counts.
         let mixed = [
             el(8, VarOffset::Comb(0)),
             el(8, VarOffset::Ff(0)),
@@ -804,7 +724,7 @@ mod tests {
             el(4, VarOffset::Comb(64)),
         ];
         assert_eq!(comb_extent(&mixed, false), (12, 68));
-        // 4-state doubles every element: the X/Z half has to be compared too.
+        // 4-state doubles every element: the X/Z half counts too.
         assert_eq!(comb_extent(&mixed, true), (24, 72));
         // The budget decides the fold, so an array just over it folds and one
         // just under it does not.
@@ -824,13 +744,15 @@ mod tests {
             .map(|i| {
                 el(
                     8,
-                    VarOffset::Comb((i * crate::ir::big_array::FOLD_SPAN_BYTES / 32) as isize),
+                    VarOffset::Comb(
+                        (i * crate::ir::analysis::big_array::FOLD_SPAN_BYTES / 32) as isize,
+                    ),
                 )
             })
             .collect();
         let (bytes, span) = comb_extent(&padded, false);
         assert!(bytes <= MAX_ELEMENT_OWNER_BYTES);
-        assert!(span > crate::ir::big_array::FOLD_SPAN_BYTES);
+        assert!(span > crate::ir::analysis::big_array::FOLD_SPAN_BYTES);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::interp;
 use crate::output_buffer;
 
 #[test]
@@ -2410,7 +2411,7 @@ fn run_blocks_keeping_sim(
     let mut sim = Simulator::new(ir, dump);
     let event_map = build_event_map(&sim.ir);
     let clock_periods = build_clock_periods(&sim.ir.event_statements);
-    let mut initials: Vec<(u32, Vec<crate::ir::Statement>)> = sim
+    let mut initials: Vec<(u32, Vec<interp::Statement>)> = sim
         .ir
         .event_statements
         .iter()
@@ -3412,10 +3413,9 @@ fn tb_file_misuse_diagnostics() {
     );
 }
 
-// Regression: the cond-hoist 1-bit temp was sized without the 4-state
-// mask_xz section and overlapped the next comb slot.
+// Printing under a condition on a testbench variable, in every state count.
 #[test]
-fn if_in_initial_cond_hoist_temp_4state() {
+fn if_in_initial_prints_under_a_condition() {
     let code = r#"
     module Sub (
         clk: input clock,
@@ -3438,8 +3438,8 @@ fn if_in_initial_cond_hoist_temp_4state() {
         inst u_sub: Sub (clk, rst, din);
     }
 
-    #[test(cond_hoist_test)]
-    module cond_hoist_test {
+    #[test(print_test)]
+    module print_test {
         inst clk: $tb::clock_gen;
         inst rst: $tb::reset_gen(clk);
 
@@ -3459,7 +3459,7 @@ fn if_in_initial_cond_hoist_temp_4state() {
     }
     "#;
     for config in Config::all() {
-        let ir = match analyze_top(code, &config, "cond_hoist_test") {
+        let ir = match analyze_top(code, &config, "print_test") {
             Ok(ir) => ir,
             Err(_) => continue,
         };

@@ -1,24 +1,22 @@
-use crate::backend::{CompiledWhole, DispatchOutcome};
 use crate::component::loader::ComponentError;
 use crate::component::runtime::{RuntimeComponent, build_components};
-use crate::ir::opt::event_gate::{GateEntry, RtEventGates};
-use crate::ir::write_log::{
-    WriteLogBuffer, clear_event_write_log, ff_commit_from_log, ff_commit_from_log_marking,
-    set_event_write_log,
-};
+use crate::edge_levels::{EdgeLevels, NetSet};
+use crate::ir::run::reference::LogMark;
 use crate::ir::{
-    Event, Ir, ModuleVariables, Statement, Value, VarId, VarPath, dispatch_stmt_fast,
-    read_native_value, write_native_value,
+    Event, Ir, ModuleVariables, Snapshot, Value, VarId, VarOffset, VarPath, dispatch_stmt_fast,
+    interp, read_native_value, write_native_value,
 };
-use crate::residency;
 use crate::sim_status::SimStatus;
+use crate::switches::{Check, Diag};
 use crate::wave_dumper::{DumpVar, WaveDumper};
+use crate::write_log::{
+    clear_event_write_log, ff_commit_from_log, ff_commit_from_log_marking, set_event_write_log,
+};
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 #[cfg(feature = "profile")]
 use std::time::Instant;
 use veryl_analyzer::value::MaskCache;
@@ -51,6 +49,29 @@ pub struct ResetWindow {
     pub assertion_edge: bool,
 }
 
+/// How to evaluate an event and mark what it changed.
+struct EventFacts {
+    event: Event,
+    /// Its entry of `Ir::event_statements`, whose vectors never move once the
+    /// `Ir` is built; null where it has none.
+    stmts: *const Vec<interp::Statement>,
+    /// Whether it is in `Simulator::dirty_events`.
+    writes_comb: bool,
+    /// Its slice of `Simulator::watch_pool`.
+    watch: Option<(u32, u32)>,
+    blind: Option<Arc<Vec<(u32, u64)>>>,
+    /// Whether its own code marks the readers (`Ir::marking_events`).
+    marks: bool,
+}
+
+/// What evaluating an event did, before its commit.
+struct EventResult {
+    comb: Vec<u8>,
+    /// The FF bytes a commit would now write, those of the events evaluated
+    /// before this one included: a commit takes the last write of a byte.
+    committed: crate::HashMap<u32, u8>,
+}
+
 pub struct Simulator {
     pub ir: Ir,
     pub time: u64,
@@ -67,40 +88,20 @@ pub struct Simulator {
     /// Which testbench statements are known not to invalidate the comb.
     /// Empty (the default) settles after every testbench statement.
     pub(crate) tb_dirty: crate::tb_dirty::TbDirtyFilter,
-    last_event: Option<Event>,
-    last_event_stmts: *const Vec<Statement>,
-    /// `last_event`'s gates, cached like `last_event_stmts`; null when it
-    /// has none.
-    last_event_gates: *const RtEventGates,
-    /// Whole-event AOT-C handle for `last_event`, cached alongside
-    /// `last_event_stmts` (same predicate, same post-construction-immutable
-    /// `whole_events` invariant) so the hot path skips a per-cycle
-    /// `whole_events` HashMap probe + `Arc` clone.  `None` = no whole-event
-    /// backend for `last_event`.  Points into `self.ir.whole_events`'s `Arc`,
-    /// which is never mutated after `Ir` construction.
-    last_whole_event: Option<*const dyn CompiledWhole>,
-    /// Previous-step derived-clock values (sampled at master=0).  Empty
-    /// when no derived clocks; otherwise used for 0→1 edge detection.
-    prev_derived_clock_values: Vec<u8>,
-    /// Scratch for the master-high sample below.  A field, not a local: the
-    /// step is the innermost loop and its length is fixed for the run.
-    derived_clock_high: Vec<u8>,
-    /// Same rationale: per-step scratch for the fired flags and the
-    /// refreshed clock values of `step_with_derived_clocks`.
-    fired_mask_scratch: Vec<bool>,
-    new_values_scratch: Vec<u8>,
-    /// Whether each derived reset READ AS ASSERTED at the last check, so a
-    /// 0→1 here is the assertion whichever polarity the net has.  Checked
-    /// after every commit within a step, not once per step: the assertion
-    /// is a consequence of a commit, and the block it reaches must run
-    /// before anything samples the state that commit produced.
-    prev_derived_reset_asserted: Vec<u8>,
-    /// Env-gated `VERYL_WRITE_LOG_DIAG=1` diagnostics for the write-log
+    /// What evaluating an event takes, looked up once per event.
+    event_facts: Vec<EventFacts>,
+    event_slots: HashMap<Event, usize>,
+    /// The slot of the event evaluated last.
+    last_slot: usize,
+    /// The slot of each derived clock's event, once it has one.
+    clock_slots: Vec<Option<u32>>,
+    edges: EdgeLevels,
+    /// Env-gated `VERYL_SIM_DIAG=write-log` diagnostics for the write-log
     /// commit path.  Accumulated across the run; `dump` is invoked
     /// automatically when the cycle counter crosses a logarithmic
     /// checkpoint (doubling cadence, capped at 1 M cycles).
     pub write_log_diag: WriteLogDiag,
-    /// Env-gated `VERYL_EVENT_DIAG=1` per-statement time attribution for
+    /// Env-gated `VERYL_SIM_DIAG=event` per-statement time attribution for
     /// event evaluation: (event, stmt index) → (cumulative ns, fires).
     pub event_diag: Option<HashMap<(Event, usize), (u64, u64)>>,
     /// Env-gated `VERYL_STEP_WATCH=path1,path2` debug watch: resolved
@@ -135,22 +136,13 @@ pub struct Simulator {
     watch_pool: Vec<(u32, u32)>,
     /// Scratch for the pre-fire snapshot (sized to the largest watch).
     comb_watch_scratch: Vec<u8>,
-    /// Whether `last_event` is in `dirty_events` (cached alongside
-    /// `last_event_stmts`).
-    last_event_writes_comb: bool,
     /// Dataflow: per event with no watch but bounded writes, the readers of
     /// everything it can write, marked on every fire without a compare.
     dataflow_blind: crate::HashMap<Event, std::sync::Arc<Vec<(u32, u64)>>>,
-    last_event_blind: Option<std::sync::Arc<Vec<(u32, u64)>>>,
-    last_event_jit_marked: bool,
-    last_event_jit_ff_marked: bool,
     /// Dataflow: an event ran since the last commit without marking at its
     /// log pushes, so the commit must compare entry by entry.
     df_unmarked_push: bool,
-    /// `last_event`'s watch slice of `watch_pool`, cached alongside
-    /// `last_event_stmts`.
-    last_event_watch: Option<(u32, u32)>,
-    /// `VERYL_STATE_DIGEST=1`: a running hash of the FF storage after every
+    /// `VERYL_SIM_DIAG=state-digest`: a running hash of the FF storage after every
     /// step, printed on drop, to compare two runs' whole flop history.
     state_digest: Option<(u64, u64)>,
 }
@@ -198,11 +190,7 @@ fn comb_element_cover(ir: &Ir) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// Beyond this many compared bytes, an event gate's compare costs more per
-/// fire than a skip saves.
-pub(crate) const WATCH_CAP_BYTES: usize = 1024;
-
-/// `VERYL_DATAFLOW_DIAG=1`: count the runtime paths where Rust stands in for
+/// `VERYL_SIM_DIAG=dataflow`: count the runtime paths where Rust stands in for
 /// marks the compiled code did not set, reported at powers of two.
 fn dataflow_fallback(kind: usize) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -381,124 +369,10 @@ impl WriteLogDiag {
     }
 }
 
-/// The per-statement event path under its gates (`event_gate`): a range
-/// whose subtree held since its last fire is skipped.
-fn run_event_gated(
-    ir: &Ir,
-    mask_cache: &mut MaskCache,
-    status: &mut SimStatus,
-    statements: &[Statement],
-    gates: &RtEventGates,
-) {
-    run_gate_children(
-        ir,
-        mask_cache,
-        status,
-        statements,
-        gates,
-        &gates.roots,
-        0,
-        statements.len(),
-    );
-}
-
-/// `[lo, hi)` of the statements, with each of the `children` gates in place.
-#[allow(clippy::too_many_arguments)]
-fn run_gate_children(
-    ir: &Ir,
-    mask_cache: &mut MaskCache,
-    status: &mut SimStatus,
-    statements: &[Statement],
-    gates: &RtEventGates,
-    children: &[usize],
-    lo: usize,
-    hi: usize,
-) {
-    let mut pos = lo;
-    for &gi in children {
-        let g = &gates.gates[gi];
-        for s in &statements[pos..g.lo] {
-            dispatch_stmt_fast(s, mask_cache, status);
-        }
-        run_gate(ir, mask_cache, status, statements, gates, gi);
-        pos = g.hi;
-    }
-    for s in &statements[pos..hi] {
-        dispatch_stmt_fast(s, mask_cache, status);
-    }
-}
-
-fn run_gate(
-    ir: &Ir,
-    mask_cache: &mut MaskCache,
-    status: &mut SimStatus,
-    statements: &[Statement],
-    gates: &RtEventGates,
-    gi: usize,
-) {
-    let g = &gates.gates[gi];
-    let ff = ir.ff_values.as_ptr();
-    let comb = ir.comb_values.as_ptr() as *mut u8;
-    // SAFETY: the planner laid the gate's state and shadows inside the comb
-    // buffer and its spans inside the two buffers; the log's entries name FF
-    // bytes.  The log is re-borrowed after each run, which pushes to it.
-    let entry = unsafe { g.enter(ff, comb, &ir.write_log_buffer) };
-    match entry {
-        GateEntry::Plain => {
-            run_gate_children(
-                ir,
-                mask_cache,
-                status,
-                statements,
-                gates,
-                &g.children,
-                g.lo,
-                g.hi,
-            );
-        }
-        GateEntry::Skip => {
-            ir.event_gate_skips.set(ir.event_gate_skips.get() + 1);
-            if crate::ir::opt::event_gate::check() {
-                let (n0, w0) = (
-                    ir.write_log_buffer.narrow_count,
-                    ir.write_log_buffer.wide_count,
-                );
-                unsafe { g.snapshot_out_comb(comb) };
-                run_gate_children(
-                    ir,
-                    mask_cache,
-                    status,
-                    statements,
-                    gates,
-                    &g.children,
-                    g.lo,
-                    g.hi,
-                );
-                unsafe { g.check_skip(ff, comb, &ir.write_log_buffer, n0, w0) };
-            }
-        }
-        GateEntry::Run { n0, w0, matched } => {
-            run_gate_children(
-                ir,
-                mask_cache,
-                status,
-                statements,
-                gates,
-                &g.children,
-                g.lo,
-                g.hi,
-            );
-            unsafe { g.exit(ff, comb, &ir.write_log_buffer, n0, w0, matched) };
-        }
-    }
-}
-
-/// `VERYL_MASTER_CONE_CHECK=1`: follow every cone settle with a full settle
+/// `VERYL_SIM_CHECK=master-cone`: follow every cone settle with a full settle
 /// and fail on any difference.
 fn master_cone_check() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| env::var("VERYL_MASTER_CONE_CHECK").is_ok());
-    *ON
+    Check::MasterCone.on()
 }
 
 impl Simulator {
@@ -506,6 +380,7 @@ impl Simulator {
         let n_derived = ir.derived_clock_schedule.clocks.len();
         let n_derived_resets = ir.derived_clock_schedule.resets.len();
         let components_pending = !ir.external_components.is_empty();
+        let edges = EdgeLevels::new(&ir);
         let mut ret = Self {
             ir,
             time: 0,
@@ -518,21 +393,17 @@ impl Simulator {
             master_cone_settles: 0,
             profile: Default::default(),
             tb_dirty: Default::default(),
-            last_event: None,
-            last_event_stmts: std::ptr::null(),
-            last_event_gates: std::ptr::null(),
-            last_whole_event: None,
-            prev_derived_clock_values: vec![0u8; n_derived],
-            derived_clock_high: vec![0u8; n_derived],
-            fired_mask_scratch: vec![false; n_derived],
-            new_values_scratch: vec![0u8; n_derived],
-            prev_derived_reset_asserted: vec![0u8; n_derived_resets],
+            event_facts: Vec::new(),
+            event_slots: HashMap::new(),
+            last_slot: 0,
+            clock_slots: vec![None; n_derived],
+            edges,
             write_log_diag: WriteLogDiag {
-                enabled: env::var("VERYL_WRITE_LOG_DIAG").as_deref() == Ok("1"),
+                enabled: Diag::WriteLog.on(),
                 next_print_cycle: 1,
                 ..Default::default()
             },
-            event_diag: (env::var("VERYL_EVENT_DIAG").as_deref() == Ok("1")).then(HashMap::default),
+            event_diag: (Diag::Event.on()).then(HashMap::default),
             watch_vars: Vec::new(),
             components: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -543,15 +414,9 @@ impl Simulator {
             event_comb_watch: Default::default(),
             watch_pool: Vec::new(),
             comb_watch_scratch: Vec::new(),
-            last_event_writes_comb: false,
             dataflow_blind: Default::default(),
-            last_event_blind: None,
-            last_event_jit_marked: false,
-            last_event_jit_ff_marked: false,
             df_unmarked_push: false,
-            last_event_watch: None,
-            state_digest: (env::var("VERYL_STATE_DIGEST").as_deref() == Ok("1"))
-                .then_some((0xcbf2_9ce4_8422_2325, 0)),
+            state_digest: (Diag::StateDigest.on()).then_some((0xcbf2_9ce4_8422_2325, 0)),
         };
 
         #[cfg(not(target_family = "wasm"))]
@@ -572,39 +437,7 @@ impl Simulator {
             ret.event_comb_watch = info.event_comb_watch.clone();
             ret.watch_pool = info.watch_pool.clone();
             ret.comb_watch_scratch = vec![0u8; info.max_watch];
-            if let Some(df) = ret.ir.dataflow.clone() {
-                for (event, writes) in &ret.ir.event_comb_writes {
-                    let Some(offs) = writes else { continue };
-                    if ret.event_comb_watch.contains_key(event) || !ret.dirty_events.contains(event)
-                    {
-                        continue;
-                    }
-                    if offs.iter().any(|&(lo, hi)| lo < 0 || hi < lo) {
-                        continue;
-                    }
-                    // Thousands of events each touch a few words of a bitmap
-                    // sized by the whole design, so build the words directly.
-                    let mut list: Vec<(u32, u64)> = Vec::new();
-                    for &(lo, hi) in offs {
-                        crate::ir::for_each_reader(
-                            &df.layout.comb_marked,
-                            lo as usize,
-                            hi as usize + 1,
-                            |c| list.push((c / 64, 1 << (c % 64))),
-                        );
-                    }
-                    list.sort_unstable_by_key(|w| w.0);
-                    list.dedup_by(|next, kept| {
-                        let same = next.0 == kept.0;
-                        if same {
-                            kept.1 |= next.1;
-                        }
-                        same
-                    });
-                    ret.dataflow_blind
-                        .insert(event.clone(), std::sync::Arc::new(list));
-                }
-            }
+            ret.mark_unwatched_events();
         }
 
         // Reset nets start DEASSERTED: zeroed storage reads as ASSERTED on an
@@ -624,7 +457,7 @@ impl Simulator {
             ret.set_reset_level(&id, false);
         }
 
-        if env::var("VERYL_DERIVED_CLOCK_DUMP").as_deref() == Ok("1") {
+        if Diag::DerivedClock.on() {
             let resets = &ret.ir.derived_clock_schedule.resets;
             eprintln!(
                 "[derived_reset] {} resets on {} nets",
@@ -676,7 +509,7 @@ impl Simulator {
             }
         }
 
-        if env::var("VERYL_STEP_WATCH_LIST").as_deref() == Ok("1") {
+        if Diag::Variables.on() {
             fn dump_tree(module: &ModuleVariables, prefix: &str) {
                 for var in module.variables.values() {
                     eprintln!("[step_watch_list] {prefix}{}", var.path);
@@ -740,38 +573,18 @@ impl Simulator {
         // Seed prev values from the initial post-settle state.
         if n_derived > 0 || n_derived_resets > 0 {
             ret.do_settle_comb();
-            for i in 0..n_derived {
-                let clk = &ret.ir.derived_clock_schedule.clocks[i];
-                ret.prev_derived_clock_values[i] = ret.read_derived_clock_bit(clk);
-            }
-            for i in 0..n_derived_resets {
-                let rst = &ret.ir.derived_clock_schedule.resets[i];
-                ret.prev_derived_reset_asserted[i] = ret.read_derived_reset_asserted(rst);
-            }
+            ret.edges.refresh(&ret.ir);
+            ret.edges.prev_clocks.copy_from(&ret.edges.clocks);
+            ret.edges.prev_resets.copy_from(&ret.edges.resets);
         }
 
         ret
     }
 
-    /// 1 while a derived clock reads its ACTIVE level, so every edge test is
-    /// a 0→1 transition whichever edge the declared type selects.  X/Z → 0
-    /// (matches the posedge SV rule).
-    fn read_derived_clock_bit(&self, clk: &crate::ir::DerivedClock) -> u8 {
-        let bit = self.read_edge_bit(clk.current_offset, clk.native_bytes);
-        if clk.negedge { 1 - bit } else { bit }
-    }
-
-    /// 1 while a derived reset reads its ASSERTED level, so the assertion
-    /// is a 0→1 transition whichever polarity the net has.
-    fn read_derived_reset_asserted(&self, rst: &crate::ir::DerivedReset) -> u8 {
-        let bit = self.read_edge_bit(rst.current_offset, rst.native_bytes);
-        if rst.active_low { 1 - bit } else { bit }
-    }
-
-    fn derived_reset_members(&self, indices: &[usize]) -> SmallVec<[VarId; 4]> {
-        indices
+    fn derived_reset_members(&self, resets: &NetSet) -> SmallVec<[VarId; 4]> {
+        resets
             .iter()
-            .flat_map(|&i| {
+            .flat_map(|i| {
                 self.ir.derived_clock_schedule.resets[i]
                     .members
                     .iter()
@@ -782,10 +595,8 @@ impl Simulator {
 
     /// Re-arm every derived reset against the state as it now reads.
     fn snapshot_derived_reset_levels(&mut self) {
-        for i in 0..self.ir.derived_clock_schedule.resets.len() {
-            let rst = &self.ir.derived_clock_schedule.resets[i];
-            self.prev_derived_reset_asserted[i] = self.read_derived_reset_asserted(rst);
-        }
+        self.edges.refresh(&self.ir);
+        self.edges.prev_resets.copy_from(&self.edges.resets);
     }
 
     /// Fire `Event::Clock` for a batch of derived clocks that reached their
@@ -795,9 +606,9 @@ impl Simulator {
     /// `fired` is the step's record of which clocks have already fired, shared
     /// with `step_with_derived_clocks`: one clock fires at most once per step,
     /// wherever in the step it was detected.
-    fn fire_derived_clock_batch(&mut self, batch: &[usize], fired: &mut [bool]) {
-        for &i in batch {
-            fired[i] = true;
+    fn fire_derived_clock_batch(&mut self, batch: &NetSet, fired: &mut NetSet) {
+        for i in batch.iter() {
+            fired.insert(i);
         }
         self.fire_derived_clock_batch_once(batch);
         self.do_settle_comb();
@@ -807,32 +618,19 @@ impl Simulator {
         // end-of-step snapshot records the new level, so the post-commit
         // chain loop would see no edge and the domain would never run.
         //
-        // `prev_derived_clock_values` alone cannot express "rose because of
+        // `prev_clocks` alone cannot express "rose because of
         // this batch": it is refreshed once per step, AFTER this call, so a
         // clock the post-commit loop already fired still reads `prev == 0`
         // here and its level is still 1.  `fired` is what separates the two.
         let n = self.ir.derived_clock_schedule.clocks.len();
-        debug_assert_eq!(fired.len(), n, "the fired mask covers every derived clock");
         for _ in 0..n {
-            let mut chained: SmallVec<[usize; 4]> = SmallVec::new();
-            for (i, fired_i) in fired.iter().enumerate().take(n) {
-                if *fired_i {
-                    continue;
-                }
-                let clk = &self.ir.derived_clock_schedule.clocks[i];
-                // Master-gated combinational clocks are the caller's to fire.
-                if !clk.current_offset.is_ff() && clk.master_gated {
-                    continue;
-                }
-                if self.prev_derived_clock_values[i] == 0 && self.read_derived_clock_bit(clk) == 1 {
-                    chained.push(i);
-                }
-            }
+            // Master-gated combinational clocks are the caller's to fire.
+            let chained = self.risen_clocks(fired);
             if chained.is_empty() {
                 break;
             }
-            for &i in &chained {
-                fired[i] = true;
+            for i in chained.iter() {
+                fired.insert(i);
             }
             self.fire_derived_clock_batch_once(&chained);
             self.do_settle_comb();
@@ -842,10 +640,19 @@ impl Simulator {
         self.fire_asserted_derived_resets();
     }
 
-    fn fire_derived_clock_batch_once(&mut self, batch: &[usize]) {
+    /// The clocks that are not master-gated, have not `fired` and rose since
+    /// the previous step.
+    fn risen_clocks(&mut self, fired: &NetSet) -> NetSet {
+        self.edges.refresh(&self.ir);
+        let e = &self.edges;
+        let risen = e.clocks.minus(&e.prev_clocks);
+        risen.minus(&e.master_gated).minus(fired)
+    }
+
+    fn fire_derived_clock_batch_once(&mut self, batch: &NetSet) {
         let watch_enabled = !self.watch_vars.is_empty();
         let has_components = !self.components.is_empty();
-        for &i in batch {
+        for i in batch.iter() {
             let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
             if has_components {
                 self.stage_components(&Event::clock(vid));
@@ -854,15 +661,14 @@ impl Simulator {
         if watch_enabled {
             self.dump_watch("before_negedge_batch");
         }
-        for &i in batch {
-            let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
-            self.eval_event_stmts(&Event::clock(vid));
+        for i in batch.iter() {
+            self.eval_derived_clock(i);
         }
         self.commit_event_log();
         if watch_enabled {
             self.dump_watch("after_negedge_batch");
         }
-        for &i in batch {
+        for i in batch.iter() {
             let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
             if has_components {
                 self.fire_components(&Event::clock(vid));
@@ -876,15 +682,9 @@ impl Simulator {
     fn fire_asserted_derived_resets(&mut self) {
         let n = self.ir.derived_clock_schedule.resets.len();
         for _ in 0..=n {
-            let mut fired: SmallVec<[usize; 4]> = SmallVec::new();
-            for i in 0..n {
-                let rst = &self.ir.derived_clock_schedule.resets[i];
-                let asserted = self.read_derived_reset_asserted(rst);
-                if self.prev_derived_reset_asserted[i] == 0 && asserted == 1 {
-                    fired.push(i);
-                }
-                self.prev_derived_reset_asserted[i] = asserted;
-            }
+            self.edges.refresh(&self.ir);
+            let fired = self.edges.resets.minus(&self.edges.prev_resets);
+            self.edges.prev_resets.copy_from(&self.edges.resets);
             if fired.is_empty() {
                 return;
             }
@@ -906,30 +706,6 @@ impl Simulator {
             }
             self.do_settle_comb();
         }
-    }
-
-    fn read_edge_bit(&self, offset: crate::ir::variable::VarOffset, native_bytes: usize) -> u8 {
-        let raw = offset.raw();
-        if raw < 0 {
-            return 0;
-        }
-        let off = raw as usize;
-        let buf: &[u8] = if offset.is_ff() {
-            &self.ir.ff_values
-        } else {
-            &self.ir.comb_values
-        };
-        if off >= buf.len() {
-            return 0;
-        }
-        let payload_bit = buf[off] & 1;
-        if self.ir.use_4state {
-            let mask_off = off + native_bytes;
-            if mask_off < buf.len() && (buf[mask_off] & 1) != 0 {
-                return 0;
-            }
-        }
-        payload_bit
     }
 
     fn set_input_clock_bit(&mut self, var_id: VarId, value: u8) {
@@ -957,7 +733,7 @@ impl Simulator {
         self.comb_dirty = true;
     }
 
-    /// One step's flop state into the running digest (`VERYL_STATE_DIGEST`).
+    /// One step's flop state into the running digest (`VERYL_SIM_DIAG=state-digest`).
     #[cold]
     #[inline(never)]
     fn fold_state_digest(&mut self) {
@@ -978,12 +754,73 @@ impl Simulator {
     /// Settle the comb list with whichever engine is configured.
     #[inline]
     fn do_settle_comb(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(swap) = self.ir.new_cells() {
+            self.take_cells(swap);
+        }
         self.ir
             .settle_comb(&mut self.mask_cache, &mut self.status, &mut self.profile);
         self.comb_dirty = false;
     }
 
-    /// Dump the `VERYL_EVENT_DIAG=1` per-statement event-eval time
+    /// Goes on with new cells: everything that names cells by number follows.
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    fn take_cells(&mut self, swap: crate::backend::cell_swap::Swap) {
+        self.ir.take_cells(swap);
+        self.forget_event_facts();
+        self.mark_unwatched_events();
+        // What is in the log marked the old cells.
+        self.df_unmarked_push |= self.ir.write_log_buffer.count() != 0;
+        if let Some(threads) = &mut self.event_threads {
+            threads.take_cells(&self.ir);
+        }
+        for c in &mut self.components {
+            c.resolve_output_marks(self.ir.use_4state, |ptr, len| {
+                self.ir.dataflow_output_marks(ptr, len)
+            });
+        }
+    }
+
+    /// Lists the cells reading what each event may write, for the events
+    /// `dataflow_blind` is about.
+    fn mark_unwatched_events(&mut self) {
+        let Some(df) = self.ir.dataflow.clone() else {
+            return;
+        };
+        for (event, writes) in &self.ir.event_comb_writes {
+            let Some(offs) = writes else { continue };
+            if self.event_comb_watch.contains_key(event) || !self.dirty_events.contains(event) {
+                continue;
+            }
+            if offs.iter().any(|&(lo, hi)| lo < 0 || hi < lo) {
+                continue;
+            }
+            // Thousands of events each touch a few words of a bitmap
+            // sized by the whole design, so build the words directly.
+            let mut list: Vec<(u32, u64)> = Vec::new();
+            for &(lo, hi) in offs {
+                crate::marks::for_each_reader(
+                    &df.layout.comb_marked,
+                    lo as usize,
+                    hi as usize + 1,
+                    |c| list.push((c / 64, 1 << (c % 64))),
+                );
+            }
+            list.sort_unstable_by_key(|w| w.0);
+            list.dedup_by(|next, kept| {
+                let same = next.0 == kept.0;
+                if same {
+                    kept.1 |= next.1;
+                }
+                same
+            });
+            self.dataflow_blind
+                .insert(event.clone(), std::sync::Arc::new(list));
+        }
+    }
+
+    /// Dump the `VERYL_SIM_DIAG=event` per-statement event-eval time
     /// attribution: top entries by cumulative time plus per-kind totals.
     /// No-op when the diagnostic is disabled.
     pub fn dump_event_diag(&self) {
@@ -995,18 +832,17 @@ impl Simulator {
                 return "?".into();
             };
             match stmts.get(idx) {
-                Some(Statement::Compiled(_)) => "cb".into(),
-                Some(Statement::CompiledBatch(b)) => format!("batch(x{})", b.args.len()),
-                Some(Statement::HierClass(_)) => "hier".into(),
-                Some(Statement::Assign(_)) => "assign".into(),
-                Some(Statement::AssignDynamic(_)) => "assign_dyn".into(),
-                Some(Statement::If(_)) => "if".into(),
-                Some(Statement::Case(_)) => "case".into(),
-                Some(Statement::For(_)) => "for".into(),
-                Some(Statement::SequentialBlock(_)) => "seq".into(),
-                Some(Statement::SystemFunctionCall(_)) => "sysfn".into(),
-                Some(Statement::TbMethodCall { .. }) => "tbcall".into(),
-                Some(Statement::Break) => "break".into(),
+                Some(interp::Statement::Event(_)) => "event".into(),
+                Some(interp::Statement::HierClass(_)) => "hier".into(),
+                Some(interp::Statement::Assign(_)) => "assign".into(),
+                Some(interp::Statement::AssignDynamic(_)) => "assign_dyn".into(),
+                Some(interp::Statement::If(_)) => "if".into(),
+                Some(interp::Statement::Case(_)) => "case".into(),
+                Some(interp::Statement::For(_)) => "for".into(),
+                Some(interp::Statement::SequentialBlock(_)) => "seq".into(),
+                Some(interp::Statement::SystemFunctionCall(_)) => "sysfn".into(),
+                Some(interp::Statement::TbMethodCall { .. }) => "tbcall".into(),
+                Some(interp::Statement::Break) => "break".into(),
                 None => "?".into(),
             }
         };
@@ -1157,7 +993,7 @@ impl Simulator {
     pub fn mark_ff_written(&mut self) {
         self.comb_dirty = true;
         self.ir.dataflow_mark_all();
-        self.invalidate_event_gates();
+        self.ir.run_every_gate();
     }
 
     pub fn get_clock(&self, port: &str) -> Option<Event> {
@@ -1251,9 +1087,6 @@ impl Simulator {
         } else {
             self.step_with_derived_clocks(events, resets);
         }
-        if crate::ir::opt::event_gate::check() {
-            self.fail_on_wrong_skip();
-        }
     }
 
     /// Folds with `step_events`.
@@ -1319,18 +1152,6 @@ impl Simulator {
         if has_components {
             for event in events {
                 self.fire_components(Self::component_event(event, resets));
-            }
-        }
-    }
-
-    /// Every event's gates, since derived clocks and event threads fire
-    /// events this step was not given.
-    #[cold]
-    fn fail_on_wrong_skip(&self) {
-        let comb = self.ir.comb_values.as_ptr();
-        for (event, gates) in &self.ir.event_gates {
-            if let Some(cone) = unsafe { gates.wrong_skip(comb) } {
-                panic!("event gate {cone:?} of {event:?} skipped a fire that writes");
             }
         }
     }
@@ -1511,84 +1332,90 @@ impl Simulator {
         self.components = components;
     }
 
-    /// Every event gate back to "must run": a write the gates cannot see (a
-    /// reset or initial fire, a testbench store) may have changed what a
-    /// gated subtree reads.
-    pub fn invalidate_event_gates(&mut self) {
-        for &off in &self.ir.event_gate_flags {
-            self.ir.comb_values[off as usize] = 0;
-        }
-    }
-
     /// Evaluate `event_statements[event]` into the write log without
     /// committing, so simultaneous events (master + gated clocks) share
     /// one pre-commit state and one commit.
     fn eval_event_stmts(&mut self, event: &Event) {
-        if !matches!(event, Event::Clock(..)) {
-            self.invalidate_event_gates();
+        let slot = self.event_slot(event);
+        self.eval_event_slot(slot);
+    }
+
+    /// `eval_event_stmts` for the `i`th derived clock.
+    fn eval_derived_clock(&mut self, i: usize) {
+        let slot = match self.clock_slots[i] {
+            Some(slot) => slot as usize,
+            None => {
+                let clk = &self.ir.derived_clock_schedule.clocks[i];
+                let slot = self.event_slot(&Event::clock(clk.var_id));
+                self.clock_slots[i] = Some(slot as u32);
+                slot
+            }
+        };
+        self.eval_event_slot(slot);
+    }
+
+    fn event_slot(&mut self, event: &Event) -> usize {
+        let last = self.event_facts.get(self.last_slot);
+        if last.is_none_or(|f| f.event != *event) {
+            self.last_slot = match self.event_slots.get(event) {
+                Some(&slot) => slot,
+                None => self.look_up_event(event),
+            };
+        }
+        self.last_slot
+    }
+
+    #[cold]
+    fn look_up_event(&mut self, event: &Event) -> usize {
+        let stmts = self.ir.event_statements.get(event);
+        let stmts = stmts.map_or(std::ptr::null(), |v| v as *const Vec<interp::Statement>);
+        // An event absent from the classification fails closed: it marks
+        // every reader rather than none.
+        let classified = self.ir.event_comb_writes.contains_key(event);
+        debug_assert!(
+            classified || stmts.is_null(),
+            "event {event:?} has code but no comb-write classification"
+        );
+        self.event_facts.push(EventFacts {
+            event: event.clone(),
+            stmts,
+            writes_comb: !classified || self.dirty_events.contains(event),
+            watch: self.event_comb_watch.get(event).copied(),
+            blind: self.dataflow_blind.get(event).cloned(),
+            marks: self.ir.marking_events.contains(event),
+        });
+        let slot = self.event_facts.len() - 1;
+        self.event_slots.insert(event.clone(), slot);
+        slot
+    }
+
+    /// Looks every event up again: which cells read what one writes changed.
+    #[cfg(not(target_family = "wasm"))]
+    fn forget_event_facts(&mut self) {
+        self.event_facts.clear();
+        self.event_slots.clear();
+        self.clock_slots.fill(None);
+    }
+
+    fn eval_event_slot(&mut self, slot: usize) {
+        let facts = &self.event_facts[slot];
+        let (stmts_ptr, marks, watch) = (facts.stmts, facts.marks, facts.watch);
+        if !matches!(facts.event, Event::Clock(..)) {
+            self.ir.run_every_gate();
         }
         #[cfg(feature = "profile")]
         let event_start = Instant::now();
 
-        // Cache both the per-stmt list AND the whole-event AOT-C handle for
-        // the current event, keyed on `last_event`.  `event_statements` and
-        // `whole_events` are both immutable after `Ir` construction, so the
-        // raw pointers stay valid; this turns the per-cycle `whole_events`
-        // HashMap probe + `Arc` clone into a single predicate check that the
-        // per-stmt cache already pays for.
-        let (stmts_ptr, whole_event_ptr) = if self.last_event.as_ref() == Some(event) {
-            (self.last_event_stmts, self.last_whole_event)
-        } else {
-            let ptr: *const Vec<Statement> = match self.ir.event_statements.get(event) {
-                Some(v) => v as *const _,
-                None => std::ptr::null(),
-            };
-            let wptr: Option<*const dyn CompiledWhole> =
-                self.ir.whole_events.get(event).map(Arc::as_ptr);
-            self.last_event = Some(event.clone());
-            self.last_event_stmts = ptr;
-            self.last_event_gates = match self.ir.event_gates.get(event) {
-                Some(g) => g as *const _,
-                None => std::ptr::null(),
-            };
-            self.last_whole_event = wptr;
-            // An event absent from the classification fails closed: it marks
-            // every reader rather than none.
-            debug_assert!(
-                self.ir.event_comb_writes.contains_key(event) || (ptr.is_null() && wptr.is_none()),
-                "event {event:?} has code but no comb-write classification"
-            );
-            self.last_event_writes_comb =
-                !self.ir.event_comb_writes.contains_key(event) || self.dirty_events.contains(event);
-            self.last_event_watch = self.event_comb_watch.get(event).copied();
-            self.last_event_blind = self.dataflow_blind.get(event).cloned();
-            self.last_event_jit_marked = self.ir.event_jit_marked.contains(event);
-            self.last_event_jit_ff_marked = self.ir.event_jit_ff_marked.contains(event);
-            (ptr, wptr)
-        };
+        let reference = self.run_reference_event(slot);
 
         // Snapshot the event's comb-reaching writes (`event_comb_watch`) so
         // an unchanged fire (a divided clock wave on its flat tick) marks no
         // reader.
         let dataflow = self.ir.dataflow.is_some();
-        // A marked whole-event function sets the readers' bits at each store,
-        // so the fire needs no snapshot.
-        let df_marked = dataflow
-            && self.ir.dataflow_ready()
-            && whole_event_ptr.is_some_and(|w| {
-                // SAFETY: see the dispatch below.
-                unsafe { &*w }.dataflow_marked()
-            });
-        // Cranelift event code compiled with the marks sets them the same way.
-        let jit_marked = dataflow && self.ir.dataflow_ready() && self.last_event_jit_marked;
-        let df_marked = df_marked || (jit_marked && whole_event_ptr.is_none());
-        // The whole-settle entry runs the settles: no marks, no snapshot.
-        let unmarked = dataflow && self.ir.dataflow_unmarked.get();
-        let watch: Option<(u32, u32)> = if dataflow && !df_marked && !unmarked {
-            self.last_event_watch
-        } else {
-            None
-        };
+        // Code built with the marks sets the readers' bits at each store, so
+        // the fire needs no snapshot.
+        let marked = dataflow && marks;
+        let watch: Option<(u32, u32)> = if dataflow && !marked { watch } else { None };
         if let Some((ws, wl)) = watch {
             let mut pos = 0usize;
             for &(off, len) in &self.watch_pool[ws as usize..(ws + wl) as usize] {
@@ -1599,114 +1426,20 @@ impl Simulator {
             }
         }
 
-        // Whole-event backend (today: AOT-C): if a backend committed to
-        // a one-function compile for this event, invoke it in place of
-        // the per-stmt Cranelift dispatch.  The function reads ff/comb
-        // current values and pushes WriteLogEntries into the buffer
-        // (3rd arg), exactly as the Cranelift event JIT does;
-        // `ff_commit_from_log` below applies them.
-        let dispatched = if let Some(wptr) = whole_event_ptr {
-            // SAFETY: `wptr` = `Arc::as_ptr` of an `Arc` owned by
-            // `self.ir.whole_events`, which is never mutated after `Ir`
-            // construction, so the pointee outlives this call.  Same
-            // invariant the `last_event_stmts` raw pointer relies on.
-            let whole: &dyn CompiledWhole = unsafe { &*wptr };
-            let ff_ptr = self.ir.ff_values.as_ptr();
-            let comb_ptr = self.ir.comb_values.as_ptr() as *mut u8;
-            let log_ptr = (&*self.ir.write_log_buffer) as *const _ as *mut u8;
-
-            // `--backend-validate`: dual-run paths and diff.  Default-off.
-            let validate = self.ir.aot_c_validate;
-
-            if !validate {
-                let delta = if df_marked && !unmarked {
-                    self.ir.dataflow_dirty.borrow_mut().as_mut_ptr() as isize
-                } else {
-                    0
-                };
-                match whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, delta) {
-                    DispatchOutcome::Done => {
-                        self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
-                        if crate::ir::take_aot_finish() {
-                            self.status.record_finish();
-                        }
-                        true
-                    }
-                    DispatchOutcome::NotReady => {
-                        self.ir.whole_event_dispatch[1].fetch_add(1, Ordering::Relaxed);
-                        // `false` degrades to the per-stmt path below
-                        // (see `residency`).
-                        if !self
-                            .ir
-                            .whole_event_fallback_recorded
-                            .swap(true, Ordering::Relaxed)
-                        {
-                            residency::record_fallback("whole_event", &self.ir.name.to_string());
-                        }
-                        false
-                    }
-                }
-            } else {
-                // For validate, the wrapper compares the whole-event
-                // dispatch against the per-stmt Cranelift path and panics
-                // on divergence.  The whole-event backend only exists on
-                // native (BackendRegistry stays empty on wasm), so this
-                // branch is effectively native-only at runtime.  NotReady
-                // returns false → normal per-stmt fallback below.
-                self.validate_event_aot(whole, stmts_ptr, df_marked && !unmarked)
+        if !stmts_ptr.is_null() {
+            // SAFETY: only `take_cells` changes event_statements, between
+            // settles.
+            let statements: &Vec<interp::Statement> = unsafe { &*stmts_ptr };
+            for x in statements {
+                dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
             }
-        } else {
-            false
-        };
-
-        if !dispatched && !stmts_ptr.is_null() {
-            // SAFETY: event_statements is never mutated after Ir construction.
-            let statements: &Vec<Statement> = unsafe { &*stmts_ptr };
-            if self.last_event_gates.is_null() {
-                for x in statements {
-                    dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
-                }
-            } else {
-                // SAFETY: as `stmts_ptr`; `event_gates` is never mutated after
-                // `Ir` construction.
-                let gates: &RtEventGates = unsafe { &*self.last_event_gates };
-                run_event_gated(
-                    &self.ir,
-                    &mut self.mask_cache,
-                    &mut self.status,
-                    statements,
-                    gates,
-                );
+            if dataflow && !marked {
+                self.df_unmarked_push = true;
+                // What it stored may be read by a gate and no cell.
+                self.ir.run_every_gate();
             }
         }
-
-        // A validated fire keeps the Cranelift result, and the whole-event
-        // run it compared against marked only a copy.
-        let whole_ran = dispatched && !self.ir.aot_c_validate;
-        let ff_marked = whole_event_ptr.is_some_and(|w| {
-            // SAFETY: see the dispatch above.
-            unsafe { &*w }.dataflow_ff_marked()
-        });
-        // The whole-event function only gets the dirty words when its comb
-        // stores are marked; Cranelift code reads them from the log header.
-        let ff_covered = if whole_ran {
-            df_marked && ff_marked
-        } else {
-            self.ir.dataflow_ready() && self.last_event_jit_ff_marked
-        };
-        let wrote = !stmts_ptr.is_null() || whole_event_ptr.is_some();
-        if dataflow && !ff_covered && !unmarked && wrote {
-            self.df_unmarked_push = true;
-        }
-        if dataflow && wrote {
-            self.ir.dataflow_any.set(true);
-        }
-        if unmarked {
-            // Nothing reads the cells' bits.
-        } else if df_marked && !whole_ran && !jit_marked {
-            // The marked function did not run and nothing was snapshotted.
-            self.ir.dataflow_mark_all();
-        } else if df_marked {
+        if marked {
             // The code that ran set the readers' bits itself.
         } else if dataflow {
             match watch {
@@ -1724,8 +1457,8 @@ impl Simulator {
                     }
                 }
                 // An event with no statements writes nothing.
-                None if stmts_ptr.is_null() && whole_event_ptr.is_none() => {}
-                None if self.last_event_writes_comb => match &self.last_event_blind {
+                None if stmts_ptr.is_null() => {}
+                None if self.event_facts[slot].writes_comb => match &self.event_facts[slot].blind {
                     Some(list) => {
                         let mut dirty = self.ir.dataflow_dirty.borrow_mut();
                         for &(w, m) in list.iter() {
@@ -1734,6 +1467,7 @@ impl Simulator {
                     }
                     None => {
                         if crate::ir::opt::dataflow::diag() {
+                            let event = &self.event_facts[slot].event;
                             static SEEN: std::sync::Mutex<Vec<String>> =
                                 std::sync::Mutex::new(Vec::new());
                             let e = format!("{event:?}");
@@ -1741,7 +1475,7 @@ impl Simulator {
                             if !seen.contains(&e) {
                                 let writes = self.ir.event_comb_writes.get(event);
                                 eprintln!(
-                                    "[dataflow] event {e} marks everything: writes={} stmts={} whole={}",
+                                    "[dataflow] event {e} marks everything: writes={} stmts={}",
                                     match writes {
                                         None => "unclassified".to_string(),
                                         Some(None) => "unbounded".to_string(),
@@ -1749,7 +1483,6 @@ impl Simulator {
                                             format!("{} ranges, first {:?}", v.len(), v.first()),
                                     },
                                     self.ir.event_statements.get(event).map_or(0, |v| v.len()),
-                                    self.ir.whole_events.contains_key(event),
                                 );
                                 seen.push(e);
                             }
@@ -1759,6 +1492,9 @@ impl Simulator {
                 },
                 None => {}
             }
+        }
+        if let Some((before, after)) = reference {
+            self.check_event(&self.event_facts[slot].event, &before, &after, marked);
         }
 
         #[cfg(feature = "profile")]
@@ -1773,25 +1509,20 @@ impl Simulator {
     /// an independent event shares no access with any other, so where it
     /// runs among them does not matter.
     #[cfg(not(target_family = "wasm"))]
-    fn eval_events_on_threads(&mut self, events: &[Event], pre_fire: &[usize]) -> bool {
+    fn eval_events_on_threads(&mut self, events: &[Event], pre_fire: &NetSet) -> bool {
         use crate::event_threads::InOrder;
         if self.event_threads.is_none() {
             return false;
         }
         let dataflow = self.ir.dataflow.is_some();
-        let unmarked = dataflow && self.ir.dataflow_unmarked.get();
         let threads = self.event_threads.as_mut().unwrap();
-        if dataflow && !unmarked && !self.ir.dataflow_ready() {
-            threads.in_order(InOrder::SettleNotReady);
-            return false;
-        }
         let all: SmallVec<[Event; 8]> = events
             .iter()
             .cloned()
             .chain(
                 pre_fire
                     .iter()
-                    .map(|&i| Event::clock(self.ir.derived_clock_schedule.clocks[i].var_id)),
+                    .map(|i| Event::clock(self.ir.derived_clock_schedule.clocks[i].var_id)),
             )
             .collect();
         let why = if all.iter().any(|e| !matches!(e, Event::Clock(..))) {
@@ -1809,7 +1540,6 @@ impl Simulator {
         }
         let (parallel, serial): (SmallVec<[Event; 8]>, SmallVec<[Event; 8]>) =
             all.into_iter().partition(|e| threads.runs(e));
-        let marking = dataflow && !unmarked;
         let pool = threads.pool();
         // SAFETY: until `fold`, only the serial events below touch the
         // buffers besides the job, and they share no access with its events.
@@ -1818,7 +1548,10 @@ impl Simulator {
                 &parallel,
                 self.ir.ff_values.as_ptr(),
                 self.ir.comb_values.as_mut_ptr(),
-                marking,
+                dataflow
+                    .then(|| self.ir.dataflow_dirty.borrow())
+                    .as_deref()
+                    .map(|d| &d[..]),
             )
         };
         let job = crate::sim_threads::Shared::new(job);
@@ -1840,17 +1573,8 @@ impl Simulator {
             return false;
         }
         let mut dirty = self.ir.dataflow_dirty.borrow_mut();
-        let not_ready = threads.fold(&mut self.ir.write_log_buffer, &mut dirty);
+        threads.fold(&mut self.ir.write_log_buffer, &mut dirty);
         drop(dirty);
-        self.ir.whole_event_dispatch[0]
-            .fetch_add((parallel.len() - not_ready.len()) as u64, Ordering::Relaxed);
-        if dataflow {
-            self.ir.dataflow_any.set(true);
-        }
-        // A function not compiled after all runs here, on its fallback.
-        for event in &not_ready {
-            self.eval_event_stmts(event);
-        }
         #[cfg(feature = "profile")]
         {
             self.profile.event_eval_ns = before + start.elapsed().as_nanos() as u64;
@@ -1872,7 +1596,7 @@ impl Simulator {
     }
 
     #[cfg(target_family = "wasm")]
-    fn eval_events_on_threads(&mut self, _: &[Event], _: &[usize]) -> bool {
+    fn eval_events_on_threads(&mut self, _: &[Event], _: &NetSet) -> bool {
         false
     }
 
@@ -1881,8 +1605,6 @@ impl Simulator {
         #[cfg(feature = "profile")]
         let ff_start = Instant::now();
 
-        self.ir.dataflow_any.set(true);
-
         if let Some(dump) = self.dump.as_mut() {
             // Every changed byte is reported so the dump's gate hears about it.
             ff_commit_from_log_marking(
@@ -1890,9 +1612,10 @@ impl Simulator {
                 &self.ir.write_log_buffer,
                 &mut |off, len| dump.mark_ff(off, len),
             );
-            self.ir.dataflow_mark_all();
-        } else if self.ir.dataflow.is_some() && self.ir.dataflow_unmarked.get() {
-            ff_commit_from_log(&mut self.ir.ff_values, &self.ir.write_log_buffer);
+            self.ir.dataflow_live.set(false);
+            if std::mem::take(&mut self.df_unmarked_push) {
+                self.ir.run_every_gate();
+            }
         } else if self.ir.dataflow.is_some() && !std::mem::take(&mut self.df_unmarked_push) {
             // Every push since the last commit marked its own readers.
             ff_commit_from_log(&mut self.ir.ff_values, &self.ir.write_log_buffer);
@@ -1903,7 +1626,7 @@ impl Simulator {
                 &mut self.ir.ff_values,
                 &self.ir.write_log_buffer,
                 &mut |off, len| {
-                    crate::ir::mark_readers(
+                    crate::marks::mark_readers(
                         &df.layout.ff_marked,
                         &mut dirty.borrow_mut(),
                         off,
@@ -1913,6 +1636,9 @@ impl Simulator {
             );
         } else {
             ff_commit_from_log(&mut self.ir.ff_values, &self.ir.write_log_buffer);
+        }
+        if self.ir.gated {
+            self.ir.turn_gates();
         }
 
         if self.write_log_diag.enabled {
@@ -1958,7 +1684,7 @@ impl Simulator {
     }
 
     /// Toggles master 0→1, fires the event + chained derived-clock
-    /// events, then restores master=0 so `prev_derived_clock_values`
+    /// events, then restores master=0 so `EdgeLevels::prev_clocks`
     /// samples on a consistent baseline.
     #[inline(never)]
     fn step_with_derived_clocks(&mut self, events: &[Event], resets: &[ResetWindow]) {
@@ -2032,52 +1758,38 @@ impl Simulator {
         // change waits for the next edge (the post-commit loop skips
         // them).  FF-driven clocks fire post-commit instead, matching
         // SV's NBA-driven edge propagation.
-        let n = self.ir.derived_clock_schedule.clocks.len();
-        let mut fired_mask = std::mem::take(&mut self.fired_mask_scratch);
-        fired_mask.fill(false);
-        let mut pre_fire: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut fired = self.edges.no_clocks();
         // Master-gated values WHILE THE MASTER IS HIGH.  A clock the master
         // inverts is low here and rises when the master falls, so that edge
-        // needs this baseline -- `prev_derived_clock_values` is the previous
-        // step's low phase, where an inversion already reads 1.
-        let mut high_values = std::mem::take(&mut self.derived_clock_high);
-        high_values.fill(0);
+        // needs this baseline -- `prev_clocks` is the previous step's low
+        // phase, where an inversion already reads 1.
+        let mut high = self.edges.no_clocks();
         if !masters.is_empty() {
-            for (i, high) in high_values.iter_mut().enumerate() {
-                let clk = &self.ir.derived_clock_schedule.clocks[i];
-                if clk.current_offset.is_ff() || !clk.master_gated {
-                    continue;
-                }
-                *high = self.read_derived_clock_bit(clk);
-                if self.prev_derived_clock_values[i] == 0 && *high == 1 {
-                    pre_fire.push(i);
-                }
-            }
+            self.edges.refresh(&self.ir);
+            high = self.edges.clocks.and(&self.edges.master_gated);
         }
+        let pre_fire = high.minus(&self.edges.prev_clocks);
 
         for event in events {
             self.stage_components(Self::component_event(event, resets));
         }
-        for &i in &pre_fire {
+        for i in pre_fire.iter() {
             let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
             self.stage_components(&Event::clock(vid));
         }
         if !watch_enabled && self.eval_events_on_threads(events, &pre_fire) {
-            for &i in &pre_fire {
-                fired_mask[i] = true;
-            }
+            fired.copy_from(&pre_fire);
         } else {
             for event in events {
                 self.eval_event_stmts(event);
             }
-            for &i in &pre_fire {
-                let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
+            for i in pre_fire.iter() {
                 if watch_enabled {
                     self.dump_watch(&format!("pre_fire[{i}]"));
                 }
-                self.eval_event_stmts(&Event::clock(vid));
-                fired_mask[i] = true;
+                self.eval_derived_clock(i);
             }
+            fired.copy_from(&pre_fire);
         }
         // Rides the master event's commit so a domain whose clock is gated off
         // still takes its reset values.
@@ -2086,7 +1798,7 @@ impl Simulator {
         for event in events {
             self.fire_components(Self::component_event(event, resets));
         }
-        for &i in &pre_fire {
+        for i in pre_fire.iter() {
             let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
             self.fire_components(&Event::clock(vid));
         }
@@ -2098,11 +1810,10 @@ impl Simulator {
         // and chain-fire one at a time, re-evaluating after each fire so
         // NBA glitch suppression works (a transient edge cancelled by a
         // same-cycle FF write must not trigger).
-        // Convergence: each clock fires at most once (`fired_mask`) and
+        // Convergence: each clock fires at most once (`fired`) and
         // `analyze_dependency` rejects comb cycles, so n+1 iterations
         // suffice; the debug_assert catches bookkeeping regressions.
-        let mut new_values = std::mem::take(&mut self.new_values_scratch);
-        new_values.fill(0);
+        let n = self.ir.derived_clock_schedule.clocks.len();
         let n_rst = self.ir.derived_clock_schedule.resets.len();
         let max_iters = n + n_rst + 1;
         let mut iters = 0;
@@ -2110,24 +1821,12 @@ impl Simulator {
         // commit.  A schedule of master-gated comb clocks alone has nothing
         // to detect, so on a master step the settle is left to the master=0
         // pass below.
-        let post_commit_sources = n_rst > 0
-            || masters.is_empty()
-            || self
-                .ir
-                .derived_clock_schedule
-                .clocks
-                .iter()
-                .any(|c| c.current_offset.is_ff() || !c.master_gated);
+        let post_commit_sources = n_rst > 0 || masters.is_empty() || !self.edges.all_master_gated;
         // When only derived resets can gain an edge from the commit and none
         // reads the master, the master=0 settle below serves both.
         let low_first = !masters.is_empty()
             && !self.ir.derived_clock_schedule.resets_read_master
-            && self
-                .ir
-                .derived_clock_schedule
-                .clocks
-                .iter()
-                .all(|c| !c.current_offset.is_ff() && c.master_gated);
+            && self.edges.all_master_gated;
         if low_first {
             for &id in &masters {
                 self.set_input_clock_bit(id, 0);
@@ -2141,12 +1840,7 @@ impl Simulator {
             }
             self.do_settle_comb();
             settled = true;
-            for (i, v) in new_values.iter_mut().enumerate().take(n) {
-                let clk = &self.ir.derived_clock_schedule.clocks[i];
-                *v = self.read_derived_clock_bit(clk);
-            }
-
-            // Earliest unfired clock with a real 0→1 edge.  An edge on a
+            // Unfired clocks with a real 0→1 edge.  An edge on a
             // master-gated comb clock here is a committed enable change,
             // which must not pulse (see the pre-commit phase above).
             //
@@ -2156,32 +1850,12 @@ impl Simulator {
             // first domain before the second reads it.  A clock that rises
             // only BECAUSE an earlier fire committed is a genuine chain and
             // waits for the next iteration.
-            let mut batch: SmallVec<[usize; 8]> = SmallVec::new();
-            for i in 0..n {
-                if fired_mask[i] {
-                    continue;
-                }
-                let clk = &self.ir.derived_clock_schedule.clocks[i];
-                if !clk.current_offset.is_ff() && clk.master_gated {
-                    continue;
-                }
-                if self.prev_derived_clock_values[i] == 0 && new_values[i] == 1 {
-                    batch.push(i);
-                }
-            }
+            let batch = self.risen_clocks(&fired);
 
             // Resets that have just reached their asserted level, from the
             // same settled state.  A reset asserts BECAUSE a commit put
             // it there, so it belongs in this loop and not once per step.
-            let mut rst_batch: SmallVec<[usize; 4]> = SmallVec::new();
-            for i in 0..n_rst {
-                let rst = &self.ir.derived_clock_schedule.resets[i];
-                if self.prev_derived_reset_asserted[i] == 0
-                    && self.read_derived_reset_asserted(rst) == 1
-                {
-                    rst_batch.push(i);
-                }
-            }
+            let rst_batch = self.edges.resets.minus(&self.edges.prev_resets);
 
             if batch.is_empty() && rst_batch.is_empty() {
                 break;
@@ -2212,7 +1886,7 @@ impl Simulator {
             // One event region for the whole batch: stage, evaluate every
             // domain against the pre-edge state, then commit once.
             let has_components = !self.components.is_empty();
-            for &i in &batch {
+            for i in batch.iter() {
                 let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
                 if has_components {
                     self.stage_components(&Event::clock(vid));
@@ -2224,12 +1898,11 @@ impl Simulator {
                     self.stage_components(&Event::reset(vid));
                 }
             }
-            for &i in &batch {
-                let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
+            for i in batch.iter() {
                 if watch_enabled {
                     self.dump_watch(&format!("before_derived[{i}]"));
                 }
-                self.eval_event_stmts(&Event::clock(vid));
+                self.eval_derived_clock(i);
             }
             // Resets last, so a net that both clocks and resets this
             // instant takes the reset value SV gives it.
@@ -2242,7 +1915,7 @@ impl Simulator {
                     self.fire_components(&Event::reset(vid));
                 }
             }
-            for &i in &batch {
+            for i in batch.iter() {
                 let vid = self.ir.derived_clock_schedule.clocks[i].var_id;
                 if has_components {
                     self.fire_components(&Event::clock(vid));
@@ -2250,7 +1923,7 @@ impl Simulator {
                 if watch_enabled {
                     self.dump_watch(&format!("after_derived[{i}]"));
                 }
-                fired_mask[i] = true;
+                fired.insert(i);
             }
             if raised {
                 for &id in &masters {
@@ -2270,7 +1943,7 @@ impl Simulator {
                 settled = true;
             }
             // A clock the master inverts -- `~clk`, or a `clock_negedge`
-            // whose active level `read_derived_clock_bit` inverts -- reaches
+            // whose active level `EdgeLevels` inverts -- reaches
             // its active level HERE.  The pre-commit phase fires on the
             // master's rising edge, where an inversion falls, and the
             // post-commit loop skips master-gated clocks, so this is the only
@@ -2278,30 +1951,17 @@ impl Simulator {
             // the fall is at `time + high_time`, inside this step, so a
             // testbench reading between two `clk.next(1)` calls is reading
             // after it.
-            let mut fall: SmallVec<[usize; 8]> = SmallVec::new();
-            for (i, high) in high_values.iter().enumerate() {
-                let clk = &self.ir.derived_clock_schedule.clocks[i];
-                if clk.current_offset.is_ff() || !clk.master_gated {
-                    continue;
-                }
-                if *high == 0 && self.read_derived_clock_bit(clk) == 1 {
-                    fall.push(i);
-                }
-            }
+            self.edges.refresh(&self.ir);
+            let e = &self.edges;
+            let fall = e.clocks.and(&e.master_gated).minus(&high);
             if !fall.is_empty() {
-                self.fire_derived_clock_batch(&fall, &mut fired_mask);
+                self.fire_derived_clock_batch(&fall, &mut fired);
                 settled = false;
             }
         }
 
-        for i in 0..n {
-            let clk = &self.ir.derived_clock_schedule.clocks[i];
-            self.prev_derived_clock_values[i] = self.read_derived_clock_bit(clk);
-        }
-        self.derived_clock_high = high_values;
-        self.fired_mask_scratch = fired_mask;
-        self.new_values_scratch = new_values;
         self.snapshot_derived_reset_levels();
+        self.edges.prev_clocks.copy_from(&self.edges.clocks);
 
         clear_event_write_log();
         self.comb_dirty = !settled;
@@ -2312,277 +1972,105 @@ impl Simulator {
         self.dump_variables();
     }
 
-    /// `--backend-validate` event-path check: run the AOT-C event function and
-    /// the Cranelift per-stmt dispatch on identical inputs, compare the
-    /// WriteLogEntries they push plus any direct ff/comb writes, and panic on
-    /// first divergence.  Leaves the Cranelift result live (ground truth).
-    /// Slow (clones ff/comb each event) — diagnostics only.  Unreachable on
-    /// wasm since no whole-event backend ever registers there.
-    ///
-    /// Returns true when the AOT function ran (and was compared).  NotReady —
-    /// the compile hasn't landed (or failed) — writes nothing, so comparing
-    /// would diff an empty log against the real Cranelift effect and report a
-    /// phantom divergence; mirror the non-validate path instead: return false
-    /// and let the caller run the per-stmt Cranelift dispatch.
-    ///
-    /// ONLY reachable for an event that has a whole-event handle.  An event the
-    /// emitter declined has none, so validate never sees it and never says so:
-    /// a green VALIDATE run covers the events AOT-C already compiled, not the
-    /// ones that most need checking.  Read `VERYL_BACKEND_DIAG` alongside it to
-    /// know what was actually compared.
-    ///
-    /// `marked` is whether the unvalidated fire would hand the function the
-    /// dirty words.  It then gets a copy here, and every cell that reads (or
-    /// co-writes) a byte the event changed must come out marked, FF bytes
-    /// only when the event marks its pushes.
-    fn validate_event_aot(
-        &mut self,
-        whole: &dyn CompiledWhole,
-        stmts_ptr: *const Vec<Statement>,
-        marked: bool,
-    ) -> bool {
-        // On off-stride cycles return false (skipping the AOT-C compare) so the
-        // caller runs the per-stmt Cranelift dispatch — the ground truth.
-        let stride = self.ir.aot_c_validate_stride;
-        if stride > 1 {
-            thread_local! {
-                static EV_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let sample = EV_COUNT.with(|c| {
-                let v = c.get();
-                c.set(v.wrapping_add(1));
-                v % stride == 0
-            });
-            if !sample {
-                return false;
-            }
+    /// Under `--backend-validate`, evaluate the event of `slot` through the interpreter
+    /// and put everything back: the state the event starts from, and the one
+    /// it must leave.
+    fn run_reference_event(&mut self, slot: usize) -> Option<(Snapshot, EventResult)> {
+        let reference = self.ir.reference.as_ref()?;
+        let event = &self.event_facts[slot].event;
+        if !reference.event_due(self.ir.validate_stride) {
+            return None;
         }
-        let ff_ptr = self.ir.ff_values.as_ptr();
-        let comb_ptr = self.ir.comb_values.as_ptr() as *mut u8;
-        let log_ptr = (&*self.ir.write_log_buffer) as *const _ as *mut u8;
-
-        let ff_snap = self.ir.ff_values.to_vec();
-        let comb_snap = self.ir.comb_values.to_vec();
-        let count_before = self.ir.write_log_buffer.narrow_count as usize;
-        let wide_count_before = self.ir.write_log_buffer.wide_count as usize;
-
-        // Whole-event backend, then capture its pushed entries + ff/comb.
-        // A compared dispatch ran the artifact, so it counts; an off-stride
-        // cycle returned above and stays uncounted.  The Cranelift rerun
-        // below prints what the event prints, so this run stays silent.
-        let mut marks = marked.then(|| self.ir.dataflow_dirty.borrow().clone());
-        let mute = crate::output_buffer::Mute::begin();
-        let outcome = match marks.as_mut() {
-            Some(m) => whole.try_dispatch_delta(ff_ptr, comb_ptr, log_ptr, m.as_mut_ptr() as isize),
-            None => whole.try_dispatch(ff_ptr, comb_ptr, log_ptr),
-        };
-        drop(mute);
-        if matches!(outcome, DispatchOutcome::NotReady) {
-            self.ir.whole_event_dispatch[1].fetch_add(1, Ordering::Relaxed);
-            if !self
-                .ir
-                .whole_event_fallback_recorded
-                .swap(true, Ordering::Relaxed)
-            {
-                residency::record_fallback("whole_event", &self.ir.name.to_string());
-            }
-            return false;
+        let before = self.ir.snapshot();
+        if !reference.run_event(event) {
+            return None;
         }
-        self.ir.whole_event_dispatch[0].fetch_add(1, Ordering::Relaxed);
-        // The committed FF effect is what `ff_commit_from_log` writes: all
-        // narrow entries first (typed stores of `width_class` bytes), then all
-        // wide entries (memcpy of `native_bytes`), last-write-wins per byte.
-        // The SAME committed value can be routed through DIFFERENT pools by
-        // different backends — a 65-128 bit FF is ONE wide entry for AOT-C /
-        // interpret but TWO narrow u64 entries for the Cranelift JIT — so we
-        // must compare the RESOLVED per-byte effect, not pool-specific entry
-        // maps, or a byte-identical commit would false-positive.  (The dual-slot
-        // "next slot" direct writes are vestigial; only the log drives commit.)
-        let committed_bytes =
-            |buf: &WriteLogBuffer, nlo: usize, nhi: usize, wlo: usize, whi: usize| {
-                let mut m: HashMap<u32, u8> = Default::default();
-                for e in &buf.narrow_entries_slice()[nlo..nhi] {
-                    let nb = (e.width_class as usize).min(8);
-                    let bytes = e.payload.to_le_bytes();
-                    for (i, &b) in bytes.iter().take(nb).enumerate() {
-                        m.insert(e.offset + i as u32, b);
-                    }
-                }
-                for e in &buf.wide_entries_slice()[wlo..whi] {
-                    let nb = (e.native_bytes as usize).min(e.payload.len());
-                    for (i, &b) in e.payload.iter().take(nb).enumerate() {
-                        m.insert(e.offset + i as u32, b);
-                    }
-                }
-                m
-            };
-        let aot_count = self.ir.write_log_buffer.narrow_count as usize;
-        let aot_wide_count = self.ir.write_log_buffer.wide_count as usize;
-        let aot_bytes = committed_bytes(
-            &self.ir.write_log_buffer,
-            count_before,
-            aot_count,
-            wide_count_before,
-            aot_wide_count,
-        );
-        // The is_ff refinement can demote an `always_ff` variable to comb, and
-        // the event path then writes it directly rather than through the log —
-        // invisible to the committed-FF compare below.
-        let aot_comb = self.ir.comb_values.to_vec();
-        if let (Some(marks), Some(df)) = (&marks, &self.ir.dataflow) {
-            self.check_event_marks(
-                df, marks, &comb_snap, &aot_comb, &ff_snap, &aot_bytes, whole,
-            );
-        }
-
-        // Restore inputs + log count, then run the Cranelift event.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ff_snap.as_ptr(),
-                self.ir.ff_values.as_ptr() as *mut u8,
-                ff_snap.len(),
-            );
-            std::ptr::copy_nonoverlapping(
-                comb_snap.as_ptr(),
-                self.ir.comb_values.as_ptr() as *mut u8,
-                comb_snap.len(),
-            );
-        }
-        self.ir.write_log_buffer.narrow_count = count_before as u32;
-        self.ir.write_log_buffer.wide_count = wide_count_before as u32;
-        if !stmts_ptr.is_null() {
-            let statements: &Vec<Statement> = unsafe { &*stmts_ptr };
-            for x in statements {
-                dispatch_stmt_fast(x, &mut self.mask_cache, &mut self.status);
-            }
-        }
-        let cr_count = self.ir.write_log_buffer.narrow_count as usize;
-        let cr_wide_count = self.ir.write_log_buffer.wide_count as usize;
-        let cr_bytes = committed_bytes(
-            &self.ir.write_log_buffer,
-            count_before,
-            cr_count,
-            wide_count_before,
-            cr_wide_count,
-        );
-
-        // Logic storage only: the gate state region at the tail (event-gate
-        // flags) is bookkeeping the AOT-C path alone keeps.
-        let logic = (self.ir.gate_state_base as usize).min(self.ir.comb_values.len());
-        let comb_diff = aot_comb[..logic]
-            .iter()
-            .zip(self.ir.comb_values[..logic].iter())
-            .filter(|(a, c)| a != c)
-            .count();
-        if comb_diff > 0 {
-            eprintln!(
-                "[aot_event_validate] DIVERGENCE module={} event={:?}: comb storage differs ({comb_diff} bytes)",
-                self.ir.name, self.last_event,
-            );
-            let mut shown = 0;
-            for (off, (a, c)) in aot_comb[..logic]
-                .iter()
-                .zip(self.ir.comb_values[..logic].iter())
-                .enumerate()
-            {
-                if a != c {
-                    eprintln!("  comb off={off:#x}: aot={a:#04x} cranelift={c:#04x}");
-                    shown += 1;
-                    if shown == 32 {
-                        eprintln!("  ... (further differing bytes suppressed)");
-                        break;
-                    }
-                }
-            }
-            panic!("AOT-C event validate divergence in comb storage (see above)");
-        }
-
-        // Backends may log different byte SETS for one committed effect: a
-        // full-width select RMW (Cranelift) re-logs untouched bytes with
-        // their old values, while a range-exact slice writer (AOT-C) logs
-        // only the slice.  Commit overlays entries onto existing storage, so
-        // compare the POST-COMMIT state rather than the logged sets.
-        let eff = |m: &HashMap<u32, u8>, off: u32| {
-            m.get(&off)
-                .copied()
-                .or_else(|| ff_snap.get(off as usize).copied())
-        };
-        let mut offs: BTreeSet<u32> = Default::default();
-        offs.extend(aot_bytes.keys());
-        offs.extend(cr_bytes.keys());
-        if offs
-            .iter()
-            .any(|&off| eff(&aot_bytes, off) != eff(&cr_bytes, off))
-        {
-            eprintln!(
-                "[aot_event_validate] DIVERGENCE module={} event={:?}: committed-FF bytes differ (aot {} bytes, cranelift {} bytes)",
-                self.ir.name,
-                self.last_event,
-                aot_bytes.len(),
-                cr_bytes.len(),
-            );
-            for off in offs {
-                let a = eff(&aot_bytes, off);
-                let c = eff(&cr_bytes, off);
-                if a != c {
-                    eprintln!("  byte off={off:#x}: aot={a:?} cranelift={c:?}");
-                }
-            }
-            panic!("AOT-C event validate divergence (see above)");
-        }
-        true
+        let after = self.event_result();
+        self.ir.restore(&before);
+        Some((before, after))
     }
 
-    /// Panics when a cell that has to rerun after the event, because it reads
-    /// or co-writes a byte the event changed, is not set in `marks`, the
-    /// dirty words the event started from plus its own marks.
-    #[allow(clippy::too_many_arguments)]
-    fn check_event_marks(
+    /// What the event just evaluated did.  FF storage is left out:
+    /// only the write log decides what it holds after the commit.
+    fn event_result(&self) -> EventResult {
+        EventResult {
+            comb: self.ir.comb_values[..self.ir.logic_len()].to_vec(),
+            committed: LogMark::default().committed(&self.ir.write_log_buffer),
+        }
+    }
+
+    /// Panics when the event that just ran from `before` did not do what the
+    /// interpreter did, or left a dataflow cell reading (or co-writing) a byte
+    /// it changed unmarked.  FF bytes count for the marks only with
+    /// `ff_marked`: otherwise the commit marks them.
+    fn check_event(
         &self,
-        df: &crate::ir::opt::dataflow::CellSpace,
-        marks: &[u64],
-        comb_before: &[u8],
-        comb_after: &[u8],
-        ff_before: &[u8],
-        ff_committed: &HashMap<u32, u8>,
-        whole: &dyn CompiledWhole,
+        event: &Event,
+        before: &Snapshot,
+        reference: &EventResult,
+        ff_marked: bool,
     ) {
-        let words = df.layout.words;
-        let mut need = vec![0u64; words];
-        let logic = (self.ir.gate_state_base as usize).min(comb_after.len());
-        for (off, (b, a)) in comb_before[..logic]
-            .iter()
-            .zip(&comb_after[..logic])
-            .enumerate()
-        {
-            if b != a {
-                crate::ir::mark_readers(&df.layout.comb_marked, &mut need, off, off + 1);
+        let compiled = self.event_result();
+        let what = format!("{} {event:?}", self.ir.name);
+        let mut differ = self.ir.report_bytes(&what, &compiled.comb, &reference.comb);
+        let value = |r: &EventResult, at: u32| {
+            r.committed
+                .get(&at)
+                .or_else(|| before.ff.get(at as usize))
+                .copied()
+        };
+        let offsets: BTreeSet<u32> = compiled
+            .committed
+            .keys()
+            .chain(reference.committed.keys())
+            .copied()
+            .collect();
+        for &at in &offsets {
+            let (a, b) = (value(&compiled, at), value(reference, at));
+            if a != b {
+                let name = self.ir.var_name_at(VarOffset::Ff(at as isize));
+                eprintln!(
+                    "[validate] {what}: ff {at:#x} {} compiled={a:02x?} interpreter={b:02x?}",
+                    name.unwrap_or_default(),
+                );
+                differ = true;
             }
         }
-        if whole.dataflow_ff_marked() {
-            for (&off, &v) in ff_committed {
-                if ff_before.get(off as usize) != Some(&v) {
-                    let off = off as usize;
-                    crate::ir::mark_readers(&df.layout.ff_marked, &mut need, off, off + 1);
+        if differ {
+            panic!("the compiled event differs from the interpreter (see above)");
+        }
+
+        let Some(df) = &self.ir.dataflow else {
+            return;
+        };
+        // Otherwise the next settle runs every cell.
+        if !self.ir.dataflow_live.get() {
+            return;
+        }
+        let mut need = vec![0u64; df.layout.words];
+        for (at, (a, b)) in before.comb.iter().zip(&compiled.comb).enumerate() {
+            if a != b {
+                crate::marks::mark_readers(&df.layout.comb_marked, &mut need, at, at + 1);
+            }
+        }
+        if ff_marked {
+            for (&at, &v) in &before.log.committed(&self.ir.write_log_buffer) {
+                let at = at as usize;
+                if before.ff.get(at) != Some(&v) {
+                    crate::marks::mark_readers(&df.layout.ff_marked, &mut need, at, at + 1);
                 }
             }
         }
-        let missing: Vec<usize> = (0..words)
-            .flat_map(|w| {
-                let lost = need[w] & !marks[w];
-                (0..64)
-                    .filter(move |b| lost >> b & 1 == 1)
-                    .map(move |b| w * 64 + b)
-            })
+        let marks = self.ir.dataflow_dirty.borrow();
+        let missing: Vec<usize> = (0..need.len() * 64)
+            .filter(|k| need[k / 64] & !marks[k / 64] & (1 << (k % 64)) != 0)
             .collect();
         if !missing.is_empty() {
             eprintln!(
-                "[aot_event_validate] MISSING MARKS module={} event={:?}: cells {:?}",
-                self.ir.name,
-                self.last_event,
+                "[validate] {what}: unmarked cells {:?}",
                 &missing[..missing.len().min(32)],
             );
-            panic!("AOT-C event validate: the event left cells it changed unmarked (see above)");
+            panic!("the event left cells it changed unmarked (see above)");
         }
     }
 
@@ -2610,11 +2098,11 @@ impl Simulator {
         self.comb_dirty = true;
         let len = crate::ir::value_size(nb, self.ir.use_4state);
         self.ir.dataflow_mark_ptr(ptr, len);
-        // An FF store from outside any event; see `invalidate_event_gates`.
+        // An FF store from outside any event; its own writer's gate may not read it.
         let ff = self.ir.ff_values.as_ptr() as usize;
         let in_ff = (ff..ff + self.ir.ff_values.len()).contains(&(ptr as usize));
         if in_ff {
-            self.invalidate_event_gates();
+            self.ir.run_every_gate();
             // Outside the arena a waveform compares the bytes anyway, which
             // is why this rides on the test above rather than its own.
             if let Some(dump) = &mut self.dump {

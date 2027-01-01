@@ -14,7 +14,7 @@ use veryl_metadata::Metadata;
 use veryl_parser::Parser;
 use veryl_parser::resource_table::{self, StrId};
 use veryl_simulator::ir::{
-    BuildSession, Config, ProtoModuleCache, build_ir_cached, clear_dataflow_cache,
+    BuildSession, Config, ModuleCache, build_ir_cached, clear_dataflow_cache,
 };
 
 // The two SoC tests share their DUT, the case cross-test DUT reuse serves;
@@ -87,9 +87,7 @@ fn criterion_benchmark(c: &mut Criterion) {
 
     let air_ir = analyze_heliodor(&root);
 
-    // `veryl test --backend cranelift` with heliodor's async-low reset. The cc
-    // backend is left out: its C compiler runs in a child process, which the
-    // CodSpeed instruments don't follow.
+    // `veryl test` with heliodor's async-low reset.
     let config = Config {
         use_jit: true,
         seed: 1,
@@ -110,7 +108,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             clear_dataflow_cache,
             |()| {
                 let session = BuildSession::new(&air_ir, &config, &tops);
-                let mut cache = ProtoModuleCache::new(&session);
+                let mut cache = ModuleCache::new(&session);
                 tops.iter()
                     .map(|&top| build_ir_cached(top, &mut cache).expect("build_ir failed"))
                     .collect::<Vec<_>>()

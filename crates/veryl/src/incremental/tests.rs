@@ -1,6 +1,7 @@
 use super::*;
 use crate::pipeline::{self, AnalyzeOptions, Diag};
 use miette::Diagnostic;
+use veryl_analyzer::ir::{Component, Ir};
 
 const SOURCE: &str =
     "module Top (data: input logic<8>, result: output logic<8>) { assign result = data >>> 1; }";
@@ -76,6 +77,42 @@ impl Project {
             export: crate::pipeline::ExportStep::None,
         };
         pipeline::analyze(&self.metadata, &self.paths, options, None, None).is_err()
+    }
+
+    /// The diagnostics of `veryl test`, and the modules it simulates
+    /// as text.
+    fn test(&self, filter: Option<&str>) -> (Vec<String>, String) {
+        Analyzer::new(&self.metadata).clear();
+        let options = AnalyzeOptions {
+            defines: &[],
+            output_intent: OutputIntent::SkipIfNativeOnly,
+            incremental: true,
+            fail_fast: true,
+            export: crate::pipeline::ExportStep::None,
+        };
+        let mut ir = Ir::default();
+        let mut output =
+            pipeline::analyze(&self.metadata, &self.paths, options, Some(&mut ir), filter).unwrap();
+        let diagnostics = output
+            .check_error
+            .related
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        let inc = output.incremental.as_mut().unwrap();
+        inc.save(&pipeline::collect_diagnosed(&output.check_error));
+
+        // With everything instantiated below.
+        let modules = ir
+            .components
+            .iter()
+            .filter(|x| {
+                matches!(x, Component::Module(x)
+                    if ["t1", "t2", "Documented"].contains(&x.name.to_string().as_str()))
+            })
+            .map(|x| x.to_string())
+            .collect();
+        (diagnostics, modules)
     }
 
     fn write(&self, name: &str, source: &str) {
@@ -233,6 +270,160 @@ fn replay_keeps_conflicts_with_types_inferred_before() {
 
     let cold = Project::with_files(&[("lib.veryl", LIB), ("top.veryl", &edited)], "");
     assert!(cold.fails());
+}
+
+/// Tests `files`, edits them to `edits` and tests again, which must find what
+/// testing the edited files from nothing does. Returns how many components
+/// the second run converted from the header alone.
+#[track_caller]
+fn check_edited_test(
+    files: &[(&str, &str)],
+    edits: &[(&str, &str)],
+    filter: Option<&str>,
+) -> usize {
+    let project = Project::with_files(files, "");
+    project.test(filter);
+    for (name, source) in edits {
+        project.write(name, source);
+    }
+    let edited = project.test(filter);
+    let stubs = unit_cache::stub_count();
+
+    let files: Vec<_> = files
+        .iter()
+        .map(|x| *edits.iter().find(|edit| edit.0 == x.0).unwrap_or(x))
+        .collect();
+    let (diagnostics, modules) = Project::with_files(&files, "").test(filter);
+    assert!(modules.contains("comb"), "{modules}");
+    assert_eq!(edited.0, diagnostics);
+    assert_eq!(edited.1, modules);
+    stubs
+}
+
+const LEAF: &str = "module Leaf (i: input logic, o: output logic) {\n    var unread: logic;\n    assign unread = i;\n    assign o = ~i;\n}\n";
+const PAIR: &str = "module Pair (i: input logic, o: output logic) {\n    var x: logic;\n    inst u: Leaf (i, o: x);\n    inst v: Leaf (i: x, o);\n}\n";
+const TEST: &str = "#[test(t1)]\nmodule t1 {\n    var i: logic;\n    var o: logic;\n    inst dut: Pair (i, o);\n    initial { i = 0; $finish(); }\n}\n";
+
+#[test]
+fn tests_read_whole_bodies_of_replayed_components() {
+    const WRAP: &str = "module Wrap (i: input logic, o: output logic) { inst u: Pair (i, o); }\n";
+    let test = TEST.replace("Pair", "Wrap");
+    let files = [
+        ("leaf.veryl", LEAF),
+        ("pair.veryl", PAIR),
+        ("test.veryl", &test),
+        ("wrap.veryl", WRAP),
+    ];
+    // Unchanged below the edit, unchanged beside it, and all unchanged.
+    let wrap = WRAP.replace("inst u: Pair (i, o);", "inst w: Pair (i, o);");
+    check_edited_test(&files, &[("wrap.veryl", &wrap)], None);
+    let leaf = LEAF.replace("~i", "i");
+    check_edited_test(&files, &[("leaf.veryl", &leaf)], None);
+    check_edited_test(&files, &[], None);
+}
+
+#[test]
+fn tests_read_whole_bodies_converted_first_outside_them() {
+    // `another` comes first and takes the header of `Pair`, whose body `t1`
+    // then reads, also below `Another` itself.
+    const ANOTHER: &str =
+        "module Another (i: input logic, o: output logic) {\n    inst u: Pair (i, o);\n}\n";
+    let files = [
+        ("another.veryl", ANOTHER),
+        ("leaf.veryl", LEAF),
+        ("pair.veryl", PAIR),
+        ("test.veryl", TEST),
+    ];
+    let edited = ANOTHER.replace("inst u", "inst w");
+    let edits = [("another.veryl", edited.as_str())];
+    assert!(check_edited_test(&files, &edits, None) > 0);
+
+    let test = TEST.replace(
+        "    initial",
+        "    var p: logic;\n    inst more: Another (i, o: p);\n    initial",
+    );
+    let files = [files[0], files[1], files[2], ("test.veryl", &test)];
+    assert!(check_edited_test(&files, &edits, None) > 0);
+}
+
+#[test]
+fn unselected_tests_do_not_ask_for_bodies() {
+    let other = TEST.replace("t1", "t2").replace("Pair", "Another");
+    let another = PAIR.replace("Pair", "Another");
+    let files = [
+        ("another.veryl", another.as_str()),
+        ("leaf.veryl", LEAF),
+        ("pair.veryl", PAIR),
+        ("test.veryl", TEST),
+        ("test_other.veryl", &other),
+    ];
+    let edited = another.replace("inst v", "inst w");
+    check_edited_test(&files, &[("another.veryl", &edited)], Some("t1"));
+    check_edited_test(&files, &[("another.veryl", &edited)], Some("t2"));
+    check_edited_test(&files, &[("another.veryl", &edited)], None);
+}
+
+#[test]
+fn documented_waveforms_read_whole_bodies() {
+    const DOCUMENTED: &str = "/// ```wavedrom,test\n/// {signal: [{name: 'i', wave: '01'}, {name: 'o', wave: '01'}]}\n/// ```\npub module Documented (i: input logic, o: output logic) {\n    inst u: Pair (i, o);\n}\n";
+    let files = [
+        ("doc.veryl", DOCUMENTED),
+        ("leaf.veryl", LEAF),
+        ("pair.veryl", PAIR),
+        // Without a test the run emits, which restores nothing.
+        (
+            "test.veryl",
+            "#[test(t2)]\nmodule t2 {\n    initial { $finish(); }\n}\n",
+        ),
+    ];
+    let edited = DOCUMENTED.replace("inst u", "inst w");
+    check_edited_test(&files, &[("doc.veryl", &edited)], None);
+}
+
+#[test]
+fn tests_report_errors_and_loops_outside_them() {
+    const OTHER: &str = "module Other (o: output logic) {\n    inst u: Pair (i: 1'b0, o);\n}\n";
+    let files = [
+        ("leaf.veryl", LEAF),
+        ("other.veryl", OTHER),
+        ("pair.veryl", PAIR),
+        ("test.veryl", TEST),
+    ];
+    let project = Project::with_files(&files, "");
+    project.test(None);
+    // The loop runs through `Pair`, whose analysis is replayed.
+    let edited = OTHER.replace("(i: 1'b0, o)", "(i: o, o)");
+    project.write("other.veryl", &edited);
+    let failure = |project: &Project| {
+        Analyzer::new(&project.metadata).clear();
+        let options = AnalyzeOptions {
+            defines: &[],
+            output_intent: OutputIntent::SkipIfNativeOnly,
+            incremental: true,
+            fail_fast: true,
+            export: crate::pipeline::ExportStep::None,
+        };
+        let mut ir = Ir::default();
+        let ir = Some(&mut ir);
+        let result = pipeline::analyze(&project.metadata, &project.paths, options, ir, None);
+        let error = result
+            .err()
+            .expect("a loop")
+            .downcast::<pipeline::CheckError>();
+        let error = error.expect("diagnostics");
+        error
+            .related
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+    };
+    let found = failure(&project);
+    let cold = Project::with_files(
+        &[files[0], ("other.veryl", &edited), files[2], files[3]],
+        "",
+    );
+    assert!(found.iter().any(|x| x.contains("loop")), "{found:?}");
+    assert_eq!(found, failure(&cold));
 }
 
 #[test]

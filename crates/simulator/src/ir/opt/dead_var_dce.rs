@@ -1,8 +1,8 @@
 //! Dead comb-Variable DCE (analyzer-level transform).
 //!
-//! Walks every pre-JIT ProtoStatement slice for a module, counts each
+//! Walks every sir::Statement slice for a module, counts each
 //! comb VarOffset's reads (local Variable expressions + child
-//! CompiledBlock `input_offsets`), and drops every full-width local
+//! TemplateCall `input_offsets`), and drops every full-width local
 //! `Assign` whose dst has zero reads.
 //!
 //! Complementary to `dup_assign_dce::dce_aggressive`:
@@ -15,29 +15,25 @@
 //!   write computed but unused).
 //!
 //! Safety:
-//! * Writes coming from a child `CompiledBlock` cannot be dropped at
-//!   this module level — we don't touch the child's compiled body, so
+//! * Writes coming from a child `TemplateCall` cannot be dropped at
+//!   this module level — the template's statements are shared, so
 //!   any Variable whose only writes are inherited is kept alive.
 //! * Partial-width writes (`Assign` with select / rhs_select,
 //!   `AssignDynamic`) target a sub-range of storage that may overlap
 //!   later full-width writes — keep them alive even if the dst's
 //!   reads count is zero.
-//! * Variables read via CompiledBlock `input_offsets` count as reads —
+//! * Variables read via TemplateCall `input_offsets` count as reads —
 //!   the child consumes them opaquely.
 //!
-//! Default ON; opt out via `VERYL_DEAD_VAR_DCE=0`.
+//! Default ON; opt out via `VERYL_SIM_OFF=dead-var`.
 
 use crate::HashSet;
-use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoSystemFunctionCall};
-use crate::ir::{ProtoExpression, ProtoStatement, VarOffset};
-use std::sync::OnceLock;
+use crate::ir::VarOffset;
+use crate::ir::sir;
+use crate::switches::Off;
 
-/// Cached `VERYL_DEAD_VAR_DCE` env probe.  Default ON; opt out by
-/// setting `VERYL_DEAD_VAR_DCE=0`.
 pub fn enabled() -> bool {
-    static EN: OnceLock<bool> = OnceLock::new();
-    !FORCE_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
-        && *EN.get_or_init(|| std::env::var("VERYL_DEAD_VAR_DCE").ok().as_deref() != Some("0"))
+    !FORCE_DISABLED.load(std::sync::atomic::Ordering::Relaxed) && !Off::DeadVar.on()
 }
 
 static FORCE_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -60,9 +56,6 @@ struct Liveness {
     /// because the partial write may overlap a later full read of
     /// a different sub-range.
     partial_writes: u32,
-    /// Writes via child `CompiledBlock.output_offsets` — not
-    /// droppable at this level.
-    inherited_writes: u32,
     /// Any kind of read.
     reads: u32,
 }
@@ -113,18 +106,16 @@ struct Census {
     /// Per dst, the `reads` and `ranges` spans of each full write
     /// `apply_counting` would drop.
     droppable: crate::HashMap<VarOffset, Vec<(u32, u32, u32, u32)>>,
-    /// Inside a `CompiledBlock`, whose writes are counted but never dropped.
-    in_compiled: bool,
     /// Fill `reads` and `droppable`; only the closure needs them.
     trace: bool,
 }
 
-fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
+fn walk_expr_reads(expr: &sir::Expression, c: &mut Census) {
     match expr {
-        ProtoExpression::HierVariable(_) => {
+        sir::Expression::HierVariable(_) => {
             unreachable!("hierarchical reference must be resolved by resolve_hier_refs first")
         }
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             dynamic_select,
             ..
@@ -138,11 +129,11 @@ fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
                 walk_expr_reads(&dyn_sel.index_expr, c);
             }
         }
-        ProtoExpression::Value { .. } => {}
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Value { .. } => {}
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             walk_expr_reads(x, c)
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             walk_expr_reads(x, c);
@@ -150,21 +141,21 @@ fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
                 walk_expr_reads(&d.index_expr, c);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children() {
                 walk_expr_reads(x, c);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             walk_expr_reads(x, c);
             walk_expr_reads(y, c);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (e, _, _) in elements {
                 walk_expr_reads(e, c);
             }
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -174,7 +165,7 @@ fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
             walk_expr_reads(true_expr, c);
             walk_expr_reads(false_expr, c);
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             base_offset,
             stride,
             index_expr,
@@ -201,22 +192,22 @@ fn walk_expr_reads(expr: &ProtoExpression, c: &mut Census) {
     }
 }
 
-fn walk_for_range(range: &ProtoForRange, c: &mut Census) {
+fn walk_for_range(range: &sir::ForRange, c: &mut Census) {
     let (start, end) = match range {
-        ProtoForRange::Forward { start, end, .. }
-        | ProtoForRange::Reverse { start, end, .. }
-        | ProtoForRange::Stepped { start, end, .. } => (start, end),
+        sir::ForRange::Forward { start, end, .. }
+        | sir::ForRange::Reverse { start, end, .. }
+        | sir::ForRange::Stepped { start, end, .. } => (start, end),
     };
     for bound in [start, end] {
-        if let ProtoForBound::Dynamic(expr) = bound {
+        if let sir::ForBound::Dynamic(expr) = bound {
             walk_expr_reads(expr, c);
         }
     }
 }
 
-fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
+fn walk_stmt_liveness(stmt: &sir::Statement, c: &mut Census) {
     match stmt {
-        ProtoStatement::Assign(x) => {
+        sir::Statement::Assign(x) => {
             let (r0, g0) = (c.reads.len() as u32, c.ranges.len() as u32);
             walk_expr_reads(&x.expr, c);
             if let Some(dyn_sel) = &x.dynamic_select {
@@ -227,13 +218,13 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 e.partial_writes = e.partial_writes.saturating_add(1);
             } else {
                 e.full_writes = e.full_writes.saturating_add(1);
-                if c.trace && !c.in_compiled {
+                if c.trace {
                     let span = (r0, c.reads.len() as u32, g0, c.ranges.len() as u32);
                     c.droppable.entry(x.dst).or_default().push(span);
                 }
             }
         }
-        ProtoStatement::AssignDynamic(x) => {
+        sir::Statement::AssignDynamic(x) => {
             walk_expr_reads(&x.dst_index_expr, c);
             walk_expr_reads(&x.expr, c);
             if let Some(dyn_sel) = &x.dynamic_select {
@@ -247,7 +238,7 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 stride: x.dst_stride,
             });
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(cond) = &x.cond {
                 walk_expr_reads(cond, c);
             }
@@ -258,7 +249,7 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 walk_stmt_liveness(s, c);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &x.arms {
                 walk_expr_reads(&arm.cond, c);
                 for s in &arm.body {
@@ -269,7 +260,7 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 walk_stmt_liveness(s, c);
             }
         }
-        ProtoStatement::For(x) => {
+        sir::Statement::For(x) => {
             // The For machinery itself writes the induction `var_offset`
             // on every iteration; mark it as a partial write so DCE
             // never drops Assigns aliasing the loop counter.  Range
@@ -281,33 +272,18 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 walk_stmt_liveness(s, c);
             }
         }
-        ProtoStatement::SequentialBlock(body) => {
+        sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
             for s in body {
                 walk_stmt_liveness(s, c);
             }
         }
-        ProtoStatement::SystemFunctionCall(x) => match x {
-            ProtoSystemFunctionCall::Display { args, .. }
-            | ProtoSystemFunctionCall::Write { args, .. } => {
-                for a in args {
-                    walk_expr_reads(a, c);
-                }
-            }
-            ProtoSystemFunctionCall::Readmemh { filename, .. } => walk_expr_reads(&filename.0, c),
-            ProtoSystemFunctionCall::Assert {
-                condition, args, ..
-            } => {
-                walk_expr_reads(condition, c);
-                for a in args {
-                    walk_expr_reads(a, c);
-                }
-            }
-            ProtoSystemFunctionCall::Finish => {}
-        },
+        sir::Statement::SystemFunctionCall(x) => {
+            x.exprs().into_iter().for_each(|e| walk_expr_reads(e, c));
+        }
         // A template class: every read counts, and every write keeps its
         // variable alive as a partial write would.
-        ProtoStatement::CompiledBlock(x) if x.hier.is_some() => {
-            let summary = &x.hier.as_ref().unwrap().summary;
+        sir::Statement::TemplateCall(x) => {
+            let summary = &x.hier.summary;
             for o in summary.comb_reads(x) {
                 let off = VarOffset::Comb(o);
                 let e = c.live.entry(off).or_default();
@@ -321,39 +297,29 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
                 e.partial_writes = e.partial_writes.saturating_add(1);
             }
         }
-        ProtoStatement::CompiledBlock(x) => {
-            let outer = std::mem::replace(&mut c.in_compiled, true);
-            for s in x.original_stmts.iter() {
-                walk_stmt_liveness(s, c);
-            }
-            c.in_compiled = outer;
-        }
-        ProtoStatement::TbMethodCall { method, .. } => {
+        sir::Statement::TbMethodCall { method, .. } => {
             for e in method.exprs() {
                 walk_expr_reads(e, c);
             }
         }
-        ProtoStatement::Break => {}
-        &ProtoStatement::HierAssign(_) => {
+        sir::Statement::Break => {}
+        &sir::Statement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
-        &ProtoStatement::HierEvents(_) => {
+        &sir::Statement::HierEvents(_) => {
             unreachable!("template events are expanded by expand_hier_events")
         }
     }
 }
 
-/// Collect the dead-droppable set: comb VarOffsets that have zero
-/// reads anywhere in `slices` and whose only writes are local
-/// full-width `Assign`s.  No-op (empty set) when the env knob is off.
 /// Hash of the DCE-relevant liveness of `slices`: the per-comb-offset read /
 /// full-write / partial-write flags plus the runtime-indexed array ranges —
-/// exactly the inputs `collect_dead_offsets` reads. Used to key the comb
+/// exactly the inputs `collect_dead_closure` reads. Used to key the comb
 /// pipeline cache on the event statements' contribution to dead-var DCE without
 /// pinning to their full content (per-test constants, `$readmemh` paths, and
 /// `$display` strings vary between tests but don't change which offsets are
 /// dead). FF offsets/ranges are excluded since dead-var DCE only drops comb.
-pub fn census_digest(slices: &[&[ProtoStatement]]) -> u64 {
+pub fn census_digest(slices: &[&[sir::Statement]]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut c = Census::default();
     for slice in slices {
@@ -370,7 +336,7 @@ pub fn census_digest(slices: &[&[ProtoStatement]]) -> u64 {
                 off.raw(),
                 l.reads != 0,
                 l.full_writes != 0,
-                l.partial_writes != 0 || l.inherited_writes != 0,
+                l.partial_writes != 0,
             )
         })
         .collect();
@@ -388,7 +354,10 @@ pub fn census_digest(slices: &[&[ProtoStatement]]) -> u64 {
     h.finish()
 }
 
-pub fn collect_dead_offsets(slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> {
+/// The comb offsets with no read anywhere in `slices` whose only writes are
+/// full-width `Assign`s.
+#[cfg(test)]
+fn collect_dead_offsets(slices: &[&[sir::Statement]]) -> HashSet<VarOffset> {
     if !enabled() {
         return HashSet::default();
     }
@@ -406,7 +375,7 @@ pub fn collect_dead_offsets(slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> 
         if s.reads != 0 {
             continue;
         }
-        if s.partial_writes != 0 || s.inherited_writes != 0 {
+        if s.partial_writes != 0 {
             continue;
         }
         if s.full_writes == 0 {
@@ -428,7 +397,7 @@ pub fn collect_dead_offsets(slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> 
 /// the set.  `protect` never does.  Equal to repeating `collect_dead_offsets`
 /// and `apply_counting` until nothing drops.
 pub fn collect_dead_closure(
-    slices: &[&[ProtoStatement]],
+    slices: &[&[sir::Statement]],
     protect: &HashSet<VarOffset>,
 ) -> HashSet<VarOffset> {
     if !enabled() {
@@ -467,7 +436,6 @@ pub fn collect_dead_closure(
         !off.is_ff()
             && s.reads == 0
             && s.partial_writes == 0
-            && s.inherited_writes == 0
             && s.full_writes != 0
             && !protect.contains(&off)
             && !ranges.iter().any(|(r, n)| *n != 0 && r.contains(off))
@@ -518,11 +486,11 @@ pub fn collect_dead_closure(
     dead
 }
 
-/// The comb half of the AOT-C localize blocklist (`VERYL_AOT_C_LOCALIZE`):
+/// The comb half of `LocalizeInfo`:
 /// runtime-indexed array ranges `(base, num, stride)` the comb list carries.
 /// A pure function of the pipeline's statements, so a shared pipeline
 /// computes it once.
-pub fn localize_comb_ranges(comb: &[ProtoStatement]) -> Vec<(isize, usize, isize)> {
+pub fn localize_comb_ranges(comb: &[sir::Statement]) -> Vec<(isize, usize, isize)> {
     let mut c = Census::default();
     for s in comb {
         walk_stmt_liveness(s, &mut c);
@@ -538,7 +506,7 @@ pub fn localize_comb_ranges(comb: &[ProtoStatement]) -> Vec<(isize, usize, isize
 /// (load-bearing across the comb→event boundary); `ranges` = the event side's
 /// runtime-indexed ranges.  The caller appends `localize_comb_ranges`.
 pub fn collect_localize_info(
-    event_slices: &[&[ProtoStatement]],
+    event_slices: &[&[sir::Statement]],
 ) -> (HashSet<VarOffset>, Vec<(isize, usize, isize)>) {
     let mut ev = Census::default();
     for slice in event_slices {
@@ -553,7 +521,7 @@ pub fn collect_localize_info(
         if off.is_ff() {
             continue;
         }
-        if l.reads != 0 || l.full_writes != 0 || l.partial_writes != 0 || l.inherited_writes != 0 {
+        if l.reads != 0 || l.full_writes != 0 || l.partial_writes != 0 {
             blocklist.insert(*off);
         }
     }
@@ -569,18 +537,18 @@ pub fn collect_localize_info(
 /// `apply_counting` over template nodes: a store leaves a template's shared
 /// statements only when its offset is dead in every instance.
 pub fn apply_to_hier_events(
-    events: &mut crate::HashMap<crate::ir::Event, Vec<ProtoStatement>>,
+    events: &mut crate::HashMap<crate::ir::Event, Vec<sir::Statement>>,
     dead: &HashSet<VarOffset>,
 ) {
     use std::sync::Arc;
     if dead.is_empty() {
         return;
     }
-    type Instances = (Arc<Vec<ProtoStatement>>, Vec<(isize, isize)>);
+    type Instances = (Arc<Vec<sir::Statement>>, Vec<(isize, isize)>);
     let mut deltas: crate::HashMap<usize, Instances> = crate::HashMap::default();
     for stmts in events.values() {
         for s in stmts {
-            if let ProtoStatement::HierEvents(h) = s {
+            if let sir::Statement::HierEvents(h) = s {
                 deltas
                     .entry(Arc::as_ptr(&h.stmts) as usize)
                     .or_insert_with(|| (Arc::clone(&h.stmts), Vec::new()))
@@ -589,7 +557,7 @@ pub fn apply_to_hier_events(
             }
         }
     }
-    let mut rebuilt: crate::HashMap<usize, Arc<Vec<ProtoStatement>>> = crate::HashMap::default();
+    let mut rebuilt: crate::HashMap<usize, Arc<Vec<sir::Statement>>> = crate::HashMap::default();
     for (key, (body, ds)) in deltas {
         let mut dsts: Vec<VarOffset> = Vec::new();
         collect_plain_dsts(&body, &mut dsts);
@@ -605,7 +573,7 @@ pub fn apply_to_hier_events(
     }
     for stmts in events.values_mut() {
         for s in stmts {
-            if let ProtoStatement::HierEvents(h) = s
+            if let sir::Statement::HierEvents(h) = s
                 && let Some(body) = rebuilt.get(&(Arc::as_ptr(&h.stmts) as usize))
             {
                 h.stmts = Arc::clone(body);
@@ -615,49 +583,50 @@ pub fn apply_to_hier_events(
 }
 
 /// The destinations `apply_counting` may drop: whole-variable assignments.
-fn collect_plain_dsts(stmts: &[ProtoStatement], out: &mut Vec<VarOffset>) {
+fn collect_plain_dsts(stmts: &[sir::Statement], out: &mut Vec<VarOffset>) {
     for s in stmts {
         match s {
-            ProtoStatement::Assign(a)
+            sir::Statement::Assign(a)
                 if a.select.is_none() && a.dynamic_select.is_none() && a.rhs_select.is_none() =>
             {
                 out.push(a.dst);
             }
-            ProtoStatement::SequentialBlock(body) => collect_plain_dsts(body, out),
-            ProtoStatement::If(x) => {
+            sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
+                collect_plain_dsts(body, out)
+            }
+            sir::Statement::If(x) => {
                 collect_plain_dsts(&x.true_side, out);
                 collect_plain_dsts(&x.false_side, out);
             }
-            ProtoStatement::Case(x) => {
+            sir::Statement::Case(x) => {
                 for arm in &x.arms {
                     collect_plain_dsts(&arm.body, out);
                 }
                 collect_plain_dsts(&x.default, out);
             }
-            ProtoStatement::For(x) => collect_plain_dsts(&x.body, out),
+            sir::Statement::For(x) => collect_plain_dsts(&x.body, out),
             _ => {}
         }
     }
 }
 
 /// Filter out every `Assign` whose dst is in `dead`.  Recurses into
-/// `If` / `For` / `SequentialBlock`.  CompiledBlock is left intact —
-/// its `func` was pre-compiled with the original offsets and can't
-/// be patched, so any `Assign` it owns stays put even when its dst
-/// looks dead at this layer.  Returns `(new_stmts, dropped_count)`
+/// `If` / `For` / `SequentialBlock`.  TemplateCall is left intact:
+/// its statements are shared by every instance, so any `Assign` it owns
+/// stays put even when its dst looks dead at this layer.  Returns `(new_stmts, dropped_count)`
 /// so callers can detect the multi-pass fixpoint.
 pub fn apply_counting(
-    stmts: Vec<ProtoStatement>,
+    stmts: Vec<sir::Statement>,
     dead: &HashSet<VarOffset>,
-) -> (Vec<ProtoStatement>, usize) {
+) -> (Vec<sir::Statement>, usize) {
     if dead.is_empty() {
         return (stmts, 0);
     }
-    let mut out: Vec<ProtoStatement> = Vec::with_capacity(stmts.len());
+    let mut out: Vec<sir::Statement> = Vec::with_capacity(stmts.len());
     let mut dropped = 0usize;
     for s in stmts {
         match s {
-            ProtoStatement::Assign(ref a)
+            sir::Statement::Assign(ref a)
                 if a.select.is_none()
                     && a.dynamic_select.is_none()
                     && a.rhs_select.is_none()
@@ -665,20 +634,20 @@ pub fn apply_counting(
             {
                 dropped += 1;
             }
-            ProtoStatement::SequentialBlock(body) => {
+            sir::Statement::SequentialBlock(body) | sir::Statement::Gated(_, body) => {
                 let (body, d) = apply_counting(body, dead);
                 dropped += d;
-                out.push(ProtoStatement::SequentialBlock(body));
+                out.push(sir::Statement::SequentialBlock(body));
             }
-            ProtoStatement::If(mut if_stmt) => {
+            sir::Statement::If(mut if_stmt) => {
                 let (ts, d1) = apply_counting(if_stmt.true_side, dead);
                 let (fs, d2) = apply_counting(if_stmt.false_side, dead);
                 dropped += d1 + d2;
                 if_stmt.true_side = ts;
                 if_stmt.false_side = fs;
-                out.push(ProtoStatement::If(if_stmt));
+                out.push(sir::Statement::If(if_stmt));
             }
-            ProtoStatement::Case(mut case_stmt) => {
+            sir::Statement::Case(mut case_stmt) => {
                 for arm in &mut case_stmt.arms {
                     let (body, d) = apply_counting(std::mem::take(&mut arm.body), dead);
                     dropped += d;
@@ -687,13 +656,13 @@ pub fn apply_counting(
                 let (default, d) = apply_counting(std::mem::take(&mut case_stmt.default), dead);
                 dropped += d;
                 case_stmt.default = default;
-                out.push(ProtoStatement::Case(case_stmt));
+                out.push(sir::Statement::Case(case_stmt));
             }
-            ProtoStatement::For(mut for_stmt) => {
+            sir::Statement::For(mut for_stmt) => {
                 let (body, d) = apply_counting(for_stmt.body, dead);
                 dropped += d;
                 for_stmt.body = body;
-                out.push(ProtoStatement::For(for_stmt));
+                out.push(sir::Statement::For(for_stmt));
             }
             other => out.push(other),
         }
@@ -704,19 +673,17 @@ pub fn apply_counting(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ExpressionContext;
-    use crate::ir::statement::ProtoAssignStatement;
     use veryl_parser::token_range::TokenRange;
 
-    fn ctx() -> ExpressionContext {
-        ExpressionContext {
+    fn ctx() -> sir::ExpressionContext {
+        sir::ExpressionContext {
             width: 8,
             signed: false,
         }
     }
 
-    fn read(off: isize) -> ProtoExpression {
-        ProtoExpression::Variable {
+    fn read(off: isize) -> sir::Expression {
+        sir::Expression::Variable {
             var_offset: VarOffset::Comb(off),
             select: None,
             dynamic_select: None,
@@ -726,8 +693,8 @@ mod tests {
         }
     }
 
-    fn assign(dst: VarOffset, expr: ProtoExpression) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
+    fn assign(dst: VarOffset, expr: sir::Expression) -> sir::Statement {
+        sir::Statement::Assign(sir::AssignStatement {
             dst,
             dst_width: 8,
             select: None,
@@ -740,12 +707,12 @@ mod tests {
         })
     }
 
-    fn comb(dst: isize, src: isize) -> ProtoStatement {
+    fn comb(dst: isize, src: isize) -> sir::Statement {
         assign(VarOffset::Comb(dst), read(src))
     }
 
     /// The fixpoint the closure stands for: one census and drop per round.
-    fn by_rounds(stmts: &[ProtoStatement], protect: &HashSet<VarOffset>) -> HashSet<VarOffset> {
+    fn by_rounds(stmts: &[sir::Statement], protect: &HashSet<VarOffset>) -> HashSet<VarOffset> {
         let mut stmts = stmts.to_vec();
         let mut union = HashSet::default();
         loop {
@@ -765,7 +732,7 @@ mod tests {
         }
     }
 
-    fn check(stmts: &[ProtoStatement], protect: &[isize], expected: &[isize]) {
+    fn check(stmts: &[sir::Statement], protect: &[isize], expected: &[isize]) {
         let protect: HashSet<VarOffset> = protect.iter().map(|&o| VarOffset::Comb(o)).collect();
         let closure = collect_dead_closure(&[stmts], &protect);
         assert_eq!(closure, by_rounds(stmts, &protect));
@@ -796,7 +763,7 @@ mod tests {
     fn a_dropped_indexed_read_frees_the_array() {
         // 48 reads the array {56, 64} at the runtime index 72 and is itself
         // unread; once it goes, the elements are unread too.
-        let indexed = ProtoExpression::DynamicVariable {
+        let indexed = sir::Expression::DynamicVariable {
             base_offset: VarOffset::Comb(56),
             stride: 8,
             element_native_bytes: 1,

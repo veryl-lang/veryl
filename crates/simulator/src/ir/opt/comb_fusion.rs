@@ -1,28 +1,23 @@
-//! Single-reader comb def inlining (`VERYL_COMB_FUSION`) — P1 of the
-//! DFG-contraction campaign (local/FUSION-DESIGN.md).
+//! Single-reader comb def inlining.
 //!
 //! A comb def read exactly once by later comb logic is folded into its
 //! reader's expression, and the def statement disappears; the freed storage
-//! becomes ghost bytes the relayout pass drops.  The statement-level
-//! equivalent of the sink→localize→gcc chain, minus the chunk boundary:
-//! statement-level inlining is backend-uniform (interp / Cranelift / AOT-C
-//! all see the contracted statements), so VALIDATE keeps working.
+//! becomes ghost bytes the relayout pass drops.  The interpreter and the
+//! native backend both see the contracted statements, so they stay comparable.
 //!
 //! The inlined expression is wrapped in `expr & ((1<<w)-1)`: storage is
 //! canonical (every store masks to the declared width), so the reader used
 //! to observe a masked value, and the wrapper preserves exactly that.  The
-//! mask costs nothing downstream — measured on the same designs, gcc folds
-//! or elides these consumer-side masks entirely (see the W2 post-mortem in
-//! the design doc).
+//! code generator elides the mask where the value is already within it.
 //!
-//! P1 stays conservative — a def is inlined only when ALL of:
+//! A def is inlined only when ALL of:
 //! - the def is a top-level bare `Assign` (no select / dynamic_select /
 //!   rhs_select), `0 < dst_width <= 64`, RHS width <= 64, and the RHS does
 //!   not read the def's own offset (a settle back-edge reads the PREVIOUS
 //!   pass's value);
 //! - the offset has exactly one comb read, appearing in a LATER top-level
 //!   statement that is a plain Assign / AssignDynamic / If / Case (never
-//!   inside For bodies — per-iteration re-evaluation — nor CompiledBlocks,
+//!   inside For bodies — per-iteration re-evaluation — nor TemplateCalls,
 //!   system calls, or TB methods, whose expressions we cannot or must not
 //!   rewrite);
 //! - the single read is a full-width scalar load (no select, no
@@ -38,22 +33,20 @@
 //! single reader loads exactly that field, and no other read of the variable
 //! overlaps it, loads it whole or indexes it at runtime.
 
-use crate::ir::big_array::BigArrayFold;
+use crate::ir::analysis::big_array::BigArrayFold;
 use crate::ir::event::Event;
-use crate::ir::expression::{ExpressionContext, ProtoExpression};
-use crate::ir::opt::lane_vector;
-use crate::ir::statement::ProtoStatement;
+use crate::ir::sir;
 use crate::ir::variable::VarOffset;
+use crate::switches::Off;
 use crate::{HashMap, HashSet};
 use veryl_analyzer::ir::Op;
 use veryl_analyzer::value::Value;
 
-/// Default-on for 2-state storage; `VERYL_COMB_FUSION=0` opts out.
+/// Default-on for 2-state storage; `VERYL_SIM_OFF=comb-fusion` opts out.
 pub fn enabled(use_4state: bool) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !use_4state
         && !FORCE_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
-        && *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION").as_deref() != Ok("0"))
+        && !Off::CombFusion.on()
 }
 
 /// Set by [`force_disable`]; latches on and is never cleared, so the answer
@@ -66,30 +59,6 @@ pub fn force_disable() {
     FORCE_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Also inline a def of one static bit-field into the single reader of exactly
-/// that field.  Default-on; `VERYL_COMB_FUSION_SEL=0` leaves it out.
-pub fn sel_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_SEL").as_deref() != Ok("0"))
-}
-
-/// Least share of the comb statements the field-def inliner must retire for
-/// its list to be adopted: below it, a list that reorders differently from
-/// the baseline's retires too little to justify the change.
-const SEL_MIN_RETIRED: f64 = 0.20;
-
-/// Whether the field-def inliner's list is adopted over the baseline's, from
-/// the segment count of each one's cone reorder (`None`: not reordered).  More
-/// segments is taken as a more fragmented schedule, a static proxy for a
-/// costlier one.
-pub(crate) fn adopt_field_defs(
-    n_sel: Option<usize>,
-    n_base: Option<usize>,
-    retired_frac: f64,
-) -> bool {
-    n_sel.unwrap_or(usize::MAX) <= n_base.unwrap_or(usize::MAX) && retired_frac >= SEL_MIN_RETIRED
-}
-
 /// Every comb read in an expression and the bits it takes.  `Whole` is an
 /// unselected load; `Dyn` a runtime index or a dynamic base, which may touch
 /// any field.  A `Range` is `plain` when it loads the field unsigned at its
@@ -100,9 +69,9 @@ enum ReadSel {
     Dyn,
 }
 
-fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
+fn collect_reads_expr(e: &sir::Expression, out: &mut Vec<(isize, ReadSel)>) {
     match e {
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select,
             dynamic_select,
@@ -131,11 +100,11 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
                 collect_reads_expr(&ds.index_expr, out);
             }
         }
-        ProtoExpression::Value { .. } => {}
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Value { .. } => {}
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             collect_reads_expr(x, out)
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             collect_reads_expr(x, out);
@@ -143,21 +112,21 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
                 collect_reads_expr(&d.index_expr, out);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children() {
                 collect_reads_expr(x, out);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             collect_reads_expr(x, out);
             collect_reads_expr(y, out);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 collect_reads_expr(x, out);
             }
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -167,7 +136,7 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
             collect_reads_expr(true_expr, out);
             collect_reads_expr(false_expr, out);
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             base_offset,
             index_expr,
             dynamic_select,
@@ -181,22 +150,22 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
                 collect_reads_expr(&ds.index_expr, out);
             }
         }
-        ProtoExpression::HierVariable(_) => {}
+        sir::Expression::HierVariable(_) => {}
     }
 }
 
 /// The reads of a top-level statement.  `None` for a shape this census does
 /// not model, which disqualifies the candidate.
-fn collect_reads_stmt(s: &ProtoStatement) -> Option<Vec<(isize, ReadSel)>> {
+fn collect_reads_stmt(s: &sir::Statement) -> Option<Vec<(isize, ReadSel)>> {
     let mut out = Vec::new();
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             collect_reads_expr(&a.expr, &mut out);
             if let Some(ds) = &a.dynamic_select {
                 collect_reads_expr(&ds.index_expr, &mut out);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &x.cond {
                 collect_reads_expr(c, &mut out);
             }
@@ -220,7 +189,7 @@ type RangeWrites = HashMap<isize, Vec<(usize, Option<Range>)>>;
 /// Reads of `off` taking exactly `sel` inside one statement, and reads of
 /// `off` that overlap `sel` without being it (which disqualify the def).
 fn count_sel_reads(
-    e: &ProtoExpression,
+    e: &sir::Expression,
     off: isize,
     sel: (usize, usize),
     exact: &mut usize,
@@ -244,10 +213,10 @@ fn count_sel_reads(
 /// Substitute the first read of `off[sel]`.  Mirrors `replace_read`, matching
 /// a static bit-field load of exactly `sel` instead of a full-width one.
 fn replace_sel_read(
-    e: &mut ProtoExpression,
+    e: &mut sir::Expression,
     off: isize,
     sel: (usize, usize),
-    repl: &mut Option<ProtoExpression>,
+    repl: &mut Option<sir::Expression>,
 ) -> bool {
     if repl.is_none() {
         return true;
@@ -255,7 +224,7 @@ fn replace_sel_read(
     let w = sel.0 - sel.1 + 1;
     let is_target = matches!(
         e,
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select: Some(r),
             dynamic_select: None,
@@ -272,12 +241,12 @@ fn replace_sel_read(
         return true;
     }
     match e {
-        ProtoExpression::Variable { dynamic_select, .. } => {
+        sir::Expression::Variable { dynamic_select, .. } => {
             if let Some(d) = dynamic_select {
                 replace_sel_read(&mut d.index_expr, off, sel, repl);
             }
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             index_expr,
             dynamic_select,
             ..
@@ -287,10 +256,10 @@ fn replace_sel_read(
                 replace_sel_read(&mut d.index_expr, off, sel, repl);
             }
         }
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             replace_sel_read(x, off, sel, repl);
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             replace_sel_read(x, off, sel, repl);
@@ -298,21 +267,21 @@ fn replace_sel_read(
                 replace_sel_read(&mut d.index_expr, off, sel, repl);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children_mut() {
                 replace_sel_read(x, off, sel, repl);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             replace_sel_read(x, off, sel, repl);
             replace_sel_read(y, off, sel, repl);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 replace_sel_read(x, off, sel, repl);
             }
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -322,26 +291,26 @@ fn replace_sel_read(
             replace_sel_read(true_expr, off, sel, repl);
             replace_sel_read(false_expr, off, sel, repl);
         }
-        ProtoExpression::Value { .. } | ProtoExpression::HierVariable(_) => {}
+        sir::Expression::Value { .. } | sir::Expression::HierVariable(_) => {}
     }
     repl.is_none()
 }
 
 fn count_sel_reads_stmt(
-    s: &ProtoStatement,
+    s: &sir::Statement,
     off: isize,
     sel: (usize, usize),
     exact: &mut usize,
     bad: &mut usize,
 ) {
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             count_sel_reads(&a.expr, off, sel, exact, bad);
             if let Some(d) = &a.dynamic_select {
                 count_sel_reads(&d.index_expr, off, sel, exact, bad);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &x.cond {
                 count_sel_reads(c, off, sel, exact, bad);
             }
@@ -354,19 +323,19 @@ fn count_sel_reads_stmt(
 }
 
 fn replace_sel_read_stmt(
-    s: &mut ProtoStatement,
+    s: &mut sir::Statement,
     off: isize,
     sel: (usize, usize),
-    repl: &mut Option<ProtoExpression>,
+    repl: &mut Option<sir::Expression>,
 ) -> bool {
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             replace_sel_read(&mut a.expr, off, sel, repl);
             if let Some(d) = &mut a.dynamic_select {
                 replace_sel_read(&mut d.index_expr, off, sel, repl);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &mut x.cond {
                 replace_sel_read(c, off, sel, repl);
             }
@@ -379,66 +348,25 @@ fn replace_sel_read_stmt(
     repl.is_none()
 }
 
-fn diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_DIAG").as_deref() == Ok("1"))
-}
-
-/// `VERYL_COMB_FUSION_LIMIT=N`: stop after N inlines (bisection debug aid).
-fn limit() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_COMB_FUSION_LIMIT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(usize::MAX)
-    })
-}
-
-/// `VERYL_COMB_FUSION_CHEAP_KEEP`: bisect aid — duplicate into the readers
-/// but keep the def (no retire), separating "a hidden reader sees the
-/// retired storage" from "the duplicated read itself changes the value".
-/// `1` keeps every def, `last` keeps only the LIMIT_DUP-th (isolate one
-/// retire).
-fn cheap_keep(v: Option<&str>, is_last: bool) -> bool {
-    match v {
-        Some("1") => true,
-        Some("last") => is_last,
-        _ => false,
-    }
-}
-
-/// `VERYL_COMB_FUSION_LIMIT_DUP=N`: cap the duplication pass alone
-/// (bisection debug aid; defaults to the shared limit).
-fn limit_dup() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_COMB_FUSION_LIMIT_DUP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(limit)
-    })
-}
-
 /// A reader statement whose expressions we may rewrite.  `For` is excluded
 /// (the body re-evaluates per iteration), and everything opaque
-/// (CompiledBlock, system calls, TB methods, sequential blocks) is too.
-fn rewritable_reader(s: &ProtoStatement) -> bool {
+/// (TemplateCall, system calls, TB methods, sequential blocks) is too.
+fn rewritable_reader(s: &sir::Statement) -> bool {
     matches!(
         s,
-        ProtoStatement::Assign(_)
-            | ProtoStatement::AssignDynamic(_)
-            | ProtoStatement::If(_)
-            | ProtoStatement::Case(_)
+        sir::Statement::Assign(_)
+            | sir::Statement::AssignDynamic(_)
+            | sir::Statement::If(_)
+            | sir::Statement::Case(_)
     )
 }
 
 /// Count full-width scalar reads of `off` in the expression tree, and reads
 /// of any other shape (selected / dynamic-selected / index positions all
 /// count as `other`, which vetoes inlining).
-fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut usize) {
+fn count_reads(e: &sir::Expression, off: isize, full: &mut usize, other: &mut usize) {
     match e {
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select,
             dynamic_select,
@@ -466,7 +394,7 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             base_offset,
             index_expr,
             dynamic_select,
@@ -480,10 +408,10 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             count_reads(x, off, full, other)
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             count_reads(x, off, full, other);
@@ -491,16 +419,16 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children() {
                 count_reads(x, off, full, other);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             count_reads(x, off, full, other);
             count_reads(y, off, full, other);
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -510,31 +438,31 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
             count_reads(true_expr, off, full, other);
             count_reads(false_expr, off, full, other);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 count_reads(x, off, full, other);
             }
         }
-        ProtoExpression::Value { .. } | ProtoExpression::HierVariable(_) => {}
+        sir::Expression::Value { .. } | sir::Expression::HierVariable(_) => {}
     }
 }
 
-fn count_reads_stmt(s: &ProtoStatement, off: isize, full: &mut usize, other: &mut usize) {
+fn count_reads_stmt(s: &sir::Statement, off: isize, full: &mut usize, other: &mut usize) {
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             count_reads(&a.expr, off, full, other);
             if let Some(d) = &a.dynamic_select {
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoStatement::AssignDynamic(a) => {
+        sir::Statement::AssignDynamic(a) => {
             count_reads(&a.dst_index_expr, off, full, other);
             count_reads(&a.expr, off, full, other);
             if let Some(d) = &a.dynamic_select {
                 count_reads(&d.index_expr, off, full, other);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &x.cond {
                 count_reads(c, off, full, other);
             }
@@ -542,7 +470,7 @@ fn count_reads_stmt(s: &ProtoStatement, off: isize, full: &mut usize, other: &mu
                 count_reads_stmt(t, off, full, other);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &x.arms {
                 count_reads(&arm.cond, off, full, other);
                 for t in &arm.body {
@@ -560,13 +488,13 @@ fn count_reads_stmt(s: &ProtoStatement, off: isize, full: &mut usize, other: &mu
 
 /// Replace the single full-width read of `off` with `repl`.  Returns true
 /// when the substitution happened (exactly one is expected by construction).
-fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpression>) -> bool {
+fn replace_read(e: &mut sir::Expression, off: isize, repl: &mut Option<sir::Expression>) -> bool {
     if repl.is_none() {
         return true;
     }
     let is_target = matches!(
         e,
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select: None,
             dynamic_select: None,
@@ -582,12 +510,12 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
         return true;
     }
     match e {
-        ProtoExpression::Variable { dynamic_select, .. } => {
+        sir::Expression::Variable { dynamic_select, .. } => {
             if let Some(d) = dynamic_select {
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             index_expr,
             dynamic_select,
             ..
@@ -597,10 +525,10 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             replace_read(x, off, repl);
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             replace_read(x, off, repl);
@@ -608,16 +536,16 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children_mut() {
                 replace_read(x, off, repl);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             replace_read(x, off, repl);
             replace_read(y, off, repl);
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -627,36 +555,36 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
             replace_read(true_expr, off, repl);
             replace_read(false_expr, off, repl);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 replace_read(x, off, repl);
             }
         }
-        ProtoExpression::Value { .. } | ProtoExpression::HierVariable(_) => {}
+        sir::Expression::Value { .. } | sir::Expression::HierVariable(_) => {}
     }
     repl.is_none()
 }
 
 fn replace_read_stmt(
-    s: &mut ProtoStatement,
+    s: &mut sir::Statement,
     off: isize,
-    repl: &mut Option<ProtoExpression>,
+    repl: &mut Option<sir::Expression>,
 ) -> bool {
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             replace_read(&mut a.expr, off, repl);
             if let Some(d) = &mut a.dynamic_select {
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoStatement::AssignDynamic(a) => {
+        sir::Statement::AssignDynamic(a) => {
             replace_read(&mut a.dst_index_expr, off, repl);
             replace_read(&mut a.expr, off, repl);
             if let Some(d) = &mut a.dynamic_select {
                 replace_read(&mut d.index_expr, off, repl);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &mut x.cond {
                 replace_read(c, off, repl);
             }
@@ -664,7 +592,7 @@ fn replace_read_stmt(
                 replace_read_stmt(t, off, repl);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &mut x.arms {
                 replace_read(&mut arm.cond, off, repl);
                 for t in &mut arm.body {
@@ -683,81 +611,40 @@ fn replace_read_stmt(
 /// Wrap the moved RHS so the reader observes exactly the canonical value the
 /// store used to produce: `expr & ((1<<w)-1)`.  Full 64-bit defs need no
 /// wrapper (the store never masked either).
-fn canonical_wrap(expr: ProtoExpression, w: usize) -> ProtoExpression {
+fn canonical_wrap(expr: sir::Expression, w: usize) -> sir::Expression {
     if w >= 64 {
         return expr;
     }
     let mask = (1u64 << w) - 1;
-    ProtoExpression::Binary {
+    sir::Expression::Binary {
         x: Box::new(expr),
         op: Op::BitAnd,
-        y: Box::new(ProtoExpression::Value {
+        y: Box::new(sir::Expression::Value {
             value: Value::new(mask, w, false),
             width: w,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: w,
                 signed: false,
             },
         }),
         width: w,
-        expr_context: ExpressionContext {
+        expr_context: sir::ExpressionContext {
             width: w,
             signed: false,
         },
     }
 }
 
-/// `VERYL_COMB_FUSION_COALESCE=0` opts the field-store coalescing out while
-/// keeping the single-reader inlining (per-stage A/B lever).
-fn coalesce_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_COALESCE").as_deref() != Ok("0"))
-}
-
-/// Take a destination wider than a word one 64-bit word at a time
-/// (`VERYL_COMB_FUSION_WORD_COALESCE=0` opts out).  Fusing it whole makes one
-/// concat as wide as the variable, which forces the multi-word paths and
-/// measured sim_s +32%; per word the fused store is an ordinary word-sized
-/// value, and a word assembled bit by bit becomes a single store the lane
-/// merge can then collapse.
-fn word_coalesce_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_WORD_COALESCE").as_deref() != Ok("0"))
-}
-
-/// Cheap multi-reader duplication: ON by default (`VERYL_COMB_FUSION_CHEAP=0`
-/// opts out).  The long-run miscompile that had parked this stage was rooted
-/// in the compact (base+last) dependency gather hiding dynamic reads of an
-/// array's MIDDLE elements from the read census — fixed by switching the
-/// census and the position-independence gathers to the expanded form.
-/// Measured after the fix (alternating x3, full workloads): sim_s -4.7% and
-/// -3.7% on the two reference CPU cores.
-fn cheap_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if cfg!(test) {
-        // Re-read per call so unit tests can toggle the knob.
-        return std::env::var("VERYL_COMB_FUSION_CHEAP").as_deref() != Ok("0");
-    }
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_CHEAP").as_deref() != Ok("0"))
-}
-
-/// `VERYL_COMB_FUSION_CSE=0` opts the common-subexpression collapse out
-/// (per-stage A/B lever).
-fn cse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_CSE").as_deref() != Ok("0"))
-}
-
 /// A multi-reader RHS worth recomputing at every use instead of storing and
 /// loading: constants, canonical full variable loads, and static selects
 /// (one load+shift+mask, at most what the retired load cost).  Everything
 /// here is canonical, so no wrap is needed when it fits the def width.
-fn cheap_rhs(e: &ProtoExpression) -> bool {
+fn cheap_rhs(e: &sir::Expression) -> bool {
     match e {
         // A signed leaf is not portable: the store sign-extends it (or the
         // reader's wider context would re-sign what was an unsigned read).
-        ProtoExpression::Value { value, .. } => !value.signed(),
-        ProtoExpression::Variable {
+        sir::Expression::Value { value, .. } => !value.signed(),
+        sir::Expression::Variable {
             dynamic_select: None,
             select,
             width,
@@ -771,10 +658,10 @@ fn cheap_rhs(e: &ProtoExpression) -> bool {
 
 /// Replace EVERY full-width read of `off` with a clone of `template`.
 /// Returns the number of replacements.
-fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpression) -> usize {
+fn replace_all_reads(e: &mut sir::Expression, off: isize, template: &sir::Expression) -> usize {
     let is_target = matches!(
         e,
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             select: None,
             dynamic_select: None,
@@ -791,12 +678,12 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
     }
     let mut nrep = 0;
     match e {
-        ProtoExpression::Variable { dynamic_select, .. } => {
+        sir::Expression::Variable { dynamic_select, .. } => {
             if let Some(d) = dynamic_select {
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             index_expr,
             dynamic_select,
             ..
@@ -806,10 +693,10 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
             nrep += replace_all_reads(x, off, template)
         }
-        ProtoExpression::StringBytes {
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
             nrep += replace_all_reads(x, off, template);
@@ -817,16 +704,16 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children_mut() {
                 nrep += replace_all_reads(x, off, template);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
+        sir::Expression::Binary { x, y, .. } => {
             nrep += replace_all_reads(x, off, template);
             nrep += replace_all_reads(y, off, template);
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
@@ -836,33 +723,33 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
             nrep += replace_all_reads(true_expr, off, template);
             nrep += replace_all_reads(false_expr, off, template);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
                 nrep += replace_all_reads(x, off, template);
             }
         }
-        ProtoExpression::Value { .. } | ProtoExpression::HierVariable(_) => {}
+        sir::Expression::Value { .. } | sir::Expression::HierVariable(_) => {}
     }
     nrep
 }
 
-fn replace_all_reads_stmt(s: &mut ProtoStatement, off: isize, template: &ProtoExpression) -> usize {
+fn replace_all_reads_stmt(s: &mut sir::Statement, off: isize, template: &sir::Expression) -> usize {
     let mut nrep = 0;
     match s {
-        ProtoStatement::Assign(a) => {
+        sir::Statement::Assign(a) => {
             nrep += replace_all_reads(&mut a.expr, off, template);
             if let Some(d) = &mut a.dynamic_select {
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoStatement::AssignDynamic(a) => {
+        sir::Statement::AssignDynamic(a) => {
             nrep += replace_all_reads(&mut a.dst_index_expr, off, template);
             nrep += replace_all_reads(&mut a.expr, off, template);
             if let Some(d) = &mut a.dynamic_select {
                 nrep += replace_all_reads(&mut d.index_expr, off, template);
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &mut x.cond {
                 nrep += replace_all_reads(c, off, template);
             }
@@ -870,7 +757,7 @@ fn replace_all_reads_stmt(s: &mut ProtoStatement, off: isize, template: &ProtoEx
                 nrep += replace_all_reads_stmt(t, off, template);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &mut x.arms {
                 nrep += replace_all_reads(&mut arm.cond, off, template);
                 for t in &mut arm.body {
@@ -886,122 +773,6 @@ fn replace_all_reads_stmt(s: &mut ProtoStatement, off: isize, template: &ProtoEx
     nrep
 }
 
-/// Collapse identical non-trivial RHS shapes into a copy of the first def:
-/// `x = E; ... y = E;` → `y = x;` when every input of `E` and `x` itself are
-/// untouched over `(i, j]`.  The copy then feeds the cheap duplication /
-/// single-reader inlining downstream.  Identity is a double structural hash
-/// (`ProtoExpression` has `Hash` but no `Eq`; two independent seeds make a
-/// collision astronomically unlikely, and a false positive would only fuse
-/// two expressions that hash equal twice).
-fn collapse_common_rhs(stmts: &mut [ProtoStatement]) -> usize {
-    use std::hash::{Hash, Hasher};
-    let fold = BigArrayFold::from_statements(stmts.iter());
-    let mut write_idxs: HashMap<isize, Vec<usize>> = HashMap::default();
-    {
-        let mut ins: Vec<VarOffset> = vec![];
-        let mut outs: Vec<VarOffset> = vec![];
-        for (i, s) in stmts.iter().enumerate() {
-            ins.clear();
-            outs.clear();
-            s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-            for off in outs.drain(..) {
-                if let VarOffset::Comb(o) = off {
-                    write_idxs.entry(o).or_default().push(i);
-                }
-            }
-        }
-    }
-    let any_write_in = |o: isize, lo: usize, hi_incl: usize| -> bool {
-        write_idxs.get(&o).is_some_and(|v| {
-            let p = v.partition_point(|&x| x <= lo);
-            v.get(p).is_some_and(|&x| x <= hi_incl)
-        })
-    };
-    // (h1, h2) -> (def idx, dst offset, width) of the first occurrence.
-    let mut seen: HashMap<(u64, u64), (usize, isize, usize)> = HashMap::default();
-    let mut collapsed = 0usize;
-    let mut ins: Vec<VarOffset> = vec![];
-    let mut outs: Vec<VarOffset> = vec![];
-    // Index loop: the body re-borrows stmts[j] mutably on a hit.
-    #[allow(clippy::needless_range_loop)]
-    for j in 0..stmts.len() {
-        let ProtoStatement::Assign(a) = &stmts[j] else {
-            continue;
-        };
-        let VarOffset::Comb(dst) = a.dst else {
-            continue;
-        };
-        // `write_idxs` is array-wide for a folded element, so the window check
-        // below could not tell a rewrite of THIS element from a neighbour's.
-        if fold.covers(a.dst) {
-            continue;
-        }
-        if a.select.is_some()
-            || a.dynamic_select.is_some()
-            || a.rhs_select.is_some()
-            || a.dst_width == 0
-            || a.dst_width > 64
-            || a.expr.width() > 64
-            || cheap_rhs(&a.expr)
-        {
-            continue;
-        }
-        let key = {
-            let mut h1 = std::collections::hash_map::DefaultHasher::new();
-            a.expr.hash(&mut h1);
-            let mut h2 = std::collections::hash_map::DefaultHasher::new();
-            0xa5a5_5a5a_u64.hash(&mut h2);
-            a.expr.hash(&mut h2);
-            (h1.finish(), h2.finish())
-        };
-        match seen.get(&key) {
-            Some(&(i, x, w)) if w == a.dst_width && x != dst => {
-                // Inputs of E (gathered from the LATER def — identical shape)
-                // and the first dst must be untouched over (i, j].
-                ins.clear();
-                outs.clear();
-                stmts[j].gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-                // E reading x is a settle back-edge: statement i itself
-                // rewrites x between the two evaluations, and the window
-                // check below starts past i.
-                let stable = !ins.contains(&VarOffset::Comb(x))
-                    && !any_write_in(x, i, j)
-                    && ins.iter().all(|off| match off {
-                        VarOffset::Comb(io) => !any_write_in(*io, i, j),
-                        VarOffset::Ff(_) => true,
-                    });
-                if stable {
-                    let w = a.dst_width;
-                    let ProtoStatement::Assign(a) = &mut stmts[j] else {
-                        unreachable!()
-                    };
-                    a.expr = ProtoExpression::Variable {
-                        var_offset: VarOffset::Comb(x),
-                        select: None,
-                        dynamic_select: None,
-                        width: w,
-                        var_full_width: w,
-                        expr_context: ExpressionContext {
-                            width: w,
-                            signed: false,
-                        },
-                    };
-                    collapsed += 1;
-                } else {
-                    // Window broken: the later occurrence becomes the new
-                    // canonical def for subsequent duplicates.
-                    seen.insert(key, (j, dst, a.dst_width));
-                }
-            }
-            Some(_) => {}
-            None => {
-                seen.insert(key, (j, dst, a.dst_width));
-            }
-        }
-    }
-    collapsed
-}
-
 /// Coalesce disjoint static field stores that fully define a destination
 /// word into one whole-width concat assignment.
 ///
@@ -1010,7 +781,7 @@ fn collapse_common_rhs(stmts: &mut [ProtoStatement]) -> usize {
 /// Unlike the single-reader inlining, the destination's storage keeps its
 /// exact value (full coverage means the old word contributes nothing), so
 /// external visibility poses no constraint.
-fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>, usize) {
+fn coalesce_field_stores(mut stmts: Vec<sir::Statement>) -> (Vec<sir::Statement>, usize) {
     let n = stmts.len();
     let fold = BigArrayFold::from_statements(stmts.iter());
     // Group top-level static-select stores by destination offset.
@@ -1021,7 +792,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
     }
     let mut groups: HashMap<isize, Group> = HashMap::default();
     for (i, s) in stmts.iter().enumerate() {
-        if let ProtoStatement::Assign(a) = s
+        if let sir::Statement::Assign(a) = s
             && let VarOffset::Comb(o) = a.dst
         {
             let g = groups.entry(o).or_insert(Group {
@@ -1035,9 +806,8 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
             // always masks it (it returns the expression bare at 64), which is
             // what stops a dirty RHS from leaking past the part's own width.
             let word_ok = a.dst_width <= 64
-                || (word_coalesce_enabled()
-                    && a.select
-                        .is_some_and(|(hi, lo)| hi.max(lo) - hi.min(lo) < 64));
+                || a.select
+                    .is_some_and(|(hi, lo)| hi.max(lo) - hi.min(lo) < 64);
             if a.select.is_some()
                 && a.dynamic_select.is_none()
                 && a.rhs_select.is_none()
@@ -1090,7 +860,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
     let mut deleted = vec![false; n];
     // Keyed by the group's last statement index, whose place they take —
     // a wide destination lands several.
-    let mut extra: HashMap<usize, Vec<ProtoStatement>> = HashMap::default();
+    let mut extra: HashMap<usize, Vec<sir::Statement>> = HashMap::default();
     let mut e_ins: Vec<VarOffset> = vec![];
     let mut e_outs: Vec<VarOffset> = vec![];
     let mut group_offs: Vec<isize> = groups.keys().copied().collect();
@@ -1103,7 +873,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
         // Disjoint ranges covering [0, w) exactly.
         let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(g.idxs.len());
         for &i in &g.idxs {
-            let ProtoStatement::Assign(a) = &stmts[i] else {
+            let sir::Statement::Assign(a) = &stmts[i] else {
                 unreachable!()
             };
             let (hi, lo) = a.select.unwrap();
@@ -1160,8 +930,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
 
         // A bit-select store CLIPS its RHS to the field, but the interpreter
         // inserts a concat element as-is — an unmasked dirty RHS would leak
-        // into neighbouring fields.  gcc folds the mask away on the AOT-C
-        // side.
+        // into neighbouring fields.
         //
         // Partial coverage fuses too: every uncovered bit range becomes a
         // static select read of the destination itself — the fused statement
@@ -1170,16 +939,16 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
         // checks above guarantee nothing else touches the destination across
         // the group, so the self-read observes the pre-group value exactly
         // like each original store's RMW did.
-        let old_bits = |hi: usize, lo: usize| -> (Box<ProtoExpression>, usize, usize) {
+        let old_bits = |hi: usize, lo: usize| -> (Box<sir::Expression>, usize, usize) {
             let ew = hi - lo + 1;
             (
-                Box::new(ProtoExpression::Variable {
+                Box::new(sir::Expression::Variable {
                     var_offset: VarOffset::Comb(o),
                     select: Some((hi, lo)),
                     dynamic_select: None,
                     width: ew,
                     var_full_width: g.w,
-                    expr_context: ExpressionContext {
+                    expr_context: sir::ExpressionContext {
                         width: ew,
                         signed: false,
                     },
@@ -1217,7 +986,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
         if slices.is_empty() {
             continue;
         }
-        let ProtoStatement::Assign(last_a) = &stmts[last] else {
+        let sir::Statement::Assign(last_a) = &stmts[last] else {
             unreachable!()
         };
         let (dst, ff_cur, comb_direct, token) = (
@@ -1226,10 +995,10 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
             last_a.comb_direct,
             last_a.token,
         );
-        let mut stores: Vec<ProtoStatement> = Vec::with_capacity(slices.len());
+        let mut stores: Vec<sir::Statement> = Vec::with_capacity(slices.len());
         for &(shi, slo) in &slices {
             let sw = shi - slo + 1;
-            let mut elements: Vec<(Box<ProtoExpression>, usize, usize)> = Vec::new();
+            let mut elements: Vec<(Box<sir::Expression>, usize, usize)> = Vec::new();
             let mut cursor = shi + 1; // exclusive upper edge of the uncovered scan
             for &(lo, hi, i) in ranges
                 .iter()
@@ -1242,7 +1011,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
                 if phi + 1 < cursor {
                     elements.push(old_bits(cursor - 1, phi + 1));
                 }
-                let ProtoStatement::Assign(a) = &mut stmts[i] else {
+                let sir::Statement::Assign(a) = &mut stmts[i] else {
                     unreachable!()
                 };
                 // A straddler's RHS is consumed by two slices — clone it and
@@ -1253,10 +1022,10 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
                 } else {
                     std::mem::replace(
                         &mut a.expr,
-                        ProtoExpression::Value {
+                        sir::Expression::Value {
                             value: Value::new(0, 1, false),
                             width: 1,
-                            expr_context: ExpressionContext {
+                            expr_context: sir::ExpressionContext {
                                 width: 1,
                                 signed: false,
                             },
@@ -1272,19 +1041,19 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
                     // `(plo-lo) + pw <= ew`, so bits of a dirty RHS at or above
                     // `ew` never pass the mask — the part stays canonical.
                     let shifted = if plo > lo {
-                        ProtoExpression::Binary {
+                        sir::Expression::Binary {
                             x: Box::new(expr),
                             op: Op::LogicShiftR,
-                            y: Box::new(ProtoExpression::Value {
+                            y: Box::new(sir::Expression::Value {
                                 value: Value::new((plo - lo) as u64, 32, false),
                                 width: 32,
-                                expr_context: ExpressionContext {
+                                expr_context: sir::ExpressionContext {
                                     width: 32,
                                     signed: false,
                                 },
                             }),
                             width: ew,
-                            expr_context: ExpressionContext {
+                            expr_context: sir::ExpressionContext {
                                 width: ew,
                                 signed: false,
                             },
@@ -1300,34 +1069,24 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
             if cursor > slo {
                 elements.push(old_bits(cursor - 1, slo));
             }
-            stores.push(ProtoStatement::Assign(
-                crate::ir::statement::ProtoAssignStatement {
-                    dst,
-                    dst_width: g.w,
-                    select: (g.w > 64).then_some((shi, slo)),
-                    dynamic_select: None,
-                    rhs_select: None,
-                    expr: ProtoExpression::Concatenation {
-                        elements,
+            stores.push(sir::Statement::Assign(sir::AssignStatement {
+                dst,
+                dst_width: g.w,
+                select: (g.w > 64).then_some((shi, slo)),
+                dynamic_select: None,
+                rhs_select: None,
+                expr: sir::Expression::Concatenation {
+                    elements,
+                    width: sw,
+                    expr_context: sir::ExpressionContext {
                         width: sw,
-                        expr_context: ExpressionContext {
-                            width: sw,
-                            signed: false,
-                        },
+                        signed: false,
                     },
-                    dst_ff_current_offset: ff_cur,
-                    comb_direct,
-                    token,
                 },
-            ));
-        }
-        if diag() {
-            eprintln!(
-                "[comb_fusion] coalesced group: off={o:#x} w={} fields={} stores={} span=[{first},{last}]",
-                g.w,
-                g.idxs.len(),
-                stores.len(),
-            );
+                dst_ff_current_offset: ff_cur,
+                comb_direct,
+                token,
+            }));
         }
         extra.insert(last, stores);
         for &(lo, _, i) in &ranges {
@@ -1358,17 +1117,15 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
 /// DCE protect, external connects, derived-clock candidates).
 ///
 /// Returns the contracted statements plus the offsets whose defs were
-/// consumed: their storage is never written again, so anything comparing
-/// raw buffer contents (the dual-run checker) must skip them.
-/// `sel`: also run the field-def inliner.  The caller decides, because the two
-/// statement lists are judged against each other by the cone plans they lead
-/// to (see `adopt_field_defs`).
+/// consumed: their storage is not written again, or a field of it is not, so
+/// anything comparing raw buffer contents (the dual-run checker) must skip
+/// them.  Last come the
+/// offsets whose value readers hold though a def of them stays.
 pub fn inline_single_readers(
-    mut stmts: Vec<ProtoStatement>,
-    events: &HashMap<Event, Vec<ProtoStatement>>,
+    mut stmts: Vec<sir::Statement>,
+    events: &HashMap<Event, Vec<sir::Statement>>,
     externals_extra: &HashSet<VarOffset>,
-    sel: bool,
-) -> (Vec<ProtoStatement>, Vec<isize>) {
+) -> (Vec<sir::Statement>, Vec<isize>, Vec<isize>) {
     // Folds this pass's own view of the very large arrays; the event walk
     // below sees the same offsets the comb statements do.
     let fold = BigArrayFold::from_statements(stmts.iter().chain(events.values().flatten()));
@@ -1411,31 +1168,10 @@ pub fn inline_single_readers(
         }
     }
 
-    // Bit-lane structure recovery runs around the coalescing; see
-    // `lane_vector` for why that order.
     let mut fused_offsets: Vec<isize> = Vec::new();
-    let folded = if lane_vector::fold_enabled() {
-        lane_vector::transpose_fold(&mut stmts, &fold, &externals, &mut fused_offsets)
-    } else {
-        0
-    };
-    let coalesced = if coalesce_enabled() {
-        let (out, fused) = coalesce_field_stores(stmts);
-        stmts = out;
-        fused
-    } else {
-        0
-    };
-    let laned = if lane_vector::merge_enabled() {
-        lane_vector::lane_merge(&mut stmts)
-    } else {
-        0
-    };
-    let collapsed = if cse_enabled() {
-        collapse_common_rhs(&mut stmts)
-    } else {
-        0
-    };
+    let mut copied: Vec<isize> = Vec::new();
+    let (out, _) = coalesce_field_stores(stmts);
+    stmts = out;
 
     // -- pass 1: reads / writes / opacity over the top-level statements.
     struct ReadInfo {
@@ -1482,13 +1218,6 @@ pub fn inline_single_readers(
 
     let n = stmts.len();
     let mut deleted = vec![false; n];
-    let mut inlined = 0usize;
-    let (mut veto_shape, mut veto_reader, mut veto_redef, mut veto_ext) = (0usize, 0, 0, 0);
-    // veto_shape sub-classification (diag only): why a comb Assign fell out
-    // of the single-reader candidate shape.
-    let (mut vs_sel_def, mut vs_wide, mut vs_multi, mut vs_no_fwd_reader, mut vs_partial_read) =
-        (0usize, 0, 0, 0, 0);
-    let (mut vs_rhs_sel, mut vs_sext, mut vs_dyn_mismatch) = (0usize, 0, 0);
     let mut e_ins: Vec<VarOffset> = vec![];
     let mut e_outs: Vec<VarOffset> = vec![];
 
@@ -1496,8 +1225,7 @@ pub fn inline_single_readers(
     //    the RHS (see `cheap_rhs`) and the def retires when externally
     //    invisible.  All readers must qualify (no partial application),
     //    each windowed like the single-reader path, READER ITSELF INCLUDED.
-    let mut duplicated = 0usize;
-    if cheap_enabled() {
+    {
         let window_has_write =
             |writes: &HashMap<isize, Vec<usize>>, o: isize, lo: usize, hi: usize| -> bool {
                 writes.get(&o).is_some_and(|v| {
@@ -1506,11 +1234,8 @@ pub fn inline_single_readers(
                 })
             };
         for i in 0..n {
-            if duplicated >= limit_dup() {
-                break;
-            }
             let Some((o, w)) = (match &stmts[i] {
-                ProtoStatement::Assign(a)
+                sir::Statement::Assign(a)
                     if a.select.is_none()
                         && a.dynamic_select.is_none()
                         && a.rhs_select.is_none()
@@ -1555,7 +1280,6 @@ pub fn inline_single_readers(
                     })
             });
             if !all_ok {
-                veto_redef += 1;
                 continue;
             }
             // The full-load count must equal the gather-based read count:
@@ -1567,41 +1291,9 @@ pub fn inline_single_readers(
                 count_reads_stmt(&stmts[r], o, &mut tf, &mut to);
             }
             if to != 0 || tf == 0 || tf != reads[&o].count {
-                veto_shape += 1;
-                vs_dyn_mismatch += 1;
                 continue;
             }
-            if diag() && duplicated + 1 == limit_dup() {
-                eprintln!(
-                    "[comb_fusion] LAST dup #{n}: off={o:#x} w={w} def stmt[{i}] = {:?}",
-                    stmts[i],
-                    n = duplicated + 1,
-                );
-                for &r in &readers {
-                    eprintln!("[comb_fusion] dup reader stmt[{r}] = {:?}", stmts[r]);
-                }
-                // The position-independence window in full: every writer of
-                // every template input, so a (i, r] intruder is visible.
-                for off in &e_ins {
-                    if let VarOffset::Comb(io) = off {
-                        eprintln!(
-                            "[comb_fusion] dup input off={io:#x} comb writers={:?} \
-                             readers={:?}",
-                            writes.get(io),
-                            reads.get(io).map(|ri| &ri.readers),
-                        );
-                    } else {
-                        eprintln!("[comb_fusion] dup input {off:?} (ff)");
-                    }
-                }
-                eprintln!(
-                    "[comb_fusion] dup dst off={o:#x} all writers={:?} externals={} opaque={}",
-                    writes.get(&o),
-                    externals.contains(&o),
-                    opaque_read.contains(&o),
-                );
-            }
-            let ProtoStatement::Assign(a) = &stmts[i] else {
+            let sir::Statement::Assign(a) = &stmts[i] else {
                 unreachable!()
             };
             let template = if a.expr.width() <= w {
@@ -1617,17 +1309,12 @@ pub fn inline_single_readers(
                 total, tf,
                 "cheap duplication replaced a different read count"
             );
-            let keep = cheap_keep(
-                std::env::var("VERYL_COMB_FUSION_CHEAP_KEEP")
-                    .ok()
-                    .as_deref(),
-                duplicated + 1 == limit_dup(),
-            );
-            if !keep && !externals.contains(&o) && !opaque_read.contains(&o) {
+            if !externals.contains(&o) && !opaque_read.contains(&o) {
                 deleted[i] = true;
                 fused_offsets.push(o);
+            } else {
+                copied.push(o);
             }
-            duplicated += 1;
             // The template's reads now occur at every reader's position.
             let last = readers.last().copied().unwrap_or(0);
             for off in &e_ins {
@@ -1655,12 +1342,9 @@ pub fn inline_single_readers(
     //    with it when the reader is itself inlined later (its RHS is
     //    re-gathered fresh).
     for i in 0..n {
-        if inlined >= limit() {
-            break;
-        }
         // Candidate shape.
         let Some((o, w, r_idx)) = (match &stmts[i] {
-            ProtoStatement::Assign(a)
+            sir::Statement::Assign(a)
                 if a.select.is_none()
                     && a.dynamic_select.is_none()
                     && a.rhs_select.is_none()
@@ -1678,11 +1362,7 @@ pub fn inline_single_readers(
             {
                 match a.dst {
                     VarOffset::Comb(o) => {
-                        if externals.contains(&o) {
-                            veto_ext += 1;
-                            None
-                        } else if opaque_read.contains(&o) {
-                            veto_reader += 1;
+                        if externals.contains(&o) || opaque_read.contains(&o) {
                             None
                         } else {
                             match reads.get(&o) {
@@ -1698,53 +1378,15 @@ pub fn inline_single_readers(
             }
             _ => None,
         }) else {
-            if let ProtoStatement::Assign(a) = &stmts[i]
-                && !a.dst.is_ff()
-            {
-                // Already counted as ext/reader inside the candidate match —
-                // do not double-count them into the shape buckets.
-                let counted_elsewhere = matches!(a.dst, VarOffset::Comb(o)
-                    if a.select.is_none()
-                        && a.dynamic_select.is_none()
-                        && a.rhs_select.is_none()
-                        && a.dst_width > 0
-                        && a.dst_width <= 64
-                        && a.expr.width() > 0
-                        && a.expr.width() <= 64
-                        && !a.expr.is_signed_store_leaf()
-                        && (externals.contains(&o) || opaque_read.contains(&o)));
-                if !counted_elsewhere {
-                    veto_shape += 1;
-                    if a.select.is_some() || a.dynamic_select.is_some() {
-                        vs_sel_def += 1;
-                    } else if a.rhs_select.is_some() {
-                        vs_rhs_sel += 1;
-                    } else if a.dst_width > 64 || a.expr.width() > 64 {
-                        vs_wide += 1;
-                    } else if a.expr.is_signed_store_leaf() {
-                        vs_sext += 1;
-                    } else if let VarOffset::Comb(o) = a.dst {
-                        match reads.get(&o) {
-                            Some(ri) if ri.count > 1 => vs_multi += 1,
-                            _ => vs_no_fwd_reader += 1,
-                        }
-                    } else {
-                        vs_no_fwd_reader += 1;
-                    }
-                }
-            }
             continue;
         };
         if deleted[r_idx] || !rewritable_reader(&stmts[r_idx]) {
-            veto_reader += 1;
             continue;
         }
         // The single read must be a full-width scalar load.
         let (mut full, mut other) = (0usize, 0usize);
         count_reads_stmt(&stmts[r_idx], o, &mut full, &mut other);
         if full != 1 || other != 0 {
-            veto_shape += 1;
-            vs_partial_read += 1;
             continue;
         }
         // Position independence: nothing between def and reader — nor the
@@ -1780,28 +1422,19 @@ pub fn inline_single_readers(
             }
         }
         if self_read || redef || window_has_write(o, i, r_idx + 1) {
-            veto_redef += 1;
             continue;
         }
 
-        if diag() && inlined + 1 == limit() {
-            eprintln!(
-                "[comb_fusion] LAST inline #{n}: off={o:#x} w={w} def stmt[{i}] = {:?}",
-                stmts[i],
-                n = inlined + 1,
-            );
-            eprintln!("[comb_fusion] reader stmt[{r_idx}] = {:?}", stmts[r_idx],);
-        }
         // Commit: move the RHS into the reader, canonically masked.
-        let ProtoStatement::Assign(a) = &mut stmts[i] else {
+        let sir::Statement::Assign(a) = &mut stmts[i] else {
             unreachable!()
         };
         let expr = std::mem::replace(
             &mut a.expr,
-            ProtoExpression::Value {
+            sir::Expression::Value {
                 value: Value::new(0, 1, false),
                 width: 1,
-                expr_context: ExpressionContext {
+                expr_context: sir::ExpressionContext {
                     width: 1,
                     signed: false,
                 },
@@ -1814,7 +1447,6 @@ pub fn inline_single_readers(
         debug_assert!(done, "single-reader read not found at substitution time");
         deleted[i] = true;
         fused_offsets.push(o);
-        inlined += 1;
         // The moved expression's reads now occur at the reader's position;
         // keep `last_reader` fresh for later single-reader decisions.
         for off in &e_ins {
@@ -1831,8 +1463,7 @@ pub fn inline_single_readers(
     //    static bit-field (`y[i] = e`).  The scalar path requires
     //    `select.is_none()`, so a net assigned field by field stays
     //    materialised as a read-modify-write into its packed word.
-    let mut inlined_sel = 0usize;
-    if sel {
+    {
         // A read that is not a static range (a whole load, a runtime index, a
         // shape this census does not model) poisons the offset: it may consume
         // any field.  So does a read the expanded gather sees and the census
@@ -1878,7 +1509,7 @@ pub fn inline_single_readers(
             let v = sel_writes.entry(*o).or_default();
             for &j in idxs {
                 let r = match &stmts[j] {
-                    ProtoStatement::Assign(a)
+                    sir::Statement::Assign(a)
                         if a.dst == VarOffset::Comb(*o) && a.dynamic_select.is_none() =>
                     {
                         a.select
@@ -1890,13 +1521,10 @@ pub fn inline_single_readers(
         }
         let overlaps = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 && b.1 <= a.0;
         for i in 0..n {
-            if inlined + inlined_sel >= limit() {
-                break;
-            }
             if deleted[i] {
                 continue;
             }
-            let ProtoStatement::Assign(a) = &stmts[i] else {
+            let sir::Statement::Assign(a) = &stmts[i] else {
                 continue;
             };
             let (Some(r), None, None) = (a.select, a.dynamic_select.as_ref(), a.rhs_select) else {
@@ -1963,15 +1591,15 @@ pub fn inline_single_readers(
             if blocked {
                 continue;
             }
-            let ProtoStatement::Assign(a) = &mut stmts[i] else {
+            let sir::Statement::Assign(a) = &mut stmts[i] else {
                 unreachable!()
             };
             let expr = std::mem::replace(
                 &mut a.expr,
-                ProtoExpression::Value {
+                sir::Expression::Value {
                     value: Value::new(0, 1, false),
                     width: 1,
-                    expr_context: ExpressionContext {
+                    expr_context: sir::ExpressionContext {
                         width: 1,
                         signed: false,
                     },
@@ -1983,80 +1611,18 @@ pub fn inline_single_readers(
                     false,
                     "single-reader field read not found at substitution time"
                 );
-                let ProtoStatement::Assign(a) = &mut stmts[i] else {
+                let sir::Statement::Assign(a) = &mut stmts[i] else {
                     unreachable!()
                 };
                 a.expr = repl.take().unwrap();
                 continue;
             }
             deleted[i] = true;
-            // The word's other fields keep their writers, so its storage is not
-            // retired.
-            inlined_sel += 1;
+            fused_offsets.push(o);
         }
     }
 
-    if diag() {
-        eprintln!(
-            "[comb_fusion] stmts={} folded={} coalesced={} laned={} cse={} dup={} inlined={} veto: shape={} reader={} redef={} external={}",
-            n,
-            folded,
-            coalesced,
-            laned,
-            collapsed,
-            duplicated,
-            inlined,
-            veto_shape,
-            veto_reader,
-            veto_redef,
-            veto_ext,
-        );
-        eprintln!(
-            "[comb_fusion] shape breakdown: store_sel={vs_sel_def} rhs_sel={vs_rhs_sel} wide={vs_wide} sext={vs_sext} multi_reader={vs_multi} no_fwd_reader={vs_no_fwd_reader} partial_read={vs_partial_read} dyn_mismatch={vs_dyn_mismatch}",
-        );
-        // Field-store census: group size per destination (how many static
-        // select stores hit the same comb offset) and that offset's reader
-        // count — decides bare-RMW normalization vs group fusion.
-        {
-            use std::collections::HashMap as Map;
-            let mut groups: Map<isize, usize> = Map::new();
-            let mut narrow = 0usize;
-            let mut wide_sel = 0usize;
-            for s in stmts.iter() {
-                if let ProtoStatement::Assign(a) = s
-                    && a.select.is_some()
-                    && a.dynamic_select.is_none()
-                    && let VarOffset::Comb(o) = a.dst
-                {
-                    *groups.entry(o).or_default() += 1;
-                    if a.dst_width <= 64 {
-                        narrow += 1;
-                    } else {
-                        wide_sel += 1;
-                    }
-                }
-            }
-            let mut size_hist: Map<usize, usize> = Map::new();
-            let mut single_dst_single_reader = 0usize;
-            let mut single_dst_multi_reader = 0usize;
-            for (&o, &cnt) in &groups {
-                *size_hist.entry(cnt).or_default() += 1;
-                if cnt == 1 {
-                    match reads.get(&o).map(|ri| ri.count).unwrap_or(0) {
-                        0 | 1 => single_dst_single_reader += 1,
-                        _ => single_dst_multi_reader += 1,
-                    }
-                }
-            }
-            let mut hist: Vec<_> = size_hist.into_iter().collect();
-            hist.sort();
-            eprintln!(
-                "[comb_fusion] field-store census: dsts={} narrow={narrow} wide={wide_sel} group-size-hist={hist:?} singles: reader<=1 {single_dst_single_reader} multi {single_dst_multi_reader}",
-                groups.len(),
-            );
-        }
-    }
-    let mut out = if deleted.iter().any(|&d| d) {
+    let out = if deleted.iter().any(|&d| d) {
         let mut out = Vec::with_capacity(n);
         for (i, s) in stmts.into_iter().enumerate() {
             if !deleted[i] {
@@ -2067,32 +1633,22 @@ pub fn inline_single_readers(
     } else {
         stmts
     };
-    // Substitution builds lanes the pre-inline merge never saw: a one-hot
-    // select takes its transposed-reduction shape only once its row and
-    // product variables are inlined into the output bits.
-    if lane_vector::merge_enabled() {
-        let post_laned = lane_vector::lane_merge(&mut out);
-        if diag() {
-            eprintln!("[comb_fusion] post-inline laned={post_laned}");
-        }
-    }
-    (out, fused_offsets)
+    (out, fused_offsets, copied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::statement::ProtoAssignStatement;
 
-    fn ctx(width: usize) -> ExpressionContext {
-        ExpressionContext {
+    fn ctx(width: usize) -> sir::ExpressionContext {
+        sir::ExpressionContext {
             width,
             signed: false,
         }
     }
 
-    fn var(off: isize, w: usize) -> ProtoExpression {
-        ProtoExpression::Variable {
+    fn var(off: isize, w: usize) -> sir::Expression {
+        sir::Expression::Variable {
             var_offset: VarOffset::Comb(off),
             select: None,
             dynamic_select: None,
@@ -2102,8 +1658,8 @@ mod tests {
         }
     }
 
-    fn assign(dst: isize, w: usize, expr: ProtoExpression) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
+    fn assign(dst: isize, w: usize, expr: sir::Expression) -> sir::Statement {
+        sir::Statement::Assign(sir::AssignStatement {
             dst: VarOffset::Comb(dst),
             dst_width: w,
             select: None,
@@ -2116,8 +1672,8 @@ mod tests {
         })
     }
 
-    fn binary(op: Op, x: ProtoExpression, y: ProtoExpression, w: usize) -> ProtoExpression {
-        ProtoExpression::Binary {
+    fn binary(op: Op, x: sir::Expression, y: sir::Expression, w: usize) -> sir::Expression {
+        sir::Expression::Binary {
             x: Box::new(x),
             op,
             y: Box::new(y),
@@ -2126,11 +1682,11 @@ mod tests {
         }
     }
 
-    fn run(stmts: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
-        inline_single_readers(stmts, &HashMap::default(), &HashSet::default(), true).0
+    fn run(stmts: Vec<sir::Statement>) -> Vec<sir::Statement> {
+        inline_single_readers(stmts, &HashMap::default(), &HashSet::default()).0
     }
 
-    fn reads_of(s: &ProtoStatement, off: isize) -> (usize, usize) {
+    fn reads_of(s: &sir::Statement, off: isize) -> (usize, usize) {
         let (mut f, mut o) = (0, 0);
         count_reads_stmt(s, off, &mut f, &mut o);
         (f, o)
@@ -2156,13 +1712,13 @@ mod tests {
         // The reader loads 0x0 in a signed context (sign-extends the
         // canonical storage); substituting the unsigned producer expression
         // would drop the extension.
-        let signed_read = ProtoExpression::Variable {
+        let signed_read = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x0),
             select: None,
             dynamic_select: None,
             width: 8,
             var_full_width: 8,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: 8,
                 signed: true,
             },
@@ -2178,7 +1734,7 @@ mod tests {
     fn keeps_a_def_with_a_width_mismatched_reader() {
         // A narrower bare load reinterprets the storage; it is not a
         // substitutable full-width read.
-        let narrow_read = ProtoExpression::Variable {
+        let narrow_read = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x0),
             select: None,
             dynamic_select: None,
@@ -2196,7 +1752,7 @@ mod tests {
         // index — invisible to the compact base+last gather; the expanded
         // gather must count that reader so the def survives (a retired def
         // would leave the dynamic read on stale storage).
-        let dyn_read = ProtoExpression::DynamicVariable {
+        let dyn_read = sir::Expression::DynamicVariable {
             base_offset: VarOffset::Comb(0x0),
             stride: 8,
             element_native_bytes: 8,
@@ -2224,9 +1780,9 @@ mod tests {
         // An event also writes 0x0: the comb def re-establishes the settled
         // value on top of the event's write, so it must not retire.
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
-        let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
+        let mut events: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x0, 8, var(0x200, 8))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2250,9 +1806,9 @@ mod tests {
     #[test]
     fn keeps_an_event_read_def() {
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
-        let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
+        let mut events: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, var(0x0, 8))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2261,7 +1817,7 @@ mod tests {
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
         let mut protect: HashSet<VarOffset> = HashSet::default();
         protect.insert(VarOffset::Comb(0x0));
-        let out = inline_single_readers(stmts, &HashMap::default(), &protect, true).0;
+        let out = inline_single_readers(stmts, &HashMap::default(), &protect).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2288,7 +1844,7 @@ mod tests {
 
     #[test]
     fn vetoes_a_selected_read() {
-        let sel_read = ProtoExpression::Variable {
+        let sel_read = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x0),
             select: Some((3, 0)),
             dynamic_select: None,
@@ -2302,18 +1858,17 @@ mod tests {
 
     #[test]
     fn vetoes_a_for_reader() {
-        use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoForStatement};
         let stmts = vec![
             assign(0x0, 8, var(0x100, 8)),
-            ProtoStatement::For(Box::new(ProtoForStatement {
+            sir::Statement::For(Box::new(sir::ForStatement {
                 var_offset: VarOffset::Comb(0x50),
                 var_width: 32,
                 var_native_bytes: 4,
                 var_signed: false,
                 token: veryl_parser::token_range::TokenRange::default(),
-                range: ProtoForRange::Forward {
-                    start: ProtoForBound::Const(0, true),
-                    end: ProtoForBound::Const(4, true),
+                range: sir::ForRange::Forward {
+                    start: sir::ForBound::Const(0, true),
+                    end: sir::ForBound::Const(4, true),
                     inclusive: false,
                     step: 1,
                 },
@@ -2328,8 +1883,7 @@ mod tests {
         // `x = A; if (c) { x = x | B }` reads x exactly once, but deleting
         // the init would leave x stale on the not-taken path (the
         // case-default init pattern of a reference CPU core).
-        use crate::ir::statement::ProtoIfStatement;
-        let rmw = ProtoStatement::If(ProtoIfStatement {
+        let rmw = sir::Statement::If(sir::IfStatement {
             cond: Some(var(0x200, 1)),
             true_side: vec![assign(
                 0x0,
@@ -2346,8 +1900,7 @@ mod tests {
     fn vetoes_a_reader_that_writes_an_rhs_input() {
         // The reader writes 0x100 (an input of the def) inside itself; the
         // within-statement evaluation order would become significant.
-        use crate::ir::statement::ProtoIfStatement;
-        let reader = ProtoStatement::If(ProtoIfStatement {
+        let reader = sir::Statement::If(sir::IfStatement {
             cond: Some(var(0x0, 8)),
             true_side: vec![assign(0x100, 8, var(0x108, 8))],
             false_side: vec![],
@@ -2361,9 +1914,9 @@ mod tests {
         w: usize,
         hi: usize,
         lo: usize,
-        expr: ProtoExpression,
-    ) -> ProtoStatement {
-        ProtoStatement::Assign(ProtoAssignStatement {
+        expr: sir::Expression,
+    ) -> sir::Statement {
+        sir::Statement::Assign(sir::AssignStatement {
             dst: VarOffset::Comb(dst),
             dst_width: w,
             select: Some((hi, lo)),
@@ -2387,11 +1940,11 @@ mod tests {
         let (out, fused) = coalesce_field_stores(stmts);
         assert_eq!(fused, 1);
         assert_eq!(out.len(), 2);
-        let ProtoStatement::Assign(a) = &out[0] else {
+        let sir::Statement::Assign(a) = &out[0] else {
             panic!()
         };
         assert!(a.select.is_none());
-        let ProtoExpression::Concatenation {
+        let sir::Expression::Concatenation {
             elements, width, ..
         } = &a.expr
         else {
@@ -2422,10 +1975,10 @@ mod tests {
         ];
         let (out, fused) = coalesce_field_stores(stmts);
         assert_eq!(fused, 1);
-        let ProtoStatement::Assign(a) = &out[0] else {
+        let sir::Statement::Assign(a) = &out[0] else {
             panic!()
         };
-        let ProtoExpression::Concatenation { elements, .. } = &a.expr else {
+        let sir::Expression::Concatenation { elements, .. } = &a.expr else {
             panic!()
         };
         assert_eq!(elements.len(), 2);
@@ -2435,13 +1988,13 @@ mod tests {
         let (mut f, mut o2) = (0, 0);
         count_reads(&elements[0].0, 0x110, &mut f, &mut o2);
         assert_eq!((f, o2), (1, 0));
-        let ProtoExpression::Binary {
+        let sir::Expression::Binary {
             op: Op::BitAnd, y, ..
         } = &*elements[1].0
         else {
             panic!("low element must be masked: {:?}", elements[1].0)
         };
-        let ProtoExpression::Value { value, .. } = &**y else {
+        let sir::Expression::Value { value, .. } = &**y else {
             panic!()
         };
         assert_eq!(value.payload_u64(), 0xf);
@@ -2451,13 +2004,13 @@ mod tests {
     fn coalesce_rejects_a_sign_extending_element() {
         // s (signed, 2 bits) into [7:4]: the select store sign-extends it to
         // the destination width; a concat element would not.
-        let signed_leaf = ProtoExpression::Variable {
+        let signed_leaf = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x100),
             select: None,
             dynamic_select: None,
             width: 2,
             var_full_width: 2,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: 2,
                 signed: true,
             },
@@ -2473,13 +2026,13 @@ mod tests {
     fn inline_declines_a_sign_extending_def() {
         // The full store sign-extends the bare narrow signed RHS to the def
         // width; the substituted expression would be used unextended.
-        let signed_leaf = ProtoExpression::Variable {
+        let signed_leaf = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x100),
             select: None,
             dynamic_select: None,
             width: 2,
             var_full_width: 2,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: 2,
                 signed: true,
             },
@@ -2493,7 +2046,7 @@ mod tests {
         // 0x108 is the middle element of a 3-element array; arr[idx] between
         // the two field stores reads it — invisible to the compact gather,
         // so the window index must be built from the expanded form.
-        let dyn_read = ProtoExpression::DynamicVariable {
+        let dyn_read = sir::Expression::DynamicVariable {
             base_offset: VarOffset::Comb(0x100),
             stride: 8,
             element_native_bytes: 8,
@@ -2518,7 +2071,7 @@ mod tests {
         // writers count must catch.
         let stmts = vec![
             assign_sel(0x0, 8, 3, 0, var(0x100, 4)),
-            ProtoStatement::If(crate::ir::statement::ProtoIfStatement {
+            sir::Statement::If(sir::IfStatement {
                 cond: Some(var(0x200, 1)),
                 true_side: vec![assign(0x0, 8, var(0x208, 8))],
                 false_side: vec![],
@@ -2548,11 +2101,11 @@ mod tests {
         let (out, fused) = coalesce_field_stores(stmts);
         assert_eq!(fused, 1);
         assert_eq!(out.len(), 1);
-        let ProtoStatement::Assign(a) = &out[0] else {
+        let sir::Statement::Assign(a) = &out[0] else {
             panic!()
         };
         assert!(a.select.is_none());
-        let ProtoExpression::Concatenation {
+        let sir::Expression::Concatenation {
             elements, width, ..
         } = &a.expr
         else {
@@ -2561,7 +2114,7 @@ mod tests {
         assert_eq!(*width, 8);
         assert_eq!(elements.len(), 3);
         // The top element is the old bit 7 of the destination itself.
-        let ProtoExpression::Variable {
+        let sir::Expression::Variable {
             var_offset, select, ..
         } = &*elements[0].0
         else {
@@ -2590,7 +2143,7 @@ mod tests {
         // A vector written bit by bit becomes one store per word, not one
         // concat as wide as the vector.
         let w = 130;
-        let stmts: Vec<ProtoStatement> = (0..w)
+        let stmts: Vec<sir::Statement> = (0..w)
             .map(|b| assign_sel(0x0, w, b, b, var(0x100 + b as isize * 8, 1)))
             .collect();
         let (out, fused) = coalesce_field_stores(stmts);
@@ -2599,10 +2152,10 @@ mod tests {
         let mut seen: Vec<(Option<(usize, usize)>, usize)> = out
             .iter()
             .map(|s| {
-                let ProtoStatement::Assign(a) = s else {
+                let sir::Statement::Assign(a) = s else {
                     panic!("expected an Assign")
                 };
-                let ProtoExpression::Concatenation { elements, .. } = &a.expr else {
+                let sir::Expression::Concatenation { elements, .. } = &a.expr else {
                     panic!("expected a concatenation")
                 };
                 assert_eq!(a.dst_width, w);
@@ -2634,7 +2187,7 @@ mod tests {
         let mut words: Vec<Option<(usize, usize)>> = out
             .iter()
             .map(|s| match s {
-                ProtoStatement::Assign(a) => a.select,
+                sir::Statement::Assign(a) => a.select,
                 _ => panic!("expected an Assign"),
             })
             .collect();
@@ -2663,10 +2216,10 @@ mod tests {
         let mut seen: Vec<StoreShape> = out
             .iter()
             .map(|s| {
-                let ProtoStatement::Assign(a) = s else {
+                let sir::Statement::Assign(a) = s else {
                     panic!("expected an Assign")
                 };
-                let ProtoExpression::Concatenation { elements, .. } = &a.expr else {
+                let sir::Expression::Concatenation { elements, .. } = &a.expr else {
                     panic!("expected a concatenation")
                 };
                 assert_eq!(a.dst_width, 96);
@@ -2687,21 +2240,21 @@ mod tests {
         let word1 = out
             .iter()
             .find_map(|s| match s {
-                ProtoStatement::Assign(a) if a.select == Some((95, 64)) => Some(a),
+                sir::Statement::Assign(a) if a.select == Some((95, 64)) => Some(a),
                 _ => None,
             })
             .unwrap();
-        let ProtoExpression::Concatenation { elements, .. } = &word1.expr else {
+        let sir::Expression::Concatenation { elements, .. } = &word1.expr else {
             unreachable!()
         };
         // elements[1] is `(rhs >> 4) & 0x3f`
-        let ProtoExpression::Binary {
+        let sir::Expression::Binary {
             op: Op::BitAnd, x, ..
         } = elements[1].0.as_ref()
         else {
             panic!("straddler part must be masked")
         };
-        let ProtoExpression::Binary {
+        let sir::Expression::Binary {
             op: Op::LogicShiftR,
             y,
             ..
@@ -2709,7 +2262,7 @@ mod tests {
         else {
             panic!("straddler high part must be shifted")
         };
-        let ProtoExpression::Value { value, .. } = y.as_ref() else {
+        let sir::Expression::Value { value, .. } = y.as_ref() else {
             panic!("shift amount must be a constant")
         };
         assert_eq!(value.to_usize(), Some(4));
@@ -2804,7 +2357,7 @@ mod tests {
         ];
         let mut protect: HashSet<VarOffset> = HashSet::default();
         protect.insert(VarOffset::Comb(0x0));
-        let (out, _) = inline_single_readers(stmts, &HashMap::default(), &protect, true);
+        let (out, ..) = inline_single_readers(stmts, &HashMap::default(), &protect);
         // The def survives (external), but both readers now read 0x100.
         assert_eq!(out.len(), 3);
         assert_eq!(reads_of(&out[1], 0x0), (0, 0));
@@ -2839,68 +2392,22 @@ mod tests {
         let out = run(stmts);
         assert!(
             out.iter()
-                .any(|s| matches!(s, ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x0))),
+                .any(|s| matches!(s, sir::Statement::Assign(a) if a.dst == VarOffset::Comb(0x0))),
             "expensive def must keep its store"
         );
-    }
-
-    #[test]
-    fn cse_vetoes_a_back_edge_first_def() {
-        // x = x + a (settle back-edge): statement i rewrites its own input,
-        // so the later identical RHS evaluates differently.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x0, 8), var(0x100, 8), 8)),
-            assign(0x8, 8, binary(Op::Add, var(0x0, 8), var(0x100, 8), 8)),
-        ];
-        let mut s2 = stmts.clone();
-        assert_eq!(collapse_common_rhs(&mut s2), 0);
-    }
-
-    #[test]
-    fn cse_vetoes_when_the_first_dst_is_rewritten_between() {
-        // A third statement rewrites the first copy's dst inside the span.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x0, 8, var(0x110, 8)), // rewrites 0x0
-            assign(0x8, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-        ];
-        let mut s2 = stmts.clone();
-        assert_eq!(collapse_common_rhs(&mut s2), 0);
-    }
-
-    #[test]
-    fn cse_runs_inside_the_pass() {
-        // End-to-end through run(): the collapsed copy then feeds P1/P2 and
-        // the pass output carries no duplicate Add.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x8, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x10, 8, var(0x0, 8)),
-            assign(0x18, 8, var(0x8, 8)),
-        ];
-        let out = run(stmts);
-        let adds: usize = out
-            .iter()
-            .map(|s| {
-                let (mut f, mut o2) = (0, 0);
-                count_reads_stmt(s, 0x108, &mut f, &mut o2);
-                f + o2
-            })
-            .sum();
-        assert_eq!(adds, 1, "one evaluation of the shared RHS: {out:?}");
     }
 
     #[test]
     fn cheap_duplication_declines_a_signed_source() {
         // A bare signed leaf sign-extends at the store (or re-signs in the
         // reader's wider context); it must not be duplicated.
-        let signed_leaf = ProtoExpression::Variable {
+        let signed_leaf = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x100),
             select: None,
             dynamic_select: None,
             width: 8,
             var_full_width: 8,
-            expr_context: ExpressionContext {
+            expr_context: sir::ExpressionContext {
                 width: 8,
                 signed: true,
             },
@@ -2917,12 +2424,12 @@ mod tests {
     fn cheap_duplication_takes_a_constant_and_a_static_select() {
         // The other two cheap shapes: an unsigned constant and a static
         // select both duplicate into their readers.
-        let konst = ProtoExpression::Value {
+        let konst = sir::Expression::Value {
             value: Value::new(0x5a, 8, false),
             width: 8,
             expr_context: ctx(8),
         };
-        let sel = ProtoExpression::Variable {
+        let sel = sir::Expression::Variable {
             var_offset: VarOffset::Comb(0x100),
             select: Some((11, 4)),
             dynamic_select: None,
@@ -2941,49 +2448,13 @@ mod tests {
     }
 
     #[test]
-    fn cse_collapses_identical_rhs_into_a_copy() {
-        // Two identical ands: the second becomes `= first_dst`, then the
-        // cheap duplication folds its reader through.
-        let e1 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let e2 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let stmts = vec![
-            assign(0x0, 8, e1),
-            assign(0x8, 8, e2),
-            assign(0x10, 8, binary(Op::BitOr, var(0x0, 8), var(0x8, 8), 8)),
-        ];
-        let mut s2 = stmts;
-        let collapsed = collapse_common_rhs(&mut s2);
-        assert_eq!(collapsed, 1);
-        let ProtoStatement::Assign(a) = &s2[1] else {
-            panic!()
-        };
-        assert!(
-            matches!(&a.expr, ProtoExpression::Variable { var_offset, .. } if *var_offset == VarOffset::Comb(0x0)),
-            "second def collapses to a copy of the first: {:?}",
-            a.expr
-        );
-    }
-
-    #[test]
-    fn cse_vetoes_when_an_input_changes_between() {
-        let e1 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let e2 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let mut stmts = vec![
-            assign(0x0, 8, e1),
-            assign(0x100, 8, var(0x110, 8)),
-            assign(0x8, 8, e2),
-        ];
-        assert_eq!(collapse_common_rhs(&mut stmts), 0);
-    }
-
-    #[test]
     fn cheap_duplication_vetoes_a_dynamic_element_reader() {
         // 0x0 (w=8, one element of a 2-entry array based at 0x0 with
         // stride 8... modeled here as base 0x0) is read BOTH directly and
         // through a dynamic index.  The gather-based count sees the dynamic
         // element read; count_reads cannot.  The mismatch must veto, or the
         // retired def would leave the dynamic read on stale storage.
-        let dyn_read = ProtoExpression::DynamicVariable {
+        let dyn_read = sir::Expression::DynamicVariable {
             base_offset: VarOffset::Comb(0x0),
             stride: 8,
             element_native_bytes: 4,
@@ -3003,7 +2474,7 @@ mod tests {
         assert_eq!(out.len(), 3, "dynamic element reader must veto the dup");
         assert!(
             out.iter()
-                .any(|s| matches!(s, ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x0))),
+                .any(|s| matches!(s, sir::Statement::Assign(a) if a.dst == VarOffset::Comb(0x0))),
             "def must survive"
         );
     }
@@ -3032,24 +2503,24 @@ mod tests {
         let out = run(stmts);
         assert_eq!(out.len(), 1);
         // The reader's RHS is now And(Add(...), 0xf).
-        let ProtoStatement::Assign(a) = &out[0] else {
+        let sir::Statement::Assign(a) = &out[0] else {
             panic!()
         };
-        let ProtoExpression::Binary {
+        let sir::Expression::Binary {
             op: Op::BitAnd, y, ..
         } = &a.expr
         else {
             panic!("expected canonical mask wrapper, got {:?}", a.expr)
         };
-        let ProtoExpression::Value { value, .. } = &**y else {
+        let sir::Expression::Value { value, .. } = &**y else {
             panic!()
         };
         let Value::U64(v) = value else { panic!() };
         assert_eq!(v.payload, 0xf);
     }
 
-    fn dyn_read(base: isize, num: usize) -> ProtoExpression {
-        ProtoExpression::DynamicVariable {
+    fn dyn_read(base: isize, num: usize) -> sir::Expression {
+        sir::Expression::DynamicVariable {
             base_offset: VarOffset::Comb(base),
             stride: 8,
             element_native_bytes: 4,
@@ -3062,78 +2533,59 @@ mod tests {
         }
     }
 
-    fn var_sel(off: isize, hi: usize, lo: usize, width: usize, signed: bool) -> ProtoExpression {
-        ProtoExpression::Variable {
+    fn var_sel(off: isize, hi: usize, lo: usize, width: usize, signed: bool) -> sir::Expression {
+        sir::Expression::Variable {
             var_offset: VarOffset::Comb(off),
             select: Some((hi, lo)),
             dynamic_select: None,
             width,
             var_full_width: 8,
-            expr_context: ExpressionContext { width, signed },
+            expr_context: sir::ExpressionContext { width, signed },
         }
     }
 
-    fn run_sel(stmts: Vec<ProtoStatement>, sel: bool) -> Vec<ProtoStatement> {
-        inline_single_readers(stmts, &HashMap::default(), &HashSet::default(), sel).0
-    }
-
-    fn field_def() -> ProtoStatement {
+    fn field_def() -> sir::Statement {
         assign_sel(0x0, 8, 3, 0, var(0x100, 4))
     }
 
-    fn field_reader() -> ProtoStatement {
+    fn field_reader() -> sir::Statement {
         assign(0x8, 4, var_sel(0x0, 3, 0, 4, false))
     }
 
     #[test]
     fn inlines_a_field_def_into_the_reader_of_that_field() {
-        let (out, retired) = inline_single_readers(
+        let (out, retired, _) = inline_single_readers(
             vec![field_def(), field_reader()],
             &HashMap::default(),
             &HashSet::default(),
-            true,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(reads_of(&out[0], 0x0), (0, 0));
-        // The word's other fields keep their writers.
-        assert!(retired.is_empty());
-        assert_eq!(run_sel(vec![field_def(), field_reader()], false).len(), 2);
+        assert_eq!(retired, [0x0]);
     }
 
     #[test]
     fn keeps_a_field_def_another_read_overlaps() {
         let overlap = assign(0x10, 4, var_sel(0x0, 5, 2, 4, false));
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), overlap], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), field_reader(), overlap]).len(), 3);
         let whole = assign(0x10, 8, var(0x0, 8));
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), whole], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), field_reader(), whole]).len(), 3);
     }
 
     #[test]
     fn keeps_a_field_def_whose_field_is_rewritten_before_the_reader() {
         let same = assign_sel(0x0, 8, 2, 1, var(0x110, 2));
-        assert_eq!(
-            run_sel(vec![field_def(), same, field_reader()], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), same, field_reader()]).len(), 3);
         let other = assign_sel(0x0, 8, 7, 4, var(0x110, 4));
-        assert_eq!(
-            run_sel(vec![field_def(), other, field_reader()], true).len(),
-            2
-        );
+        assert_eq!(run(vec![field_def(), other, field_reader()]).len(), 2);
     }
 
     #[test]
     fn keeps_a_field_def_read_signed_or_at_another_width() {
         let signed = assign(0x8, 4, var_sel(0x0, 3, 0, 4, true));
-        assert_eq!(run_sel(vec![field_def(), signed], true).len(), 2);
+        assert_eq!(run(vec![field_def(), signed]).len(), 2);
         let wide = assign(0x8, 8, var_sel(0x0, 3, 0, 8, false));
-        assert_eq!(run_sel(vec![field_def(), wide], true).len(), 2);
+        assert_eq!(run(vec![field_def(), wide]).len(), 2);
     }
 
     #[test]
@@ -3144,14 +2596,14 @@ mod tests {
             assign(0x200, 4, var_sel(0x8, 3, 0, 4, false)),
             assign(0x208, 8, dyn_read(0x0, 3)),
         ];
-        assert_eq!(run_sel(stmts, true).len(), 3);
+        assert_eq!(run(stmts).len(), 3);
     }
 
     #[test]
     fn keeps_a_field_def_also_read_inside_a_runtime_bit_index() {
         let mut arr = dyn_read(0x110, 3);
-        if let ProtoExpression::DynamicVariable { dynamic_select, .. } = &mut arr {
-            *dynamic_select = Some(Box::new(crate::ir::expression::ProtoDynamicBitSelect {
+        if let sir::Expression::DynamicVariable { dynamic_select, .. } = &mut arr {
+            *dynamic_select = Some(Box::new(sir::DynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(var_sel(0x0, 3, 0, 4, false)),
@@ -3162,78 +2614,7 @@ mod tests {
             }));
         }
         let hidden = assign(0x10, 1, arr);
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), hidden], true).len(),
-            3
-        );
-    }
-
-    #[test]
-    fn field_defs_are_adopted_only_when_the_plan_does_not_grow() {
-        assert!(adopt_field_defs(Some(5), Some(5), 0.5));
-        assert!(adopt_field_defs(Some(4), Some(5), 0.5));
-        assert!(!adopt_field_defs(Some(6), Some(5), 0.5));
-        assert!(!adopt_field_defs(None, Some(5), 0.5));
-        assert!(adopt_field_defs(Some(5), None, 0.5));
-        assert!(!adopt_field_defs(Some(4), Some(5), SEL_MIN_RETIRED / 2.0));
-    }
-
-    #[test]
-    fn merges_the_lanes_inlining_assembles() {
-        // Eight one-bit products `p_j = a[j] & b[j]`, stored as `{p_7, .., p_0}`.
-        // Only once they are inlined does the store hold lanes to merge.
-        let mut stmts: Vec<ProtoStatement> = (0..8)
-            .map(|j| {
-                assign(
-                    0x10 + 8 * j as isize,
-                    1,
-                    binary(
-                        Op::BitAnd,
-                        var_sel(0x100, j, j, 1, false),
-                        var_sel(0x108, j, j, 1, false),
-                        1,
-                    ),
-                )
-            })
-            .collect();
-        stmts.push(assign(
-            0x200,
-            8,
-            ProtoExpression::Concatenation {
-                elements: (0..8)
-                    .rev()
-                    .map(|j| (Box::new(var(0x10 + 8 * j as isize, 1)), 1, 1))
-                    .collect(),
-                width: 8,
-                expr_context: ctx(8),
-            },
-        ));
-        let out = run(stmts);
-        assert_eq!(out.len(), 1, "{out:?}");
-        let ProtoStatement::Assign(a) = &out[0] else {
-            panic!()
-        };
-        let mut e = &a.expr;
-        while let ProtoExpression::Binary {
-            x,
-            op: Op::BitAnd,
-            y,
-            ..
-        } = e
-            && matches!(y.as_ref(), ProtoExpression::Value { .. })
-        {
-            e = x;
-        }
-        assert!(!matches!(e, ProtoExpression::Concatenation { .. }), "{e:?}");
-    }
-
-    #[test]
-    fn keep_knob_truth_table() {
-        assert!(cheap_keep(Some("1"), false));
-        assert!(cheap_keep(Some("last"), true));
-        assert!(!cheap_keep(Some("last"), false));
-        assert!(!cheap_keep(None, false));
-        assert!(!cheap_keep(Some("0"), true));
+        assert_eq!(run(vec![field_def(), field_reader(), hidden]).len(), 3);
     }
 
     #[test]
@@ -3246,13 +2627,13 @@ mod tests {
             assign(0x20, 8, var(0x8, 8)),
             assign(0x28, 8, var(0x8, 8)),
         ];
-        let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
+        let mut events: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, dyn_read(0x0, 3))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 3, "the event-read def must not retire");
         assert!(
             out.iter()
-                .any(|s| matches!(s, ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x8))),
+                .any(|s| matches!(s, sir::Statement::Assign(a) if a.dst == VarOffset::Comb(0x8))),
         );
     }
 
@@ -3260,9 +2641,9 @@ mod tests {
     fn single_reader_inline_keeps_a_def_an_event_reads_dynamically() {
         // Same hole through the single-reader path.
         let stmts = vec![assign(0x8, 8, var(0x100, 8)), assign(0x20, 8, var(0x8, 8))];
-        let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
+        let mut events: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, dyn_read(0x0, 3))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -3271,28 +2652,27 @@ mod tests {
         // An event dynamically writes the whole array: re-running the comb
         // def every settle is what clobbers the event's value, so the
         // middle element's def must stay.
-        let ev_write =
-            ProtoStatement::AssignDynamic(Box::new(crate::ir::ProtoAssignDynamicStatement {
-                dst_base: VarOffset::Comb(0x0),
-                dst_stride: 8,
-                dst_num_elements: 3,
-                dst_index_expr: var(0x300, 1),
-                dst_width: 8,
-                select: None,
-                dynamic_select: None,
-                rhs_select: None,
-                expr: var(0x308, 8),
-                dst_ff_current_base_offset: 0,
-                comb_direct: false,
-            }));
+        let ev_write = sir::Statement::AssignDynamic(Box::new(sir::AssignDynamicStatement {
+            dst_base: VarOffset::Comb(0x0),
+            dst_stride: 8,
+            dst_num_elements: 3,
+            dst_index_expr: var(0x300, 1),
+            dst_width: 8,
+            select: None,
+            dynamic_select: None,
+            rhs_select: None,
+            expr: var(0x308, 8),
+            dst_ff_current_base_offset: 0,
+            comb_direct: false,
+        }));
         let stmts = vec![
             assign(0x8, 8, var(0x100, 8)),
             assign(0x20, 8, var(0x8, 8)),
             assign(0x28, 8, var(0x8, 8)),
         ];
-        let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
+        let mut events: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
         events.insert(Event::Initial, vec![ev_write]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 3, "the event-written def must not retire");
     }
 
@@ -3310,8 +2690,8 @@ mod tests {
         assert_eq!(out.len(), 4);
         for r in [1usize, 3] {
             assert!(
-                matches!(&out[r], ProtoStatement::Assign(a)
-                    if matches!(&a.expr, ProtoExpression::Variable { var_offset, .. }
+                matches!(&out[r], sir::Statement::Assign(a)
+                    if matches!(&a.expr, sir::Expression::Variable { var_offset, .. }
                         if *var_offset == VarOffset::Comb(0x0))),
                 "reader {r} must still read the storage"
             );
@@ -3320,7 +2700,7 @@ mod tests {
 
     #[test]
     fn cheap_duplication_declines_a_signed_constant() {
-        let signed_const = ProtoExpression::Value {
+        let signed_const = sir::Expression::Value {
             value: Value::U64(veryl_analyzer::value::ValueU64 {
                 payload: 0x7f,
                 mask_xz: 0,

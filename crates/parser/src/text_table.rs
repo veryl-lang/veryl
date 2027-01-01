@@ -90,6 +90,14 @@ pub fn get(id: TextId) -> Option<TextInfo> {
     TEXT_TABLE.with(|f| f.borrow().get(id))
 }
 
+/// The text of the file at `path`.
+pub fn find(path: PathId) -> Option<TextId> {
+    TEXT_TABLE.with(|f| {
+        let f = f.borrow();
+        f.table.iter().find(|x| x.1.path == path).map(|x| *x.0)
+    })
+}
+
 /// The length of a text, without copying it as `get` does.
 pub fn text_len(id: TextId) -> Option<usize> {
     TEXT_TABLE.with(|f| f.borrow().table.get(&id).map(|x| x.text.len()))

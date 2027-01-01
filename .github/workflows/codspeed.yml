@@ -45,7 +45,7 @@ jobs:
       SCCACHE_CACHE_SIZE: "1G"
       # The simulator's cache GC runs on a background thread; keep it out of
       # the measurements.
-      VERYL_AOT_C_RETAIN_DAYS: "0"
+      VERYL_AOT_CACHE_RETAIN_DAYS: "0"
     steps:
       - uses: actions/checkout@v7.0.1
         with:

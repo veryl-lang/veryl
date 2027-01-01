@@ -9,29 +9,26 @@
 //! own and marks a dirty buffer of its own; both are folded into the
 //! simulator's afterwards.
 
-use crate::backend::{CompiledWhole, DispatchOutcome};
+use crate::backend::CompiledEvent;
 use crate::ir::Event;
-use crate::ir::module::EventAccess;
-use crate::ir::write_log::WriteLogBuffer;
+use crate::ir::analysis::event_access::EventAccess;
 use crate::sim_threads::Pool;
+use crate::switches::Diag;
+use crate::write_log::WriteLogBuffer;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `VERYL_EVENT_THREADS_DIAG=1`: why events stay in order, at build and per
+/// `VERYL_SIM_DIAG=event-threads`: why events stay in order, at build and per
 /// edge.
 pub(crate) fn diag() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("VERYL_EVENT_THREADS_DIAG").as_deref() == Ok("1")
-    });
-    *ON
+    Diag::EventThreads.on()
 }
 
 /// Why an edge ran its events in order, counted for the diagnostics.
 #[derive(Clone, Copy)]
 pub(crate) enum InOrder {
-    SettleNotReady,
     NotAllClocks,
     Unbounded,
     FewIndependent,
@@ -40,10 +37,11 @@ pub(crate) enum InOrder {
 
 /// An event that may run beside the others of its edge.
 struct Independent {
-    event: Event,
-    whole: Arc<dyn CompiledWhole>,
+    code: Arc<dyn CompiledEvent>,
     /// The dirty words its stores and pushes can mark.
     words: Vec<u32>,
+    /// The words and bits of its gates.
+    gates: Vec<(u32, u64)>,
     /// Its last run, to start the longest first.
     nanos: AtomicU64,
 }
@@ -54,13 +52,13 @@ struct Slot {
     log: Box<WriteLogBuffer>,
     dirty: Vec<u64>,
     ran: Vec<*const Independent>,
-    /// Events whose function was not ready, so ran nothing.
-    not_ready: Vec<Event>,
 }
 
 /// One edge's events handed to the threads.
 pub(crate) struct Job {
     tasks: Vec<*const Independent>,
+    /// Per task, which of its gates are to run.
+    due: Vec<Vec<(u32, u64)>>,
     slots: *const UnsafeCell<Slot>,
     ff: *const u8,
     comb: *mut u8,
@@ -80,19 +78,17 @@ impl Job {
         // SAFETY: the events and slots outlive the job, and slot `thread`
         // is this thread's alone.
         let (event, slot) = unsafe { (&*self.tasks[i], &mut *(*self.slots.add(thread)).get()) };
-        let delta = if self.marking {
-            slot.dirty.as_mut_ptr() as isize
+        slot.log.df_dirty = if self.marking {
+            for &(w, m) in &self.due[i] {
+                slot.dirty[w as usize] |= m;
+            }
+            slot.dirty.as_mut_ptr()
         } else {
-            0
+            std::ptr::null_mut()
         };
         let start = std::time::Instant::now();
         let log = &mut *slot.log as *mut WriteLogBuffer as *mut u8;
-        if let DispatchOutcome::NotReady = event
-            .whole
-            .try_dispatch_delta(self.ff, self.comb, log, delta)
-        {
-            slot.not_ready.push(event.event.clone());
-        }
+        event.code.run(self.ff, self.comb, log);
         event
             .nanos
             .store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -163,6 +159,37 @@ fn meetings(access: &[&EventAccess]) -> Vec<Option<Meet>> {
     met
 }
 
+/// The dirty words the stores and pushes of `access` can mark.
+fn marked_words(ir: &crate::ir::Ir, event: &Event, access: &EventAccess) -> Vec<u32> {
+    let mut words: Vec<u32> = Vec::new();
+    if let Some(space) = &ir.dataflow {
+        let layout = &space.layout;
+        for (table, ranges) in [
+            (&layout.comb_marked, &access.comb_writes),
+            (&layout.ff_marked, &access.ff_writes),
+        ] {
+            for &(lo, hi) in ranges {
+                crate::marks::for_each_reader(table, lo as usize, hi as usize + 1, |c| {
+                    words.push(c / 64)
+                });
+            }
+        }
+        words.extend(gate_bits(ir, event).iter().map(|g| g.0));
+        words.sort_unstable();
+        words.dedup();
+    }
+    words
+}
+
+/// The words and bits the gates of `event` look at.
+fn gate_bits(ir: &crate::ir::Ir, event: &Event) -> Vec<(u32, u64)> {
+    let (Some(space), Some(&(a, b))) = (&ir.dataflow, ir.event_gates.get(event)) else {
+        return Vec::new();
+    };
+    let at = space.layout.gates;
+    crate::marks::merge_word_masks((a..b).map(|g| (at.first + at.words + g / 64, 1 << (g % 64))))
+}
+
 pub(crate) struct EventThreads {
     independent: HashMap<Event, Independent>,
     /// Events whose accesses could not be bounded: an edge firing one runs
@@ -172,8 +199,10 @@ pub(crate) struct EventThreads {
     /// One per thread of the pool, the caller's first.
     slots: Vec<UnsafeCell<Slot>>,
     marking: bool,
+    /// How far a gate's bit is past where marks set it.
+    gate_words: u32,
     /// Edges run on threads, then per `InOrder`, for the diagnostics.
-    counts: [u64; 6],
+    counts: [u64; 5],
     #[cfg(test)]
     pub(crate) fires: u64,
 }
@@ -182,7 +211,7 @@ impl EventThreads {
     /// The independent events of `ir` on `pool`, or `None` when fewer than
     /// two are.
     pub(crate) fn new(ir: &crate::ir::Ir, pool: &'static Pool) -> Option<Self> {
-        if ir.aot_c_validate {
+        if ir.reference.is_some() {
             return None;
         }
         // An edge firing anything but clocks runs in order, so only clocks
@@ -214,7 +243,7 @@ impl EventThreads {
         let space = ir.dataflow.as_ref();
         let mut independent = HashMap::default();
         for (i, e) in events.iter().enumerate() {
-            let whole = ir.whole_events.get(*e);
+            let code = ir.event_code(e);
             let why = if access[i].effects {
                 Some("prints, stops or calls the testbench".to_string())
             } else if let Some((j, off, is_ff)) = met[i] {
@@ -228,11 +257,9 @@ impl EventThreads {
                     ir.var_name_at(at).unwrap_or_else(|| format!("{at:?}")),
                     events[j]
                 ))
-            } else if whole.is_none() {
-                Some("no whole-event function".to_string())
-            } else if space.is_some()
-                && !whole.is_some_and(|w| w.dataflow_marked() && w.dataflow_ff_marked())
-            {
+            } else if code.is_none() {
+                Some("not one function".to_string())
+            } else if space.is_some() && !code.is_some_and(|c| c.marks()) {
                 Some("does not mark its readers".to_string())
             } else {
                 None
@@ -243,29 +270,14 @@ impl EventThreads {
                     why.as_deref().unwrap_or("independent")
                 );
             }
-            if let (None, Some(whole)) = (why, whole) {
-                let mut words: Vec<u32> = Vec::new();
-                if let Some(space) = space {
-                    let layout = &space.layout;
-                    for (table, ranges) in [
-                        (&layout.comb_marked, &access[i].comb_writes),
-                        (&layout.ff_marked, &access[i].ff_writes),
-                    ] {
-                        for &(lo, hi) in ranges {
-                            crate::ir::for_each_reader(table, lo as usize, hi as usize + 1, |c| {
-                                words.push(c / 64)
-                            });
-                        }
-                    }
-                    words.sort_unstable();
-                    words.dedup();
-                }
+            if let (None, Some(code)) = (why, code) {
+                let words = marked_words(ir, e, access[i]);
                 independent.insert(
                     (*e).clone(),
                     Independent {
-                        event: (*e).clone(),
-                        whole: Arc::clone(whole),
+                        code: Arc::clone(code),
                         words,
+                        gates: gate_bits(ir, e),
                         nanos: AtomicU64::new(0),
                     },
                 );
@@ -295,20 +307,35 @@ impl EventThreads {
             pool,
             slots,
             marking: false,
-            counts: [0; 6],
+            gate_words: space.map_or(0, |s| s.layout.gates.words),
+            counts: [0; 5],
             #[cfg(test)]
             fires: 0,
         })
+    }
+
+    /// Follows `ir` to its new cells.
+    pub(crate) fn take_cells(&mut self, ir: &crate::ir::Ir) {
+        for (e, event) in &mut self.independent {
+            if let (Some(code), Some(Some(access))) = (ir.event_code(e), ir.event_access.get(e)) {
+                event.code = Arc::clone(code);
+                event.words = marked_words(ir, e, access);
+                event.gates = gate_bits(ir, e);
+            }
+        }
+        let words = ir.dataflow.as_ref().map_or(0, |s| s.layout.words);
+        for slot in &mut self.slots {
+            slot.get_mut().dirty = vec![0; words];
+        }
     }
 
     pub(crate) fn pool(&self) -> &'static Pool {
         self.pool
     }
 
-    /// Whether `event` may run beside the others now: independent, and its
-    /// function compiled.
+    /// Whether `event` may run beside the others.
     pub(crate) fn runs(&self, event: &Event) -> bool {
-        self.independent.get(event).is_some_and(|x| x.whole.ready())
+        self.independent.contains_key(event)
     }
 
     pub(crate) fn bounded(&self, event: &Event) -> bool {
@@ -320,7 +347,8 @@ impl EventThreads {
     }
 
     /// The job running `events`, all of which `runs`, against `ff`/`comb`,
-    /// marking the threads' dirty buffers when `marking`, longest first.
+    /// marking the threads' dirty buffers when there is a `dirty`, longest
+    /// first.
     ///
     /// # Safety
     /// Until [`fold`](Self::fold), the pointers stay valid and nothing but
@@ -330,7 +358,7 @@ impl EventThreads {
         events: &[Event],
         ff: *const u8,
         comb: *mut u8,
-        marking: bool,
+        dirty: Option<&[u64]>,
     ) -> Job {
         let mut tasks: Vec<*const Independent> = events
             .iter()
@@ -338,25 +366,53 @@ impl EventThreads {
             .collect();
         // SAFETY: the events live in `self.independent`.
         tasks.sort_by_key(|&t| std::cmp::Reverse(unsafe { &*t }.nanos.load(Ordering::Relaxed)));
-        self.marking = marking;
+        self.marking = dirty.is_some();
+        // A mark not turned yet makes the gate run as well.
+        let turned = |g: &(u32, u64), dirty: &[u64], words: u32| {
+            (
+                g.0,
+                g.1 & (dirty[g.0 as usize] | dirty[(g.0 - words) as usize]),
+            )
+        };
+        let due = |t: &*const Independent| -> Vec<(u32, u64)> {
+            // SAFETY: as above.
+            let gates = &unsafe { &**t }.gates;
+            let Some(dirty) = dirty else {
+                return Vec::new();
+            };
+            gates
+                .iter()
+                .map(|g| turned(g, dirty, self.gate_words))
+                .collect()
+        };
         Job {
+            due: tasks.iter().map(due).collect(),
             tasks,
             slots: self.slots.as_ptr(),
             ff,
             comb,
-            marking,
+            marking: self.marking,
         }
     }
 
-    /// Fold what the threads pushed and marked into `log` and `dirty`, and
-    /// hand back the events that ran nothing.
-    pub(crate) fn fold(&mut self, log: &mut WriteLogBuffer, dirty: &mut [u64]) -> Vec<Event> {
+    /// Fold what the threads pushed and marked into `log` and `dirty`.
+    pub(crate) fn fold(&mut self, log: &mut WriteLogBuffer, dirty: &mut [u64]) {
         #[cfg(test)]
         {
             self.fires += 1;
         }
         self.counts[0] += 1;
-        let mut not_ready = Vec::new();
+        if self.marking {
+            // Before any mark is back: a word has the gates of several events.
+            for slot in &mut self.slots {
+                for &event in &slot.get_mut().ran {
+                    // SAFETY: the events live in `self.independent`.
+                    for &(w, m) in &unsafe { &*event }.gates {
+                        dirty[w as usize] &= !m;
+                    }
+                }
+            }
+        }
         for slot in &mut self.slots {
             let slot = slot.get_mut();
             if slot.ran.is_empty() {
@@ -379,18 +435,16 @@ impl EventThreads {
                 );
             }
             slot.ran.clear();
-            not_ready.append(&mut slot.not_ready);
         }
-        not_ready
     }
 }
 
 impl Drop for EventThreads {
     fn drop(&mut self) {
         if diag() {
-            let [threads, settle, clocks, unbounded, few, busy] = self.counts;
+            let [threads, clocks, unbounded, few, busy] = self.counts;
             eprintln!(
-                "[event_threads] edges on threads {threads}, in order: settle not ready {settle}, not all clocks {clocks}, unbounded event {unbounded}, under two independent {few}, threads busy {busy}"
+                "[event_threads] edges on threads {threads}, in order: not all clocks {clocks}, unbounded event {unbounded}, under two independent {few}, threads busy {busy}"
             );
         }
     }

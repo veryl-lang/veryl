@@ -17,10 +17,6 @@ pub struct Opt {
     #[arg(long)]
     pub use_jit: bool,
     #[arg(long)]
-    pub dump_cranelift: bool,
-    #[arg(long)]
-    pub dump_asm: bool,
-    #[arg(long)]
     pub disable_ff_opt: bool,
 }
 
@@ -29,8 +25,6 @@ impl From<Opt> for Config {
         let mut ret = Self {
             use_jit: value.use_jit,
             use_4state: value.use_4state,
-            dump_cranelift: value.dump_cranelift,
-            dump_asm: value.dump_asm,
             disable_ff_opt: value.disable_ff_opt,
             ..Default::default()
         };

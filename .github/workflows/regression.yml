@@ -48,10 +48,6 @@ jobs:
       # skip dependency compilation entirely.
       SCCACHE_CACHE_SIZE: "1G"
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      # The AOT-C cache is pruned below by what this run used. The simulator's
-      # own GC would instead drop restored objects by age, and they carry the
-      # mtimes of their last save.
-      VERYL_AOT_C_RETAIN_DAYS: "0"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -108,38 +104,6 @@ jobs:
           path: ${{ github.workspace }}/.sccache
           key: sccache-${{ matrix.target }}-${{ github.sha }}
           restore-keys: sccache-${{ matrix.target }}-
-      # Simulator tests dual-check designs on the cc backend, and the C
-      # compiles dominate their run time. The objects are addressed by their C
-      # source, so carrying them across runs skips every compile whose C is
-      # unchanged, even across emitter changes. That key leaves out the
-      # compiler version, so it names the cache generation instead. Only `.so`
-      # files are kept: the `.c` copies are diagnostics, and the `.idx` files
-      # are keyed by the test binary, which differs every run.
-      - name: Locate the AOT-C cache
-        id: aot-c
-        shell: bash
-        run: |
-          dir="${DEV_DRIVE:-$GITHUB_WORKSPACE}/aot-c"
-          mkdir -p "$dir"
-          echo "VERYL_AOT_CACHE_DIR=$dir" >> "$GITHUB_ENV"
-          echo "dir=$dir" >> "$GITHUB_OUTPUT"
-          cc_version=$(cc --version 2>&1 || echo "no cc")
-          gen=$(printf '%s\n' "${cc_version%%$'\n'*}" | git hash-object --stdin)
-          echo "gen=$gen" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6.1.0
-        continue-on-error: true
-        with:
-          path: ${{ steps.aot-c.outputs.dir }}/*.so
-          key: aot-c-${{ matrix.target }}-${{ steps.aot-c.outputs.gen }}-${{ github.sha }}
-          restore-keys: aot-c-${{ matrix.target }}-${{ steps.aot-c.outputs.gen }}-
-      # The simulator bumps the mtime of every object it loads, so the ones
-      # older than this stamp after the tests are what no design uses anymore.
-      - name: Stamp the AOT-C cache
-        shell: bash
-        run: |
-          cd "$VERYL_AOT_CACHE_DIR"
-          find . -name '*.so' | sort > .restored
-          touch .start
       # The heavy analyzer and simulator tests are compute bound; opt-level 1
       # cuts their run time far more than it adds to the build. The simulator's
       # hot paths sit in dependencies, so those are raised too.
@@ -161,7 +125,6 @@ jobs:
         env:
           VERYL_DATAFLOW_CHECK: "1"
           VERYL_DATAFLOW_CHECK_PANIC: "1"
-          VERYL_EVENT_GATE_CHECK: "1"
           VERYL_HIER_CELLS_CHECK: "1"
           VERYL_MASTER_CONE_CHECK: "1"
           VERYL_SETTLE_CONVERGE_CHECK: "1"
@@ -182,23 +145,6 @@ jobs:
         with:
           path: ${{ github.workspace }}/.sccache
           key: sccache-${{ matrix.target }}-${{ github.sha }}
-      - name: Prune unused AOT-C objects
-        id: aot-c-prune
-        if: github.ref == 'refs/heads/master'
-        shell: bash
-        run: |
-          cd "$VERYL_AOT_CACHE_DIR"
-          find . -name '*.so' ! -newer .start -delete
-          find . -name '*.so' | sort > .kept
-          if ! cmp -s .restored .kept; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/cache/save@v6.1.0
-        if: steps.aot-c-prune.outputs.changed == 'true'
-        continue-on-error: true
-        with:
-          path: ${{ steps.aot-c.outputs.dir }}/*.so
-          key: aot-c-${{ matrix.target }}-${{ steps.aot-c.outputs.gen }}-${{ github.sha }}
 
   gen_sv:
     runs-on: ubuntu-latest
@@ -346,7 +292,7 @@ jobs:
 
   # The single-hart SoC Linux boot is #[ignore] (long); run it in its own job so
   # it runs in parallel with the main heliodor tests instead of serializing after
-  # them. It runs on the built-in cc-backend simulator (not verilator).
+  # them. It runs on the built-in simulator (not verilator).
   heliodor-boot:
     needs: build-veryl
     runs-on: ubuntu-latest

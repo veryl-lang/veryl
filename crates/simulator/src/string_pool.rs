@@ -63,6 +63,38 @@ pub fn intern_bytes(bytes: &[u8]) -> u64 {
     handle
 }
 
+/// Every text with its handle.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn all() -> Vec<(u64, Vec<u8>)> {
+    let pool = POOL.read().unwrap();
+    let mut all: Vec<_> = pool
+        .by_handle
+        .iter()
+        .map(|(h, b)| (*h, b.clone()))
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// Has `texts` go by the handles they had; false when one means another text
+/// here.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn put_back(texts: &[(u64, Vec<u8>)]) -> bool {
+    let mut pool = POOL.write().unwrap();
+    let fits = |(handle, bytes): &(u64, Vec<u8>)| {
+        pool.by_handle.get(handle).is_none_or(|b| b == bytes)
+            && pool.by_bytes.get(bytes).is_none_or(|h| h == handle)
+    };
+    if !texts.iter().all(fits) {
+        return false;
+    }
+    for (handle, bytes) in texts {
+        pool.by_bytes.insert(bytes.clone(), *handle);
+        pool.by_handle.insert(*handle, bytes.clone());
+    }
+    true
+}
+
 /// The handle of `text`.
 pub fn intern(text: &str) -> u64 {
     intern_bytes(text.as_bytes())

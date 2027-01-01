@@ -12,7 +12,7 @@ use crate::conv::context::RuntimeFunctionEffect;
 use crate::conv::expression::integral_comptime;
 use crate::conv::instance::InstanceHistoryError;
 use crate::conv::package_const::PackageConstUse;
-use crate::conv::unit_cache::{self, ChildReach, UnitEvent, UnitRecord};
+use crate::conv::unit_cache::{self, BodyReads, ChildReach, UnitEvent, UnitRecord};
 use crate::conv::{Context, Conv};
 use crate::definition_table::{self, Definition, DefinitionId};
 use crate::ir::{
@@ -4282,7 +4282,7 @@ fn convert_whole(
     sig: &Signature,
     token: TokenRange,
     site: Option<TokenRange>,
-    body_names: Option<Arc<HashSet<StrId>>>,
+    body_reads: Option<BodyReads>,
 ) -> IrResult<Arc<ir::Component>> {
     context
         .instance_history
@@ -4293,7 +4293,7 @@ fn convert_whole(
         site.is_some(),
         false,
         true,
-        body_names,
+        body_reads,
         |c| convert_component(c, symbol, sig, token, false),
     );
     context.pop_instance_history();
@@ -4347,12 +4347,12 @@ fn get_component_at(
         });
     }
 
-    let body_names = context.body_names_at(site);
+    let body_reads = context.body_reads_at(site);
     if let Some((component, in_generic)) = context.get_instance_history(sig) {
-        if let Some(names) = &body_names
-            && unit_cache::has_header_only_under(&component, names)
+        if let Some(reads) = &body_reads
+            && unit_cache::has_header_only_under(&component, reads)
         {
-            return convert_whole(context, &symbol, sig, token, site, body_names);
+            return convert_whole(context, &symbol, sig, token, site, body_reads);
         }
         if !in_generic || context.in_generic {
             return Ok(component);
@@ -4373,7 +4373,7 @@ fn get_component_at(
             .instance_history
             .push_materialized(sig.clone(), site);
         context.push_generic_map(sig.to_generic_map());
-        let ret = convert_replayed(context, &symbol, sig, token, key, body_names);
+        let ret = convert_replayed(context, &symbol, sig, token, key, body_reads);
         context.pop_instance_history();
         context.pop_generic_map();
         return ret;
@@ -4404,12 +4404,12 @@ fn get_component_at(
             sig,
             token,
             key.as_ref().unwrap(),
-            body_names,
+            body_reads,
         )
     } else {
         let record = cacheable && unit_cache::is_recording();
         let (ret, events) =
-            context.in_unit(&namespace, instantiated, record, false, body_names, |c| {
+            context.in_unit(&namespace, instantiated, record, false, body_reads, |c| {
                 convert_component(c, &symbol, sig, token, false)
             });
         if let (Some(key), Some(events), Some(file)) = (key, events, symbol.token.source.get_path())
@@ -4542,10 +4542,10 @@ fn convert_replayed(
     sig: &Signature,
     token: TokenRange,
     key: &str,
-    body_names: Option<Arc<HashSet<StrId>>>,
+    body_reads: Option<BodyReads>,
 ) -> IrResult<Arc<ir::Component>> {
     let header_only = matches!(symbol.kind, SymbolKind::Module(_))
-        && body_names.is_none()
+        && body_reads.is_none()
         && unit_cache::get(key).is_some_and(|x| !x.needs_body);
     let instantiated = context.get_current_site().is_some();
     let (ret, _) = context.in_unit(
@@ -4553,11 +4553,14 @@ fn convert_replayed(
         instantiated,
         false,
         true,
-        body_names,
+        body_reads,
         |c| convert_component(c, symbol, sig, token, header_only),
     );
-    if header_only && let Ok(component) = &ret {
-        unit_cache::register_stub(sig.clone(), key.to_string(), component);
+    if let Ok(component) = &ret
+        && matches!(symbol.kind, SymbolKind::Module(_))
+    {
+        let stub = header_only.then_some(component);
+        unit_cache::register_replayed(sig.clone(), key.to_string(), stub);
     }
     ret
 }

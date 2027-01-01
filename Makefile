@@ -24,10 +24,10 @@ lint:
 	cargo clippy -- -D warnings
 
 # The published binaries must stay dynamically linked: a static binary carries
-# no dynamic loader, so it can neither dlopen a native verification component
-# nor load the object the AOT-C backend compiles. Building is split from
-# packaging because the release workflow runs it in an old-glibc container;
-# running it on the host would raise the baseline to whatever the host has.
+# no dynamic loader, so it cannot dlopen a native verification component.
+# Building is split from packaging because the release workflow runs it in an
+# old-glibc container; running it on the host would raise the baseline to
+# whatever the host has.
 build_lnx:
 	cargo build --locked --release --target=x86_64-unknown-linux-gnu $(addprefix --bin , ${BIN_NAMES})
 	cargo build --locked --release --target=x86_64-unknown-linux-gnu --manifest-path ./support/sourcemap-resolver/Cargo.toml

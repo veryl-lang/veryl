@@ -1665,9 +1665,6 @@ fn component_reads_dut_internal_signal() {
 fn a_component_write_reaches_its_dataflow_readers() {
     // The settle wakes only the readers of what a component wrote, so a
     // reader the marks miss would keep a stale value.
-    if !crate::backend::aot_c::cc_available() {
-        return;
-    }
     let code = r#"
     #[test(comp_test)]
     module comp_test {
@@ -1694,10 +1691,7 @@ fn a_component_write_reaches_its_dataflow_readers() {
         }
     }
     "#;
-    let results = run_component_test_configured(code, "comp_test", |config| {
-        config.aot_c_min_stmts = 0;
-        config.aot_c_async = false;
-    });
+    let results = run_component_test(code, "comp_test");
     assert_all_pass(&results);
 }
 

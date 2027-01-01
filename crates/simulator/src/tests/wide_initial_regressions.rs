@@ -5,23 +5,6 @@ fn repeated_u32_hex(word: &str, count: usize) -> Value {
     Value::from_str(&format!("{}'h{hex}", count * 32)).unwrap()
 }
 
-fn configs_with_eager_aot() -> Vec<Config> {
-    let mut configs = Config::all();
-    #[cfg(not(target_family = "wasm"))]
-    if crate::backend::aot_c::cc_available() {
-        configs.push(Config {
-            use_4state: false,
-            use_jit: true,
-            aot_c: true,
-            aot_c_event: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        });
-    }
-    configs
-}
-
 #[test]
 fn wide_initial_for_loop_preserves_all_words_across_backends() {
     let code = r#"
@@ -68,12 +51,8 @@ fn wide_initial_for_loop_preserves_all_words_across_backends() {
     let cafebabe_xor1 =
         Value::from_str(&format!("1024'h{}cafebabf", "cafebabe".repeat(31))).unwrap();
 
-    for config in configs_with_eager_aot() {
+    for config in Config::all() {
         let ir = analyze(code, &config);
-        assert!(
-            !ir.whole_events.contains_key(&Event::Initial),
-            "Event::Initial must not be compiled into whole_events, {config:?}"
-        );
         let mut sim = Simulator::new(ir, None);
         let clock = sim.get_clock("clk").unwrap();
 
@@ -158,7 +137,7 @@ fn wide_initial_blocking_read_after_write_sees_updated_ff() {
     let deadbeef = repeated_u32_hex("deadbeef", 32);
     let cafebabe = repeated_u32_hex("cafebabe", 32);
 
-    for config in configs_with_eager_aot() {
+    for config in Config::all() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         let clock = sim.get_clock("clk").unwrap();
@@ -237,7 +216,7 @@ fn wide_initial_child_dut_in_native_testbench() {
     }
     "#;
 
-    for config in configs_with_eager_aot() {
+    for config in Config::all() {
         let ir = analyze_top(code, &config, "test_wide_init_child").unwrap();
         let module_name = ir.name.to_string();
         let result = run_native_testbench(ir, None, module_name);

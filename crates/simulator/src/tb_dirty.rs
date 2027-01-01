@@ -16,16 +16,18 @@
 //! The filter is sound by construction: a statement is "clean" only when every
 //! one of its writes is provably outside that set. Any destination that cannot
 //! be resolved to a known variable, and every statement kind whose writes are
-//! not enumerable here (compiled chunks, system calls, `$tb` methods), stays
+//! not enumerable here (compiled statements, system calls, `$tb` methods), stays
 //! dirty.
 
 use crate::HashSet;
-use crate::ir::{Event, Ir, Statement, VarOffset};
+use crate::ir::interp;
+use crate::ir::{Event, Ir, VarOffset};
+use crate::switches::Off;
 use crate::testbench::TestbenchStatement;
 
 /// Everything the dataflow settle derives from a module's storage layout and
 /// event classification.  All of it is offset-based, hence identical for
-/// every instantiation of one `ProtoModule`, so it is built once on first use
+/// every instantiation of one `BuiltModule`, so it is built once on first use
 /// and cached through `Ir::settle_info`.
 pub(crate) struct SettleInfo {
     /// Span table template; re-target per `Ir` with `SpanTable::rebased`.
@@ -47,11 +49,10 @@ struct Span {
     touched: bool,
 }
 
-/// `VERYL_TB_SETTLE_FILTER=0` opts out: every testbench statement settles.
+/// `VERYL_SIM_OFF=tb-filter` opts out: every testbench statement settles.
 /// A missed settle surfaces far from its cause, so keep the A/B available.
 fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_TB_SETTLE_FILTER").as_deref() != Ok("0"))
+    !Off::TbFilter.on()
 }
 
 /// Statements proven not to invalidate the comb, keyed by the address of the
@@ -63,21 +64,22 @@ fn enabled() -> bool {
 /// prove clean, settles.
 #[derive(Default)]
 pub(crate) struct TbDirtyFilter {
-    clean: HashSet<*const Statement>,
+    clean: HashSet<*const interp::Statement>,
     /// Statements that may store into FF storage: those also drop the event
     /// gates' idle verdicts, which only see writes an event made.
-    ff_writers: HashSet<*const Statement>,
+    ff_writers: HashSet<*const interp::Statement>,
 }
 
 impl TbDirtyFilter {
     #[inline]
-    pub(crate) fn is_clean(&self, stmt: &Statement) -> bool {
-        !self.clean.is_empty() && self.clean.contains(&(stmt as *const Statement))
+    pub(crate) fn is_clean(&self, stmt: &interp::Statement) -> bool {
+        !self.clean.is_empty() && self.clean.contains(&(stmt as *const interp::Statement))
     }
 
     #[inline]
-    pub(crate) fn writes_ff(&self, stmt: &Statement) -> bool {
-        self.ff_writers.contains(&(stmt as *const Statement))
+    pub(crate) fn writes_ff(&self, stmt: &interp::Statement) -> bool {
+        self.ff_writers
+            .contains(&(stmt as *const interp::Statement))
     }
 
     /// Classify one block; see `build_blocks`.
@@ -148,7 +150,7 @@ pub(crate) struct SpanTable {
 
 impl SpanTable {
     /// The span vectors are offset-based, hence identical for every
-    /// instantiation of one `ProtoModule`: only the buffer bases change.
+    /// instantiation of one `BuiltModule`: only the buffer bases change.
     /// `Ir::settle_info` caches a built table; this re-targets it.
     pub(crate) fn rebased(&self, ir: &Ir) -> Self {
         SpanTable {
@@ -191,6 +193,10 @@ impl SpanTable {
         }
         touched_ff.sort_unstable();
         touched_comb.sort_unstable();
+        // The event gates read too: what only one of them reads still has to
+        // mark it.
+        #[cfg(not(target_family = "wasm"))]
+        let marked = ir.dataflow.as_ref().map(|df| &df.layout);
         let any_in = |set: &[usize], lo: usize, hi: usize| -> bool {
             lo < hi && {
                 let i = set.partition_point(|&x| x < lo);
@@ -249,6 +255,12 @@ impl SpanTable {
                 // soundness.
                 let touched =
                     any_in(&touched_ff, ff_lo, ff_hi) || any_in(&touched_comb, comb_lo, comb_hi);
+                #[cfg(not(target_family = "wasm"))]
+                let touched = touched
+                    || marked.is_some_and(|l| {
+                        any_marked(&l.ff_marked, ff_lo, ff_hi)
+                            || any_marked(&l.comb_marked, comb_lo, comb_hi)
+                    });
                 if touched {
                     for s in ff[ff_from..].iter_mut().chain(comb[comb_from..].iter_mut()) {
                         s.touched = true;
@@ -291,6 +303,13 @@ impl SpanTable {
         }
         range_may_reach(&self.comb, off, len)
     }
+}
+
+/// Whether a change in `[lo, hi)` marks anything.
+#[cfg(not(target_family = "wasm"))]
+fn any_marked(readers: &crate::marks::Readers, lo: usize, hi: usize) -> bool {
+    let i = readers.partition_point(|r| r.1 as usize <= lo);
+    lo < hi && readers.get(i).is_some_and(|r| (r.0 as usize) < hi)
 }
 
 /// Shared span walk: `true` unless every byte of `[off, off + len)` lies in
@@ -353,17 +372,17 @@ fn disjoint_cover(mut spans: Vec<Span>) -> Vec<Span> {
 fn collect_clean(
     stmts: &[TestbenchStatement],
     spans: &SpanTable,
-    clean: &mut HashSet<*const Statement>,
-    ff_writers: &mut HashSet<*const Statement>,
+    clean: &mut HashSet<*const interp::Statement>,
+    ff_writers: &mut HashSet<*const interp::Statement>,
 ) {
     for tb in stmts {
         match tb {
             TestbenchStatement::Stmt(s) => {
                 if is_clean_stmt(s, spans) {
-                    clean.insert(s as *const Statement);
+                    clean.insert(s as *const interp::Statement);
                 }
                 if writes_ff_stmt(s, spans) {
-                    ff_writers.insert(s as *const Statement);
+                    ff_writers.insert(s as *const interp::Statement);
                 }
             }
             TestbenchStatement::If {
@@ -383,36 +402,36 @@ fn collect_clean(
     }
 }
 
-/// A precompiled block cannot store into FF storage: it is built over
+/// Compiled statements cannot store into FF storage: it is built over
 /// testbench-private storage only.
-fn writes_ff_stmt(stmt: &Statement, spans: &SpanTable) -> bool {
+fn writes_ff_stmt(stmt: &interp::Statement, spans: &SpanTable) -> bool {
     match stmt {
-        Statement::Assign(a) => spans.is_ff_storage(a.dst),
-        Statement::AssignDynamic(a) => spans.is_ff_storage(a.dst_base_ptr),
-        Statement::If(x) => x
+        interp::Statement::Assign(a) => spans.is_ff_storage(a.dst),
+        interp::Statement::AssignDynamic(a) => spans.is_ff_storage(a.dst_base_ptr),
+        interp::Statement::If(x) => x
             .true_side
             .iter()
             .chain(x.false_side.iter())
             .any(|s| writes_ff_stmt(s, spans)),
-        Statement::Case(x) => x
+        interp::Statement::Case(x) => x
             .arms
             .iter()
             .flat_map(|a| a.body.iter())
             .chain(x.default.iter())
             .any(|s| writes_ff_stmt(s, spans)),
-        Statement::For(x) => x.body.iter().any(|s| writes_ff_stmt(s, spans)),
-        Statement::SequentialBlock(b) => b.iter().any(|s| writes_ff_stmt(s, spans)),
-        Statement::SystemFunctionCall(crate::ir::SystemFunctionCall::Readmemh { .. }) => true,
+        interp::Statement::For(x) => x.body.iter().any(|s| writes_ff_stmt(s, spans)),
+        interp::Statement::SequentialBlock(b) => b.iter().any(|s| writes_ff_stmt(s, spans)),
+        interp::Statement::SystemFunctionCall(interp::SystemFunctionCall::Readmemh { .. }) => true,
         _ => false,
     }
 }
 
 /// A statement is clean when every write it can perform lands outside the
 /// comb's reach.  Unknown statement kinds answer `false`.
-fn is_clean_stmt(stmt: &Statement, spans: &SpanTable) -> bool {
+fn is_clean_stmt(stmt: &interp::Statement, spans: &SpanTable) -> bool {
     match stmt {
-        Statement::Assign(a) => !spans.write_may_reach_comb(a.dst, a.dst_native_bytes),
-        Statement::AssignDynamic(a) => {
+        interp::Statement::Assign(a) => !spans.write_may_reach_comb(a.dst, a.dst_native_bytes),
+        interp::Statement::AssignDynamic(a) => {
             // The index is dynamic, so every element is a possible write. An
             // out-of-range index writes nothing, so the range ends with the
             // last element: a byte further would reach the next variable.
@@ -421,26 +440,26 @@ fn is_clean_stmt(stmt: &Statement, spans: &SpanTable) -> bool {
             let len = last.unsigned_abs() + a.dst_native_bytes;
             !spans.write_may_reach_comb(first, len)
         }
-        Statement::If(x) => {
+        interp::Statement::If(x) => {
             x.true_side.iter().all(|s| is_clean_stmt(s, spans))
                 && x.false_side.iter().all(|s| is_clean_stmt(s, spans))
         }
-        Statement::Case(x) => {
+        interp::Statement::Case(x) => {
             x.arms
                 .iter()
                 .all(|arm| arm.body.iter().all(|s| is_clean_stmt(s, spans)))
                 && x.default.iter().all(|s| is_clean_stmt(s, spans))
         }
-        Statement::For(x) => {
+        interp::Statement::For(x) => {
             !spans.write_may_reach_comb(x.var_ptr, x.var_native_bytes)
                 && x.body.iter().all(|s| is_clean_stmt(s, spans))
         }
-        Statement::SequentialBlock(body) => body.iter().all(|s| is_clean_stmt(s, spans)),
-        Statement::Break => true,
-        // A compiled testbench-body chunk carries its write set; every write
+        interp::Statement::SequentialBlock(body) => body.iter().all(|s| is_clean_stmt(s, spans)),
+        interp::Statement::Break => true,
+        // Compiled testbench statements carry their write set; every write
         // stays inside one variable, so probing each destination's containing
         // span (len 1) applies the same per-variable verdict as `Assign`.
-        Statement::Compiled(c) => match &c.outputs {
+        interp::Statement::Event(c) => match &c.writes {
             Some(outs) => outs.iter().all(|o| {
                 let raw = o.raw();
                 if raw < 0 {

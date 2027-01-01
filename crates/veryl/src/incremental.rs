@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use veryl_analyzer::conv::unit_cache;
 use veryl_analyzer::fragment_cache::{self, Fragment, FragmentWatermark};
-use veryl_analyzer::symbol::TestType;
+use veryl_analyzer::symbol::{TestProperty, TestType};
 use veryl_analyzer::{Analyzer, CachedDiagnostic, scope, symbol_table, type_dag};
 use veryl_cache::Store;
-use veryl_metadata::{Metadata, SourceMapTarget};
+use veryl_metadata::{ComponentManifest, Metadata, SourceMapTarget};
 use veryl_parser::resource_table;
 use veryl_parser::resource_table::StrId;
 use veryl_path::PathSet;
@@ -520,6 +520,111 @@ fn generic_instance_hashes() -> HashMap<PathBuf, String> {
             (path, hash)
         })
         .collect()
+}
+
+/// What tells apart the designs `paths` may hold, for keeping what is built
+/// from all of them. `None` when incremental builds are disabled.
+pub fn sources_key(metadata: &Metadata, paths: &[PathSet], defines: &[String]) -> Option<String> {
+    if !metadata.build.incremental {
+        return None;
+    }
+    let mut parts = vec![global_key(metadata, defines)?];
+    for path in paths {
+        parts.push(path.prj.clone());
+        parts.push(path.src.to_string_lossy().into_owned());
+        parts.push(veryl_cache::content_hash(&fs::read(&path.src).ok()?));
+    }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Some(veryl_cache::global_key(&parts))
+}
+
+/// The key of a design with the sources behind `sources` that was analyzed
+/// with `manifests`, the interfaces of the components it may use.
+pub fn design_key(sources: &str, manifests: Vec<(String, ComponentManifest)>) -> String {
+    let texts = manifests.iter().map(|(k, x)| format!("{k} {x:?}"));
+    let mut parts: Vec<String> = texts.collect();
+    parts.sort_unstable();
+    parts.push(sources.to_string());
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    veryl_cache::global_key(&parts)
+}
+
+/// The interfaces the last analysis used.
+pub fn analyzed_manifests() -> Vec<(String, ComponentManifest)> {
+    let all = veryl_analyzer::component_manifest_table::all().into_iter();
+    all.map(|(k, x)| (k.to_string(), (*x).clone())).collect()
+}
+
+/// The tests a run of `veryl test` found, for a run with the same `key`.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct KnownTests {
+    key: String,
+    /// The name, the file and the top of each, and whether it is ignored.
+    tests: Vec<(String, PathBuf, Option<String>, bool)>,
+}
+
+impl KnownTests {
+    /// The key of the sources behind `sources`, analyzed for `filter`.
+    fn key(sources: &str, filter: Option<&str>) -> String {
+        let filter = filter.map(|x| format!("only {x}")).unwrap_or_default();
+        veryl_cache::global_key(&[sources, &filter])
+    }
+
+    fn path(metadata: &Metadata) -> PathBuf {
+        metadata.project_dot_build_path().join("known_tests")
+    }
+
+    pub fn load(metadata: &Metadata, sources: &str, filter: Option<&str>) -> Option<Self> {
+        let file = fs::read(Self::path(metadata)).ok()?;
+        let known: Self = serde_json::from_slice(&file).ok()?;
+        (known.key == Self::key(sources, filter)).then_some(known)
+    }
+
+    /// Leaves the tests to the next run, if they are all there is to a run:
+    /// tests of other kinds need what the analysis makes.
+    pub fn save(
+        metadata: &Metadata,
+        sources: &str,
+        filter: Option<&str>,
+        tests: &[(StrId, TestProperty)],
+    ) {
+        let native = |x: &(StrId, TestProperty)| matches!(x.1.r#type, TestType::Native);
+        if !tests.iter().all(native) {
+            return;
+        }
+        let tests = tests.iter().map(|(name, x)| {
+            let path = resource_table::get_path_value(x.path)?;
+            Some((
+                name.to_string(),
+                path,
+                x.top.map(|x| x.to_string()),
+                x.ignored,
+            ))
+        });
+        let Some(tests) = tests.collect() else {
+            return;
+        };
+        let known = Self {
+            key: Self::key(sources, filter),
+            tests,
+        };
+        if let Ok(file) = serde_json::to_vec(&known) {
+            let _ = veryl_path::atomic_write(Self::path(metadata), &file);
+        }
+    }
+
+    pub fn into_properties(self) -> Vec<(StrId, TestProperty)> {
+        let tests = self.tests.into_iter().map(|(name, path, top, ignored)| {
+            let property = TestProperty {
+                r#type: TestType::Native,
+                path: resource_table::insert_path(&path),
+                top: top.map(|x| resource_table::insert_str(&x)),
+                ignored,
+            };
+            (resource_table::insert_str(&name), property)
+        });
+        tests.collect()
+    }
 }
 
 /// Builds the global invalidation key from everything that influences

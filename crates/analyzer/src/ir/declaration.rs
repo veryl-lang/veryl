@@ -132,7 +132,7 @@ pub struct ExternalDeclaration {
 }
 
 /// Elaboration-time parameter of a user-defined component.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ExternalParamValue {
     Value(Value),
     Str(String),

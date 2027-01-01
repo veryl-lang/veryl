@@ -50,8 +50,7 @@ fn check_ff_part_select_order(width: usize, array: bool) {
         }}
         "#
     );
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(&code, &config), None);
         let clock = sim.get_clock("clk").unwrap();
         let reset = sim.get_reset("rst").unwrap();
@@ -103,8 +102,7 @@ fn packed_ff_range_write_stays_within_selected_row() {
             assign out = q;
         }
     "#;
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(code, &config), None);
         let clock = sim.get_clock("clk").unwrap();
         let reset = sim.get_reset("rst").unwrap();
@@ -314,11 +312,8 @@ fn packed_select_write_rejects_unknown_index() {
             let ir = analyze(&code, &config);
             if use_jit {
                 let (_, _, compiled, interpreted) = ir.detailed_stats();
-                if (!array && width <= 128) || (array && width <= 64) {
-                    assert!(compiled > 0 && interpreted == 0);
-                } else {
-                    assert!(interpreted > 0);
-                }
+                assert!(compiled > 0);
+                assert_eq!(interpreted, 0);
             }
             let mut sim = Simulator::new(ir, None);
             let clock = sim.get_clock("clk").unwrap();
@@ -2357,8 +2352,7 @@ fn dynamic_part_select_ff_write_on_member_stays_in_member() {
         assign o = p;
     }
     "#;
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(code, &config), None);
         let clock = sim.get_clock("clk").unwrap();
         let reset = sim.get_reset("rst").unwrap();
@@ -2448,7 +2442,7 @@ fn dynamic_part_select_on_member_is_compiled() {
         ..Default::default()
     };
     let ir = analyze(code, &config);
-    assert!(ir.comb_statements.iter().all(|s| s.is_compiled()));
+    assert_eq!(ir.comb_stmt_count().2, 0);
 }
 
 // The clipping below covers a window that reaches past the top of a member at
@@ -2753,8 +2747,7 @@ fn dense_case_takes_default_for_an_unmatched_selector() {
             }}
             "#
         );
-        for mut config in Config::all() {
-            config.aot_c_min_stmts = 0;
+        for config in Config::all() {
             let mut sim = Simulator::new(analyze(&code, &config), None);
             let zeros = "0".repeat(width - 3);
             let mut inputs = vec![
@@ -2797,8 +2790,7 @@ fn unknown_bits_right_of_a_wildcard_match_reach_the_first_arm() {
         }}
         "#
     );
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(&code, &config), None);
         let mut inputs = vec![("0000", 1), ("0101", 6), ("1000", 99)];
         if config.use_4state {

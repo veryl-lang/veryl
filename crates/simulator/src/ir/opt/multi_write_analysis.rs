@@ -8,7 +8,7 @@
 //!
 //! Operating on analyzer IR lets `create_variable_meta` allocate
 //! packed-aware FF storage from the start, avoiding a post-hoc remap
-//! pass that would conflict with child-level JIT caches.
+//! pass that would conflict with the reuse of converted children.
 //!
 //! Result key `(VarId, usize)` matches `air::FfTable` indexing (flat
 //! array element index produced by `r#type.array.calc_index`).
