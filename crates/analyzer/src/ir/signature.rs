@@ -26,6 +26,10 @@ pub struct Signature {
     /// a module connected to `some_if #(W: 128)` reuses the body built for
     /// `some_if` at its default parameters (or vice versa).
     pub modport_signatures: Vec<(StrId, Signature)>,
+    /// A forwarded modport can supply a declared interface type before a
+    /// concrete interface binds its parameters. Keep that specialization
+    /// distinct from an actual instance using all defaults.
+    pub unbound_modport: bool,
 }
 
 impl Signature {
@@ -36,6 +40,7 @@ impl Signature {
             parameters: vec![],
             generic_parameters: vec![],
             modport_signatures: vec![],
+            unbound_modport: false,
         }
     }
 
@@ -321,6 +326,9 @@ impl Signature {
         use std::fmt::Write;
 
         write_stable_symbol(self.symbol, ret);
+        if self.unbound_modport {
+            ret.push('?');
+        }
         for x in &self.full_path {
             let _ = write!(ret, "/{x}");
         }
