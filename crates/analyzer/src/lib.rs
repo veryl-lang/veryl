@@ -53,5 +53,4 @@ type BigInt = num_bigint::BigInt;
 type BigUint = num_bigint::BigUint;
 type Sign = num_bigint::Sign;
 
-pub use smallvec::smallvec as svec;
-pub type SVec<T> = smallvec::SmallVec<[T; 4]>;
+pub type SVec<T> = smallvec::SmallVec<T, 4>;

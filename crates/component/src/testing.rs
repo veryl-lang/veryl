@@ -20,7 +20,7 @@
 //! Unlike the real host, panics are not caught — they surface directly in
 //! the unit test.
 
-use crate::value::words_for;
+use crate::value::{Bits, words_for};
 use crate::{BuildCtx, Component, MethodArg, RefArg, Result, SimCtx, Value, sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,11 +284,7 @@ impl MockSim {
             .port_position(name, Dir::Output)
             .unwrap_or_else(|| panic!("no output port named `{name}`"));
         let port = &self.ports[idx];
-        Value::from_bits(
-            port.words.as_slice().into(),
-            port.mask_xz.as_slice().into(),
-            port.width,
-        )
+        Value::from_bits(port.words.as_slice(), port.mask_xz.as_slice(), port.width)
     }
 
     /// Drives one `on_clock` hook (increments `cycle`).
@@ -371,7 +367,7 @@ impl MockSim {
             .iter()
             .find(|t| t.name == name)
             .unwrap_or_else(|| panic!("no trace variable named `{name}`"));
-        Value::from_bits(var.words.as_slice().into(), Default::default(), var.width)
+        Value::from_bits(var.words.as_slice(), &[], var.width)
     }
 
     fn as_ctx(&mut self) -> *mut sys::VrlCtx {
@@ -542,11 +538,11 @@ extern "C" fn mock_param_get(
     match sim.params.iter().find(|(n, _)| n == name) {
         Some((
             _,
-            Value::Bits {
+            Value::Bits(Bits {
                 words,
                 mask_xz,
                 width,
-            },
+            }),
         )) => {
             unsafe {
                 *out = sys::VrlValue {
@@ -966,7 +962,7 @@ mod tests {
     #[test]
     fn component_sees_input_x_only_under_four_state() {
         // Bit 0 driven X (mask_xz set, payload clear).
-        let x_in = || Value::from_bits([0].into_iter().collect(), [1].into_iter().collect(), 4);
+        let x_in = || Value::from_bits(&[0], &[1], 4);
 
         let mut sim = MockSim::new().input("d", 4).four_state(true);
         let mut c = sim.build::<XChecker>().unwrap();
@@ -1307,22 +1303,10 @@ mod tests {
         // that write_words must mask off (100 - 64 = 36 kept bits).
         sim.set(
             "d",
-            Value::from_bits(
-                [0xdead_beef_cafe_f00d, 0xffff_ffff_ffff_ffff]
-                    .into_iter()
-                    .collect(),
-                Default::default(),
-                100,
-            ),
+            Value::from_bits(&[0xdead_beef_cafe_f00d, 0xffff_ffff_ffff_ffff], &[], 100),
         );
         sim.clock(&mut c).unwrap();
-        let expected = Value::from_bits(
-            [0xdead_beef_cafe_f00d, 0x0000_000f_ffff_ffff]
-                .into_iter()
-                .collect(),
-            Default::default(),
-            100,
-        );
+        let expected = Value::from_bits(&[0xdead_beef_cafe_f00d, 0x0000_000f_ffff_ffff], &[], 100);
         assert_eq!(sim.get("q"), expected);
     }
 
