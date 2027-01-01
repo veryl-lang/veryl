@@ -1,0 +1,3 @@
+module ModuleAG {
+    inst u: ModuleAF::<PackageAH>;
+}
