@@ -9,7 +9,7 @@ use crate::ir::ff_table::AssignTarget;
 use crate::ir::select_range::{constant_part_select_below_zero, part_select_out_of_range};
 use crate::ir::{
     AssignDestination, Comptime, Expression, Factor, FfTable, MemberSelectDomain, Op, Shape,
-    ShapeRef, Type, TypeKind, ValueVariant,
+    ShapeRef, Signature, Type, TypeKind, ValueVariant,
 };
 use crate::symbol::Affiliation;
 use crate::value::{Value, ValueBigUint};
@@ -17,6 +17,7 @@ use crate::{BigInt, BigUint, HashSet};
 use num_traits::ToPrimitive;
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 
@@ -1478,6 +1479,17 @@ impl fmt::Display for VarKind {
     }
 }
 
+/// Interface instance or port from which a flattened member was extracted.
+#[derive(Clone, Debug)]
+pub struct InterfaceOrigin {
+    pub base: StrId,
+    pub signature: Signature,
+    pub modport: Option<StrId>,
+    /// Number of leading unpacked dimensions contributed by the instance.
+    pub instance_dims: usize,
+    pub token: TokenRange,
+}
+
 #[derive(Clone)]
 pub struct Variable {
     pub id: VarId,
@@ -1493,6 +1505,9 @@ pub struct Variable {
     pub assigned: Vec<BigUint>,
     pub affiliation: Affiliation,
     pub token: TokenRange,
+    /// Original declaration, retained when extraction replaces the diagnostic token.
+    pub decl_token: TokenRange,
+    pub origin: Option<Arc<InterfaceOrigin>>,
     /// Left out of the native simulator's waveform (`#[nodump]`). Resolved
     /// here, while the attribute table is at hand, rather than by the
     /// simulator.
@@ -1561,6 +1576,8 @@ impl Variable {
             assigned,
             affiliation,
             token: *token,
+            decl_token: *token,
+            origin: None,
             nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
         }
     }

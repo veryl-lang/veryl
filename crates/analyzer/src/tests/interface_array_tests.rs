@@ -326,3 +326,75 @@ fn mixed_interface_array_dimensions_preserve_select_order() {
         check_modport_connection(&case);
     }
 }
+
+#[test]
+fn flattened_members_retain_interface_origins() {
+    use std::sync::Arc;
+
+    let ir = analyze_connection_ir(
+        r#"
+        interface I {
+            var x: logic[3];
+            var y: logic;
+            assign x[0] = 0;
+            assign x[1] = 0;
+            assign x[2] = 0;
+            assign y = x[0];
+            modport reader { x: input, }
+        }
+        module top (p: modport I::reader,) {
+            inst u: I[2];
+            inst v: I;
+            if 1 == 1 :generated {
+                let _data: logic = 0;
+            }
+        }
+        "#,
+    );
+    let top = ir
+        .components
+        .iter()
+        .find_map(|component| match component {
+            Component::Module(module) if module.name.to_string() == "top" => Some(module),
+            _ => None,
+        })
+        .unwrap();
+    let member = |name: &str| {
+        let mut matches = top
+            .variables
+            .values()
+            .filter(|v| v.path.to_string() == name);
+        let variable = matches.next().expect(name);
+        assert!(matches.next().is_none(), "duplicate {name}");
+        variable
+    };
+
+    let x = member("u.x");
+    let u = x.origin.as_ref().unwrap();
+    assert_eq!(x.r#type.array.as_slice(), &[Some(2), Some(3)]);
+    assert_eq!(u.instance_dims, 1);
+    assert_eq!(u.base.to_string(), "u");
+    assert_eq!(u.modport, None);
+    assert_eq!(u.token.beg.to_string(), "u");
+    assert_eq!(x.token.beg, u.token.beg);
+    assert_eq!(x.decl_token.beg.to_string(), "x");
+    assert!(Arc::ptr_eq(u, member("u.y").origin.as_ref().unwrap()));
+
+    let v = member("v.x").origin.as_ref().unwrap();
+    assert_eq!(v.instance_dims, 0);
+    assert!(!Arc::ptr_eq(u, v));
+
+    let p = member("p.x").origin.as_ref().unwrap();
+    assert_eq!(p.modport.unwrap().to_string(), "reader");
+    assert_eq!(p.token.beg.to_string(), "p");
+    assert_eq!(p.signature, u.signature);
+    assert_eq!(
+        symbol_table::get_rc(p.signature.symbol)
+            .unwrap()
+            .token
+            .to_string(),
+        "I"
+    );
+    assert!(!top.variables.values().any(|v| v.path.to_string() == "p.y"));
+    assert!(member("generated._data").origin.is_none());
+}
