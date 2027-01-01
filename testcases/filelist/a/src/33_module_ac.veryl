@@ -1,0 +1,3 @@
+module ModuleAC {
+    let _ac: logic<8> = PackageAB::<PackageAD>::func_ab(0);
+}

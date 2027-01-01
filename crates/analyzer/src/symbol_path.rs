@@ -642,15 +642,29 @@ impl GenericSymbolPath {
         }
 
         let params = base.generic_parameters();
-        let omitted = params.get(self.paths[i].arguments.len()..)?;
-        if omitted.is_empty() {
+        if params.len() <= self.paths[i].arguments.len() {
             return None;
         }
+        self.resolve_registered_instance(i, base, scope, define_context, generic_maps, visited)
+    }
+
+    /// The generic instance `base` of segment `i` is instantiated as, with its
+    /// arguments spelled the way the instance was registered.
+    fn resolve_registered_instance(
+        &self,
+        i: usize,
+        base: &Symbol,
+        scope: scope::ScopeId,
+        define_context: &DefineContext,
+        generic_maps: &Vec<GenericMap>,
+        visited: &[SymbolId],
+    ) -> Option<(Vec<GenericSymbolPath>, Rc<ResolveResult>)> {
+        let params = base.generic_parameters();
+        let omitted = params.get(self.paths[i].arguments.len()..)?;
 
         let mut visited = visited.to_vec();
         visited.push(base.id);
 
-        // Spelled the way the generic instance was registered.
         let namespace = scope::namespace(scope, define_context);
         let mut path = self.slice(i);
         for (_, param) in omitted {
@@ -665,8 +679,31 @@ impl GenericSymbolPath {
             }
         }
 
+        let root = (scope, define_context.clone());
         let instance = symbol_table::resolve_generic_structural(&path, root).ok()?;
         Some((path.paths.pop()?.arguments, instance))
+    }
+
+    /// The generic instance of `base`, which this path written in `namespace` refers to.
+    pub fn get_generic_instance(&self, base: &Symbol, namespace: &Namespace) -> Option<Rc<Symbol>> {
+        let is_instance =
+            |x: &ResolveResult| matches!(x.found.kind, SymbolKind::GenericInstance(_));
+        let instance = symbol_table::resolve_generic_structural(self, namespace)
+            .ok()
+            .filter(|x| is_instance(x))
+            .or_else(|| {
+                self.resolve_registered_instance(
+                    self.len() - 1,
+                    base,
+                    scope::intern_namespace(namespace),
+                    &namespace.define_context,
+                    &Vec::new(),
+                    &[],
+                )
+                .map(|x| x.1)
+                .filter(|x| is_instance(x))
+            })?;
+        symbol_table::get_rc(instance.found.id)
     }
 
     pub fn to_literal(&self) -> Option<Literal> {

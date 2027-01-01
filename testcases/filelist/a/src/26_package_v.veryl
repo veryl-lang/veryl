@@ -1,0 +1,7 @@
+proto package ProtoPackageV {
+    alias package W_PKG: ProtoPackageW;
+}
+
+package PackageV::<V: u32> for ProtoPackageV {
+    alias package W_PKG = PackageW::<V>;
+}
