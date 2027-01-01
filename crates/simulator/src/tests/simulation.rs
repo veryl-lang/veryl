@@ -6526,6 +6526,34 @@ fn signed_div_rem_cast_and_overflow() {
     }
 }
 
+#[test]
+fn signed_div_rem_stay_within_concat_fields() {
+    let code = r#"
+    module Top (
+        k: input logic<4>, s: input signed logic<8>,
+        q: output logic<24>, neg: output logic<12>, wrapped: output logic<12>,
+    ) {
+        assign q = {4'd0, k, s / 8'sd4, s % 8'sd4};
+        assign neg = {4'd0, -(s / 8'sd4)};
+        assign wrapped = {4'd0, +(s / 8'sd4)};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(4, 4, false));
+        for (s, expected) in [
+            (-30i8, [0x04_f9_fe, 0x007, 0x0f9]),
+            (-128, [0x04_e0_00, 0x020, 0x0e0]),
+            (30, [0x04_07_02, 0x0f9, 0x007]),
+        ] {
+            sim.set("s", Value::new(s as u8 as u64, 8, true));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = ["q", "neg", "wrapped"].map(|p| sim.get(p).unwrap().to_u64().unwrap());
+            assert_eq!(got, expected, "s={s} {config:?}");
+        }
+    }
+}
+
 // Regression: a narrow-width destination (here `logic<2>`) must mask
 // the stored payload to dst_width; `effective_bits()` reports the
 // declared width and misses the carry-out from Add, which would

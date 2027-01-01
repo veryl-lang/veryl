@@ -1,0 +1,3 @@
+module ModuleY {
+    let _y: logic<8> = FuncX::<PackageZ>(0);
+}
