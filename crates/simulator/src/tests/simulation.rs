@@ -7077,6 +7077,85 @@ fn struct_literal_field_widening_cast() {
     }
 }
 
+/// A field assigned a narrower value keeps its own width in the whole, however
+/// often and however wide the whole is read.
+#[test]
+fn a_field_assigned_a_narrower_value_keeps_its_place() {
+    let code = r#"
+    module Inner (
+        a : input  logic<8>        ,
+        b : input  logic<8>        ,
+        n : input  signed logic<4> ,
+        o0: output logic<16>       ,
+        o1: output logic<16>       ,
+        o2: output logic<72>       ,
+        o3: output logic<72>       ,
+        o4: output logic<16>       ,
+        o5: output logic<16>       ,
+    ) {
+        struct S { a: logic<8>, b: logic<8> }
+        struct W { a: logic<8>, b: logic<64> }
+        var s: S;
+        var w: W;
+        var g: S;
+        assign s.a = a;
+        assign s.b = b[2:0];
+        assign w.a = a;
+        assign w.b = b[2:0];
+        assign g.a = a;
+        assign g.b = n;
+        let t0: logic<16> = s;
+        let t2: logic<72> = w;
+        let t4: logic<16> = g;
+        assign o0 = t0;
+        assign o1 = t0 ^ (s >> 3);
+        assign o2 = t2;
+        assign o3 = t2 ^ (w >> 3);
+        assign o4 = t4;
+        assign o5 = t4 ^ (g >> 3);
+    }
+    module Top (
+        a : input  logic<8>        ,
+        b : input  logic<8>        ,
+        n : input  signed logic<4> ,
+        o0: output logic<16>       ,
+        o1: output logic<16>       ,
+        o2: output logic<72>       ,
+        o3: output logic<72>       ,
+        o4: output logic<16>       ,
+        o5: output logic<16>       ,
+    ) {
+        inst u: Inner (a, b, n, o0, o1, o2, o3, o4, o5);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for (a, b, n) in [(0xa5u64, 0x3fu64, 0x9u64), (0x5a, 0xf2, 0x6)] {
+            sim.set("a", Value::new(a, 8, false));
+            sim.set("b", Value::new(b, 8, false));
+            sim.set("n", Value::new(n, 4, true));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let s = a << 8 | b & 7;
+            let w = (a as u128) << 64 | (b & 7) as u128;
+            let g = a << 8 | if n & 8 != 0 { 0xf0 | n } else { n };
+            let mut expect = |o: &str, x: u128| {
+                let digits = if x > 0xffff { 18 } else { 4 };
+                let got = format!("{:x}", sim.get(o).unwrap());
+                let got = got.split('h').nth(1).unwrap().to_string();
+                assert_eq!(got, format!("{x:0digits$x}"), "{o} config={config:?}");
+            };
+            expect("o0", s as u128);
+            expect("o1", (s ^ s >> 3) as u128);
+            expect("o2", w);
+            expect("o3", w ^ w >> 3);
+            expect("o4", g as u128);
+            expect("o5", (g ^ g >> 3) as u128);
+        }
+    }
+}
+
 #[test]
 fn concatenation_4state() {
     // 4-state concatenation with X/Z values

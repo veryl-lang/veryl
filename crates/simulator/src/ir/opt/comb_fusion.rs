@@ -681,13 +681,14 @@ fn replace_read_stmt(
 }
 
 /// Wrap the moved RHS so the reader observes exactly the canonical value the
-/// store used to produce: `expr & ((1<<w)-1)`.  Full 64-bit defs need no
-/// wrapper (the store never masked either).
+/// store used to produce: `expr & ((1<<w)-1)`.  A 64-bit RHS of a 64-bit def
+/// needs no wrapper (the store never masked either), but a narrower one does:
+/// a concatenation places the parts above it by the width it has itself.
 fn canonical_wrap(expr: ProtoExpression, w: usize) -> ProtoExpression {
-    if w >= 64 {
+    if w > 64 || (w == 64 && expr.width() >= w) {
         return expr;
     }
-    let mask = (1u64 << w) - 1;
+    let mask = u64::MAX >> (64 - w);
     ProtoExpression::Binary {
         x: Box::new(expr),
         op: Op::BitAnd,
@@ -751,7 +752,7 @@ fn cse_enabled() -> bool {
 /// A multi-reader RHS worth recomputing at every use instead of storing and
 /// loading: constants, canonical full variable loads, and static selects
 /// (one load+shift+mask, at most what the retired load cost).  Everything
-/// here is canonical, so no wrap is needed when it fits the def width.
+/// here is canonical, so no wrap is needed when it is as wide as the def.
 fn cheap_rhs(e: &ProtoExpression) -> bool {
     match e {
         // A signed leaf is not portable: the store sign-extends it (or the
@@ -765,7 +766,42 @@ fn cheap_rhs(e: &ProtoExpression) -> bool {
             expr_context,
             ..
         } => !expr_context.signed && (select.is_some() || width == var_full_width),
-        _ => false,
+        _ => widened(e).is_some_and(cheap_rhs),
+    }
+}
+
+/// The narrower value `e` only makes wider, as `canonical_wrap` writes it.
+fn widened(e: &ProtoExpression) -> Option<&ProtoExpression> {
+    let ProtoExpression::Binary {
+        x,
+        op: Op::BitAnd,
+        y,
+        width,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let ProtoExpression::Value { value, .. } = &**y else {
+        return None;
+    };
+    let ones = (1..=64).contains(width) && value.to_u64() == Some(u64::MAX >> (64 - width));
+    (ones && x.width() < *width).then_some(x)
+}
+
+/// A cheap `e` as a value `w` bits wide.
+fn cheap_template(e: &ProtoExpression, w: usize) -> ProtoExpression {
+    match e {
+        _ if e.width() == w => e.clone(),
+        ProtoExpression::Value { value, .. } if e.width() < w => ProtoExpression::Value {
+            value: value.expand(w, false).into_owned(),
+            width: w,
+            expr_context: ExpressionContext {
+                width: w,
+                signed: false,
+            },
+        },
+        _ => canonical_wrap(widened(e).unwrap_or(e).clone(), w),
     }
 }
 
@@ -1032,8 +1068,8 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
             // A field STRADDLING a word boundary is fine — the assembly
             // below clips it into a per-word part.  The `< 64` bound is what
             // keeps every part narrower than a word, so `canonical_wrap`
-            // always masks it (it returns the expression bare at 64), which is
-            // what stops a dirty RHS from leaking past the part's own width.
+            // always masks it, which is what stops a dirty RHS from leaking
+            // past the part's own width.
             let word_ok = a.dst_width <= 64
                 || (word_coalesce_enabled()
                     && a.select
@@ -1604,11 +1640,7 @@ pub fn inline_single_readers(
             let ProtoStatement::Assign(a) = &stmts[i] else {
                 unreachable!()
             };
-            let template = if a.expr.width() <= w {
-                a.expr.clone()
-            } else {
-                canonical_wrap(a.expr.clone(), w)
-            };
+            let template = cheap_template(&a.expr, w);
             let mut total = 0usize;
             for &r in &readers {
                 total += replace_all_reads_stmt(&mut stmts[r], o, &template);
@@ -2244,6 +2276,57 @@ mod tests {
         assert_eq!(out.len(), 2);
         for s in &out {
             assert_eq!(reads_of(s, 0x0), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_narrower_rhs_keeps_the_width_of_the_def() {
+        // A concatenation reads the def, so its replacement has to be as wide.
+        for w in [8, 64] {
+            for readers in [1, 2] {
+                let mut stmts = vec![assign(0x0, w, var(0x100, 3))];
+                for i in 0..readers {
+                    let concat = ProtoExpression::Concatenation {
+                        elements: vec![
+                            (Box::new(var(0x108 + 8 * i, 8)), 1, 8),
+                            (Box::new(var(0x0, w)), 1, w),
+                        ],
+                        width: 8 + w,
+                        expr_context: ctx(8 + w),
+                    };
+                    stmts.push(assign(0x10 * (i + 1), 8 + w, concat));
+                }
+                let out = run(stmts);
+                assert_eq!(out.len(), readers as usize, "the def is duplicated");
+                for s in &out {
+                    let ProtoStatement::Assign(a) = s else {
+                        unreachable!()
+                    };
+                    let ProtoExpression::Concatenation { elements, .. } = &a.expr else {
+                        unreachable!()
+                    };
+                    assert_eq!(elements[1].0.width(), w);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chain_of_widening_copies_collapses() {
+        let five = ProtoExpression::Value {
+            value: Value::new(5, 3, false),
+            width: 3,
+            expr_context: ctx(3),
+        };
+        for source in [var(0x100, 3), five] {
+            let out = run(vec![
+                assign(0x0, 8, source),
+                assign(0x8, 16, var(0x0, 8)),
+                assign(0x10, 8, var(0x0, 8)),
+                assign(0x18, 32, var(0x8, 16)),
+                assign(0x20, 32, var(0x8, 16)),
+            ]);
+            assert_eq!(out.len(), 3, "both copies are duplicated");
         }
     }
 
