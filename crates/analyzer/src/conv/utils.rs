@@ -1656,6 +1656,11 @@ pub fn eval_type(
             match &symbol.found.kind {
                 SymbolKind::Struct(x) => {
                     context.push_generic_map(map.clone());
+                    if !context.push_visiting(symbol.found.id) {
+                        // type_dag reports the cycle.
+                        context.pop_generic_map();
+                        return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                    }
 
                     let members = context.block(|c| {
                         let mut members = vec![];
@@ -1680,6 +1685,7 @@ pub fn eval_type(
                         Ok(members)
                     });
 
+                    context.pop_visiting();
                     context.pop_generic_map();
 
                     ir::TypeKind::Struct(Arc::new(ir::TypeKindStruct {
@@ -1689,6 +1695,11 @@ pub fn eval_type(
                 }
                 SymbolKind::Union(x) => {
                     context.push_generic_map(map.clone());
+                    if !context.push_visiting(symbol.found.id) {
+                        // type_dag reports the cycle.
+                        context.pop_generic_map();
+                        return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                    }
 
                     let members = context.block(|c| {
                         let mut members = vec![];
@@ -1717,6 +1728,7 @@ pub fn eval_type(
                         Ok(members)
                     });
 
+                    context.pop_visiting();
                     context.pop_generic_map();
 
                     ir::TypeKind::Union(Arc::new(ir::TypeKindUnion {
@@ -1727,6 +1739,11 @@ pub fn eval_type(
                 SymbolKind::Enum(x) => {
                     let r#type = if let Some(enum_type) = &x.r#type {
                         context.push_generic_map(map.clone());
+                        if !context.push_visiting(symbol.found.id) {
+                            // type_dag reports the cycle.
+                            context.pop_generic_map();
+                            return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                        }
 
                         let mut ret =
                             context.block(|c| enum_type.to_ir_type(c, TypePosition::Enum));
@@ -1737,6 +1754,7 @@ pub fn eval_type(
                             }
                         }
 
+                        context.pop_visiting();
                         context.pop_generic_map();
 
                         ret?
@@ -1761,15 +1779,18 @@ pub fn eval_type(
                     ir::TypeKind::Modport(sig.into(), symbol.found.token.text)
                 }
                 SymbolKind::TypeDef(x) if !x.is_proto => {
-                    if let Some(ty) = &x.r#type
-                        && context.push_typedef_visiting(symbol.found.id)
-                    {
+                    if let Some(ty) = &x.r#type {
                         context.push_generic_map(map.clone());
+                        if !context.push_visiting(symbol.found.id) {
+                            // type_dag reports the cycle.
+                            context.pop_generic_map();
+                            return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                        }
 
                         let r#type = context.block(|c| ty.to_ir_type(c, TypePosition::TypeDef));
 
+                        context.pop_visiting();
                         context.pop_generic_map();
-                        context.pop_typedef_visiting();
 
                         let mut r#type = r#type?;
 
@@ -1779,8 +1800,6 @@ pub fn eval_type(
 
                         r#type.kind
                     } else {
-                        // Cyclic typedef chain (type_dag already reports it);
-                        // stop expanding instead of recursing forever.
                         ir::TypeKind::Unknown
                     }
                 }

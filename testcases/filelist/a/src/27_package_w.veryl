@@ -1,0 +1,7 @@
+proto package ProtoPackageW {
+    type type_w;
+}
+
+package PackageW::<W: u32> for ProtoPackageW {
+    type type_w = logic<W>;
+}

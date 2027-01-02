@@ -6296,6 +6296,142 @@ fn signed_cast_same_width() {
 }
 
 #[test]
+fn signed_cast_evaluates_its_argument_before_widening() {
+    let code = r#"
+    module Top (
+        n: input logic<4>, k: input logic<4>, c: input logic,
+        u: input logic<8>, s1: input signed logic<4>, s2: input signed logic<4>,
+        diff: output signed logic<8>, shifted: output signed logic<8>,
+        choice: output signed logic<8>, quotient: output signed logic<8>,
+        bits: output logic<8>, mixed: output logic<8>, wide: output logic<72>,
+        sub: output logic<8>, sra: output logic<8>,
+        hex: output logic<8>, bin: output logic<8>,
+    ) {
+        assign diff = $signed(n - k);
+        assign shifted = $signed((n - k) >> 1);
+        assign choice = $signed(if c ? n : k);
+        assign quotient = $signed(n / k);
+        assign bits = $signed(n - k);
+        assign mixed = $signed(n) + u;
+        assign wide = $signed(n - k);
+        assign sub = $unsigned(s1 - s2);
+        assign sra = $unsigned(s1 >>> 1);
+        assign hex = $signed(4'hf);
+        assign bin = $signed(4'b1010);
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("u", Value::new(1, 8, false));
+        sim.set("s1", Value::new(9, 4, true)); // -7
+        sim.set("s2", Value::new(14, 4, true)); // -2
+        for (n, k, c, expected, wide) in [
+            (14, 4, 1, [0xfa, 5, 0xfe, 3], "72'hff_ffff_ffff_ffff_fffa"),
+            // The subtraction wraps to 4'b1101 before the logical shift.
+            (1, 4, 0, [0xfd, 6, 4, 0], "72'hff_ffff_ffff_ffff_fffd"),
+            (7, 4, 1, [3, 1, 7, 1], "72'h3"),
+        ] {
+            sim.set("n", Value::new(n, 4, false));
+            sim.set("k", Value::new(k, 4, false));
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let mut read = |p: &str| sim.get(p).unwrap().to_u64().unwrap();
+            let got = ["diff", "shifted", "choice", "quotient"].map(&mut read);
+            assert_eq!(got, expected, "n={n} k={k} c={c} {config:?}");
+            // An unsigned destination does not change the cast, but an
+            // unsigned sibling makes the addition zero-extend both operands.
+            assert_eq!(read("bits"), expected[0], "{config:?}");
+            assert_eq!(read("mixed"), n + 1, "{config:?}");
+            assert_eq!(read("sub"), 0x0b, "{config:?}");
+            assert_eq!(read("sra"), 0x0c, "{config:?}");
+            assert_eq!(read("hex"), 0xff, "{config:?}");
+            assert_eq!(read("bin"), 0xfa, "{config:?}");
+            assert_eq!(sim.get("wide"), Some(wide.parse().unwrap()), "{config:?}");
+        }
+    }
+}
+
+#[test]
+fn signedness_casts_preserve_fill_literals_and_unknown_sign_bits() {
+    for width in [8, 80, 130] {
+        let code = format!(
+            r#"
+            module Top (
+                sx: output logic<{width}>, sz: output logic<{width}>,
+                ones: output logic<{width}>, ux: output logic<{width}>,
+                sign_x: output logic<{width}>,
+            ) {{
+                assign sx = $signed('x);
+                assign sz = $signed('z);
+                assign ones = $signed('1);
+                assign ux = $unsigned('x);
+                assign sign_x = $signed(4'bx001);
+            }}
+            "#
+        );
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (port, digits) in [
+                ("sx", "x".repeat(width)),
+                ("sz", "z".repeat(width)),
+                ("ones", "1".repeat(width)),
+                ("ux", "x".repeat(width)),
+                ("sign_x", format!("{}001", "x".repeat(width - 3))),
+            ] {
+                let expected = format!("{width}'b{digits}").parse().unwrap();
+                assert_eq!(sim.get(port), Some(expected), "{port} {width} {config:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_cast_uses_the_argument_sign_bit_when_widening() {
+    let code = r#"
+    module Top (
+        w: input logic<72>, n: input logic<4>, s: input signed logic<8>,
+        wide: output logic<80>, less: output logic,
+    ) {
+        assign wide = $signed(w);
+        assign less = $signed(n) <: s;
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("s", Value::new(0xff, 8, true)); // -1
+        for (w, n, wide, less) in [
+            (
+                "72'h80_0000_0000_0000_0123",
+                14,
+                "80'hff80_0000_0000_0000_0123",
+                1,
+            ),
+            (
+                "72'h7f_ffff_ffff_ffff_ffff",
+                7,
+                "80'h007f_ffff_ffff_ffff_ffff",
+                0,
+            ),
+        ] {
+            sim.set("w", w.parse().unwrap());
+            sim.set("n", Value::new(n, 4, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("wide"),
+                Some(wide.parse().unwrap()),
+                "{w} {config:?}"
+            );
+            assert_eq!(
+                sim.get("less"),
+                Some(Value::new(less, 1, false)),
+                "{n} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn signed_concat_sign_extends_at_store() {
     // https://github.com/veryl-lang/veryl/issues/3199
     let code = r#"
@@ -6426,6 +6562,34 @@ fn signed_div_rem_cast_and_overflow() {
             format!("{:x}", sim.get("r").unwrap()),
             "64'h0000000000000000"
         );
+    }
+}
+
+#[test]
+fn signed_div_rem_stay_within_concat_fields() {
+    let code = r#"
+    module Top (
+        k: input logic<4>, s: input signed logic<8>,
+        q: output logic<24>, neg: output logic<12>, wrapped: output logic<12>,
+    ) {
+        assign q = {4'd0, k, s / 8'sd4, s % 8'sd4};
+        assign neg = {4'd0, -(s / 8'sd4)};
+        assign wrapped = {4'd0, +(s / 8'sd4)};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("k", Value::new(4, 4, false));
+        for (s, expected) in [
+            (-30i8, [0x04_f9_fe, 0x007, 0x0f9]),
+            (-128, [0x04_e0_00, 0x020, 0x0e0]),
+            (30, [0x04_07_02, 0x0f9, 0x007]),
+        ] {
+            sim.set("s", Value::new(s as u8 as u64, 8, true));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = ["q", "neg", "wrapped"].map(|p| sim.get(p).unwrap().to_u64().unwrap());
+            assert_eq!(got, expected, "s={s} {config:?}");
+        }
     }
 }
 
@@ -7312,6 +7476,352 @@ fn if_expression_nested() {
 }
 
 #[test]
+fn unknown_ternary_merges_nested_and_registered_values() {
+    let code = r#"
+    module Top (
+        clk: input clock, c: input logic, d: input logic,
+        a: input logic<4>, b: input logic<4>,
+        q: output logic<4>, nested: output logic<4>, registered: output logic<4>,
+    ) {
+        assign q = if c ? a : b;
+        assign nested = if d ? (if c ? a : b) : 4'b0011;
+        always_ff (clk) { registered = if c ? a : b; }
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        for (c, d, a, b, q, nested) in [
+            ("1'bx", "1'bz", "4'b1010", "4'b0110", "4'bxx10", "4'bxx1x"),
+            ("1'bz", "1'b1", "4'b1zz0", "4'b1zx0", "4'b1xx0", "4'b1xx0"),
+            ("1'b1", "1'b1", "4'b1z10", "4'b01z0", "4'b1z10", "4'b1z10"),
+            ("1'b0", "1'b0", "4'b1z10", "4'b01z0", "4'b01z0", "4'b0011"),
+        ] {
+            for (p, value) in [("c", c), ("d", d), ("a", a), ("b", b)] {
+                sim.set(p, value.parse().unwrap());
+            }
+            sim.step(&clk);
+            for (p, expected) in [("q", q), ("nested", nested), ("registered", q)] {
+                assert_eq!(
+                    sim.get(p),
+                    Some(expected.parse().unwrap()),
+                    "{p} c={c} d={d} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_limits_the_merge_to_the_arm_width() {
+    let code = r#"
+    module Top (
+        c: input logic, s: input signed logic<8>, t: input signed logic<8>,
+        a: input logic<4>, b: input logic<4>,
+        eq: output logic, cat: output logic<8>,
+    ) {
+        assign eq = (if c ? s / 8'sd4 : t) == t;
+        assign cat = {4'hf, if c ? a + b : a - b};
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("c", Value::new_x(1, false));
+        sim.set("s", Value::new(0xe2, 8, true)); // -30
+        sim.set("t", Value::new(0xf9, 8, true)); // -7
+        sim.set("a", Value::new(15, 4, false));
+        // The quotient agrees with t in all eight bits. The sum carries
+        // out of bit 3, but only differences within the low nibble become X.
+        for (b, expected) in [(8, "8'hf7"), (1, "8'b1111xxx0")] {
+            sim.set("b", Value::new(b, 4, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("eq"), Some(Value::new(1, 1, false)), "{config:?}");
+            assert_eq!(
+                sim.get("cat"),
+                Some(expected.parse().unwrap()),
+                "b={b} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_preserves_strings_and_floats() {
+    for width in [1, 80, 130] {
+        let code = format!(
+            r#"
+            module Top (
+                c: input logic<{width}>, text: output string, number: output f64,
+            ) {{
+                assign text = if c ? "left" : "right";
+                assign number = if c ? 1.25 : 2.5;
+            }}
+            "#
+        );
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let one = format!("{width}'b1{}", "x".repeat(width - 1));
+            for (c, text, number) in [
+                (Value::new_x(width, false), "right", 2.5_f64),
+                (one.parse().unwrap(), "left", 1.25),
+                (Value::new_z(width, false), "right", 2.5),
+            ] {
+                sim.set("c", c);
+                sim.step(&Event::clock(VarId::SYNTHETIC));
+                let handle = crate::string_pool::intern(text);
+                assert_eq!(
+                    sim.get("text"),
+                    Some(Value::new(handle, crate::string_pool::HANDLE_WIDTH, false)),
+                    "width={width} {config:?}"
+                );
+                assert_eq!(
+                    sim.get("number"),
+                    Some(Value::new(number.to_bits(), 64, false)),
+                    "width={width} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_samples_the_true_arm_before_false_arm_mutations() {
+    let code = r#"
+    module Top (c: input logic, v: output logic<4>, q: output logic<4>) {
+        function bump(n: inout logic<4>) -> logic<4> {
+            n += 1;
+            return 4'd0;
+        }
+        always_comb {
+            v = 2;
+            q = if c ? bump(v) | v : bump(v);
+        }
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        // The true arm reads 3 before the false arm changes v to 4.
+        for (c, q, v) in [
+            ("1'b1", "4'b0011", 3),
+            ("1'bx", "4'b00xx", 4),
+            ("1'b0", "4'b0000", 3),
+            ("1'bz", "4'b00xx", 4),
+        ] {
+            sim.set("c", c.parse().unwrap());
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("v"),
+                Some(Value::new(v, 4, false)),
+                "c={c} {config:?}"
+            );
+            assert_eq!(sim.get("q"), Some(q.parse().unwrap()), "c={c} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_preserves_non_integral_operands_and_arguments() {
+    let code = r#"
+    module Top (
+        c: input logic, x: input f64, sum: output f64, same_sum: output f64,
+        nested: output f64, num: output f64, same_num: output f64,
+        text: output string, same_text: output string, matched: output logic,
+    ) {
+        function f(n: input f64) -> f64 { return n; }
+        function s(t: input string) -> string { return t; }
+        assign sum = x + (if c ? 1.25 : 2.5);
+        assign same_sum = x + (if c ? 1.25 : 1.25);
+        assign nested = x + (if c ? (if c ? 1.25 : 1.25) : (if c ? 2.5 : 2.5));
+        assign num = f(if c ? 1.25 : 2.5);
+        assign same_num = f(if c ? 1.25 : 1.25);
+        assign text = s(if c ? "left" : "right");
+        assign same_text = s(if c ? "left" : "left");
+        assign matched = (if c ? "left" : "right") == "right";
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        // Adding a runtime zero exposes the selected float's bits unchanged.
+        sim.set("x", Value::new(0.0_f64.to_bits(), 64, false));
+        for (c, number, text) in [
+            ("1'b0", 2.5_f64, "right"),
+            ("1'b1", 1.25, "left"),
+            ("1'bx", 2.5, "right"),
+        ] {
+            sim.set("c", c.parse().unwrap());
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (p, value) in [
+                ("sum", number),
+                ("same_sum", 1.25),
+                ("nested", number),
+                ("num", number),
+                ("same_num", 1.25),
+            ] {
+                assert_eq!(
+                    sim.get(p),
+                    Some(Value::new(value.to_bits(), 64, false)),
+                    "{p} {c} {config:?}"
+                );
+            }
+            for (p, value) in [("text", text), ("same_text", "left")] {
+                let handle = crate::string_pool::intern(value);
+                assert_eq!(
+                    sim.get(p),
+                    Some(Value::new(handle, crate::string_pool::HANDLE_WIDTH, false)),
+                    "{p} {c} {config:?}"
+                );
+            }
+            assert_eq!(
+                sim.get("matched"),
+                Some(Value::new(u64::from(text == "right"), 1, false)),
+                "{c} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_runs_scratch_calls_in_source_order() {
+    let code = r#"
+    module Top (
+        c: input logic, v: output logic<4>, w: output logic<4>,
+        forward: output logic<4>, reverse: output logic<4>,
+    ) {
+        function bump(n: inout logic<4>) -> logic<4> {
+            n += 1;
+            return n;
+        }
+        function identity(n: input logic<4>) -> logic<4> { return n; }
+        always_comb {
+            v = 2;
+            forward = if c ? bump(v) : identity(v);
+            w = 2;
+            reverse = if c ? identity(w) : bump(w);
+        }
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        // Only the forward call to identity sees the increment on X/Z.
+        for (c, forward, reverse, v, w) in [
+            ("1'b0", "4'b0010", "4'b0011", 2, 3),
+            ("1'b1", "4'b0011", "4'b0010", 3, 2),
+            ("1'bx", "4'b0011", "4'b001x", 3, 3),
+            ("1'bz", "4'b0011", "4'b001x", 3, 3),
+        ] {
+            sim.set("c", c.parse().unwrap());
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (p, value) in [("forward", forward), ("reverse", reverse)] {
+                assert_eq!(
+                    sim.get(p),
+                    Some(value.parse().unwrap()),
+                    "{p} {c} {config:?}"
+                );
+            }
+            for (p, value) in [("v", v), ("w", w)] {
+                assert_eq!(
+                    sim.get(p),
+                    Some(Value::new(value, 4, false)),
+                    "{p} {c} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_ignores_padding_in_wide_arms() {
+    let code = r#"
+    module Top (
+        c: input logic, a: input logic<129>, k: input logic<257>,
+        s: input signed logic<130>, t: input signed logic<130>, b: input signed logic<8>,
+        quotient: output signed logic<130>,
+        shift_eq: output logic, div_eq: output logic, ext_eq: output logic,
+    ) {
+        assign quotient = s / 130'sd4;
+        assign shift_eq = (if c ? a << k : 129'd0) == 129'd0;
+        assign div_eq = (if c ? quotient : t) == t;
+        assign ext_eq = (if c ? b as 130 : t) == t;
+    }
+    "#;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        // Keep the wide division separate and sign-extend explicitly so
+        // Cranelift can compile all three conditional expressions.
+        if config.use_jit {
+            let (_, compiled, interpreted) = ir.comb_stmt_count();
+            assert!(compiled > 0 && interpreted <= 1, "{config:?}");
+        }
+        let mut sim = Simulator::new(ir, None);
+        // The wide shift count forces a larger buffer. Bit 128 shifts
+        // into padding, leaving zero in all 129 result bits.
+        for (port, bits) in [
+            ("a", "129'h1_00000000_00000000_00000000_00000000"),
+            ("k", "257'd1"),
+            ("s", "130'sh3_ffffffff_ffffffff_ffffffff_ffffffe2"), // -30
+            ("t", "130'sh3_ffffffff_ffffffff_ffffffff_fffffff9"), // -7
+            ("b", "8'shf9"),
+        ] {
+            sim.set(port, bits.parse().unwrap());
+        }
+        for c in ["1'b0", "1'b1", "1'bx"] {
+            sim.set("c", c.parse().unwrap());
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for p in ["shift_eq", "div_eq", "ext_eq"] {
+                assert_eq!(
+                    sim.get(p),
+                    Some(Value::new(1, 1, false)),
+                    "{p} {c} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_ternary_merges_wide_values() {
+    for width in [64, 65, 128, 130] {
+        let code = format!(
+            r#"
+            module Top (
+                c: input logic<{width}>, sel: input logic, a: input logic<{width}>,
+                b: input logic<{width}>, q: output logic<{width}>, narrow_sel: output logic<{width}>,
+            ) {{
+                assign q = if c ? a : b;
+                assign narrow_sel = if sel ? a : b;
+            }}
+            "#
+        );
+        let bits = |pattern: &str| {
+            let digits: String = pattern.chars().cycle().take(width).collect();
+            format!("{width}'b{digits}").parse::<Value>().unwrap()
+        };
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            sim.set("a", bits("1010z"));
+            sim.set("b", bits("0110z"));
+            for (c, sel, expected) in [
+                ("0x", "1'bx", "xx10x"),
+                ("0z", "1'bz", "xx10x"),
+                ("1z", "1'b1", "1010z"),
+                ("0", "1'b0", "0110z"),
+            ] {
+                sim.set("c", bits(c));
+                sim.set("sel", sel.parse().unwrap());
+                sim.step(&Event::clock(VarId::SYNTHETIC));
+                for p in ["q", "narrow_sel"] {
+                    assert_eq!(
+                        sim.get(p),
+                        Some(bits(expected)),
+                        "{p} width={width} sel={sel} {config:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn if_expression_4state() {
     let code = r#"
     module Top (
@@ -7338,20 +7848,12 @@ fn if_expression_4state() {
         sim.set("a", Value::new(42, 8, false));
         sim.set("b", Value::new(99, 8, false));
 
-        // 4'bxxxx -> false (all unknown)
-        sim.set("sel", Value::from_str("4'bxxxx").unwrap());
-        sim.step(&Event::clock(VarId::SYNTHETIC));
-        assert_eq!(sim.get("y").unwrap(), Value::new(99, 8, false));
-
-        // 4'bzzzz -> false (all hi-Z)
-        sim.set("sel", Value::from_str("4'bzzzz").unwrap());
-        sim.step(&Event::clock(VarId::SYNTHETIC));
-        assert_eq!(sim.get("y").unwrap(), Value::new(99, 8, false));
-
-        // 4'bx000 -> false (known bits are all zero)
-        sim.set("sel", Value::from_str("4'bx000").unwrap());
-        sim.step(&Event::clock(VarId::SYNTHETIC));
-        assert_eq!(sim.get("y").unwrap(), Value::new(99, 8, false));
+        // With no known one, X/Z merges 00101010 and 01100011.
+        for sel in ["4'bxxxx", "4'bzzzz", "4'bx000"] {
+            sim.set("sel", sel.parse().unwrap());
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(sim.get("y"), Some("8'b0x10x01x".parse().unwrap()));
+        }
 
         // 4'b1x00 -> true (has a known nonzero bit)
         sim.set("sel", Value::from_str("4'b1x00").unwrap());
@@ -23771,17 +24273,21 @@ fn case_duplicate_value_first_match() {
 
 #[test]
 fn wildcard_compare_keeps_an_unknown_target_bit_in_4state() {
-    // An x in a digit the label does specify leaves `==?` unknown, which a
-    // condition takes as false.
+    // An x in a specified digit makes the comparison unknown. The
+    // expression merges 01 and 10, while the statement takes its else arm.
     let code = r#"
     module Top (
         o_eq: output logic,
         o_ne: output logic<2>,
+        stmt: output logic<2>,
     ) {
         var b: logic<3>;
         assign b    = 3'bxx1;
         assign o_eq = b ==? 3'b1z1;
         assign o_ne = if b !=? 3'b1z1 ? 2'd1 : 2'd2;
+        always_comb {
+            if b !=? 3'b1z1 { stmt = 2'd1; } else { stmt = 2'd2; }
+        }
     }
     "#;
 
@@ -23792,6 +24298,11 @@ fn wildcard_compare_keeps_an_unknown_target_bit_in_4state() {
         assert!(sim.get("o_eq").unwrap().is_xz(), "{config:?}");
         assert_eq!(
             sim.get("o_ne").unwrap(),
+            Value::new_x(2, false),
+            "{config:?}"
+        );
+        assert_eq!(
+            sim.get("stmt").unwrap(),
             Value::new(2, 2, false),
             "{config:?}"
         );
