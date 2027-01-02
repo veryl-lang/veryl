@@ -32180,6 +32180,32 @@ module Top (clk: input clock, x: input logic<8>, o: output logic<3, 32>) {
 }
 
 #[test]
+fn a_store_is_kept_for_a_runtime_indexed_read_by_the_next_one() {
+    let code = r#"
+module Top (x: input logic<8>, k: input logic<2>, o: output logic<32>) {
+    var v: logic<8> [4];
+    always_comb {
+        v[0] = x;
+        v[1] = 1;
+        v[2] = 2;
+        v[3] = 8'hff;
+        v[3] = v[k] ^ 8'h5a;
+    }
+    assign o = {v[0], v[1], v[2], v[3]};
+}
+"#;
+    check_words(
+        code,
+        &[("x", 8), ("k", 2)],
+        &[&[0x83, 3], &[0x83, 0], &[0x10, 3], &[0x10, 2]],
+        &|c| {
+            let read = [c[0], 1, 2, 0xff][c[1] as usize];
+            vec![c[0] << 24 | 0x0001_0200 | (read ^ 0x5a)]
+        },
+    );
+}
+
+#[test]
 fn wide_value_into_a_dynamically_indexed_narrow_element() {
     // A value over 64 bits is held in two registers and one over 128 bits in
     // memory: the store into a narrow element must take its low word.
