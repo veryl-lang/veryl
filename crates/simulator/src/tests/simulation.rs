@@ -44422,3 +44422,80 @@ module Top (x: input logic<8>, clk: input clock, o: output logic<5, 32>) {
         }
     }
 }
+
+#[test]
+fn an_arithmetic_shift_fills_a_result_wider_than_a_word() {
+    let code = r#"
+module Top (x: input logic<8>, o: output logic<6, 32>) {
+    var s: signed logic<8>;
+    assign s = x;
+    var a: logic<100>;
+    var b: signed logic<100>;
+    var c: logic<40>;
+    var d: logic<3>;
+    var e: logic<40>;
+    var f: logic<75>;
+    var g: logic<3>;
+    var h: logic<72>;
+    always_comb {
+        a         = s >>> 1;
+        b         = (s >>> x[2:0]) + 100'sd1;
+        {c, d, e} = s >>> 1;
+        {f, g, h} = s >>> 1;
+    }
+    assign o[0] = a[31:0];
+    assign o[1] = a[99:68];
+    assign o[2] = b[99:68];
+    assign o[3] = {c[39:12], d};
+    assign o[4] = {f[74:46], g};
+    assign o[5] = {h[71:56], h[15:0]};
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0x83], &[0x42]], &|c| {
+        if c[0] == 0x83 {
+            vec![
+                0xffff_ffc1,
+                0xffff_ffff,
+                0xffff_ffff,
+                0x7fff_ffff,
+                0xffff_ffff,
+                0xffff_ffc1,
+            ]
+        } else {
+            vec![0x21, 0, 0, 0, 0, 0x21]
+        }
+    });
+}
+
+#[test]
+fn an_arithmetic_shift_sets_no_bit_above_its_result() {
+    let code = r#"
+module Top (x: input logic<8>, o: output logic<4, 32>) {
+    var s: signed logic<8>;
+    var t: signed logic<100>;
+    assign s = x;
+    assign t = {x, 92'd0};
+    var a: logic<160>;
+    var b: logic<160>;
+    var c: logic<200>;
+    always_comb {
+        a        = 0;
+        a[67:3]  = s >>> 1;
+        b        = 0;
+        b[72:60] = s >>> 1;
+        c        = {5'd0, t >>> 1, 30'd0};
+    }
+    assign o[0] = a[95:64];
+    assign o[1] = b[95:64];
+    assign o[2] = c[159:128];
+    assign o[3] = t >>> (s >>> 1);
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0x83], &[0x02]], &|c| {
+        if c[0] == 0x83 {
+            vec![0xf, 0x1fc, 3, 0xffff_ffff]
+        } else {
+            vec![0, 0, 0, 0]
+        }
+    });
+}
