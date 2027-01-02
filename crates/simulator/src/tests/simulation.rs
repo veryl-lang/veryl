@@ -43457,3 +43457,61 @@ module Top (clk: input clock, x: input logic<8>, o: output logic<5, 32>) {
         ]
     });
 }
+
+#[test]
+fn a_narrow_source_reads_zero_above_itself() {
+    let code = r#"
+module Top (x: input logic<8>, b: input logic<64>, o: output logic<3, 32>) {
+    var v: logic<16>;
+    var n: logic<64>;
+    always_comb {
+        {v, n} = x;
+    }
+    var h: logic<8>;
+    var l: logic<4>;
+    always_comb {
+        {h, l} = x;
+    }
+    assign o[0] = {v, n[15:0]};
+    assign o[1] = {n[63:56], n[15:8], h, 4'd0, l};
+    assign o[2] = b[31:0];
+}
+"#;
+    check_words(
+        code,
+        &[("x", 8), ("b", 64)],
+        &[&[0x83, u64::MAX], &[0x7c, 0]],
+        &|c| vec![c[0], (c[0] >> 4) << 8 | c[0] & 0xf, c[1] & 0xffff_ffff],
+    );
+}
+
+#[test]
+fn a_wide_slice_reads_zero_above_itself() {
+    let code = r#"
+module Top (f: input logic<200>, o: output logic<3, 32>) {
+    var p: logic<70>;
+    var q: logic<130>;
+    always_comb {
+        {p, q} = f[168:20];
+    }
+    assign o[0] = p[31:0];
+    assign o[1] = p[69:38];
+    assign o[2] = q[31:0];
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let f = (num_bigint::BigUint::from(1u32) << 200) - 1u32;
+        sim.set("f", Value::new_biguint(f, 200, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let o = sim.get("o").unwrap();
+        for (i, word) in [0x7_ffff, 0, 0xffff_ffff].into_iter().enumerate() {
+            assert_eq!(
+                o.select(i * 32 + 31, i * 32),
+                Value::new(word, 32, false),
+                "o[{i}] {config:?}"
+            );
+        }
+    }
+}

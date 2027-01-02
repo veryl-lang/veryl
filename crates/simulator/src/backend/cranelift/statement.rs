@@ -1539,10 +1539,14 @@ impl ProtoAssignStatement {
         if let Some((beg, end)) = rhs_window {
             let select_width = beg - end + 1;
             if returns_wide_pointer(&self.expr) {
-                // Producers clamp windows to the source width, so these
-                // reads stay inside its allocation.
+                // A window can reach past the source, whose storage ends
+                // there: it reads zero.
+                let beg = beg.min(self.expr.width() - 1);
+                let select_width = (beg + 1).saturating_sub(end);
                 let read = |builder: &mut FunctionBuilder, ptr| {
-                    if select_width <= 64 {
+                    if select_width == 0 {
+                        builder.ins().iconst(I64, 0)
+                    } else if select_width <= 64 {
                         emit_wide_bit_select_read_narrow(builder, ptr, beg, end, select_width)
                     } else {
                         // 65-128-bit window: combine two ≤64-bit reads.

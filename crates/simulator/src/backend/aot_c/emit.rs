@@ -9236,14 +9236,32 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                         expr_context,
                         ..
                     },
-                ) if hi >= lo && !a.dst.is_ff() => Some(ProtoExpression::Variable {
-                    var_offset: *var_offset,
-                    select: Some((hi, lo)),
-                    dynamic_select: None,
-                    width: hi - lo + 1,
-                    var_full_width: *var_full_width,
-                    expr_context: *expr_context,
-                }),
+                ) if hi >= lo && !a.dst.is_ff() => {
+                    // The window reads zero above the variable.
+                    if lo >= *var_full_width {
+                        let width = hi - lo + 1;
+                        let mut a = a.clone();
+                        a.rhs_select = None;
+                        a.expr = ProtoExpression::Value {
+                            value: Value::new(0, width, false),
+                            width,
+                            expr_context: ExpressionContext {
+                                width,
+                                signed: false,
+                            },
+                        };
+                        return emit_stmt_shape(&ProtoStatement::Assign(a));
+                    }
+                    let hi = hi.min(*var_full_width - 1);
+                    Some(ProtoExpression::Variable {
+                        var_offset: *var_offset,
+                        select: Some((hi, lo)),
+                        dynamic_select: None,
+                        width: hi - lo + 1,
+                        var_full_width: *var_full_width,
+                        expr_context: *expr_context,
+                    })
+                }
                 _ => None,
             };
             let eff_expr: &ProtoExpression = folded_expr.as_ref().unwrap_or(&a.expr);
