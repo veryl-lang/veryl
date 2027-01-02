@@ -44747,3 +44747,36 @@ module Top (x: input logic<8>, o: output logic<5, 32>) {
         }
     }
 }
+
+#[test]
+fn a_comparison_extends_to_a_signed_bitwise_or_shift_result() {
+    for (wide, narrow) in [(8, 4), (64, 40), (100, 40), (200, 90)] {
+        let ops = [
+            "a & b", "a | b", "a ^ k", "a ~^ b", "a >> k", "a << k", "a >>> 1", "a <<< k",
+        ];
+        let n = ops.len();
+        let assigns: String = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                format!("    assign o[{i}] = {{29'd0, ({op}) == z, z != ({op}), ({op}) <: z}};\n")
+            })
+            .collect();
+        let code = format!(
+            r#"
+module Top (x: input logic<8>, o: output logic<{n}, 32>) {{
+    var a: signed logic<{wide}>;
+    var b: signed logic<{wide}>;
+    var k: signed logic<{wide}>;
+    var z: signed logic<{narrow}>;
+    assign a = {{x[7] repeat {wide}}};
+    assign b = {{x[6] repeat {wide}}};
+    assign k = {{x[5] repeat {wide}}};
+    assign z = {{x[4] repeat {narrow}}};
+{assigns}}}
+"#
+        );
+        // `a ~^ b` is all ones where the two agree, so every result is -1.
+        check_words(&code, &[("x", 8)], &[&[0xd0]], &|_| vec![0b100; n]);
+    }
+}

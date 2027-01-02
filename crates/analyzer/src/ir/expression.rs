@@ -1645,9 +1645,9 @@ mod tests {
         assert_eq!(format!("{:x}", x05), "32'sh00000008");
         assert_eq!(format!("{:x}", x06), "32'sh00000005");
         assert_eq!(format!("{:x}", x07), "32'shffffffff");
-        assert_eq!(format!("{:x}", x08), "32'h00000004");
+        assert_eq!(format!("{:x}", x08), "32'sh00000004");
         assert_eq!(format!("{:x}", x09), "32'sh00000004");
-        assert_eq!(format!("{:x}", x10), "32'h3ffffffe");
+        assert_eq!(format!("{:x}", x10), "32'sh3ffffffe");
         assert_eq!(format!("{:x}", x11), "32'shfffffffe");
     }
 
