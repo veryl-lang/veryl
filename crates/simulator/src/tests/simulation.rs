@@ -44563,3 +44563,27 @@ module Top (x: input logic<8>, o: output logic<4, 32>) {
         }
     });
 }
+
+#[test]
+fn a_fill_literal_is_unsigned() {
+    let code = r#"
+module Top (x: input logic<8>, o: output logic<7, 32>) {
+    var s: signed logic<3>;
+    var w: signed logic<70>;
+    assign s = x[7:5];
+    assign w = {x[7] repeat 70};
+    const K: signed logic<8> = -8'sd1;
+    const N: signed logic<4> = -4'sd1;
+    assign o[0] = s | '0;
+    assign o[1] = s & '1;
+    assign o[2] = {31'd0, s <: '0};
+    assign o[3] = {31'd0, s == '1};
+    assign o[4] = if x[0] ? s : '0;
+    assign o[5] = {31'd0, (K & '1) == N};
+    assign o[6] = {30'd0, w <: '0, w == '1};
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0xe1]], &|_| {
+        vec![7, 7, 0, 1, 7, 0, 1]
+    });
+}

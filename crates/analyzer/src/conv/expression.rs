@@ -938,7 +938,6 @@ pub fn integral_comptime(
         }
         IntegralLiteral::AllBit(value) => {
             let mut r#type = Type::new(bit_or_logic(&value));
-            r#type.signed = true;
             // A width-prefixed all-bit literal (10'1) has a concrete width; only
             // the bare '0/'1/'x/'z sentinel keeps the width-0 fill marker.
             r#type.set_concrete_width(Shape::new(vec![Some(value.width())]));
