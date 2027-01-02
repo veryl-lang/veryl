@@ -32146,6 +32146,62 @@ fn array_literal_fills_only_the_selected_packed_elements() {
 }
 
 #[test]
+fn constant_function_reads_a_variable_as_its_own_type() {
+    // A literal is signed: bound to `k` as it is, `2` would read as -2.
+    let code = r#"
+    module Top (
+        o: output logic<32>,
+    ) {
+        function f (
+            k: input logic<2>,
+        ) -> logic<8> {
+            return if k == 2 ? 8'h55 : 8'h12;
+        }
+        function g (
+            k: input signed logic<2>,
+        ) -> logic<8> {
+            return if k == -2 ? 8'h66 : 8'h13;
+        }
+        function h (
+            k: input logic<2>,
+        ) -> logic<8> {
+            var a: logic<2>;
+            var n: u32;
+            a = 3;
+            n = 0;
+            for i in 0..4 {
+                if a >: i {
+                    n += 1;
+                }
+            }
+            return n[7:0];
+        }
+        function s (
+            k: input logic<4>,
+        ) -> signed logic<4> {
+            return k;
+        }
+        const A: logic<8> = f(2);
+        const B: logic<8> = g(2);
+        const C: logic<8> = h(0);
+        const D: signed logic<32> = s(4'd9);
+        assign o = {f(2) ^ D[7:0], C, B, A};
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0xac03_6655, 32, false),
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
 fn whole_array_assign_from_array_returning_function() {
     // Regression: `arr = f(x)` where `f` returns an unpacked array was rejected
     // as an unsupported description — the whole-array expansion only accepted a
