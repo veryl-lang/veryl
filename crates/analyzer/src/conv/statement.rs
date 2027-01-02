@@ -435,8 +435,9 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             } else {
                                 ctx_type.clone()
                             };
+                            let rhs_ctx = (!op.binary_y_self_determined()).then_some(rhs_ctx);
                             let (_, expr) =
-                                eval_expr(context, Some(rhs_ctx), &x.assignment.expression, false)?;
+                                eval_expr(context, rhs_ctx, &x.assignment.expression, false)?;
 
                             let width = dst.total_width(context);
                             let comptime = Box::new(Comptime::create_unknown(token));

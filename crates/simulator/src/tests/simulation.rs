@@ -32251,6 +32251,40 @@ fn constant_function_reads_a_variable_as_its_own_type() {
 }
 
 #[test]
+fn shift_assignment_amount_is_self_determined() {
+    // `2'd3 + 2'd1` is 0 and `2'd3 + 2'd2` is 1 at its own 2 bits.
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<4, 8>,
+    ) {
+        always_comb {
+            o[0]   = x;
+            o[0]  <<= 2'd3 + 2'd1;
+            o[1]   = x;
+            o[1]  >>= 2'd3 + 2'd2;
+            o[2]   = x;
+            o[2] <<<= 2'd3 + 2'd2;
+            o[3]   = x;
+            o[3] >>>= 2'd3 + 2'd1;
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x81, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x8102_4081, 32, false),
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
 fn whole_array_assign_from_array_returning_function() {
     // Regression: `arr = f(x)` where `f` returns an unpacked array was rejected
     // as an unsupported description — the whole-array expansion only accepted a
