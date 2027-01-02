@@ -32146,6 +32146,55 @@ fn array_literal_fills_only_the_selected_packed_elements() {
 }
 
 #[test]
+fn constant_function_assigns_every_destination_of_a_concatenation() {
+    let code = r#"
+    module Top (
+        o: output logic<32>,
+    ) {
+        function f (
+            k: input logic<2>,
+        ) -> logic<8> {
+            var a: logic<8>;
+            var b: logic<4, 4>;
+            var c: signed logic<4>;
+            c               = -4'sd3;
+            b               = 0;
+            {a, b[2], b[0]} = 16'h1234;
+            if k == 2 {
+                {a, b[0]} = c;
+            }
+            return if k == 1 ? {b[2], b[0]} : a;
+        }
+        function g (
+            k: input logic,
+        ) -> logic<8> {
+            var a: logic<8> [2];
+            var b: logic<8>;
+            {b, a[1]} = 16'h7788;
+            a[0]      = b;
+            return a[1] | {7'd0, k} & a[0];
+        }
+        const A: logic<8> = f(0);
+        const B: logic<8> = f(1);
+        const C: logic<8> = f(2);
+        const D: logic<8> = g(0);
+        assign o = {D, C, B, A};
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            sim.get("o").unwrap(),
+            Value::new(0x88ff_3412, 32, false),
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
 fn constant_function_reads_a_variable_as_its_own_type() {
     // A literal is signed: bound to `k` as it is, `2` would read as -2.
     let code = r#"
