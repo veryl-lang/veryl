@@ -2069,3 +2069,283 @@ fn gated_clock_master_cone() {
         assert_eq!(sim.master_cone_settles > 0, cone_usable, "{config:?}");
     }
 }
+
+/// A derived async reset going X/Z is not an assertion for either polarity.
+#[test]
+fn derived_async_reset_unknown_is_not_asserted() {
+    for kind in ["async_low", "async_high"] {
+        let code = format!(
+            r#"
+            module Top (clk: input clock, rin: input logic, q: output logic<4>) {{
+                var r: reset_{kind};
+                assign r = rin;
+                always_ff (clk, r) {{
+                    if_reset {{ q = 0; }} else {{ q += 1; }}
+                }}
+            }}
+            "#
+        );
+        let (active, inactive) = if kind.ends_with("low") {
+            ("1'b0", "1'b1")
+        } else {
+            ("1'b1", "1'b0")
+        };
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let clk = sim.get_clock("clk").unwrap();
+            for (rin, expected) in [
+                (active, 0),
+                (inactive, 1),
+                ("1'bx", 2),
+                ("1'bz", 3),
+                (inactive, 4),
+            ] {
+                sim.set("rin", rin.parse().unwrap());
+                sim.step(&clk);
+                assert_eq!(
+                    sim.get("q"),
+                    Some(Value::new(expected, 4, false)),
+                    "{kind} rin={rin} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The divided clocks are driven by registers alone, whatever reads the input
+/// clock beside them in the same shared template.
+#[test]
+fn a_chain_of_divided_clocks_fires_beside_an_inverted_clock() {
+    let code = r#"
+    module Divider (
+        i_clk: input  '_ clock,
+        i_rst: input  '_ reset,
+        i_x  : input  logic<8>,
+        o_cnt: output logic<8>,
+        o_low: output logic   ,
+    ) {
+        let clk_n: '_ clock = ~i_clk;
+        var half : '_ logic;
+        always_ff (i_clk, i_rst) {
+            if_reset { half = 0; } else { half = ~half; }
+        }
+        let clk_half: '_ clock = half;
+        var quarter : '_ logic;
+        always_ff (clk_half, i_rst) {
+            if_reset { quarter = 0; } else { quarter = ~quarter; }
+        }
+        let clk_quarter: '_ clock = quarter;
+        always_ff (clk_quarter, i_rst) {
+            if_reset { o_cnt = 0; } else { o_cnt += i_x; }
+        }
+        always_ff (clk_n, i_rst) {
+            if_reset { o_low = 0; } else { o_low = ~o_low; }
+        }
+    }
+    module Top (
+        i_clk: input  '_ clock,
+        i_rst: input  '_ reset,
+        o_a  : output logic<8>,
+        o_b  : output logic<8>,
+        o_c  : output logic   ,
+        o_d  : output logic   ,
+    ) {
+        inst a: Divider (i_clk, i_rst, i_x: 1, o_cnt: o_a, o_low: o_c);
+        inst b: Divider (i_clk, i_rst, i_x: 2, o_cnt: o_b, o_low: o_d);
+    }
+    "#;
+
+    let configs = Config::all().into_iter().flat_map(|config| {
+        [None, Some(1)].map(|hier_templates| Config {
+            hier_templates,
+            ..config.clone()
+        })
+    });
+    for config in configs {
+        let ir = analyze_top(code, &config, "Top").unwrap();
+        assert_eq!(
+            ir.hier_shared_blocks > 0,
+            config.use_jit && config.hier_templates.is_some()
+        );
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("i_clk").unwrap();
+        let rst = sim.get_reset("i_rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        for _ in 0..16 {
+            sim.step(&clk);
+        }
+        assert_eq!(sim.get("o_a").unwrap(), Value::new(4, 8, false));
+        assert_eq!(sim.get("o_b").unwrap(), Value::new(8, 8, false));
+    }
+}
+
+/// Three clocks made together in many ways: one gated by the input clock, one
+/// divided by a register and one divided again from that.  The first fires
+/// with the input clock, so its flop takes what the others held before the
+/// edge; the other two fire after it.
+#[test]
+fn clocks_made_together_fire_each_on_their_own() {
+    let shapes = [
+        "a = i_clk & en; b = half; c = quarter;",
+        "{a, b, c} = {i_clk & en, half, quarter};",
+        "if en { a = i_clk; b = half; c = quarter; } else { a = 0; b = half; c = quarter; }",
+        "case en { 1'b1: { a = i_clk; b = half; c = quarter; } default: { a = 0; b = half; c = quarter; } }",
+        "t = i_clk & en; a = t; t = half; b = t; t = quarter; c = t;",
+        "v[0] = i_clk & en; v[1] = half; v[2] = quarter; a = v[0]; b = v[1]; c = v[2];",
+        "v = {quarter, half, i_clk & en}; a = v[0]; b = v[1]; c = v[2];",
+        "v = {quarter, half, i_clk & en} | 3'd0; a = v & 1; v = v >> 1; b = v[0]; c = v >> 1;",
+        "v = {quarter, half, i_clk & en} >>> 0; a = v[0]; v = v >>> 1; b = v[0]; c = v[1];",
+        "v = {i_clk & en, 2'd0} >>> 1; a = v[1]; b = v[2] | half; c = v[2] | quarter;",
+        "v = {i_clk & en, 2'd0} & 2'sb10; a = i_clk & en; b = v[2] | half; c = v[2] | quarter;",
+        "v = {i_clk & en, quarter, half} & '1; a = v[2]; b = v[0]; c = v[1];",
+        "for i in 0..4 { m[i] = 0; } m[sel] = i_clk & en; a = m[1]; b = half; c = quarter;",
+        "m[0] = half; m[1] = i_clk & en; m[2] = quarter; m[3] = 0; a = m[sel]; b = half; c = quarter;",
+    ];
+    for shape in shapes {
+        let code = format!(
+            r#"
+    module Unit (
+        i_clk: input  '_ clock   ,
+        i_rst: input  '_ reset   ,
+        o_a  : output    logic<8>,
+        o_c  : output    logic<8>,
+    ) {{
+        var cnt    : logic<8>;
+        var sel    : logic<2>;
+        var en     : logic   ;
+        var half   : '_ logic;
+        var quarter: '_ logic;
+        var a      : '_ logic;
+        var b      : '_ logic;
+        var c      : '_ logic;
+        var t      : '_ logic;
+        var v      : '_ logic<3>;
+        var m      : '_ logic [4];
+        let clk_n  : '_ clock = ~i_clk;
+        always_ff (i_clk, i_rst) {{
+            if_reset {{ cnt = 0; half = 0; }} else {{ cnt += 1; half = ~half; }}
+        }}
+        always_ff (clk_n, i_rst) {{
+            if_reset {{ en = 0; sel = 1; }} else {{ en = cnt[2]; sel = 1; }}
+        }}
+        always_comb {{
+            t = 0;
+            v = 0;
+            for i in 0..4 {{ m[i] = 0; }}
+            {shape}
+        }}
+        let clk_a: '_ clock = a;
+        let clk_b: '_ clock = b;
+        let clk_c: '_ clock = c;
+        always_ff (clk_a, i_rst) {{
+            if_reset {{ o_a = 0; }} else {{ o_a = cnt; }}
+        }}
+        always_ff (clk_b, i_rst) {{
+            if_reset {{ quarter = 0; }} else {{ quarter = ~quarter; }}
+        }}
+        always_ff (clk_c, i_rst) {{
+            if_reset {{ o_c = 0; }} else {{ o_c += 1; }}
+        }}
+    }}
+    module Top (
+        i_clk: input  '_ clock   ,
+        i_rst: input  '_ reset   ,
+        o_a  : output    logic<8>,
+        o_c  : output    logic<8>,
+        o_a1 : output    logic<8>,
+        o_c1 : output    logic<8>,
+    ) {{
+        inst x: Unit (i_clk, i_rst, o_a, o_c);
+        inst y: Unit (i_clk, i_rst, o_a: o_a1, o_c: o_c1);
+    }}
+    "#
+        );
+        let configs = Config::all().into_iter().flat_map(|config| {
+            [None, Some(1)].map(|hier_templates| Config {
+                hier_templates,
+                ..config.clone()
+            })
+        });
+        for config in configs {
+            let mut sim = Simulator::new(analyze_top(&code, &config, "Top").unwrap(), None);
+            let clk = sim.get_clock("i_clk").unwrap();
+            let rst = sim.get_reset("i_rst").unwrap();
+            sim.step_reset(&clk, &rst);
+            let (mut a, mut en) = (0, false);
+            for cnt in 0..40u64 {
+                sim.step(&clk);
+                if en {
+                    a = cnt;
+                }
+                en = (cnt + 1) >> 2 & 1 != 0;
+                let c = (cnt + 4) / 4;
+                for (port, want) in [("o_a", a), ("o_a1", a), ("o_c", c), ("o_c1", c)] {
+                    let got = sim.get(port).unwrap();
+                    assert_eq!(
+                        got,
+                        Value::new(want, 8, false),
+                        "{port} {cnt} {shape} {config:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A runtime index puts the whole array with the registers, the bits no
+/// register drives included.
+#[test]
+fn a_gated_clock_kept_beside_a_register_bit_fires_with_the_input_clock() {
+    let code = r#"
+    module Top (
+        i_clk: input  '_ clock   ,
+        i_rst: input  '_ reset   ,
+        o_a  : output    logic<8>,
+        o_b  : output    logic   ,
+    ) {
+        var cnt  : logic<8>;
+        var en   : logic   ;
+        var m    : '_ logic<2> [4];
+        let clk_n: '_ clock = ~i_clk;
+        always_ff (i_clk, i_rst) {
+            if_reset { cnt = 0; } else { cnt += 1; }
+        }
+        always_ff (clk_n, i_rst) {
+            if_reset { en = 0; } else { en = cnt[2]; }
+        }
+        for g in 0..4 :g_m {
+            assign m[g][0] = i_clk & en;
+            always_ff (i_clk, i_rst) {
+                if_reset { m[g][1] = 0; } else { m[g][1] = ~m[g][1]; }
+            }
+        }
+        always_ff (i_clk, i_rst) {
+            if_reset { o_b = 0; } else { o_b = m[cnt[1:0]][1]; }
+        }
+        let clk_a: '_ clock = m[2][0];
+        always_ff (clk_a, i_rst) {
+            if_reset { o_a = 0; } else { o_a = cnt; }
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze_top(code, &config, "Top").unwrap(), None);
+        let clk = sim.get_clock("i_clk").unwrap();
+        let rst = sim.get_reset("i_rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        let (mut a, mut en) = (0, false);
+        for cnt in 0..40u64 {
+            sim.step(&clk);
+            if en {
+                a = cnt;
+            }
+            en = (cnt + 1) >> 2 & 1 != 0;
+            assert_eq!(
+                sim.get("o_a").unwrap(),
+                Value::new(a, 8, false),
+                "{cnt} {config:?}"
+            );
+        }
+    }
+}

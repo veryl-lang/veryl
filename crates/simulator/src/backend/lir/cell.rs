@@ -102,8 +102,9 @@ pub enum Body {
     Class(ClassCall),
 }
 
-/// The cell running `body`, which returns the marks of its dirty word `own`.
-pub fn cell(body: &Body, w: &CellWatch, own: u32) -> wir::Func {
+/// The cell running `body`, which returns the marks of its dirty word `w.own`.
+pub fn cell(body: &Body, w: &CellWatch) -> wir::Func {
+    let own = w.own;
     let (mut words, args) = Words::new();
     let [ff, comb, _, dirty] = args;
     let rest = match body {
@@ -279,7 +280,7 @@ mod tests {
                 on_run: &on_run,
                 own,
             };
-            let func = cell(&Body::Merged(Box::new(f)), &w, own);
+            let func = cell(&Body::Merged(Box::new(f)), &w);
             let code = generate(func.clone(), Runs::Unknown).expect("compiles");
 
             let comb: Vec<u8> = (0..80).map(|_| below(2) as u8).collect();

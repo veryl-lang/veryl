@@ -6,6 +6,7 @@ use crate::ir::analysis::access::{
 };
 use crate::ir::comb::build::pass_diag_phase;
 use crate::ir::comb::order::passes::compute_required_passes;
+use crate::ir::comb::order::self_reads::split_self_reads;
 use crate::ir::comb::order::split::{
     blocks_to_keep_in_source_order, flatten_blocks, split_assign_by_concat, split_by_branch,
     split_copies_by_source_writes, split_nested, split_tagged_by_branch,
@@ -14,7 +15,7 @@ use crate::ir::comb::order::topo::{
     branch_tag, stable_topo_sort_with_blocks, stable_topo_sort_with_blocks_on_cycle,
     stable_topo_sort_with_pieces,
 };
-use crate::ir::sir;
+use crate::ir::sir::{self, dynamic_ranges_contain};
 use crate::ir::stage_time::StageTimer;
 use crate::ir::variable::VarOffset;
 use crate::simulator_error::SimulatorError;
@@ -26,6 +27,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
 pub(crate) mod passes;
+pub(crate) mod self_reads;
 pub(crate) mod split;
 pub(crate) mod topo;
 
@@ -95,6 +97,8 @@ pub(crate) fn analyze_dependency_at(
     alloc: &mut dyn FnMut(usize, isize) -> isize,
     split: bool,
 ) -> Result<(Vec<sir::Statement>, Option<usize>, bool), SimulatorError> {
+    let statements = split_self_reads(statements);
+
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     enum Node {
         /// `(variable, bit atom)`. Atom 0 is the whole variable unless
@@ -684,11 +688,14 @@ fn entries_on_cycle(table: &[&sir::Statement]) -> Vec<bool> {
 /// A write to a comb var an earlier statement of the block read or wrote
 /// (WAR/WAW/reassignment): those statements need their program order.
 fn block_has_reorder_hazard(stmts: &[sir::Statement]) -> bool {
+    let accesses = AccessOffsets::collect(stmts);
     let mut seen: HashSet<VarOffset> = HashSet::default();
     for s in stmts {
         let mut ins = vec![];
         let mut outs = vec![];
         s.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_reads(s, &mut ins);
+        accesses.interior_writes(s, &mut outs);
         ins.retain(|o| !o.is_ff());
         outs.retain(|o| !o.is_ff());
         if outs.iter().any(|o| seen.contains(o)) {
@@ -712,10 +719,15 @@ pub(crate) fn group_by_write_set<'a>(
     // every bit of the result depend on every input the block reads.  A write
     // whose bits are unknown (`None`) still conflicts with every write of that
     // variable, so the conservative case is unchanged.
+    let stmts: Vec<&sir::Statement> = stmts.collect();
+    let accesses = AccessOffsets::collect(stmts.iter().copied());
     let mut writes: Vec<Vec<(VarOffset, BitRange)>> = Vec::new();
+    let mut interior = vec![];
     for stmt in stmts {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.drain(..).map(|off| (off, None)));
         outs.sort_unstable_by_key(|(o, r)| (o.is_ff(), o.raw(), *r));
         outs.dedup();
         writes.push(outs);
@@ -772,12 +784,16 @@ pub(crate) fn group_emission_order(
     ids: &[usize],
     count: usize,
 ) -> Option<Vec<usize>> {
+    let accesses =
+        AccessOffsets::collect_guarded(guards, bodies.iter().flat_map(|body| body.iter()));
     let mut guard_reads: HashSet<VarOffset> = HashSet::default();
     let mut ins = vec![];
     let mut outs = vec![];
+    let mut interior = vec![];
     for g in guards {
         ins.clear();
         g.gather_variable_offsets(&mut ins);
+        accesses.interior_guard_reads(g, &mut ins);
         guard_reads.extend(ins.iter().copied().filter(|o| !o.is_ff()));
     }
 
@@ -796,6 +812,15 @@ pub(crate) fn group_emission_order(
             ins.clear();
             outs.clear();
             stmt.gather_variable_offsets(&mut ins, &mut outs);
+            interior.clear();
+            accesses.interior_reads(stmt, &mut interior);
+            ins.extend_from_slice(&interior);
+            read_ranges.clear();
+            stmt.gather_reads_with_ranges(&mut read_ranges);
+            read_ranges.extend(interior.iter().map(|off| (*off, None)));
+            interior.clear();
+            accesses.interior_writes(stmt, &mut interior);
+            outs.extend_from_slice(&interior);
             for o in outs.iter().filter(|o| !o.is_ff()) {
                 if guard_reads.contains(o) {
                     return None;
@@ -804,8 +829,6 @@ pub(crate) fn group_emission_order(
                     succ[r].insert(ids[i]);
                 }
             }
-            read_ranges.clear();
-            stmt.gather_reads_with_ranges(&mut read_ranges);
             for o in ins.iter().filter(|o| !o.is_ff()) {
                 let Some(ws) = writers.get(o) else { continue };
                 if let Some(&(w, _)) = ws.last() {
@@ -822,6 +845,7 @@ pub(crate) fn group_emission_order(
             }
             write_ranges.clear();
             gather_bit_aware_outputs(stmt, &mut write_ranges);
+            write_ranges.extend(interior.iter().map(|off| (*off, None)));
             for &(o, wr) in write_ranges.iter().filter(|(o, _)| !o.is_ff()) {
                 writers.entry(o).or_default().push((ids[i], wr));
             }
@@ -1067,10 +1091,14 @@ fn sort_and_verify_acyclic(stmts: Vec<sir::Statement>, blocks: &[usize]) -> Sort
 /// same way?  Stronger than `compute_required_passes`' metric -- it skips that
 /// metric's `covered` shortcut -- so passing it carries an exact hint.
 pub(crate) fn preserves_edge_directions(sorted: &[sir::Statement], new_of: &[usize]) -> bool {
+    let accesses = AccessOffsets::collect(sorted);
+    let mut interior = vec![];
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     for (pos, stmt) in sorted.iter().enumerate() {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.drain(..).map(|off| (off, None)));
         for (key, br) in outs {
             writer_ranges.entry(key).or_default().push((pos, br));
         }
@@ -1083,10 +1111,13 @@ pub(crate) fn preserves_edge_directions(sorted: &[sir::Statement], new_of: &[usi
         ins.clear();
         outs.clear();
         stmt.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_writes(stmt, &mut outs);
         output_set.clear();
         output_set.extend(outs.iter().cloned());
         reads.clear();
         stmt.gather_reads_with_ranges(&mut reads);
+        accesses.interior_reads(stmt, &mut interior);
+        reads.extend(interior.drain(..).map(|off| (off, None)));
         for (key, rr) in &reads {
             if output_set.contains(key) {
                 continue;
@@ -1130,12 +1161,12 @@ fn rename_versions(
     groups: &mut Vec<usize>,
     alloc: &mut dyn FnMut(usize, isize) -> isize,
 ) -> usize {
-    // Offsets any dynamic access touches: a temp sized for one variable cannot
-    // stand in for a base that names a whole array.
+    // Offsets a runtime bit select touches.
     let mut dynamic: HashSet<VarOffset> = HashSet::default();
     for s in stmts.iter() {
         collect_dynamic_bases(s, &mut dynamic);
     }
+    let accesses = AccessOffsets::collect(stmts.iter());
 
     let n = stmts.len();
     let mut writes: HashMap<VarOffset, Vec<usize>> = HashMap::default();
@@ -1145,6 +1176,7 @@ fn rename_versions(
         let mut ins = vec![];
         let mut outs = vec![];
         s.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_writes(s, &mut outs);
         for o in outs.iter().filter(|o| !o.is_ff()) {
             let w = writes.entry(*o).or_default();
             if w.last() != Some(&i) {
@@ -1180,12 +1212,19 @@ fn rename_versions(
             continue;
         };
         let (first, last) = (ws[0], *ws.last().unwrap());
+        // A reader through a runtime index names the whole array, which the
+        // copy of one element cannot stand in for: it keeps its edges.
+        let by_runtime_index = |r: usize| {
+            let mut ranges = vec![];
+            stmts[r].gather_dynamic_read_ranges(&mut ranges);
+            dynamic_ranges_contain(&ranges, *off)
+        };
         let mids: Vec<usize> = reads
             .get(off)
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&r| r > first && r < last && !ws.contains(&r))
+            .filter(|&r| r > first && r < last && !ws.contains(&r) && !by_runtime_index(r))
             .collect();
         let (Some(&lo), Some(&hi)) = (mids.first(), mids.last()) else {
             continue;
@@ -1381,7 +1420,7 @@ pub(crate) fn assign_width_of(stmt: &sir::Statement, off: VarOffset) -> Option<u
     }
 }
 
-/// Offsets reached by a dynamic index, as a write base or inside a read.
+/// Offsets whose bits a runtime select reads or writes.
 fn collect_dynamic_bases(stmt: &sir::Statement, out: &mut HashSet<VarOffset>) {
     fn expr(e: &sir::Expression, out: &mut HashSet<VarOffset>) {
         match e {
@@ -1436,14 +1475,6 @@ fn collect_dynamic_bases(stmt: &sir::Statement, out: &mut HashSet<VarOffset>) {
                 out.insert(a.dst);
             }
             expr(&a.expr, out);
-        }
-        sir::Statement::AssignDynamic(d) => {
-            out.insert(d.dst_base);
-            let last = VarOffset::new(
-                d.dst_base.is_ff(),
-                d.dst_base.raw() + d.dst_stride * (d.dst_num_elements as isize - 1),
-            );
-            out.insert(last);
         }
         sir::Statement::If(x) => {
             if let Some(c) = &x.cond {

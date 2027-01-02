@@ -200,34 +200,57 @@ impl Pass<'_> {
     /// Computes the lanes among `parts` of `v` as words where that is
     /// cheaper.
     fn concatenation(&mut self, v: V, parts: &[V]) -> bool {
-        let mut now = parts.to_vec();
+        let mut now = Vec::with_capacity(parts.len());
         let mut changed = false;
-        let mut i = 0;
-        while i < now.len() {
-            let w = self.f.w(now[i]);
-            let n = now[i..].iter().take_while(|&&p| self.f.w(p) == w).count();
+        for lanes in parts
+            .chunk_by(|&a, &b| self.f.w(a) == self.f.w(b))
+            .map(<[V]>::to_vec)
+            .collect::<Vec<_>>()
+        {
+            let w = self.f.w(lanes[0]);
             let made = |p: &&V| !matches!(self.f.op(**p), Op::Extract(..) | Op::Const(_));
-            if n < LEAST || w > 64 || now[i..i + n].iter().filter(made).count() < LEAST - 1 {
-                i += n;
+            if lanes.len() < LEAST || w > 64 || lanes.iter().filter(made).count() < LEAST - 1 {
+                now.extend(lanes);
                 continue;
             }
-            let lanes = now[i..i + n].to_vec();
             self.steps = 0;
             let x = self.lanes(&lanes, w, 0);
-            let new = self.f.cat(&[&now[..i], &[x], &now[i + n..]].concat());
-            if self.replace(v, new) {
+            // As a part, `x` takes what placing one does.
+            let added = self.hold(x) + 2;
+            let before = 2 * self.runs(&lanes).len() as i64;
+            let freed: i64 = lanes.iter().map(|&a| self.release(a)).sum();
+            if before + freed > added + 1 {
                 changed = true;
-                // The new whole may be no concatenation any more.
-                match self.f.op(v) {
-                    Op::Cat(p) => now = p.to_vec(),
-                    _ => return true,
-                }
-                i += 1;
+                now.push(x);
             } else {
-                i += n;
+                for &a in &lanes {
+                    self.hold(a);
+                }
+                self.release(x);
+                now.extend(lanes);
+            }
+        }
+        if changed {
+            let new = self.f.cat(&now);
+            self.take_over(v, new);
+            for a in now {
+                self.release(a);
             }
         }
         changed
+    }
+
+    /// Has `v` be `new`, whose operands it then uses.
+    fn take_over(&mut self, v: V, new: V) {
+        let op = match self.f.op(new) {
+            // Storage may have changed since.
+            Op::Read(_) | Op::Load(..) => Op::Zext(new),
+            op => op.clone(),
+        };
+        for a in op.args() {
+            self.hold(a);
+        }
+        self.f.vals[v as usize].op = op;
     }
 
     /// Has `v` take over the operation of `new`, which computes the same,
@@ -239,11 +262,7 @@ impl Pass<'_> {
         let freed: i64 = args.iter().map(|&a| self.release(a)).sum();
         let better = new != v && before + freed > added + 1;
         if better {
-            let op = self.f.op(new).clone();
-            for a in op.args() {
-                self.hold(a);
-            }
-            self.f.vals[v as usize].op = op;
+            self.take_over(v, new);
         } else {
             for a in args {
                 self.hold(a);

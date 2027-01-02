@@ -72,10 +72,63 @@ impl Pack {
 
 /// Which value each word at a fixed offset from an entry parameter holds,
 /// and which store put it there, zero for what was found there.
-#[derive(Clone, Default)]
-struct Places(HashMap<Value, HashMap<i32, (Value, u32)>>);
+#[derive(Default)]
+struct Places {
+    of: HashMap<Value, Words>,
+    /// What each change since the start replaced, to go back to what a block
+    /// left once the blocks it dominates are done.
+    log: Vec<Was>,
+}
+
+type Words = HashMap<i32, (Value, u32)>;
+
+enum Was {
+    Word(Value, i32, Option<(Value, u32)>),
+    Base(Value, Words),
+    All(HashMap<Value, Words>),
+}
 
 impl Places {
+    fn set(&mut self, base: Value, disp: i32, to: Option<(Value, u32)>) {
+        let words = self.of.entry(base).or_default();
+        let was = match to {
+            Some(x) => words.insert(disp, x),
+            None => words.remove(&disp),
+        };
+        if was != to {
+            self.log.push(Was::Word(base, disp, was));
+        }
+    }
+
+    fn forget_base(&mut self, base: Value) {
+        if let Some(words) = self.of.remove(&base) {
+            self.log.push(Was::Base(base, words));
+        }
+    }
+
+    fn forget_all(&mut self) {
+        self.log.push(Was::All(std::mem::take(&mut self.of)));
+    }
+
+    /// Takes back every change after the first `n`.
+    fn back_to(&mut self, n: usize) {
+        for was in self.log.drain(n..).rev() {
+            match was {
+                Was::Word(base, disp, x) => {
+                    let words = self.of.entry(base).or_default();
+                    match x {
+                        Some(x) => words.insert(disp, x),
+                        None => words.remove(&disp),
+                    };
+                }
+                Was::Base(base, words) => {
+                    self.of.insert(base, words);
+                }
+                Was::All(of) => self.of = of,
+            }
+        }
+    }
+
     /// Whether `lanes` lie from `base + disp` on, by one store: a load of
     /// what several stores wrote waits for all of them to leave the core.
     fn hold(&self, base: Value, disp: i32, lanes: &[Value]) -> bool {
@@ -89,24 +142,22 @@ impl Places {
     }
 
     fn at(&self, base: Value, disp: i32) -> Option<(Value, u32)> {
-        self.0.get(&base)?.get(&disp).copied()
+        self.of.get(&base)?.get(&disp).copied()
     }
 
     /// Forgets what a write may reach.
     fn hit(&mut self, region: Region, at: Option<(Value, i32, i32)>) {
         match (at, region) {
             (Some((base, o, w)), _) => {
-                if let Some(m) = self.0.get_mut(&base) {
+                if self.of.contains_key(&base) {
                     for d in o - 7..o + w {
-                        m.remove(&d);
+                        self.set(base, d, None);
                     }
                 }
             }
-            (None, Region::Param(p)) => {
-                self.0.remove(&p);
-            }
+            (None, Region::Param(p)) => self.forget_base(p),
             (None, Region::Other) => {}
-            _ => self.0.clear(),
+            _ => self.forget_all(),
         }
     }
 }
@@ -149,16 +200,19 @@ impl Compiler<'_, Machine> {
             ..Default::default()
         };
         let cfg = Cfg::new(f);
-        let mut out: HashMap<Block, Places> = HashMap::default();
-        let mut stack: Vec<Block> = vec![f.entry()];
-        while let Some(b) = stack.pop() {
-            stack.extend(cfg.children(b));
-            let mut at = cfg
-                .idom(b)
-                .and_then(|d| Some(self.between(&cfg, d, b, out.get(&d)?)))
-                .unwrap_or_default();
+        let mut at = Places::default();
+        let mut stack: Vec<(Block, Option<usize>)> = vec![(f.entry(), None)];
+        while let Some((b, before)) = stack.pop() {
+            if let Some(n) = before {
+                at.back_to(n);
+                continue;
+            }
+            stack.push((b, Some(at.log.len())));
+            stack.extend(cfg.children(b).iter().map(|&k| (k, None)));
+            if let Some(d) = cfg.idom(b) {
+                self.between(&cfg, d, b, &mut at);
+            }
             self.pack_block(b, &mut at, &mut fd);
-            out.insert(b, at);
         }
         self.choose(&mut fd);
         for m in fd.made {
@@ -176,10 +230,9 @@ impl Compiler<'_, Machine> {
         }
     }
 
-    /// What `from`, at the end of `d`, still says on entry to `b`, whose
-    /// immediate dominator is `d`.
-    fn between(&self, cfg: &Cfg, d: Block, b: Block, from: &Places) -> Places {
-        let mut t = from.clone();
+    /// Forgets of `t`, as of the end of `d`, what does not hold on entry to
+    /// `b`, whose immediate dominator is `d`.
+    fn between(&self, cfg: &Cfg, d: Block, b: Block, t: &mut Places) {
         let mut seen: HashSet<Block> = HashSet::default();
         let mut stack: Vec<Block> = cfg.preds(b).to_vec();
         while let Some(x) = stack.pop() {
@@ -187,14 +240,13 @@ impl Compiler<'_, Machine> {
                 continue;
             }
             if seen.len() > 256 {
-                return Places::default();
+                return t.forget_all();
             }
             for &i in self.live.get(&x).into_iter().flatten() {
-                self.forget(&mut t, i);
+                self.forget(t, i);
             }
             stack.extend(cfg.preds(x));
         }
-        t
     }
 
     fn forget(&self, t: &mut Places, i: Inst) {
@@ -204,9 +256,9 @@ impl Compiler<'_, Machine> {
                 t.hit(r, at);
             }
             Op::Call(_, Changes::Param(n)) => {
-                t.0.remove(&self.f.params(self.blocks[0])[n]);
+                t.forget_base(self.f.params(self.blocks[0])[n]);
             }
-            Op::Call(_, Changes::Any) => t.0.clear(),
+            Op::Call(_, Changes::Any) => t.forget_all(),
             _ => {}
         }
     }
@@ -262,10 +314,9 @@ impl Compiler<'_, Machine> {
     }
 
     fn note(at: &mut Places, fd: &mut Finder, base: Value, disp: i32, v: Value, by: u32) {
-        let m = at.0.entry(base).or_default();
         // A load does not change who wrote what it reads.
-        if by != 0 || m.get(&disp).is_none_or(|e| e.0 != v) {
-            m.insert(disp, (v, by));
+        if by != 0 || at.at(base, disp).is_none_or(|e| e.0 != v) {
+            at.set(base, disp, Some((v, by)));
         }
         let s = fd.seen.entry(v).or_default();
         if !s.contains(&(base, disp)) {

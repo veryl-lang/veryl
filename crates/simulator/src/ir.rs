@@ -180,11 +180,9 @@ pub struct Ir {
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
     /// See `Module::event_access`.
     pub event_access: HashMap<Event, Option<analysis::event_access::EventAccess>>,
-    /// See `Module::gate_state_base`.
-    pub gate_state_base: u32,
     /// See `Module::event_gates`.
     pub event_gates: HashMap<Event, (u32, u32)>,
-    /// Whether anything but cells has bits in the dirty words: event gates or
+    /// Whether anything but cells has bits in the dirty words: statement gates or
     /// watched clock and reset nets.
     pub(crate) gated: bool,
     /// See `Module::settle_info`.
@@ -309,7 +307,6 @@ impl Ir {
             comb_touched_offsets: module.comb_touched_offsets,
             event_comb_writes: module.event_comb_writes,
             event_access: module.event_access,
-            gate_state_base: module.gate_state_base,
             gated,
             event_gates: module.event_gates,
             settle_info: module.settle_info,
@@ -650,12 +647,6 @@ impl Ir {
         }
     }
 
-    /// The comb bytes that hold variables: past them the event gates keep
-    /// state only compiled code has.
-    pub(crate) fn logic_len(&self) -> usize {
-        (self.gate_state_base as usize).min(self.comb_values.len())
-    }
-
     /// Settle the comb again from `before` through the interpreter and panic
     /// when the code that just settled it came out different.
     fn check_whole_settle(&self, before: &Snapshot) {
@@ -667,12 +658,7 @@ impl Ir {
         for _ in 0..self.required_comb_passes {
             reference.run_comb();
         }
-        let logic = self.logic_len();
-        let differ = self.report_bytes(
-            "settle",
-            &compiled.comb[..logic],
-            &self.comb_values[..logic],
-        );
+        let differ = self.report_bytes("settle", &compiled.comb, &self.comb_values);
         self.restore(&compiled);
         if differ {
             panic!("the compiled settle differs from the interpreter (see above)");

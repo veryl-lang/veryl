@@ -1,7 +1,8 @@
 //! Expressions of the analyzer's IR as those of the simulation IR.
 
 use crate::ir::convert::call::{
-    conv_deferred, guard_deferred, inline_function_call, snapshot_expression,
+    build_ternary, conv_deferred, guard_deferred, inline_function_call, is_non_integral,
+    snapshot_assignment, snapshot_expression, ternary_selector,
 };
 use crate::ir::convert::context::{Context, Conv};
 use crate::ir::convert::select::{
@@ -271,26 +272,30 @@ impl sir::Expression {
         expr: &air::Expression,
         target: &air::Type,
     ) -> Result<sir::Expression, SimulatorError> {
+        // A float conditional may have an integral type in the analyzer IR.
+        // Use the destination when choosing how to handle an unknown selector.
+        if let air::Expression::Ternary(cond, x, y, comptime) = expr
+            && (target.is_string() || target.kind.is_float())
+        {
+            let cond = ternary_selector(context, cond, true)?;
+            let (x, true_stmts) = conv_deferred(context, x, Some(target), true)?;
+            let (y, false_stmts) = conv_deferred(context, y, Some(target), true)?;
+            let cond = guard_deferred(context, cond, true_stmts, false_stmts);
+            let expr_context = if target.is_string() && string::is_expr(expr) {
+                sir::ExpressionContext {
+                    width: crate::string_pool::HANDLE_WIDTH,
+                    signed: false,
+                }
+            } else {
+                (&comptime.expr_context).into()
+            };
+            return Ok(build_ternary(cond, x, y, expr_context));
+        }
         if !(target.is_string() && string::is_expr(expr)) {
             return Conv::conv(context, expr);
         }
         match expr {
             air::Expression::Concatenation(items, _) => string::conv_concat(context, items),
-            // A branch may be a concatenation, which has no handle form in
-            // the analyzer's IR.
-            air::Expression::Ternary(cond, x, y, _) => {
-                let width = crate::string_pool::HANDLE_WIDTH;
-                Ok(sir::Expression::Ternary {
-                    cond: Box::new(Conv::conv(context, cond.as_ref())?),
-                    true_expr: Box::new(Self::conv_for(context, x, target)?),
-                    false_expr: Box::new(Self::conv_for(context, y, target)?),
-                    width,
-                    expr_context: sir::ExpressionContext {
-                        width,
-                        signed: false,
-                    },
-                })
-            }
             _ => {
                 let expr = string::to_handle_expr(context, expr)?;
                 Conv::conv(context, &expr)
@@ -613,30 +618,16 @@ impl Conv<&air::Expression> for sir::Expression {
                 air::Factor::SystemFunctionCall(call) => match &call.kind {
                     air::SystemFunctionKind::Signed(input)
                     | air::SystemFunctionKind::Unsigned(input) => {
-                        let mut inner: sir::Expression = Conv::conv(context, &input.0)?;
-                        // Stamp the cast's signedness onto the inner
-                        // expression's expr_context so downstream
-                        // consumers see the post-cast flag.
-                        let signed = matches!(call.kind, air::SystemFunctionKind::Signed(_));
-                        let ctx = match &mut inner {
-                            sir::Expression::HierVariable(x) => &mut x.expr_context,
-                            sir::Expression::Variable { expr_context, .. }
-                            | sir::Expression::Value { expr_context, .. }
-                            | sir::Expression::Unary { expr_context, .. }
-                            | sir::Expression::StringBytes { expr_context, .. }
-                            | sir::Expression::String { expr_context, .. }
-                            | sir::Expression::Resize { expr_context, .. }
-                            | sir::Expression::Binary { expr_context, .. }
-                            | sir::Expression::Concatenation { expr_context, .. }
-                            | sir::Expression::Ternary { expr_context, .. }
-                            | sir::Expression::DynamicVariable { expr_context, .. } => expr_context,
-                        };
-                        ctx.signed = signed;
-                        // Constant folding extends by the value's own flag.
-                        if let sir::Expression::Value { value, .. } = &mut inner {
-                            value.set_signed(signed);
-                        }
-                        Ok(inner)
+                        // The call's context says how the consumer extends the
+                        // result. The argument keeps its own width and
+                        // signedness.
+                        let inner: sir::Expression = Conv::conv(context, &input.0)?;
+                        let width = inner.width();
+                        Ok(resize_to_width(
+                            inner,
+                            width,
+                            (&call.comptime.expr_context).into(),
+                        ))
                     }
                     // `$bits`/`$size`/`$clog2`/`$onehot` are elaboration-time
                     // values. The analyzer folds one that sits in a `const`
@@ -836,23 +827,14 @@ impl Conv<&air::Expression> for sir::Expression {
                         // is definitely zero: an X/Z left operand still
                         // evaluates it (IEEE 1800-2023 11.4.7).
                         Op::LogicAnd => {
-                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
-                            let not_x = |x: &sir::Expression| sir::Expression::Unary {
-                                op: Op::LogicNot,
-                                x: Box::new(x.clone()),
-                                width: 1,
-                                expr_context: sir::ExpressionContext {
-                                    width: 1,
-                                    signed: false,
-                                },
-                            };
-                            (guard_deferred(context, x, not_x, vec![], y_stmts), y)
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref(), None, true)?;
+                            (guard_deferred(context, x, y_stmts, vec![]), y)
                         }
                         // `||` skips it only when the left one is definitely
                         // nonzero, which is what `if` tests.
                         Op::LogicOr => {
-                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
-                            (guard_deferred(context, x, Clone::clone, vec![], y_stmts), y)
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref(), None, true)?;
+                            (guard_deferred(context, x, vec![], y_stmts), y)
                         }
                         _ => (x, Conv::conv(context, y.as_ref())?),
                     }
@@ -1032,78 +1014,34 @@ impl Conv<&air::Expression> for sir::Expression {
                 })
             }
             air::Expression::Ternary(cond, true_expr, false_expr, comptime) => {
-                let cond: sir::Expression = Conv::conv(context, cond.as_ref())?;
-                // Only the arm the condition selects runs its calls; an X/Z
-                // condition selects the false arm, as `if` does.
-                let (true_expr, true_stmts) = conv_deferred(context, true_expr.as_ref())?;
-                let (false_expr, false_stmts) = conv_deferred(context, false_expr.as_ref())?;
-                let cond = guard_deferred(context, cond, Clone::clone, true_stmts, false_stmts);
-                let width = comptime.expr_context.width;
-                let expr_context: sir::ExpressionContext = (&comptime.expr_context).into();
-
-                // A constant condition picks one arm at elaboration, and the
-                // arm it cannot pick must not be left in the tree:
-                // `gather_variable` walks both arms of a `Ternary`, so the
-                // dead arm still contributes a read, and where a consumer
-                // rings the cell that phantom read closes a combinational
-                // loop the design does not have. A synchronous FIFO whose
-                // pass-through arm is gated by a parameter is written exactly
-                // this way, and such cells ring each other.  This is the
-                // Ternary counterpart of the
-                // `0 && X` identity folding in the Binary arm above.
-                //
-                // An arm that already carries the ternary's width and context
-                // replaces the node outright; `apply_context` pushes both onto
-                // each arm, so that is the normal case. Otherwise the node
-                // stays and only the dead arm is swapped for a zero of its own
-                // width and signedness -- the live arm, the width and the
-                // node's extension (by BOTH arms' signedness, LRM 11.4.11)
-                // are then all unchanged, so either form is bit-exact.
-                if let sir::Expression::Value {
-                    value: Value::U64(v),
-                    ..
-                } = &cond
-                    && v.mask_xz == 0
+                let non_integral = context.config.use_4state
+                    && (is_non_integral(true_expr) || is_non_integral(false_expr));
+                let may_merge = context.config.use_4state && !non_integral;
+                let cond = ternary_selector(context, cond, non_integral)?;
+                let (mut true_expr, mut true_stmts) =
+                    conv_deferred(context, true_expr, None, true)?;
+                // On X/Z even a pure call can read a value the first arm just wrote.
+                let can_hoist = !may_merge || true_stmts.is_empty();
+                let (false_expr, false_stmts) =
+                    conv_deferred(context, false_expr, None, can_hoist)?;
+                if may_merge
+                    && !false_stmts.is_empty()
+                    && !matches!(true_expr, sir::Expression::Value { .. })
                 {
-                    let took_true = v.payload != 0;
-                    let (taken, dead) = if took_true {
-                        (true_expr, false_expr)
-                    } else {
-                        (false_expr, true_expr)
-                    };
-                    if taken.width() == width && *taken.expr_context() == expr_context {
-                        return Ok(taken);
-                    }
-                    let dead = if dead.width() > 0 {
-                        sir::Expression::Value {
-                            value: Value::new(0, dead.width(), dead.expr_context().signed),
-                            width: dead.width(),
-                            expr_context: *dead.expr_context(),
-                        }
-                    } else {
-                        dead
-                    };
-                    let (true_expr, false_expr) = if took_true {
-                        (taken, dead)
-                    } else {
-                        (dead, taken)
-                    };
-                    return Ok(sir::Expression::Ternary {
-                        cond: Box::new(cond),
-                        true_expr: Box::new(true_expr),
-                        false_expr: Box::new(false_expr),
-                        width,
-                        expr_context,
-                    });
+                    // With an ambiguous selector both arms run. Capture any
+                    // live reads after the true arm's calls, before the false
+                    // arm can change what they read.
+                    let (read, assign) = snapshot_assignment(context, true_expr);
+                    true_stmts.push(assign);
+                    true_expr = read;
                 }
-
-                Ok(sir::Expression::Ternary {
-                    cond: Box::new(cond),
-                    true_expr: Box::new(true_expr),
-                    false_expr: Box::new(false_expr),
-                    width,
-                    expr_context,
-                })
+                let cond = guard_deferred(context, cond, true_stmts, false_stmts);
+                Ok(build_ternary(
+                    cond,
+                    true_expr,
+                    false_expr,
+                    (&comptime.expr_context).into(),
+                ))
             }
             air::Expression::StructConstructor(r#type, members, _comptime) => {
                 let struct_members = match &r#type.kind {

@@ -4,6 +4,7 @@ use crate::HashMap;
 use crate::ir::convert::context::{Context, Conv};
 use crate::ir::sir;
 use crate::ir::variable::{VarOffset, native_bytes as calc_native_bytes, value_size};
+use crate::ir::{Op, Value};
 use crate::simulator_error::SimulatorError;
 use veryl_analyzer::ir as air;
 use veryl_parser::token_range::TokenRange;
@@ -11,19 +12,23 @@ use veryl_parser::token_range::TokenRange;
 /// Converts `expr`, returning the statements its conversion pushes (inlined
 /// calls, argument snapshots) instead of leaving them in `pending_statements`.
 ///
-/// Deferred statements that `is_scratch_only` accepts are left in
-/// `pending_statements` to run unconditionally: skipping them is
-/// unobservable, and a guard would only add a data-dependent branch.
+/// Scratch-only statements can run unconditionally unless hoisting them
+/// would move a read ahead of a write in an earlier deferred arm.
 pub(super) fn conv_deferred(
     context: &mut Context,
     expr: &air::Expression,
+    target: Option<&air::Type>,
+    can_hoist: bool,
 ) -> Result<(sir::Expression, Vec<sir::Statement>), SimulatorError> {
     let outer = std::mem::take(&mut context.pending_statements);
     let fresh_from = context.comb_total_bytes as isize;
-    let result = Conv::conv(context, expr);
+    let result = match target {
+        Some(target) => sir::Expression::conv_for(context, expr, target),
+        None => Conv::conv(context, expr),
+    };
     let deferred = std::mem::replace(&mut context.pending_statements, outer);
     let result = result?;
-    if is_scratch_only(&deferred, &result, fresh_from) {
+    if can_hoist && is_scratch_only(&deferred, &result, fresh_from) {
         context.pending_statements.extend(deferred);
         return Ok((result, Vec::new()));
     }
@@ -228,14 +233,116 @@ fn reads_written(expr: &sir::Expression, fresh_from: isize, written: &Coverage) 
     }
 }
 
-/// Runs the deferred statements of a short-circuited operand under `cond`,
-/// sampling `guard` first: those statements may write what `guard` reads,
-/// and both the branch and the returned expression must see the value from
-/// before them.
+/// The analyzer can give a float conditional an integral result type.
+/// Look through nested choices when no destination supplies the type.
+pub(super) fn is_non_integral(expr: &air::Expression) -> bool {
+    if let air::Expression::Ternary(_, t, f, _) = expr {
+        return is_non_integral(t) || is_non_integral(f);
+    }
+    let ty = &expr.comptime().r#type;
+    ty.is_string() || ty.kind.is_float()
+}
+
+/// The bitwise merge for an ambiguous selector (IEEE 1800 §11.4.11)
+/// would corrupt string handles and floating-point representations.
+/// Preserve Veryl's false arm for these types, as in constant evaluation:
+/// `0 !=? cond` ignores unknown bits and tests for a known one.
+pub(super) fn ternary_selector(
+    context: &mut Context,
+    expr: &air::Expression,
+    non_integral: bool,
+) -> Result<sir::Expression, SimulatorError> {
+    let cond: sir::Expression = Conv::conv(context, expr)?;
+    if !context.config.use_4state || !non_integral {
+        return Ok(cond);
+    }
+    // Stays a literal so that `build_ternary` can still drop the dead arm.
+    if let sir::Expression::Value { value, .. } = &cond {
+        return Ok(sir::Expression::Value {
+            value: Value::new(value.is_true().into(), 1, false),
+            width: 1,
+            expr_context: sir::ExpressionContext {
+                width: 1,
+                signed: false,
+            },
+        });
+    }
+    let width = cond.width();
+    Ok(sir::Expression::Binary {
+        x: Box::new(sir::Expression::Value {
+            value: Value::new(0, width, false),
+            width,
+            expr_context: sir::ExpressionContext {
+                width,
+                signed: false,
+            },
+        }),
+        op: Op::NeWildcard,
+        y: Box::new(cond),
+        width: 1,
+        expr_context: sir::ExpressionContext {
+            width: 1,
+            signed: false,
+        },
+    })
+}
+
+/// Builds a conditional, dropping the arm a constant condition cannot pick.
+/// `gather_variable` walks both arms of a `Ternary`, so a dead arm would still
+/// contribute a read, and where a consumer rings the cell that phantom read
+/// closes a combinational loop the design does not have. A synchronous FIFO
+/// whose pass-through arm is gated by a parameter is written exactly this way.
+///
+/// An arm that already carries the ternary's width and context replaces the
+/// node outright; `apply_context` pushes both onto each arm, so that is the
+/// normal case. Otherwise only the dead arm is swapped for a zero of its own
+/// width and signedness: the live arm, the width and the node's extension (by
+/// BOTH arms' signedness, LRM 11.4.11) are unchanged, so either form is
+/// bit-exact.
+pub(super) fn build_ternary(
+    cond: sir::Expression,
+    mut true_expr: sir::Expression,
+    mut false_expr: sir::Expression,
+    expr_context: sir::ExpressionContext,
+) -> sir::Expression {
+    let width = expr_context.width;
+    if let sir::Expression::Value {
+        value: Value::U64(v),
+        ..
+    } = &cond
+        && v.mask_xz == 0
+    {
+        let took_true = v.payload != 0;
+        let (taken, dead) = if took_true {
+            (&true_expr, &mut false_expr)
+        } else {
+            (&false_expr, &mut true_expr)
+        };
+        if taken.width() == width && *taken.expr_context() == expr_context {
+            return if took_true { true_expr } else { false_expr };
+        }
+        if dead.width() > 0 {
+            *dead = sir::Expression::Value {
+                value: Value::new(0, dead.width(), dead.expr_context().signed),
+                width: dead.width(),
+                expr_context: *dead.expr_context(),
+            };
+        }
+    }
+    sir::Expression::Ternary {
+        cond: Box::new(cond),
+        true_expr: Box::new(true_expr),
+        false_expr: Box::new(false_expr),
+        width,
+        expr_context,
+    }
+}
+
+/// Sample the selector once before running deferred calls, since those
+/// calls can write the selector itself.
 pub(super) fn guard_deferred(
     context: &mut Context,
     guard: sir::Expression,
-    cond: impl FnOnce(&sir::Expression) -> sir::Expression,
     true_side: Vec<sir::Statement>,
     false_side: Vec<sir::Statement>,
 ) -> sir::Expression {
@@ -247,13 +354,34 @@ pub(super) fn guard_deferred(
     } else {
         snapshot_expression(context, guard)
     };
-    context
-        .pending_statements
-        .push(sir::Statement::If(sir::IfStatement {
-            cond: Some(cond(&guard)),
-            true_side,
-            false_side,
-        }));
+    let mut push = |cond, true_side, false_side| {
+        context
+            .pending_statements
+            .push(sir::Statement::If(sir::IfStatement {
+                cond: Some(cond),
+                true_side,
+                false_side,
+            }));
+    };
+    if context.config.use_4state && !true_side.is_empty() {
+        // Skip the first arm only on a definite zero, the second only on
+        // a known one. An ambiguous selector runs both in source order.
+        let negated = sir::Expression::Unary {
+            op: Op::LogicNot,
+            x: Box::new(guard.clone()),
+            width: 1,
+            expr_context: sir::ExpressionContext {
+                width: 1,
+                signed: false,
+            },
+        };
+        push(negated, vec![], true_side);
+        if !false_side.is_empty() {
+            push(guard.clone(), vec![], false_side);
+        }
+    } else {
+        push(guard.clone(), true_side, false_side);
+    }
     guard
 }
 
@@ -355,33 +483,42 @@ pub(crate) fn inline_function_call(
 /// Sample before any of an array assignment's destination elements change.
 /// Function calls in selectors also pass through here, so each is evaluated once.
 pub(crate) fn snapshot_expression(context: &mut Context, expr: sir::Expression) -> sir::Expression {
+    let (read, assign) = snapshot_assignment(context, expr);
+    context.pending_statements.push(assign);
+    read
+}
+
+/// Return the assignment separately so it can also run inside a guarded arm.
+pub(super) fn snapshot_assignment(
+    context: &mut Context,
+    expr: sir::Expression,
+) -> (sir::Expression, sir::Statement) {
     let width = expr.width();
     let expr_context = *expr.expr_context();
     let bytes = value_size(calc_native_bytes(width), context.config.use_4state);
     let offset = crate::ir::variable::align_up_64(context.comb_total_bytes as isize);
     context.comb_total_bytes = offset as usize + bytes;
     let var_offset = VarOffset::Comb(offset);
-    context
-        .pending_statements
-        .push(sir::Statement::Assign(sir::AssignStatement {
-            dst: var_offset,
-            dst_width: width,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr,
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: TokenRange::default(),
-        }));
-    sir::Expression::Variable {
+    let assign = sir::Statement::Assign(sir::AssignStatement {
+        dst: var_offset,
+        dst_width: width,
+        select: None,
+        dynamic_select: None,
+        rhs_select: None,
+        expr,
+        dst_ff_current_offset: 0,
+        comb_direct: false,
+        token: TokenRange::default(),
+    });
+    let read = sir::Expression::Variable {
         var_offset,
         select: None,
         dynamic_select: None,
         width,
         var_full_width: width,
         expr_context,
-    }
+    };
+    (read, assign)
 }
 
 /// Evaluate address expressions once before lowering an aggregate access.

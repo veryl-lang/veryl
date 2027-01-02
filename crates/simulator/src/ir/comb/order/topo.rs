@@ -496,26 +496,23 @@ fn stable_topo_sort_impl(
             spans.extend(guarded_write_spans(*p, reader_idx, key));
         }
         let merged = merge_spans(spans);
+        let width = wranges
+            .iter()
+            .find_map(|(p, _)| crate::ir::comb::order::assign_width_of(&statements[*p], *key));
         for (p, wr) in wranges {
             if *p <= reader_idx || !ranges_overlap(*wr, rr) || exclusive_pieces(reader_idx, *p) {
                 continue;
             }
-            // `None` here means "no range recorded", which for a writer of this
-            // variable is the WHOLE VARIABLE -- a partial write carries its
-            // `Some((hi, lo))`.  `usize::MAX` therefore made the coverage test
-            // unsatisfiable: writers that between them cover every bit still
-            // could not cover it, and the exact pass hint was refused.  The
-            // width is the variable's, so an unknown one still falls back to
-            // MAX.
+            // `None` is the WHOLE VARIABLE: a partial write carries its range.
+            // As `usize::MAX` it could never be covered by writes that between
+            // them produce every bit, so it takes the width any write of the
+            // variable states.
             let (hi, lo) = match wr {
-                None => (
-                    crate::ir::comb::order::assign_width_of(&statements[*p], *key)
-                        .map(|w| w.saturating_sub(1))
-                        .unwrap_or(usize::MAX),
-                    0,
-                ),
+                None => (width.map_or(usize::MAX, |w| w.saturating_sub(1)), 0),
                 Some((hi, lo)) => (*hi, *lo),
             };
+            // Only the bits read matter.
+            let (hi, lo) = rr.map_or((hi, lo), |(rh, rl)| (hi.min(rh), lo.max(rl)));
             if !merged.iter().any(|(m_lo, m_hi)| *m_lo <= lo && hi <= *m_hi) {
                 return false;
             }

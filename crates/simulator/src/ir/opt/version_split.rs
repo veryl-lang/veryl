@@ -323,6 +323,15 @@ fn record_tree(
             // so they count neither as intermediate readers nor as
             // stability inputs.
             reads.retain(|&r| r != dst);
+            // It cannot do so in a read through a runtime index.
+            let mut ranges = Vec::new();
+            x.expr.gather_dynamic_read_ranges(&mut ranges);
+            if ranges.iter().any(|&(is_ff, base, stride, num)| {
+                let last = base + stride * (num.max(1) as isize - 1);
+                !is_ff && base.min(last) <= o && o <= base.max(last)
+            }) {
+                col.opaque_writes.insert(dst);
+            }
             for &r in &reads {
                 col.read_pos.entry(r).or_default().push(pos);
             }

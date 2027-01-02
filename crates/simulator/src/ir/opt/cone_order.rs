@@ -564,8 +564,6 @@ mod tests {
             node_parent,
             comb_owner,
             ff_owner: FfOwner { runs: vec![] },
-            comb_var: Vec::new(),
-            ff_node: Vec::new(),
             ff_next_alias: Vec::new(),
             last: Default::default(),
             tour: Default::default(),

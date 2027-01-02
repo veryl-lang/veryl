@@ -6,6 +6,7 @@ use crate::ir::variable::{ModuleVariableMeta, VarOffset, VariableMeta};
 use crate::ir::{Event, VarId};
 use crate::switches::{Diag, Off};
 use veryl_analyzer::ir as air;
+use veryl_analyzer::symbol::Affiliation;
 
 /// An async reset event fires on assertion only, while its body is every
 /// block the net resets, laid out per instance: past this mass, compiling it
@@ -19,6 +20,14 @@ pub(crate) fn interprets_reset_event(event: &Event, stmts: &[sir::Statement]) ->
             .map(sir::Statement::statement_mass)
             .sum::<usize>()
             >= RESET_EVENT_INTERPRET_MASS
+}
+
+/// Statement calls write their arguments into function storage. Those
+/// writes must never generate clock or reset events.
+pub(crate) fn edge_signals(module: &air::Module) -> impl Iterator<Item = (&VarId, &air::Variable)> {
+    module.variables.iter().filter(|(_, var)| {
+        var.affiliation != Affiliation::Function && (var.r#type.is_clock() || var.r#type.is_reset())
+    })
 }
 
 /// `(active low, synchronous)` per module-local net, from the instance ports

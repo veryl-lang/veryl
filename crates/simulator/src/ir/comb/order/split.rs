@@ -1,9 +1,10 @@
 //! Statements cut into parts, for an order that the whole ones do not have.
 
-use crate::ir::analysis::access::{BitRange, gather_bit_aware_outputs};
+use crate::ir::analysis::access::{AccessOffsets, BitRange, gather_bit_aware_outputs};
 use crate::ir::comb::order::{
     SPECULATIVE_MAX_PARTS, expand_in_place, group_by_write_set, group_emission_order,
 };
+use crate::ir::sir::dynamic_ranges_contain;
 use crate::ir::variable::VarOffset;
 use crate::ir::{Op, sir};
 use crate::switches::Diag;
@@ -267,23 +268,26 @@ pub(crate) fn split_copies_by_source_writes(
 
 /// Whether `a` reads its destination within `[lo, hi]`: split, a later part
 /// would read what an earlier one just wrote.
-fn reads_written_window(a: &sir::AssignStatement, lo: usize, hi: usize) -> bool {
+pub(super) fn reads_written_window(a: &sir::AssignStatement, lo: usize, hi: usize) -> bool {
     let mut reads = Vec::new();
     a.expr.gather_reads_with_ranges(&mut reads);
-    reads
-        .iter()
-        .any(|&(off, range)| off == a.dst && range.is_none_or(|(rhi, rlo)| rlo <= hi && lo <= rhi))
+    let mut ranges = Vec::new();
+    a.expr.gather_dynamic_read_ranges(&mut ranges);
+    dynamic_ranges_contain(&ranges, a.dst)
+        || reads.iter().any(|&(off, range)| {
+            off == a.dst && range.is_none_or(|(rhi, rlo)| rlo <= hi && lo <= rhi)
+        })
 }
 
 /// A variable leaf of a bit-parallel expression.
-struct BitParallelSource {
-    var: VarOffset,
+pub(super) struct BitParallelSource {
+    pub(super) var: VarOffset,
     /// Where bit 0 of the leaf sits in `var`: a leaf may be a SLICE.
-    base: usize,
+    pub(super) base: usize,
     /// Where bit 0 of the leaf sits in the value: a leaf may be one element
     /// of a concatenation.
-    at: usize,
-    width: usize,
+    pub(super) at: usize,
+    pub(super) width: usize,
 }
 
 /// Every variable a bit-parallel expression reads, with where it sits in both
@@ -291,7 +295,7 @@ struct BitParallelSource {
 /// expression's coordinates before they can be used.  Reading the same
 /// windows [`sir::Expression::bit_parallel_window`] uses keeps the two in
 /// step.
-fn bit_parallel_sources(
+pub(super) fn bit_parallel_sources(
     expr: &sir::Expression,
     at: usize,
     out: &mut Vec<BitParallelSource>,
@@ -934,11 +938,14 @@ pub(crate) fn split_by_branch(stmt: sir::Statement, out: &mut Vec<sir::Statement
     // Whether the guards read the same values at every piece: absence from the
     // offset lists degrades to full width, so they are the coverage authority.
     fn guards_are_stable(guards: &[&sir::Expression], bodies: &[&[sir::Statement]]) -> bool {
+        let accesses =
+            AccessOffsets::collect_guarded(guards, bodies.iter().flat_map(|body| body.iter()));
         let mut guard_reads: HashSet<VarOffset> = HashSet::default();
         let mut ins = vec![];
         for guard in guards {
             ins.clear();
             guard.gather_variable_offsets(&mut ins);
+            accesses.interior_guard_reads(guard, &mut ins);
             guard_reads.extend(ins.iter().copied().filter(|o| !o.is_ff()));
         }
         if guard_reads.is_empty() {
@@ -950,6 +957,7 @@ pub(crate) fn split_by_branch(stmt: sir::Statement, out: &mut Vec<sir::Statement
                 ins.clear();
                 outs.clear();
                 stmt.gather_variable_offsets(&mut ins, &mut outs);
+                accesses.interior_writes(stmt, &mut outs);
                 if outs.iter().any(|o| !o.is_ff() && guard_reads.contains(o)) {
                     return false;
                 }

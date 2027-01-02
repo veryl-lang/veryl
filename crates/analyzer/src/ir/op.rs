@@ -842,7 +842,7 @@ impl Op {
                 v.expand(width, signed)
             }
         }
-        match self {
+        let mut ret = match self {
             Op::Add => {
                 let x = x.expand(width, signed);
                 let y = y.expand(width, signed);
@@ -1454,7 +1454,22 @@ impl Op {
                 x.clone()
             }
             _ => unimplemented!(),
+        };
+        // The sign of the result decides how a comparison extends the other side.
+        if matches!(
+            self,
+            Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::BitXnor
+                | Op::LogicShiftL
+                | Op::LogicShiftR
+                | Op::ArithShiftL
+                | Op::ArithShiftR
+        ) {
+            ret.set_signed(signed);
         }
+        ret
     }
 
     pub fn eval_float_binary(&self, x: &Value, y: &Value, kind: &TypeKind) -> Option<Value> {

@@ -518,9 +518,8 @@ struct Inputs {
     /// The unfused field defs join once that pass has run.
     extra: Option<Vec<VarOffset>>,
     meta_units: Option<Vec<(isize, isize)>>,
-    /// The owner tables are the input of the cone reorder, the dataflow
-    /// plan and the event gates; event writes that cannot be bounded
-    /// decline all three.
+    /// The owner tables are the input of the cone reorder and the dataflow
+    /// plan; event writes that cannot be bounded decline both.
     event_writes_bounded: bool,
     /// Where the unfuse allocator starts; a hit reserves the same span.
     comb_total: usize,
@@ -864,7 +863,7 @@ fn dce_protect(
 }
 
 /// The comb of `module` ordered and laid out, with the key it is known by:
-/// memoised across tests that share a DUT (see `comb_pipeline_cache`).
+/// memoised across tests that share a DUT (see `comb::cache`).
 /// `module` follows the layout.
 pub(crate) fn build(
     context: &mut Context,

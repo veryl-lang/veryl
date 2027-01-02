@@ -2,6 +2,7 @@
 
 use crate::HashMap;
 use crate::ir::Event;
+use crate::ir::comb::order::self_reads::order_comb_block;
 use crate::ir::convert::comb_list::CombList;
 use crate::ir::convert::context::{Context, Conv};
 use crate::ir::convert::nested_tb::{ResetNet, TbVariable};
@@ -157,11 +158,7 @@ impl Conv<&air::Declaration> for crate::ir::convert::declaration::Declaration {
                     return Err(e);
                 }
                 #[allow(unused_mut)]
-                let mut comb_statements = if comb_statements.len() > 1 {
-                    vec![sir::Statement::SequentialBlock(comb_statements)]
-                } else {
-                    comb_statements
-                };
+                let mut comb_statements = order_comb_block(comb_statements);
                 // Version-split runs here, before the
                 // cross-test caches, so every module's always_comb is seen
                 // while still a flat SequentialBlock (at top level the DUT's
@@ -228,7 +225,7 @@ impl Conv<&air::Declaration> for crate::ir::convert::declaration::Declaration {
                 let mut event_statements: HashMap<Event, Vec<sir::Statement>> = HashMap::default();
 
                 if let Some(reset) = &x.reset {
-                    let (cond, mut clock_stmts) = reset_cond.unwrap();
+                    let (mut cond, mut clock_stmts) = reset_cond.unwrap();
                     let head = statements.remove(0);
                     let (mut true_side, mut false_side) = head.split_if_reset().unwrap();
                     // Statements after `if_reset` run on both reset and clock
@@ -251,14 +248,24 @@ impl Conv<&air::Declaration> for crate::ir::convert::declaration::Declaration {
                     // `assign`, by a cast, or by another `always_ff` has no
                     // assertion event and is reached only this way.
                     //
-                    // Polarity rides in the branch ORDER so the condition stays
-                    // a bare 1-bit read: active-low takes the clock branch when
-                    // the net reads 1.
-                    let (true_side, false_side) = if reset_active_low(context, reset.id) {
-                        (false_side, true_side)
-                    } else {
-                        (true_side, false_side)
-                    };
+                    // An unknown reset takes the data branch for either polarity.
+                    // Swapping the branches for active-low is equivalent to !rst
+                    // only in two-state simulation.
+                    if reset_active_low(context, reset.id) {
+                        if context.config.use_4state {
+                            cond = sir::Expression::Unary {
+                                op: air::Op::LogicNot,
+                                x: Box::new(cond),
+                                width: 1,
+                                expr_context: sir::ExpressionContext {
+                                    width: 1,
+                                    signed: false,
+                                },
+                            };
+                        } else {
+                            std::mem::swap(&mut true_side, &mut false_side);
+                        }
+                    }
                     clock_stmts.push(sir::Statement::If(sir::IfStatement {
                         cond: Some(cond),
                         true_side,

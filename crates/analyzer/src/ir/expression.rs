@@ -6,8 +6,7 @@ use crate::ir::ff_table::AssignTarget;
 use crate::ir::utils::convert_cast;
 use crate::ir::{
     Comptime, ExpressionContext, FfTable, FunctionCall, InstanceIndex, Op, Signature,
-    SystemFunctionCall, SystemFunctionKind, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath,
-    VarSelect,
+    SystemFunctionCall, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath, VarSelect,
 };
 use crate::symbol::{ClockDomain, Symbol, SymbolKind};
 use crate::value::{Value, ValueBigUint};
@@ -925,6 +924,7 @@ impl Factor {
                 // constructing the reference.
 
                 if !comptime.evaluated {
+                    let signed = comptime.select_signed(select);
                     let clock_reset = comptime.select_clock_reset();
                     let enum_elem = if comptime.part_select.is_none() {
                         comptime.r#type.selected_packed_enum(select)
@@ -945,11 +945,10 @@ impl Factor {
                     }
 
                     // A part-select is unsigned (IEEE 1800-2023 11.8.1); a
-                    // member read rebased to a select keeps the member's sign.
+                    // member read rebased to a select keeps the member's sign,
+                    // and a packed element the one of its named type.
                     if !select.is_empty() {
-                        comptime
-                            .r#type
-                            .restore_member(comptime.member_signed, clock_reset.as_ref());
+                        comptime.r#type.restore_member(signed, clock_reset.as_ref());
                         comptime
                             .r#type
                             .restore_selected_enum(enum_elem, comptime.member_enum.as_deref());
@@ -1002,7 +1001,7 @@ impl Factor {
             }
             Factor::SystemFunctionCall(x) => ExpressionContext {
                 width: x.comptime.r#type.total_width().unwrap_or(0),
-                signed: x.comptime.expr_context.signed,
+                signed: x.comptime.r#type.signed,
                 is_const: x.comptime.is_const,
                 is_global: x.comptime.is_global,
             },
@@ -1031,18 +1030,7 @@ impl Factor {
                 x.evaluated = true;
             }
             Factor::SystemFunctionCall(x) => {
-                // Preserve the signed flag set by $signed / $unsigned:
-                // the outer-propagated expr_context must not clobber the
-                // explicit cast intent.
-                let preserve_signed = matches!(
-                    x.kind,
-                    SystemFunctionKind::Signed(_) | SystemFunctionKind::Unsigned(_)
-                );
-                let kept = x.comptime.expr_context.signed;
                 x.comptime.expr_context = expr_context;
-                if preserve_signed {
-                    x.comptime.expr_context.signed = kept;
-                }
                 x.comptime.evaluated = true;
             }
             Factor::FunctionCall(x) => {
@@ -1143,6 +1131,12 @@ impl Factor {
                         ));
                     }
                     let (beg, end) = evaluated.eval_value(context, &r#type, false)?;
+                    // An invalid select keeps the type of the whole variable, so
+                    // its value would not have the width of its type.
+                    if beg >= value.width() && comptime.r#type.total_width() != Some(beg - end + 1)
+                    {
+                        return None;
+                    }
                     // Rebased dynamic members may extend past their static prefix
                     // into another field. Bound the data, without re-evaluating
                     // side-effecting coordinates to construct another guard.
@@ -1651,9 +1645,9 @@ mod tests {
         assert_eq!(format!("{:x}", x05), "32'sh00000008");
         assert_eq!(format!("{:x}", x06), "32'sh00000005");
         assert_eq!(format!("{:x}", x07), "32'shffffffff");
-        assert_eq!(format!("{:x}", x08), "32'h00000004");
+        assert_eq!(format!("{:x}", x08), "32'sh00000004");
         assert_eq!(format!("{:x}", x09), "32'sh00000004");
-        assert_eq!(format!("{:x}", x10), "32'h3ffffffe");
+        assert_eq!(format!("{:x}", x10), "32'sh3ffffffe");
         assert_eq!(format!("{:x}", x11), "32'shfffffffe");
     }
 

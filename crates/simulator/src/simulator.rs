@@ -77,7 +77,7 @@ pub struct Simulator {
     pub time: u64,
     pub dump: Option<WaveDumper>,
     dump_vars: Vec<DumpVar>,
-    wave_clock_levels: SmallVec<[(VarId, bool); 4]>,
+    wave_clock_levels: SmallVec<(VarId, bool), 4>,
     pub mask_cache: MaskCache,
     /// The end requests and assertion failures raised so far.
     pub status: SimStatus,
@@ -581,7 +581,7 @@ impl Simulator {
         ret
     }
 
-    fn derived_reset_members(&self, resets: &NetSet) -> SmallVec<[VarId; 4]> {
+    fn derived_reset_members(&self, resets: &NetSet) -> SmallVec<VarId, 4> {
         resets
             .iter()
             .flat_map(|i| {
@@ -1516,7 +1516,7 @@ impl Simulator {
         }
         let dataflow = self.ir.dataflow.is_some();
         let threads = self.event_threads.as_mut().unwrap();
-        let all: SmallVec<[Event; 8]> = events
+        let all: SmallVec<Event, 8> = events
             .iter()
             .cloned()
             .chain(
@@ -1538,7 +1538,7 @@ impl Simulator {
             threads.in_order(why);
             return false;
         }
-        let (parallel, serial): (SmallVec<[Event; 8]>, SmallVec<[Event; 8]>) =
+        let (parallel, serial): (SmallVec<Event, 8>, SmallVec<Event, 8>) =
             all.into_iter().partition(|e| threads.runs(e));
         let pool = threads.pool();
         // SAFETY: until `fold`, only the serial events below touch the
@@ -1697,7 +1697,7 @@ impl Simulator {
         // Hoisted so loops test a local bool.
         let watch_enabled = !self.watch_vars.is_empty();
 
-        let masters: SmallVec<[VarId; 2]> = events
+        let masters: SmallVec<VarId, 2> = events
             .iter()
             .filter_map(|event| match event {
                 Event::Clock(id, _) | Event::Reset(id, _)
@@ -1731,13 +1731,11 @@ impl Simulator {
         } else {
             self.master_cone_settles += 1;
             if master_cone_check() {
-                // Past the logic storage is bookkeeping a settle mutates.
-                let logic = self.ir.gate_state_base as usize;
-                let after_cone = self.ir.comb_values[..logic].to_vec();
+                let after_cone = self.ir.comb_values.to_vec();
                 self.do_settle_comb();
                 if let Some(i) = after_cone
                     .iter()
-                    .zip(self.ir.comb_values[..logic].iter())
+                    .zip(self.ir.comb_values.iter())
                     .position(|(a, b)| a != b)
                 {
                     panic!(
@@ -1994,7 +1992,7 @@ impl Simulator {
     /// only the write log decides what it holds after the commit.
     fn event_result(&self) -> EventResult {
         EventResult {
-            comb: self.ir.comb_values[..self.ir.logic_len()].to_vec(),
+            comb: self.ir.comb_values.to_vec(),
             committed: LogMark::default().committed(&self.ir.write_log_buffer),
         }
     }
@@ -2139,7 +2137,7 @@ impl Simulator {
 
         // The testbench supplies clock levels for the trace. Restore the
         // simulator's clock inputs so waveform sampling cannot drive the design.
-        let mut saved_clocks = SmallVec::<[(VarId, Value); 4]>::new();
+        let mut saved_clocks = SmallVec::<(VarId, Value), 4>::new();
         for i in 0..self.wave_clock_levels.len() {
             let (id, high) = self.wave_clock_levels[i];
             let Some(var) = self.ir.variable(&id) else {

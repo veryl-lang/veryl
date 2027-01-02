@@ -151,6 +151,41 @@ impl Marks {
     }
 }
 
+/// The statements by the bytes they touch.
+struct Touching {
+    /// `(start, end, statement, whether it writes them)`, by start.
+    spans: Vec<(u32, u32, u32, bool)>,
+    /// The furthest end in each block of that.
+    ends: Vec<u32>,
+}
+
+impl Touching {
+    const BLOCK: usize = 64;
+
+    fn new(deps: &[Touched]) -> Self {
+        let mut spans = Vec::new();
+        for (k, d) in deps.iter().enumerate() {
+            let of = |s: &(u32, u32), out| (s.0, s.1, k as u32, out);
+            spans.extend(d.ins.iter().map(|s| of(s, false)));
+            spans.extend(d.outs.iter().map(|s| of(s, true)));
+        }
+        spans.sort_unstable();
+        let furthest = |c: &[(u32, u32, u32, bool)]| c.iter().map(|s| s.1).max().unwrap_or(0);
+        let ends = spans.chunks(Self::BLOCK).map(furthest).collect();
+        Self { spans, ends }
+    }
+
+    /// Those that touch any of `a..b`, or write it.
+    fn at(&self, (a, b): (u32, u32), writing: bool, out: &mut Vec<usize>) {
+        let n = self.spans.partition_point(|s| s.0 < b);
+        let blocks = self.spans[..n].chunks(Self::BLOCK).zip(&self.ends);
+        for (block, _) in blocks.filter(|x| *x.1 > a) {
+            let hits = block.iter().filter(|s| s.1 > a && (s.3 || !writing));
+            out.extend(hits.map(|s| s.2 as usize));
+        }
+    }
+}
+
 fn hash(s: &sir::Statement, d: &Touched) -> u64 {
     let mut h = Fp128::new();
     match s {
@@ -334,7 +369,17 @@ pub(crate) fn patch(
     // would over everything, so the limit is on all since then.
     let mut region = order.apart;
     let mut found = Vec::new();
+    // All are looked at while the region grows by leaps, then only what
+    // touches the bytes it newly takes in: a chain of statements comes in one
+    // by one.
+    let mut rounds = 0;
+    let mut touching: Option<Touching> = None;
     while !fresh.is_empty() {
+        rounds += 1;
+        if rounds == 8 {
+            touching = Some(Touching::new(&deps));
+        }
+        let mut next = Vec::new();
         region += fresh.len();
         if region > stmts.len() / 8 + 64 {
             return Err("too much around the edits");
@@ -344,17 +389,34 @@ pub(crate) fn patch(
                 return Err("a statement of another kind");
             }
             inside[k] = true;
-            written.set(&deps[k].outs);
             found.clear();
             joints.found(&deps[k].ins, &mut found);
             joints.found(&deps[k].outs, &mut found);
+            if let Some(t) = &touching {
+                for &s in &deps[k].outs {
+                    if written.part(s).contains(&false) {
+                        t.at(s, true, &mut next);
+                    }
+                }
+                for &j in found.iter().filter(|&&j| !joined.0[j as usize]) {
+                    t.at((j, j + 1), false, &mut next);
+                }
+            }
+            written.set(&deps[k].outs);
             found.iter().for_each(|&j| joined.0[j as usize] = true);
         }
         let joins = |k: &usize| {
             let d = &deps[*k];
             !inside[*k] && (written.any(&d.outs) || joined.any(&d.ins) || joined.any(&d.outs))
         };
-        fresh.extend((0..stmts.len()).filter(joins));
+        match touching {
+            Some(_) => {
+                next.sort_unstable();
+                next.dedup();
+                fresh.extend(next.into_iter().filter(|&k| !inside[k]));
+            }
+            None => fresh.extend((0..stmts.len()).filter(joins)),
+        }
     }
     let own = region - order.apart;
     let t_region = t0.elapsed();

@@ -721,6 +721,21 @@ fn an_offset_wraps_before_it_is_an_address() {
     runs_as_written(&b.finish(Some(y)), &[0xffff_fff8, 5, 6]);
 }
 
+/// A load no bit of which counts must not run without the mask of its index.
+#[test]
+fn a_load_nobody_reads_does_not_run() {
+    let (mut b, [from, to, ..]) = Words::new();
+    let x = b.load(8, from, 0);
+    let index = b.imm(Bin::And, x, 0xff);
+    let at = b.bin(Bin::Add, from, index);
+    let y = b.load(8, at, 0);
+    let y = b.imm(Bin::Shl, y, 8);
+    let y = b.bin(Bin::Or, y, index);
+    b.store(1, y, to, 0);
+    let zero = b.word(0);
+    runs_as_written(&b.finish(Some(zero)), &[0x1234_5678_9abc_de08, 5]);
+}
+
 /// Shifts of 32 bits in a row are no shifts of vectors of 64.
 #[test]
 fn narrow_shifts_side_by_side_stay_narrow() {
@@ -822,19 +837,6 @@ fn a_table_keeps_what_each_edge_brings() {
                 assert_eq!(unsafe { check.run(at, [x, 0, 0, 0]) }, want);
             }
         }
-    }
-}
-
-/// Zero has as many zeros below its first one as it has bits, which the
-/// machines do not say of a narrow one.
-#[test]
-fn zeros_of_a_narrow_value_are_not_counted() {
-    for t in TARGETS {
-        let (mut b, [x, ..]) = Words::new();
-        let low = b.low32(x);
-        let n = b.un(Un::Ctz, low);
-        let f = b.finish(Some(n));
-        assert!(generate_for(f, Runs::Unknown, t).is_none());
     }
 }
 

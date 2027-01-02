@@ -4,7 +4,8 @@
 //! uses back, this finds the bits of each value that anything depends on: a
 //! mask that clears no such bit is the value itself, and a sum of which only
 //! the low half counts is made in 32 bits, which clears the rest. A load whose
-//! only reader extends its sign does so itself.
+//! only reader extends its sign does so itself. What makes no such bit makes
+//! nothing: its operands, the address of a load above all, may be wrong.
 
 use super::wir::*;
 use super::*;
@@ -91,7 +92,7 @@ fn operands(f: &Func, i: Inst, d: u64, mut read: impl FnMut(Value, u64)) {
             Un::Not | Un::Zext | Un::Trunc => read(x, d),
             Un::Sext => read(x, d | 1 << (f.ty(x).bits() - 1)),
             Un::Bswap => read(x, d.swap_bytes()),
-            Un::Popcnt | Un::Ctz => read(x, u64::MAX),
+            Un::Popcnt => read(x, u64::MAX),
         },
         Op::Select(c, x, y) => {
             read(c, u64::MAX);
@@ -237,6 +238,11 @@ pub fn run(f: &mut Func) {
                 continue;
             };
             let d = want.get(&r).copied().unwrap_or(0);
+            // Two constants may each be idle for what the other one is.
+            if d == 0 && !f.op(i).is_effect() && constant(f, r).is_none() {
+                f.set(i, Op::Const(0));
+                continue;
+            }
             if d == 0 || f.ty(r) != Ty::I64 {
                 continue;
             }

@@ -488,7 +488,14 @@ impl Func {
                 let mut lo = 0;
                 for &p in parts.iter() {
                     let pw = self.w(p);
-                    r = eval::insert(&r, lo, &win(p, 0), pw);
+                    for j in 0..nw(pw) {
+                        let at = lo as usize + 64 * j;
+                        let clear = !self.kz_word(p, j);
+                        r[at / 64] &= !(clear << (at % 64));
+                        if at % 64 != 0 && at / 64 + 1 < n {
+                            r[at / 64 + 1] &= !(clear >> (64 - at % 64));
+                        }
+                    }
                     lo += pw;
                 }
                 r

@@ -27,9 +27,8 @@ pub(crate) const PLANS: usize = 3;
 /// Whether the file form can hold `plan`.
 #[cfg(not(target_family = "wasm"))]
 fn is_keepable(plan: &Planned) -> bool {
-    !plan.cells.known
-        // Every build has to warn of more passes.
-        && plan.required_comb_passes <= 1
+    // Every build has to warn of more passes.
+    plan.required_comb_passes <= 1
 }
 
 /// The key of the plan of `top` in a session building `tops` from `sources`.

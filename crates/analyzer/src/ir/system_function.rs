@@ -188,6 +188,26 @@ fn create_input(
     Input(expr)
 }
 
+/// The argument of a sign cast is self-determined, where an unbased unsized
+/// literal is one bit. The cast's consumer must extend that bit, not refill.
+fn create_sign_cast_input(context: &mut Context, mut expr: Expression) -> Input {
+    expr.eval_comptime(context, Some(1));
+    let comptime = expr.comptime_mut();
+    if matches!(comptime.r#type.kind, TypeKind::Bit | TypeKind::Logic) {
+        if comptime.r#type.total_width() == Some(0) {
+            comptime
+                .r#type
+                .set_concrete_width(Shape::new(vec![Some(1)]));
+        }
+        if let ValueVariant::Numeric(value) = &mut comptime.value
+            && value.width() == 0
+        {
+            *value = value.expand(1, false).into_owned();
+        }
+    }
+    Input(expr)
+}
+
 fn create_output(
     context: &mut Context,
     name: StrId,
@@ -431,10 +451,7 @@ impl SystemFunctionCall {
                     return Err(ir_error!(token));
                 }
 
-                let mut arg = args.remove(0);
-                arg.0.eval_comptime(context, None);
-
-                let arg0 = create_input(context, name, None, arg);
+                let arg0 = create_sign_cast_input(context, args.remove(0).0);
                 comptime.is_const = arg0.0.comptime().is_const;
                 comptime.clock_domain = arg0.0.comptime().clock_domain;
                 SystemFunctionKind::Signed(arg0)
@@ -444,10 +461,7 @@ impl SystemFunctionCall {
                     return Err(ir_error!(token));
                 }
 
-                let mut arg = args.remove(0);
-                arg.0.eval_comptime(context, None);
-
-                let arg0 = create_input(context, name, None, arg);
+                let arg0 = create_sign_cast_input(context, args.remove(0).0);
                 comptime.is_const = arg0.0.comptime().is_const;
                 comptime.clock_domain = arg0.0.comptime().clock_domain;
                 SystemFunctionKind::Unsigned(arg0)

@@ -83,9 +83,8 @@ pub struct Module {
     /// Top-level variables written by RTL statements; component outputs
     /// must not overlap them (sole-driver check at load time).
     pub rtl_driven: crate::HashSet<VarOffset>,
-    /// Comb offsets whose defs the fusion pass consumed
-    ///: their storage is never written, so raw-buffer
-    /// comparisons (the dual-run checker) must skip them.  Diagnostic only.
+    /// Comb offsets whose defs the fusion pass consumed: their
+    /// storage is never written, so raw-buffer comparisons (the dual-run checker) must skip them.  Diagnostic only.
     pub fused_comb_offsets: Vec<isize>,
     /// Superset of every variable offset the comb list can touch
     /// (`collect_comb_touched_offsets`).  `Arc` so instantiating a `Module`
@@ -99,9 +98,6 @@ pub struct Module {
     /// Per event, what it touches that the other events of its edge could
     /// see, or `None` when that cannot be bounded (`collect_event_access`).
     pub event_access: HashMap<Event, Option<EventAccess>>,
-    /// First byte of the gate state region at the comb buffer's tail;
-    /// logic storage ends here.
-    pub gate_state_base: u32,
     /// Per event, the number of its first gate and the one past its last; see
     /// `statement_gate`.
     pub event_gates: HashMap<Event, (u32, u32)>,
@@ -158,8 +154,6 @@ pub struct BuiltModule {
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
     /// See `Module::event_access`.
     pub event_access: HashMap<Event, Option<EventAccess>>,
-    /// See `Module::gate_state_base`.
-    pub gate_state_base: u32,
     /// Per event, the number of its first gate and the one past its last; see
     /// `statement_gate`.
     pub event_gates: HashMap<Event, (u32, u32)>,
@@ -424,7 +418,6 @@ impl BuiltModule {
             comb_touched_offsets: Arc::clone(&self.comb_touched_offsets),
             event_comb_writes: self.event_comb_writes.clone(),
             event_access: self.event_access.clone(),
-            gate_state_base: self.gate_state_base,
             event_gates: self.event_gates.clone(),
             settle_info: Arc::clone(&self.settle_info),
             reference: self.reference.as_ref().map(|r| r.bind(&storage)),

@@ -13,7 +13,7 @@
 //! IR at conversion time stays valid in any simulation of the same process.
 
 use num_bigint::BigUint;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 use veryl_analyzer::value::Value;
 
@@ -28,6 +28,8 @@ pub const HANDLE_SPEC: char = '\u{E000}';
 struct Pool {
     by_bytes: HashMap<Vec<u8>, u64>,
     by_handle: HashMap<u64, Vec<u8>>,
+    /// The handles the design itself has, which no simulation made.
+    constants: HashSet<u64>,
 }
 
 static POOL: LazyLock<RwLock<Pool>> = LazyLock::new(Default::default);
@@ -63,14 +65,14 @@ pub fn intern_bytes(bytes: &[u8]) -> u64 {
     handle
 }
 
-/// Every text with its handle.
+/// The texts of the constants with their handles.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn all() -> Vec<(u64, Vec<u8>)> {
+pub(crate) fn constants() -> Vec<(u64, Vec<u8>)> {
     let pool = POOL.read().unwrap();
     let mut all: Vec<_> = pool
-        .by_handle
+        .constants
         .iter()
-        .map(|(h, b)| (*h, b.clone()))
+        .map(|h| (*h, pool.by_handle[h].clone()))
         .collect();
     all.sort_unstable();
     all
@@ -91,6 +93,7 @@ pub(crate) fn put_back(texts: &[(u64, Vec<u8>)]) -> bool {
     for (handle, bytes) in texts {
         pool.by_bytes.insert(bytes.clone(), *handle);
         pool.by_handle.insert(*handle, bytes.clone());
+        pool.constants.insert(*handle);
     }
     true
 }
@@ -140,7 +143,7 @@ pub fn to_value(handle: u64, width: usize) -> Value {
     }
 }
 
-/// The handle of the text a `width`-bit value holds: its bytes, most
+/// The handle of the text a constant of `width` bits holds: its bytes, most
 /// significant first, without the leading zero bytes that pad a shorter
 /// text.
 pub fn from_value(value: &Value, width: usize) -> u64 {
@@ -162,7 +165,11 @@ pub fn from_value(value: &Value, width: usize) -> u64 {
         }
     }
     let start = bytes.iter().position(|x| *x != 0).unwrap_or(bytes.len());
-    intern_bytes(&bytes[start..])
+    let handle = intern_bytes(&bytes[start..]);
+    if handle != 0 && !POOL.read().unwrap().constants.contains(&handle) {
+        POOL.write().unwrap().constants.insert(handle);
+    }
+    handle
 }
 
 #[cfg(test)]

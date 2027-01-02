@@ -4,7 +4,7 @@
 //! reads the low halves of its operands, whatever they hold above.
 
 use crate::HashSet;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::fmt;
 
 macro_rules! id {
@@ -67,7 +67,6 @@ pub enum Un {
     Neg,
     Not,
     Popcnt,
-    Ctz,
     /// The bytes of 64 bits in reverse.
     Bswap,
     Zext,
@@ -240,25 +239,23 @@ impl Op {
     }
 
     /// The operands, without the values edges carry.
-    pub fn args(&self) -> SmallVec<[Value; 4]> {
+    pub fn args(&self) -> SmallVec<Value, 4> {
         match self {
             Op::Const(_)
             | Op::SlotAddr(..)
             | Op::Symbol(_)
             | Op::Jump(_)
             | Op::Return(None)
-            | Op::Other(_) => {
-                smallvec![]
-            }
-            &Op::Bin(_, a, b) | &Op::Cmp(_, a, b) => smallvec![a, b],
+            | Op::Other(_) => SmallVec::new(),
+            &Op::Bin(_, a, b) | &Op::Cmp(_, a, b) => SmallVec::from([a, b]),
             &Op::Un(_, a)
             | &Op::Offset(a, _)
             | &Op::Br(a, _)
             | &Op::Table(a, _)
-            | &Op::Return(Some(a)) => smallvec![a],
-            &Op::Select(c, a, b) => smallvec![c, a, b],
-            &Op::Load { base, .. } => smallvec![base],
-            &Op::Store { val, base, .. } => smallvec![val, base],
+            | &Op::Return(Some(a)) => SmallVec::from([a]),
+            &Op::Select(c, a, b) => SmallVec::from([c, a, b]),
+            &Op::Load { base, .. } => SmallVec::from([base]),
+            &Op::Store { val, base, .. } => SmallVec::from([val, base]),
             Op::Call(args, _) => args.iter().copied().collect(),
         }
     }
@@ -525,6 +522,9 @@ pub struct Cfg {
     kids: Vec<Vec<Block>>,
     /// The place in reverse post-order.
     at: Vec<Option<u32>>,
+    /// The places in a walk down the tree of a reachable block and of the
+    /// last one below it.
+    below: Vec<Option<(u32, u32)>>,
 }
 
 impl Cfg {
@@ -546,6 +546,7 @@ impl Cfg {
             idom: vec![None; n],
             kids: vec![Vec::new(); n],
             at: vec![None; n],
+            below: vec![None; n],
         };
         if f.order.is_empty() {
             return c;
@@ -592,6 +593,18 @@ impl Cfg {
                 c.kids[d.0 as usize].push(b);
             }
         }
+        let mut walked = 0;
+        let mut stack = vec![(f.entry(), None)];
+        while let Some((b, first)) = stack.pop() {
+            match first {
+                Some(k) => c.below[b.0 as usize] = Some((k, walked - 1)),
+                None => {
+                    stack.push((b, Some(walked)));
+                    walked += 1;
+                    stack.extend(c.kids[b.0 as usize].iter().map(|&k| (k, None)));
+                }
+            }
+        }
         c
     }
 
@@ -623,14 +636,10 @@ impl Cfg {
     }
 
     pub fn dominates(&self, a: Block, b: Block) -> bool {
-        let Some(at) = self.at[a.0 as usize] else {
-            return a == b;
-        };
-        let mut b = b;
-        while self.at[b.0 as usize].is_some_and(|x| x > at) {
-            b = self.idom[b.0 as usize].expect("not the entry");
+        match (self.below[a.0 as usize], self.below[b.0 as usize]) {
+            (Some((first, last)), Some((at, _))) => (first..=last).contains(&at),
+            _ => a == b,
         }
-        a == b
     }
 }
 

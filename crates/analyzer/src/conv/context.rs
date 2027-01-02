@@ -11,6 +11,7 @@ use crate::ir::{
     InstanceIndex, Interface, IrResult, Rebind, ShapeRef, Signature, Statement, Type, VarId,
     VarIndex, VarKind, VarPath, VarSelect, Variable, VariableInfo,
 };
+use crate::ir_error;
 use crate::namespace::Namespace;
 use crate::scope;
 use crate::symbol::{
@@ -162,6 +163,9 @@ impl Default for Config {
     }
 }
 
+/// Generic arguments in effect: the owner and the name of the parameter, and its value
+type GenericArguments = Vec<(Option<SymbolId>, StrId, String)>;
+
 #[derive(Default)]
 pub struct Context {
     pub config: Config,
@@ -277,10 +281,10 @@ pub struct Context {
     affiliation: Vec<Affiliation>,
     overrides: Vec<ParameterOverride>,
     generic_maps: Vec<Vec<GenericMap>>,
-    /// Typedefs currently being expanded into an IR type, to break cyclic
-    /// `type A = B; type B = A` chains that `eval_type` would otherwise follow
-    /// forever (type_dag reports the cycle, but `dump` evaluates anyway).
-    typedef_visiting: Vec<SymbolId>,
+    /// Types and constants currently being evaluated, to break cycles like
+    /// `type A = B; type B = A` that would otherwise be followed forever (type_dag
+    /// reports the cycle, but the evaluation can run before or in spite of it).
+    visiting: Vec<(SymbolId, GenericArguments)>,
     errors: ErrorSink,
     profiler: Option<Arc<Mutex<ConvProfile>>>,
     project_name: Option<String>,
@@ -383,6 +387,7 @@ impl Context {
     pub fn inherit(&mut self, tgt: &mut Context) {
         std::mem::swap(&mut self.overrides, &mut tgt.overrides);
         std::mem::swap(&mut self.generic_maps, &mut tgt.generic_maps);
+        std::mem::swap(&mut self.visiting, &mut tgt.visiting);
         std::mem::swap(&mut self.modport_signatures, &mut tgt.modport_signatures);
         std::mem::swap(&mut self.instance_history, &mut tgt.instance_history);
         std::mem::swap(&mut self.package_const_cache, &mut tgt.package_const_cache);
@@ -987,6 +992,12 @@ impl Context {
             return Ok(value.clone());
         }
 
+        if !self.push_visiting(symbol.id) {
+            // type_dag reports the cycle.
+            let token: TokenRange = symbol.token.into();
+            return Err(ir_error!(token));
+        }
+
         #[cfg(test)]
         PACKAGE_CONST_EVALUATIONS.set(PACKAGE_CONST_EVALUATIONS.get() + 1);
         let outer_peak = std::mem::replace(&mut self.function_eval_peak, start);
@@ -994,6 +1005,7 @@ impl Context {
         let outer_for_overflow = self.comptime_for_overflow.take();
         let outer_errors = std::mem::take(&mut self.errors);
         let ret = eval(self);
+        self.pop_visiting();
         let errors = std::mem::replace(&mut self.errors, outer_errors);
 
         let depth = self.function_eval_peak - start;
@@ -1554,18 +1566,31 @@ impl Context {
         self.generic_maps.pop();
     }
 
-    /// Marks `id` as being expanded; returns false if it already is (a cycle).
-    pub fn push_typedef_visiting(&mut self, id: SymbolId) -> bool {
-        if self.typedef_visiting.contains(&id) {
+    /// Marks the symbol as being evaluated; returns false if it already is (a cycle).
+    /// The generic arguments in effect are compared too, as `S::<S::<u32>>` is not a
+    /// cycle. So the generic map of the symbol has to be pushed before.
+    pub fn push_visiting(&mut self, id: SymbolId) -> bool {
+        let mut arguments = GenericArguments::new();
+        for map in self.generic_maps.iter().rev().flatten() {
+            // The innermost map of each component is in effect.
+            if arguments.iter().all(|x| x.0 != map.parameter_owner) {
+                let args = map.map.iter();
+                arguments.extend(args.map(|(k, v)| (map.parameter_owner, *k, v.to_string())));
+            }
+        }
+        arguments.sort();
+
+        let key = (id, arguments);
+        if self.visiting.contains(&key) {
             false
         } else {
-            self.typedef_visiting.push(id);
+            self.visiting.push(key);
             true
         }
     }
 
-    pub fn pop_typedef_visiting(&mut self) {
-        self.typedef_visiting.pop();
+    pub fn pop_visiting(&mut self) {
+        self.visiting.pop();
     }
 
     pub fn is_affiliated(&self, value: Affiliation) -> bool {

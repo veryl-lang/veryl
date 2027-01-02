@@ -47,7 +47,7 @@ impl At<'_> {
 }
 
 fn is_count(f: &Func, i: Inst) -> bool {
-    matches!(f.op(i), Op::Un(Un::Popcnt | Un::Ctz, _))
+    matches!(f.op(i), Op::Un(Un::Popcnt, _))
 }
 
 /// Replaces every count.
@@ -63,26 +63,13 @@ pub fn run(f: &mut Func) {
             out: Vec::with_capacity(insts.len()),
         };
         for i in insts {
-            let &Op::Un(op @ (Un::Popcnt | Un::Ctz), x) = at.f.op(i) else {
+            let &Op::Un(Un::Popcnt, x) = at.f.op(i) else {
                 at.out.push(i);
                 continue;
             };
-            // The zeros of a narrow value are refused with or without one.
-            if op == Un::Ctz && at.f.ty(x) != Ty::I64 {
-                at.out.push(i);
-                continue;
-            }
             let x = match at.f.ty(x) {
                 Ty::I64 => x,
                 _ => at.op(Op::Un(Un::Zext, x)),
-            };
-            let x = if op == Un::Ctz {
-                // The bits below the lowest one set.
-                let below = at.with(Bin::Sub, x, 1);
-                let clear = at.op(Op::Un(Un::Not, x));
-                at.bin(Bin::And, below, clear)
-            } else {
-                x
             };
             let n = at.ones(x);
             let as_result = match at.f.ty(at.f.result(i)) {
@@ -105,12 +92,7 @@ mod tests {
     #[test]
     fn a_count_without_its_instruction_is_the_same() {
         let words = [0, 1, !0, 1 << 63, 0x8000_0001, 0xfedc_ba98_7654_3210];
-        for (op, ty) in [
-            (Un::Popcnt, Ty::I8),
-            (Un::Popcnt, Ty::I32),
-            (Un::Popcnt, Ty::I64),
-            (Un::Ctz, Ty::I64),
-        ] {
+        for ty in [Ty::I8, Ty::I32, Ty::I64] {
             for x in words.into_iter().chain((0..64).map(|k| !0 << k)) {
                 let mut f = Func::default();
                 let b = f.new_block();
@@ -121,7 +103,7 @@ mod tests {
                     let i = f.push(b, Op::Un(Un::Trunc, v), Some(ty));
                     v = f.result(i);
                 }
-                let i = f.push(b, Op::Un(op, v), Some(ty));
+                let i = f.push(b, Op::Un(Un::Popcnt, v), Some(ty));
                 let mut r = f.result(i);
                 if ty != Ty::I64 {
                     let i = f.push(b, Op::Un(Un::Zext, r), Some(Ty::I64));
@@ -129,16 +111,13 @@ mod tests {
                 }
                 f.push(b, Op::Return(Some(r)), None);
                 let y = x & ty.mask();
-                let want = match op {
-                    Un::Popcnt => y.count_ones(),
-                    _ => y.trailing_zeros(),
-                };
+                let want = y.count_ones();
                 run(&mut f);
                 let left = f.insts(b).iter().filter(|&&i| is_count(&f, i)).count();
                 assert_eq!(left, 0);
                 // SAFETY: the function reads no memory.
                 let got = unsafe { eval(&f, [x, 0, 0, 0]) };
-                assert_eq!(got, Some(want as u64), "{op:?} {ty:?} {x:#x}\n{f}");
+                assert_eq!(got, Some(want as u64), "{ty:?} {x:#x}\n{f}");
             }
         }
     }

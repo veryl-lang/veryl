@@ -38,7 +38,7 @@ veryl-path          = {version = "0.23.0", path = "../path"}
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading       = "0.9"
 memmap2          = "0.9.9"
-wasmtime         = {version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "std"]}
+wasmtime         = {version = "52.0.0", default-features = false, features = ["runtime", "cranelift", "std"]}
 
 [dev-dependencies]
 celox-test-suite = "=0.11.0"

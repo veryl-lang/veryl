@@ -17,6 +17,8 @@ use crate::ir::variable::native_bytes;
 use crate::ir::{Event, VarOffset, sir};
 use crate::switches::{Diag, Off};
 use crate::{HashMap, HashSet};
+use smallvec::SmallVec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The work a gate is to cover, unless what goes together is more.
@@ -63,35 +65,53 @@ pub fn enabled() -> bool {
     !Off::EventGate.on()
 }
 
-/// Something about each byte of a buffer, as it is gathered.
+/// Something about each byte of a buffer, as it is gathered: by where it
+/// changes, as a memory may take most of the buffer.
 struct Bytes<T> {
-    of: Vec<T>,
+    of: BTreeMap<u32, T>,
     none: T,
 }
 
 impl<T: Copy + PartialEq> Bytes<T> {
     fn new(none: T) -> Self {
         Bytes {
-            of: Vec::new(),
+            of: BTreeMap::from([(0, none)]),
             none,
         }
     }
 
-    fn over(&mut self, a: usize, b: usize) -> &mut [T] {
-        if self.of.len() < b {
-            self.of.resize(b, self.none);
+    /// What is said of byte `at`.
+    fn of(&self, at: u32) -> T {
+        self.of.range(..=at).next_back().map_or(self.none, |x| *x.1)
+    }
+
+    fn change(&mut self, (a, b): Span, to: impl Fn(T) -> T) {
+        if a >= b {
+            return;
         }
-        &mut self.of[a..b]
+        for at in [a, b] {
+            let x = self.of(at);
+            self.of.insert(at, x);
+        }
+        let mut last = a.checked_sub(1).map(|at| self.of(at));
+        let mut same: SmallVec<u32, 4> = SmallVec::new();
+        for (&at, x) in self.of.range_mut(a..=b) {
+            if at < b {
+                *x = to(*x);
+            }
+            if last.replace(*x) == Some(*x) {
+                same.push(at);
+            }
+        }
+        for at in same {
+            self.of.remove(&at);
+        }
     }
 
     fn runs(self) -> Runs<T> {
-        let mut of: Vec<(u32, T)> = vec![(0, self.none)];
-        for (i, &x) in self.of.iter().chain([&self.none]).enumerate() {
-            if of.last().unwrap().1 != x {
-                of.push((i as u32, x));
-            }
+        Runs {
+            of: self.of.into_iter().collect(),
         }
-        Runs { of }
     }
 }
 
@@ -1044,11 +1064,11 @@ fn facts(
     let mut read = Bytes::new(NONE);
     let mut outside = comb_reads;
     let mut scans = Vec::with_capacity(events.len());
-    let note = |by: &mut Bytes<u32>, (a, b): Span, i: usize| {
-        for by in by.over(a as usize, b as usize) {
-            let own = [NONE, i as u32].contains(by);
-            *by = if own { i as u32 } else { SEVERAL };
-        }
+    let note = |by: &mut Bytes<u32>, bytes: Span, i: usize| {
+        by.change(bytes, |by| match [NONE, i as u32].contains(&by) {
+            true => i as u32,
+            false => SEVERAL,
+        });
     };
     for (i, (e, stmts)) in events.iter().enumerate() {
         let mut scan = Scan {
@@ -1060,7 +1080,7 @@ fn facts(
         for &(_, _, a, b) in scan.reads.iter().filter(|r| !r.1) {
             match clock {
                 true => note(&mut read, (a, b), i),
-                false => outside.over(a as usize, b as usize).fill(true),
+                false => outside.change((a, b), |_| true),
             }
         }
         // Every gate runs after what is no clock.
@@ -1116,12 +1136,11 @@ pub fn plan(
             w.clear();
             stmt_ranges(s, planes, &mut r, &mut w);
             for &(_, a, b) in w.iter().filter(|w| !w.0) {
-                for by in writer.over(a, b).iter_mut().filter(|w| **w == NONE) {
-                    *by = i as u32;
-                }
+                let first = |by| if by == NONE { i as u32 } else { by };
+                writer.change((a as u32, b as u32), first);
             }
             for &(_, a, b) in r.iter().filter(|r| !r.0) {
-                read.over(a, b).fill(true);
+                read.change((a as u32, b as u32), |_| true);
             }
         }
         (writer.runs(), read)

@@ -92,7 +92,7 @@ pub(crate) const CALL_COST: u32 = 12;
 /// boundary compare.
 pub(crate) const CELL_CALL_COST: u32 = 24;
 
-/// What an event gate reads, or a watched clock or reset net: its bit is set
+/// What a statement gate reads, or a watched clock or reset net: its bit is set
 /// when any of it changes.
 #[derive(Clone, Debug, Default, Hash, serde::Serialize, serde::Deserialize)]
 pub struct GateReads {
@@ -110,7 +110,7 @@ pub struct DataflowPlan {
     /// Whether a settle runs every cell instead of what was marked: nothing
     /// marks these cells, and they mark nothing.
     pub whole: bool,
-    /// Event gates, each a bit past the cells' in the reader tables.
+    /// Statement gates, each a bit past the cells' in the reader tables.
     pub gates: u32,
     /// Comb ranges each cell writes that a later cell or a gate reads.
     pub boundary: Vec<Vec<(u32, u32)>>,
@@ -1297,7 +1297,7 @@ pub fn plan(stmts: &[sir::Statement], inputs: &OwnerInputs) -> Option<DataflowPl
     plan_gated(stmts, inputs, &[])
 }
 
-/// `plan`, marking the event gates reading what a cell writes.
+/// `plan`, marking the statement gates reading what a cell writes.
 pub fn plan_gated(
     stmts: &[sir::Statement],
     inputs: &OwnerInputs,
@@ -2157,8 +2157,6 @@ pub(crate) mod tests {
             use_4state: false,
             comb_owner: (0..vars).map(|i| (i * 8, i * 8 + 1, 0)).collect(),
             ff_owner: FfOwner::default(),
-            ff_node: Vec::new(),
-            comb_var: Vec::new(),
             ff_next_alias: Vec::new(),
             last: Default::default(),
             tour: std::sync::OnceLock::new(),

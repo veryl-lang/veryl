@@ -9,7 +9,9 @@ use veryl_analyzer::value::Value;
 use veryl_parser::resource_table::StrId;
 
 /// Typed variable offset that encodes buffer identity (FF or Comb).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum VarOffset {
     Ff(isize),
     Comb(isize),

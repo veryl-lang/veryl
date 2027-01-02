@@ -21,12 +21,12 @@ pub enum Join {
 }
 
 impl Join {
-    pub fn operands(self) -> SmallVec<[Value; 4]> {
+    pub fn operands(self) -> SmallVec<Value, 4> {
         match self {
-            Join::Shifted { x, y, .. } | Join::Inverted { x, y } => smallvec![x, y],
-            Join::Field { x, .. } | Join::Placed { x, .. } => smallvec![x],
-            Join::Across { high, low, .. } => smallvec![high, low],
-            Join::Product { a, x, y } => smallvec![a, x, y],
+            Join::Shifted { x, y, .. } | Join::Inverted { x, y } => SmallVec::from([x, y]),
+            Join::Field { x, .. } | Join::Placed { x, .. } => SmallVec::from([x]),
+            Join::Across { high, low, .. } => SmallVec::from([high, low]),
+            Join::Product { a, x, y } => SmallVec::from([a, x, y]),
         }
     }
 }

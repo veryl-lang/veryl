@@ -108,14 +108,6 @@ pub struct OwnerInputs {
     /// Sorted disjoint-start `(start, end, node)` comb-buffer intervals.
     pub comb_owner: Vec<(usize, usize, u32)>,
     pub ff_owner: FfOwner,
-    /// Sorted disjoint `(start, end, node)` FF-buffer intervals, one per
-    /// variable: which instance an FF belongs to (the event gates attribute
-    /// an `always_ff` to its instance by the FFs it writes).
-    pub ff_node: Vec<(usize, usize, u32)>,
-    /// The comb-buffer counterpart, one interval per variable over ALL its
-    /// elements: `comb_owner` leaves the padding between a padded array's
-    /// elements to nobody, and the event gates need every read covered.
-    pub comb_var: Vec<(usize, usize, u32)>,
     /// `(next slot, current slot)` of every dual-slot FF element: an event
     /// names the next slot, the readers the current one.
     pub ff_next_alias: Vec<(usize, usize)>,
@@ -316,16 +308,14 @@ impl OwnerInputs {
                 .filter(|&(ns, ne)| ns >= 0 && ne > ns)
                 .map(|(ns, ne)| (ns as usize, ne as usize))
         };
-        for owned in [&mut self.comb_owner, &mut self.comb_var] {
-            let mut out = Vec::with_capacity(owned.len());
-            for &(s, e, id) in owned.iter() {
-                out.extend(
-                    valid(sched.placed_range(s as isize, e as isize)).map(|(ns, ne)| (ns, ne, id)),
-                );
-            }
-            out.sort_unstable();
-            *owned = out;
+        let mut out = Vec::with_capacity(self.comb_owner.len());
+        for &(s, e, id) in &self.comb_owner {
+            out.extend(
+                valid(sched.placed_range(s as isize, e as isize)).map(|(ns, ne)| (ns, ne, id)),
+            );
         }
+        out.sort_unstable();
+        self.comb_owner = out;
     }
 
     /// Own comb storage allocated after `build_inputs`, given as
@@ -334,7 +324,6 @@ impl OwnerInputs {
     pub fn adopt_relocations(&mut self, reloc: &[(isize, isize, usize)]) {
         let before = self.comb_owner.len();
         inherit_reloc_owners(&mut self.comb_owner, reloc);
-        inherit_reloc_owners(&mut self.comb_var, reloc);
         if diag() {
             eprintln!(
                 "[cone_order] adopt_relocations: entries={} owned={}",
@@ -358,16 +347,12 @@ pub fn build_inputs(
     let mut comb_owner: Vec<(usize, usize, u32)> = Vec::new();
     let mut ff_runs: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut ff_elems: Vec<(usize, usize)> = Vec::new();
-    let mut ff_node: Vec<(usize, usize, u32)> = Vec::new();
-    let mut comb_var: Vec<(usize, usize, u32)> = Vec::new();
     let mut ff_next_alias: Vec<(usize, usize)> = Vec::new();
     let add_vars = |vars: &HashMap<VarId, VariableMeta>,
                     id: u32,
                     comb_owner: &mut Vec<(usize, usize, u32)>,
                     ff_runs: &mut Vec<(usize, usize, usize, usize)>,
                     ff_elems: &mut Vec<(usize, usize)>,
-                    ff_node: &mut Vec<(usize, usize, u32)>,
-                    comb_var: &mut Vec<(usize, usize, u32)>,
                     ff_next_alias: &mut Vec<(usize, usize)>| {
         for vm in vars.values() {
             ff_elems.clear();
@@ -378,8 +363,6 @@ pub fn build_inputs(
             let fold_var = comb_bytes > MAX_ELEMENT_OWNER_BYTES
                 || comb_span_bytes > crate::ir::analysis::big_array::FOLD_SPAN_BYTES;
             let mut comb_span: Option<(usize, usize)> = None;
-            let mut ff_ext: Option<(usize, usize)> = None;
-            let mut comb_ext: Option<(usize, usize)> = None;
             for el in &vm.elements {
                 let off = el.current.raw();
                 if off < 0 {
@@ -395,12 +378,6 @@ pub fn build_inputs(
                     if el.next_offset >= 0 && el.next_offset as usize != off {
                         ff_next_alias.push((el.next_offset as usize, off));
                     }
-                    // A dual-slot FF is written at its next slot; the owner
-                    // span covers both so a write finds its instance.
-                    let end = (el.next_offset.max(off as isize) as usize) + nb;
-                    ff_ext = Some(ff_ext.map_or((off, end), |(s, e): (usize, usize)| {
-                        (s.min(off), e.max(end))
-                    }));
                 } else if fold_var {
                     comb_span = Some(match comb_span {
                         None => (off, off + nb),
@@ -409,20 +386,9 @@ pub fn build_inputs(
                 } else {
                     comb_owner.push((off, off + nb, id));
                 }
-                if !el.current.is_ff() {
-                    comb_ext = Some(comb_ext.map_or((off, off + nb), |(s, e): (usize, usize)| {
-                        (s.min(off), e.max(off + nb))
-                    }));
-                }
             }
             if let Some((s, e)) = comb_span {
                 comb_owner.push((s, e, id));
-            }
-            if let Some((s, e)) = ff_ext {
-                ff_node.push((s, e, id));
-            }
-            if let Some((s, e)) = comb_ext {
-                comb_var.push((s, e, id));
             }
             fold_ff_runs(ff_elems, ff_runs);
         }
@@ -433,8 +399,6 @@ pub fn build_inputs(
         &mut comb_owner,
         &mut ff_runs,
         &mut ff_elems,
-        &mut ff_node,
-        &mut comb_var,
         &mut ff_next_alias,
     );
     let mut stack: Vec<(u32, &ModuleVariableMeta)> = Vec::new();
@@ -455,8 +419,6 @@ pub fn build_inputs(
             &mut comb_owner,
             &mut ff_runs,
             &mut ff_elems,
-            &mut ff_node,
-            &mut comb_var,
             &mut ff_next_alias,
         );
         for c in m.children.iter() {
@@ -466,8 +428,6 @@ pub fn build_inputs(
     radix_sort_intervals(&mut comb_owner);
     let before = comb_owner.len();
     inherit_reloc_owners(&mut comb_owner, comb_reloc);
-    comb_var.sort_unstable();
-    inherit_reloc_owners(&mut comb_var, comb_reloc);
     if diag() {
         eprintln!(
             "[cone_order] build_inputs: reloc entries={} owned={} comb_extent={}",
@@ -478,7 +438,6 @@ pub fn build_inputs(
     }
     ff_runs.sort_unstable();
     ff_runs.dedup();
-    ff_node.sort_unstable();
     debug_assert!(
         ff_runs
             .windows(2)
@@ -492,8 +451,6 @@ pub fn build_inputs(
         node_path,
         comb_owner,
         ff_owner: FfOwner { runs: ff_runs },
-        ff_node,
-        comb_var,
         ff_next_alias,
         last: Default::default(),
         tour: std::sync::OnceLock::new(),
@@ -600,8 +557,6 @@ mod tests {
             node_path: vec![String::new(); 4],
             comb_owner: vec![(0, 8, 1), (8, 16, 3), (16, 24, 2)],
             ff_owner: FfOwner { runs: Vec::new() },
-            ff_node: Vec::new(),
-            comb_var: vec![(0, 8, 1), (8, 16, 3), (16, 24, 2)],
             ff_next_alias: Vec::new(),
             last: Default::default(),
             tour: std::sync::OnceLock::new(),
@@ -612,7 +567,6 @@ mod tests {
         );
         ci.relayout(&sched);
         assert_eq!(ci.comb_owner, vec![(0, 8, 2), (8, 16, 1)]);
-        assert_eq!(ci.comb_var, vec![(0, 8, 2), (8, 16, 1)]);
     }
 
     #[test]

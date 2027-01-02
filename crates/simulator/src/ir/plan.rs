@@ -1,6 +1,7 @@
 //! What runs when: the clocks and resets, the gates of the events and the
 //! cells of the settle.
 
+pub(crate) mod clock_reach;
 pub mod derived_clock;
 pub(crate) mod inst_layout;
 pub(crate) mod planned;
@@ -10,7 +11,7 @@ use crate::ir::analysis::event_access::{
     EventAccess, collect_event_access, event_comb_write_offsets,
 };
 use crate::ir::analysis::reset::{
-    collect_reset_offsets, collect_reset_offsets_recursive, merge_reset_dispatch,
+    collect_reset_offsets, collect_reset_offsets_recursive, edge_signals, merge_reset_dispatch,
     resolved_reset_kind,
 };
 use crate::ir::comb::cache::CombPipeline;
@@ -94,10 +95,7 @@ impl EdgeNets {
         module: &mut Converted,
         edge_ids: &HashMap<(VarId, u32), VarId>,
     ) -> Self {
-        let has_any_edge_var = src
-            .variables
-            .values()
-            .any(|v| v.r#type.is_clock() || v.r#type.is_reset())
+        let has_any_edge_var = edge_signals(src).next().is_some()
             || !module.clock_candidates.is_empty()
             || !module.reset_nets.is_empty();
         if !has_any_edge_var {
@@ -108,9 +106,7 @@ impl EdgeNets {
         let edge_id = |vid: &VarId, elem: usize| -> VarId {
             edge_ids.get(&(*vid, elem as u32)).copied().unwrap_or(*vid)
         };
-        let mut dc_vars: Vec<crate::ir::EdgeCandidate> = src
-            .variables
-            .iter()
+        let mut dc_vars: Vec<crate::ir::EdgeCandidate> = edge_signals(src)
             .filter(|(vid, var)| var.r#type.is_clock() && !port_var_set.contains(*vid))
             .filter_map(|(vid, var)| Some((vid, var, module.variable_meta.get(vid)?)))
             .flat_map(|(vid, var, meta)| {
@@ -130,7 +126,7 @@ impl EdgeNets {
         // child ones are candidates: nothing else generates their
         // assertion edge.  Only those an `always_ff` actually resets
         // on — a reset with no `if_reset` has nothing to fire.
-        for (vid, var) in &src.variables {
+        for (vid, var) in edge_signals(src) {
             if !var.r#type.is_reset() || port_var_set.contains(vid) {
                 continue;
             }
@@ -177,7 +173,7 @@ impl EdgeNets {
         // top-level `module_variables.variables` map.
         let mut pc_offsets: HashMap<VarOffset, VarId> = HashMap::default();
         let mut negedge_inputs: crate::HashSet<VarId> = crate::HashSet::default();
-        for (vid, var) in &src.variables {
+        for (vid, var) in edge_signals(src) {
             if !var.r#type.is_clock() {
                 continue;
             }
@@ -209,7 +205,7 @@ impl EdgeNets {
                 .map(|net| (net.offset, (net.id, net.kind)))
                 .collect();
         if !module.components.is_empty() {
-            for (vid, var) in &src.variables {
+            for (vid, var) in edge_signals(src) {
                 if var.r#type.is_reset()
                     && let Some(meta) = module.variable_meta.get(vid)
                 {
@@ -242,10 +238,6 @@ pub(crate) fn plan(
     #[cfg_attr(target_family = "wasm", allow(unused_variables))] known: KnownPlan,
     stage: &mut StageTimer,
 ) -> Result<Planned, SimulatorError> {
-    // Everything below here is logic storage; the gate state appended
-    // past it mutates as bookkeeping, which the event validator excludes
-    // from its comparison.
-    let gate_state_base = context.comb_total_bytes as u32;
     // `comb_stmts` is shared read-only downstream (Arc, no deep clone).
     // Checked on every build, not when the pipeline ran: a cached
     // pipeline may have been built under another configuration.
@@ -455,7 +447,6 @@ pub(crate) fn plan(
         comb_touched_offsets,
         event_comb_writes: io.comb_writes,
         event_access: io.access,
-        gate_state_base,
         gate_numbers,
     };
     Ok(planned)
@@ -618,11 +609,8 @@ fn split_edge_arrays(
 ) -> HashMap<(VarId, u32), VarId> {
     let mut edge_elem_ids: HashMap<(VarId, u32), VarId> = HashMap::default();
     let port_var_set: crate::HashSet<VarId> = src.ports.values().copied().collect();
-    for (vid, var) in &src.variables {
+    for (vid, var) in edge_signals(src) {
         let is_reset = var.r#type.is_reset();
-        if !var.r#type.is_clock() && !is_reset {
-            continue;
-        }
         let Some(meta) = module.variable_meta.get(vid) else {
             continue;
         };
@@ -867,7 +855,6 @@ fn plan_cells(
         wanted,
         declined,
         plan,
-        known,
         layout,
         inputs: comb.cone_inputs.clone(),
         localize,

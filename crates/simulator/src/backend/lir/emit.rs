@@ -28,8 +28,12 @@ pub(super) struct Em<'a> {
     users: Vec<Vec<V>>,
     /// Written to storage, so needed outside any branch.
     rooted: Vec<bool>,
-    /// Per enclosing branch side, the values made only there.
-    scope: Vec<HashSet<V>>,
+    /// The enclosing branch sides.
+    scope: Vec<Scope>,
+    /// Per value the side it is made in, if it is the innermost that only
+    /// one needs, and how many sides were numbered.
+    side: Vec<u32>,
+    sides: u32,
     /// Reads not yet made, each due before the first write to its bytes.
     pending: Vec<(Loc, V)>,
     /// What storage holds, as of the body item being emitted.
@@ -41,6 +45,24 @@ pub(super) struct Em<'a> {
     at: usize,
     /// Selects stored inside the branch side that changes them.
     sunk: HashSet<V>,
+}
+
+/// A branch side being emitted.
+struct Scope {
+    /// What `side` has for the values made only there. A side with most of
+    /// the values of the one around it goes by the same number.
+    id: u32,
+    /// What the side is for.
+    roots: Vec<V>,
+    /// The values whose side this one changed, with what it was.
+    moved: Vec<(V, u32)>,
+}
+
+/// The values only one side of a branch needs.
+enum Own {
+    These(Vec<V>),
+    /// All of the side around it but these.
+    AllBut(Vec<V>),
 }
 
 /// A part of a concatenation within one word, taken from one word.
@@ -74,6 +96,8 @@ impl<'a> Em<'a> {
             users: vec![Vec::new(); f.vals.len()],
             rooted: vec![false; f.vals.len()],
             scope: Vec::new(),
+            side: vec![0; f.vals.len()],
+            sides: 0,
             pending: Vec::new(),
             content: HashMap::default(),
             write_loc: HashMap::default(),
@@ -313,11 +337,52 @@ impl Em<'_> {
         self.made.push(x);
     }
 
+    /// Whether `x` is among the values only the innermost side needs.
+    fn in_scope(&self, x: V) -> bool {
+        self.scope
+            .last()
+            .is_none_or(|s| self.side[x as usize] == s.id)
+    }
+
     /// The values under `roots` that only this side of a branch over `sels`
     /// needs: every user still to be made is one of them, or a select taking
     /// the value on this side alone. Placing anything else in a side would
     /// make it again after the join, and again per level of nesting.
-    fn exclusive(&self, roots: &[V], sels: &[(V, V, V)], taken: bool) -> HashSet<V> {
+    ///
+    /// Within a side those are all of its own values but the ones reached
+    /// past the edge to this side, and of a chain of branches one of the two
+    /// sets is small at each: whichever is found first is the answer.
+    fn exclusive(&self, roots: &[V], sels: &HashMap<V, (V, V)>, taken: bool) -> Own {
+        if self.scope.is_empty() {
+            return Own::These(self.only_under(roots, sels, taken, usize::MAX).unwrap());
+        }
+        let mut most = 64;
+        loop {
+            if let Some(own) = self.only_under(roots, sels, taken, most) {
+                return Own::These(own);
+            }
+            if let Some(rest) = self.reached_past(sels, taken, most) {
+                return Own::AllBut(rest);
+            }
+            most *= 4;
+        }
+    }
+
+    /// Whether `s` takes `x` on this side alone.
+    fn takes(sels: &HashMap<V, (V, V)>, s: V, x: V, taken: bool) -> bool {
+        sels.get(&s)
+            .is_some_and(|&(t, e)| t != e && x == if taken { t } else { e })
+    }
+
+    /// The set by its users, unless there are more than `most` values under
+    /// `roots`.
+    fn only_under(
+        &self,
+        roots: &[V],
+        sels: &HashMap<V, (V, V)>,
+        taken: bool,
+        most: usize,
+    ) -> Option<Vec<V>> {
         let mut cone: Vec<V> = Vec::new();
         let mut seen: HashSet<V> = HashSet::default();
         let mut stack: Vec<V> = roots.to_vec();
@@ -325,32 +390,98 @@ impl Em<'_> {
             if !self.words[x as usize].is_empty() || !seen.insert(x) {
                 continue;
             }
+            if cone.len() == most {
+                return None;
+            }
             cone.push(x);
             stack.extend(self.f.op(x).args());
         }
         cone.sort_unstable_by(|a, b| b.cmp(a));
         let mut own: HashSet<V> = HashSet::default();
-        for x in cone {
-            if self.rooted[x as usize] {
-                continue;
-            }
-            let only_here = self.users[x as usize].iter().all(|&u| {
-                own.contains(&u)
-                    || !self.words[u as usize].is_empty()
-                    || sels.iter().any(|&(s, t, e)| {
-                        s == u
-                            && if taken {
-                                t == x && e != x
-                            } else {
-                                e == x && t != x
-                            }
-                    })
-            });
+        cone.retain(|&x| {
+            let only_here = !self.rooted[x as usize]
+                && self.users[x as usize].iter().all(|&u| {
+                    own.contains(&u)
+                        || !self.words[u as usize].is_empty()
+                        || Self::takes(sels, u, x, taken)
+                });
             if only_here {
                 own.insert(x);
             }
+            only_here
+        });
+        Some(cone)
+    }
+
+    /// The values of the innermost side that something needs without the edge
+    /// to this one, unless there are more than `most`.
+    fn reached_past(&self, sels: &HashMap<V, (V, V)>, taken: bool, most: usize) -> Option<Vec<V>> {
+        let mut out: Vec<V> = Vec::new();
+        let mut seen: HashSet<V> = HashSet::default();
+        let mut stack: Vec<V> = self.scope.last()?.roots.clone();
+        while let Some(x) = stack.pop() {
+            if !self.words[x as usize].is_empty() || !self.in_scope(x) || !seen.insert(x) {
+                continue;
+            }
+            if out.len() == most {
+                return None;
+            }
+            out.push(x);
+            let args = self.f.op(x).args().into_iter();
+            stack.extend(args.filter(|&a| !Self::takes(sels, x, a, taken)));
         }
-        own
+        Some(out)
+    }
+
+    /// What a side with `own` values needs made ahead of it.
+    fn before(&self, own: &Own, roots: &[V]) -> Vec<V> {
+        let mut out = Vec::new();
+        match own {
+            Own::These(own) => {
+                let all: HashSet<V> = own.iter().copied().collect();
+                out.extend(roots.iter().filter(|r| !all.contains(r)));
+                for &x in own {
+                    out.extend(self.f.op(x).args().iter().filter(|a| !all.contains(a)));
+                }
+            }
+            Own::AllBut(rest) => {
+                let all: HashSet<V> = rest.iter().copied().collect();
+                let own = |u: &V| {
+                    self.in_scope(*u) && self.words[*u as usize].is_empty() && !all.contains(u)
+                };
+                out.extend(roots.iter().filter(|r| !own(r)));
+                out.extend(
+                    rest.iter()
+                        .filter(|&&x| self.users[x as usize].iter().any(own)),
+                );
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn enter_side(&mut self, own: Own, roots: Vec<V>) {
+        let outer = self.scope.last().map_or(0, |s| s.id);
+        let (id, moved) = match own {
+            Own::These(own) => {
+                self.sides += 1;
+                (self.sides, own)
+            }
+            Own::AllBut(rest) => (outer, rest),
+        };
+        let to = if id == outer { 0 } else { id };
+        let moved = moved
+            .into_iter()
+            .map(|x| (x, std::mem::replace(&mut self.side[x as usize], to)))
+            .collect();
+        self.scope.push(Scope { id, roots, moved });
+    }
+
+    fn leave_side(&mut self) {
+        for (x, was) in self.scope.pop().expect("inside a side").moved {
+            self.side[x as usize] = was;
+        }
     }
 
     /// Makes a merge's selects as a branch: each side computes only its own
@@ -379,14 +510,15 @@ impl Em<'_> {
                 (l, v, keep.expect("a sink keeps one side"))
             })
             .collect();
+        let sunk_here: HashSet<V> = sinks.iter().map(|x| x.1).collect();
         // Inside a side, a select needed elsewhere is made later, where it
         // dominates its uses.
         let sels: Vec<(V, V, V)> = all
             .iter()
             .filter(|(v, ..)| {
                 self.words[*v as usize].is_empty()
-                    && !sinks.iter().any(|x| x.1 == *v)
-                    && (Some(*v) == want || self.scope.last().is_none_or(|s| s.contains(v)))
+                    && !sunk_here.contains(v)
+                    && (Some(*v) == want || self.in_scope(*v))
             })
             .copied()
             .collect();
@@ -396,10 +528,11 @@ impl Em<'_> {
                 self.due(l);
             }
         }
-        let mut users_here = sels.clone();
+        let mut users_here: HashMap<V, (V, V)> =
+            sels.iter().map(|&(v, t, e)| (v, (t, e))).collect();
         for &(_, v, _) in &sinks {
             if let Op::Select(_, t, e) = *self.f.op(v) {
-                users_here.push((v, t, e));
+                users_here.insert(v, (t, e));
             }
         }
         let cw = self.get(c)[0];
@@ -423,18 +556,10 @@ impl Em<'_> {
             let mut all_roots = roots.clone();
             all_roots.extend(stores.iter().map(|x| x.1));
             let own = self.exclusive(&all_roots, &users_here, taken);
-            let mut before: Vec<V> = all_roots
-                .iter()
-                .copied()
-                .filter(|r| !own.contains(r))
-                .collect();
-            for &x in &own {
-                before.extend(self.f.op(x).args().into_iter().filter(|a| !own.contains(a)));
-            }
-            for x in before {
+            for x in self.before(&own, &all_roots) {
                 self.get(x);
             }
-            sides.push((taken, roots, stores, own));
+            sides.push((taken, roots, stores, own, all_roots));
         }
         let tb = self.b.block();
         let eb = self.b.block();
@@ -445,10 +570,10 @@ impl Em<'_> {
         }
         let params: Vec<Value> = (0..n).map(|_| self.b.param(jb)).collect();
         self.b.br(cw, tb, eb);
-        for (taken, roots, stores, own) in sides {
+        for (taken, roots, stores, own, all_roots) in sides {
             self.b.enter(if taken { tb } else { eb });
             let mark = self.mark();
-            self.scope.push(own);
+            self.enter_side(own, all_roots);
             let mut args = Vec::new();
             for a in roots {
                 args.extend(self.get(a));
@@ -456,7 +581,7 @@ impl Em<'_> {
             for (l, x, parent) in stores {
                 self.store_into(l, x, parent);
             }
-            self.scope.pop();
+            self.leave_side();
             debug_assert_eq!(args.len(), n);
             self.b.jump(jb, &args);
             self.forget_since(mark);

@@ -67,7 +67,6 @@ impl Planned {
             comb_touched_offsets,
             event_comb_writes,
             event_access,
-            gate_state_base,
             gate_numbers,
         } = self;
         #[cfg(not(target_family = "wasm"))]
@@ -75,7 +74,6 @@ impl Planned {
             wanted: dataflow_wanted,
             declined: mut dataflow_declined,
             plan: dataflow_plan,
-            known: _,
             layout: dataflow_layout,
             inputs,
             localize: localize_info,
@@ -363,7 +361,6 @@ impl Planned {
             comb_touched_offsets,
             event_comb_writes,
             event_access,
-            gate_state_base,
             event_gates: gate_numbers,
             marking_events,
             settle_info: Default::default(),

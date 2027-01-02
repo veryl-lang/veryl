@@ -599,3 +599,178 @@ fn stores_to_other_bits_of_a_register_do_not_meet() {
         }
     }
 }
+
+/// Clocks divided, gated and held by registers, a reset of the design's own,
+/// and values an event stores for itself: a register read before the event
+/// stores it, and one a branch stores and what follows reads.
+const CLOCKS: &str = r#"
+module Unit (
+    i_clk: input  '_ clock    ,
+    i_rst: input  '_ reset    ,
+    i_l  : input     logic<16>,
+    i_en : input  '_ logic    ,
+    o_y  : output    logic<48>,
+) {
+    function pick (
+        a: input logic<16>,
+        b: input logic<16>,
+    ) -> logic<16> {
+        var t: logic<16>;
+        var u: logic<33>;
+        t = {a[13:1], a[14:12]};
+        u = a + a;
+        if b[15] {
+            u = {b[15:2], 19'h4f5bd};
+        }
+        if t[0] {
+            t = 16'h1;
+            if a[3:0] <: 4'hc {
+                t = a[12:4];
+            }
+        } else {
+            u = u ^ t;
+        }
+        return t + u[20:5];
+    }
+    var a    :    logic<16>;
+    var count: '_ logic<2> ;
+    var warm : '_ logic    ;
+    var turn :    logic<16>;
+    var div  :    logic<16>;
+    var gat  :    logic<16>;
+    var sum  :    logic<16>;
+    var word :    logic<16>;
+    var old  :    logic<16>;
+    var next :    logic<16>;
+    var far  :    logic<16>;
+    var got  :    logic<16>;
+    var both :    logic<16>;
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            a    = 5;
+            turn = 9;
+        } else {
+            if i_l[6:0] == 77 {
+                a = a * 16'd5 + 16'd7;
+            }
+            if i_l[4:0] == 15 {
+                turn = {turn[3:0], turn[15:4]} ^ i_l;
+            }
+        }
+    }
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            count = 0;
+            warm  = 1;
+        } else {
+            count = count + 1;
+            warm  = i_l[4:0] != 9;
+        }
+    }
+    let clk_d: '_ clock = count[1];
+    let clk_g: '_ clock = i_clk & i_en;
+    let rst_d: '_ reset = i_rst & warm;
+    always_ff (clk_d, rst_d) {
+        if_reset {
+            div = 0;
+        } else {
+            div = a ^ 16'h55;
+        }
+    }
+    always_ff (clk_g, rst_d) {
+        if_reset {
+            gat = 1;
+        } else if a[3] {
+            gat = a + 1;
+        } else {
+            gat = 16'h77;
+        }
+    }
+    assign word[7:0] = a[15:8];
+    always_ff (clk_g) {
+        if a[2] {
+            word[15:8] = a[7:0];
+        }
+    }
+    always_ff (i_clk) {
+        sum = word ^ gat;
+    }
+    always_ff (i_clk) {
+        far = old - 16'd3;
+        old = next ^ 16'h0ff0;
+        next = a + 16'd9;
+    }
+    always_ff (i_clk) {
+        got[turn[3:0]] = 1;
+        got            = pick(a - 16'hb229, turn);
+        got[9:1]       = a[12:5];
+    }
+    always_ff (i_clk) {
+        if turn[1] {
+            both      = pick(a, turn);
+            both[3:0] = pick(turn, a) >> 2;
+        }
+    }
+    assign o_y = {div ^ got, gat + far + both, sum ^ old};
+}
+
+module Top (
+    i_clk: input  '_ clock    ,
+    i_rst: input  '_ reset    ,
+    o_y0 : output    logic<48>,
+    o_y1 : output    logic<48>,
+) {
+    var l: logic<16>;
+    var g: '_ logic ;
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            l = 1;
+            g = 0;
+        } else {
+            l = {l[14:0], l[15] ^ l[13] ^ l[12] ^ l[10]};
+            g = l[3:0] == 2;
+        }
+    }
+    inst u0: Unit (i_clk, i_rst, i_l: l, i_en: g, o_y: o_y0);
+    inst u1: Unit (i_clk, i_rst, i_l: l ^ 16'd21, i_en: g, o_y: o_y1);
+}
+"#;
+
+/// Nothing but the design opens a gate here: no step sets an input.
+#[test]
+fn gates_follow_clocks_and_resets_of_the_design() {
+    for use_4state in [false, true] {
+        let plain = Config {
+            use_4state,
+            ..Default::default()
+        };
+        let native = Config {
+            use_jit: true,
+            ..plain.clone()
+        };
+        let shared = Config {
+            hier_templates: Some(1),
+            ..native.clone()
+        };
+        let trace = |config: &Config, threads: usize| {
+            let mut sim = Simulator::new(analyze_top(CLOCKS, config, "Top").unwrap(), None);
+            if threads > 1 {
+                sim.use_event_threads(threads);
+            }
+            let clk = sim.get_clock("i_clk").unwrap();
+            let rst = sim.get_reset("i_rst").unwrap();
+            sim.step_reset(&clk, &rst);
+            let steps = (0..4000).map(|_| {
+                sim.step(&clk);
+                ["o_y0", "o_y1"].map(|p| sim.get(p).unwrap())
+            });
+            steps.collect::<Vec<_>>()
+        };
+        let want = trace(&plain, 1);
+        for (config, threads) in [(&native, 1), (&shared, 1), (&native, 2)] {
+            for (step, (w, g)) in want.iter().zip(trace(config, threads)).enumerate() {
+                assert_eq!(*w, g, "step {step} threads {threads} {config:?}");
+            }
+        }
+    }
+}

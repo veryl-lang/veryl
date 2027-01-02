@@ -1317,10 +1317,9 @@ pub fn dynamic_ranges_contain(ranges: &[(bool, isize, isize, usize)], off: VarOf
     let raw = off.raw();
     ranges.iter().any(|&(is_ff, base, stride, num_elements)| {
         is_ff == off.is_ff()
-            && stride > 0
-            && raw >= base
-            && raw < base.saturating_add(stride.saturating_mul(num_elements as isize))
+            && stride != 0
             && (raw - base) % stride == 0
+            && (0..num_elements as isize).contains(&((raw - base) / stride))
     })
 }
 

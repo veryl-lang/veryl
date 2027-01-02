@@ -50,12 +50,7 @@ jobs:
     timeout-minutes: 120
     env:
       SEEDS_PER_WEEK: "10000"
-      VERYL_DATAFLOW_CHECK: "1"
-      VERYL_DATAFLOW_CHECK_PANIC: "1"
-      VERYL_HIER_CELLS_CHECK: "1"
-      VERYL_MASTER_CONE_CHECK: "1"
-      VERYL_SETTLE_CONVERGE_CHECK: "1"
-      VERYL_WAVE_GATE_CHECK: "1"
+      VERYL_SIM_CHECK: "dataflow:1,panic,hier-cells,master-cone,settle,wave"
     steps:
     - name: Checkout
       uses: actions/checkout@v7.0.1

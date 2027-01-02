@@ -359,7 +359,7 @@ pub unsafe fn hier_run_batch(n: u32, run_ids: *const u32) {
     let pool = crate::sim_threads::pool();
     let mut parallel = BATCH_RUNS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     parallel.clear();
-    let mut here = smallvec::SmallVec::<[*const HierClassRun; 16]>::new();
+    let mut here = smallvec::SmallVec::<*const HierClassRun, 16>::new();
     for &id in ids {
         let run = all[id as usize]
             .as_ref()
@@ -393,7 +393,7 @@ pub unsafe fn hier_run_batch(n: u32, run_ids: *const u32) {
         POOLED.set(POOLED.get() + parallel.len());
     }
     if pooled.is_none() {
-        here.extend_from_slice(&parallel);
+        here.extend(&parallel);
     }
     // The runs are independent, so the instances of one class may go together
     // whatever templates the batch mixes.

@@ -13,7 +13,7 @@ use super::*;
 /// last use and the result can share a register.
 pub struct Interval {
     pub v: Value,
-    pub ranges: SmallVec<[(u32, u32); 2]>,
+    pub ranges: SmallVec<(u32, u32), 2>,
     /// The positions covered, less those between blocks.
     len: u32,
 }
@@ -177,7 +177,7 @@ impl<M: Choices> Compiler<'_, M> {
         // define it back to its definition.
         let late: Vec<Value> = f.params(self.blocks[0]).iter().skip(2).copied().collect();
         let mut late_uses: Vec<Vec<(Block, u32)>> = vec![Vec::new(); late.len()];
-        let mut reads: IdMap<Value, SmallVec<[Block; 4]>> = IdMap::default();
+        let mut reads: IdMap<Value, SmallVec<Block, 4>> = IdMap::default();
         let made_in = |v: Value| match f.def(v) {
             Def::Inst(d) => f.block_of(d),
             Def::Param(b, _) => Some(b),
@@ -264,7 +264,8 @@ impl<M: Choices> Compiler<'_, M> {
             let be = self.block_end[&b];
             // Such a parameter is live from where it is loaded, which only
             // the end of the block tells for all of it.
-            let mut held: SmallVec<[Option<(u32, u32)>; 4]> = smallvec![None; late.len()];
+            let mut held: SmallVec<Option<(u32, u32)>, 4> = SmallVec::new();
+            held.resize(late.len(), None);
             let live_in = live_in.get(&b).into_iter().flatten();
             for &v in f.params(b).iter().chain(live_in) {
                 match late_at(v) {
@@ -329,10 +330,6 @@ impl<M: Choices> Compiler<'_, M> {
         let f = self.f;
         match f.op(i) {
             Op::Other(why) => Err(why.clone()),
-            // The machines take a narrow zero for one of 64 bits.
-            Op::Un(Un::Ctz, x) if [*x, f.result(i)].iter().any(|&v| f.ty(v) != Ty::I64) => {
-                Err("narrow ctz".into())
-            }
             Op::Call(all, _) if all.len() > 1 + self.target.args.len() => {
                 Err("arguments on the stack".into())
             }
@@ -458,7 +455,7 @@ impl<M: Choices> Compiler<'_, M> {
             let want_callee = iv.across(&self.call_pos).next().is_some();
             // The registers of the operands the defining instruction reads
             // last, so the result can take one over.
-            let hints: SmallVec<[R; 4]> = match f.def(v) {
+            let hints: SmallVec<R, 4> = match f.def(v) {
                 Def::Inst(di) if self.pos.get(&di).map(|p| p + 1) == Some(start) => self
                     .uses(di)
                     .iter()

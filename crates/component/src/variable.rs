@@ -6,7 +6,7 @@
 //! Values are two-state: X and Z read as 0, as SystemVerilog converts
 //! four-state values to two-state types, and nothing drives X or Z.
 
-use crate::value::words_for;
+use crate::value::{Bits, words_for, zeroed_words};
 use crate::{
     ClockPort, Error, InputPort, ModportRef, OutputPort, ResetPort, Result, SimCtx, Value, bail,
 };
@@ -85,11 +85,11 @@ pub trait Packed: Sized {
     /// The value of a [`Value`], whose X and Z bits read as 0. Its width must
     /// be one the type takes; `TryFrom<&Value>` goes by the value instead.
     fn from_value(value: &Value) -> Result<Self> {
-        let Value::Bits {
+        let Value::Bits(Bits {
             words,
             mask_xz,
             width,
-        } = value
+        }) = value
         else {
             bail!(
                 "a value that is not bits cannot be converted to `{}`",
@@ -102,21 +102,21 @@ pub trait Packed: Sized {
 
     /// The value as a [`Value`] of `width` bits.
     fn to_value(&self, width: u32) -> Value {
-        let mut words: SmallVec<[u64; 2]> = SmallVec::from_elem(0, words_for(width));
+        let mut words: SmallVec<u64, 2> = zeroed_words(words_for(width));
         self.pack(&mut words, 0, width);
-        Value::from_bits(words, SmallVec::new(), width)
+        Value::from_words(words, SmallVec::new(), width)
     }
 
     /// The value of the input `port` before the current edge.
     fn read(ctx: &mut SimCtx, port: InputPort) -> Result<Self> {
-        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, port.words());
+        let mut words: SmallVec<u64, 4> = zeroed_words(port.words());
         ctx.read_two_state(port, &mut words);
         Self::unpack(&words, 0, port.width())
     }
 
     /// Drives the output `port`; the value reaches the design at the edge.
     fn write(&self, ctx: &mut SimCtx, port: OutputPort) {
-        let mut words: SmallVec<[u64; 4]> = SmallVec::from_elem(0, port.words());
+        let mut words: SmallVec<u64, 4> = zeroed_words(port.words());
         self.pack(&mut words, 0, port.width());
         if port.width() <= 64 {
             ctx.write_u64(port, words[0]);
@@ -144,7 +144,7 @@ fn type_name<T>() -> &'static str {
 }
 
 /// `words` with the X and Z bits of `mask_xz` read as 0.
-fn two_state(words: &[u64], mask_xz: &[u64]) -> SmallVec<[u64; 4]> {
+fn two_state(words: &[u64], mask_xz: &[u64]) -> SmallVec<u64, 4> {
     words
         .iter()
         .enumerate()
@@ -318,7 +318,7 @@ impl Packed for BigUint {
         width >= 1
     }
     fn unpack(words: &[u64], offset: u32, width: u32) -> Result<Self> {
-        let mut digits: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut digits: SmallVec<u32, 8> = SmallVec::new();
         let mut pos = 0;
         while pos < width {
             let word = get_bits(words, offset + pos, (width - pos).min(64));
@@ -451,12 +451,12 @@ impl Packed for Value {
     }
     fn unpack(words: &[u64], offset: u32, width: u32) -> Result<Self> {
         let n = words_for(width);
-        let mut ret: SmallVec<[u64; 2]> = SmallVec::from_elem(0, n);
+        let mut ret: SmallVec<u64, 2> = zeroed_words(n);
         for (i, word) in ret.iter_mut().enumerate() {
             let pos = i as u32 * 64;
             *word = get_bits(words, offset + pos, (width - pos).min(64));
         }
-        Ok(Value::from_bits(ret, SmallVec::new(), width))
+        Ok(Value::from_words(ret, SmallVec::new(), width))
     }
     fn pack(&self, words: &mut [u64], offset: u32, width: u32) {
         let src = self.as_slice();
@@ -497,11 +497,11 @@ impl<T: Packed, const N: usize> Packed for [T; N] {
 /// body of the `TryFrom<&Value>` impls.
 #[doc(hidden)]
 pub fn try_from_value<T: Packed>(value: &Value, signed: bool) -> Result<T> {
-    let Value::Bits {
+    let Value::Bits(Bits {
         words,
         mask_xz,
         width,
-    } = value
+    }) = value
     else {
         return T::from_value(value); // reports that it is not bits
     };
@@ -852,18 +852,14 @@ mod tests {
 
     #[test]
     fn value_conversion_reads_xz_as_zero() {
-        let value = Value::from_bits(
-            SmallVec::from_slice(&[0b1111]),
-            SmallVec::from_slice(&[0b0101]),
-            4,
-        );
+        let value = Value::from_bits(&[0b1111], &[0b0101], 4);
         assert_eq!(u8::from_value(&value).unwrap(), 0b1010);
         assert!(bool::from_value(&value).is_err());
         assert_eq!(0xau8.to_value(4), Value::from_u64(0xa, 4));
     }
 
     fn bits(words: &[u64], width: u32) -> Value {
-        Value::from_bits(SmallVec::from_slice(words), SmallVec::new(), width)
+        Value::from_bits(words, &[], width)
     }
 
     /// The integer `-1` of `width` bits.
@@ -940,11 +936,7 @@ mod tests {
     #[test]
     fn try_from_value_reads_xz_as_zero() {
         // X and Z in the bits kept and in those dropped.
-        let value = Value::from_bits(
-            SmallVec::from_slice(&[0xf00f]),
-            SmallVec::from_slice(&[0xf005]),
-            32,
-        );
+        let value = Value::from_bits(&[0xf00f], &[0xf005], 32);
         assert_eq!(u8::try_from(&value).unwrap(), 0b1010);
         assert_eq!(Value::try_from(&value).unwrap(), value);
     }

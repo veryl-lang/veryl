@@ -321,10 +321,15 @@ impl Expression {
                 sign_extend,
                 signed,
             } => {
-                let ret = if cond.eval(mask_cache).is_true() {
-                    true_expr.eval(mask_cache)
-                } else {
-                    false_expr.eval(mask_cache)
+                let cond = cond.eval(mask_cache);
+                let ret = match cond.truth() {
+                    Some(true) => true_expr.eval(mask_cache),
+                    Some(false) => false_expr.eval(mask_cache),
+                    None => {
+                        let t = true_expr.eval(mask_cache);
+                        let f = false_expr.eval(mask_cache);
+                        cond.conditional(&t, &f, *width, *sign_extend)
+                    }
                 };
                 // Extend the selected branch to the result width (LRM 11.4.11).
                 let mut ret = if ret.width() < *width {

@@ -1644,7 +1644,7 @@ fn a_window_below_an_unknown_constant_keeps_its_width() {
 fn dynamic_part_select_compared_with_zero_or_one() {
     // A dynamic part-select is `window` bits wide, not `elem_width`: taking it
     // for 1 bit wide lowered `x != 0` to `x` and left its upper bits in the
-    // 1-bit result on the 2-state Cranelift backend.
+    // 1-bit result.
     let selects = [
         "flat[index step 4]",
         "flat[index * 4 +: 4]",

@@ -53,7 +53,6 @@ pub(crate) struct Planned {
     pub comb_touched_offsets: Arc<HashSet<VarOffset>>,
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
     pub event_access: HashMap<Event, Option<EventAccess>>,
-    pub gate_state_base: u32,
     pub gate_numbers: HashMap<Event, (u32, u32)>,
 }
 
@@ -68,9 +67,6 @@ pub(crate) struct PlannedCells {
     /// Why there is no plan where one was wanted.
     pub declined: Option<String>,
     pub plan: Option<Arc<DataflowPlan>>,
-    /// Whether that is the plan of an earlier build in this process.
-    #[serde(skip)]
-    pub known: bool,
     /// See `cell_layout`.
     #[serde(skip)]
     pub layout: Option<CellLayout>,

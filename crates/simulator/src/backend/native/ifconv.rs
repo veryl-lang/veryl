@@ -108,7 +108,7 @@ fn scan_arm(func: &Func, cfg: &Cfg, head: Block, x: Block) -> Option<(Arm, Block
             // Slower than the branch it would save.
             Op::Bin(Bin::Udiv, ..) => return None,
             Op::Const(_) | Op::Bin(..) | Op::Cmp(..) | Op::Select(..) => body.push(i),
-            Op::Un(op, _) if !matches!(op, super::Un::Popcnt | super::Un::Ctz) => body.push(i),
+            Op::Un(op, _) if op != super::Un::Popcnt => body.push(i),
             _ => return None,
         }
     }

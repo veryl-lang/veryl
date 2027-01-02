@@ -43,6 +43,11 @@ fn short(disp: i32) -> bool {
     i8::try_from(disp).is_ok()
 }
 
+/// From `b` to `a`; what an offset cannot hold is far all the same.
+fn apart(a: i32, b: i32) -> i32 {
+    a.saturating_sub(b)
+}
+
 fn loads(t: &Tree, out: &mut Vec<(Value, i32)>) {
     match &t.node {
         Node::Load(base, disp) => out.push((*base, *disp)),
@@ -81,7 +86,7 @@ impl Places {
     fn enter(&mut self, c: &Compiler<Machine>, k: usize) {
         let runs = |b: Block| c.runs.map(|n| runs::of(n, b).max(1) as f32);
         let first = c.blocks[k];
-        let mut within: SmallVec<[Block; BLOCKS]> = smallvec![first];
+        let mut within: SmallVec<Block, BLOCKS> = SmallVec::from([first]);
         self.ahead.clear();
         self.ahead
             .push((c.block_start[&first], c.block_end[&first], 1.0));
@@ -141,7 +146,7 @@ impl Emitter<'_, '_> {
         }
         let pos = self.cur.1;
         let mut near = self.near.iter();
-        if let Some(n) = near.find(|n| n.base == base && short(disp - n.at)) {
+        if let Some(n) = near.find(|n| n.base == base && short(apart(disp, n.at))) {
             return Mem::new(n.r, disp - n.at);
         }
         let Some(n) = self.choose_near(base, disp, pos) else {
@@ -154,7 +159,7 @@ impl Emitter<'_, '_> {
     /// From one next to it, where that is shorter to reach.
     fn make_near(&mut self, n: Near, r: R) {
         let mut close = self.near.iter();
-        let from = close.find(|o| o.base == n.base && short(n.at - o.at));
+        let from = close.find(|o| o.base == n.base && short(apart(n.at, o.at)));
         let from = from.map_or(Mem::new(r, n.at), |o| Mem::new(o.r, n.at - o.at));
         self.a.lea(n.r, from);
         self.near.retain(|o| o.r != n.r);
@@ -167,8 +172,8 @@ impl Emitter<'_, '_> {
         let c = self.c;
         // The offsets near by, how often each counts, and the registers taken
         // on the way.
-        let mut next: SmallVec<[(i32, f32, u32); PLACES]> = SmallVec::new();
-        let mut of_others = SmallVec::<[(Value, i32); PLACES]>::new();
+        let mut next: SmallVec<(i32, f32, u32), PLACES> = SmallVec::new();
+        let mut of_others = SmallVec::<(Value, i32), PLACES>::new();
         let mut taken = 0;
         let mut k = self.places.all.partition_point(|p| p.pos < pos);
         let mut seen = 0;
@@ -185,7 +190,7 @@ impl Emitter<'_, '_> {
                     taken |= c.busy[x as usize];
                 }
                 at = p.pos;
-                if p.base == base && (p.disp - disp).abs() < 256 {
+                if p.base == base && apart(p.disp, disp).unsigned_abs() < 256 {
                     next.push((p.disp, often, taken));
                 } else {
                     of_others.push((p.base, p.disp));
@@ -203,18 +208,21 @@ impl Emitter<'_, '_> {
         let from = next
             .iter()
             .map(|p| p.0)
-            .filter(|&s| s <= disp && disp - s < 256)
+            .filter(|&s| s <= disp && apart(disp, s) < 256)
             .map(|s| {
-                let within = next.iter().filter(|p| (s..s + 256).contains(&p.0));
+                let within = next
+                    .iter()
+                    .filter(|p| (s..s.saturating_add(256)).contains(&p.0));
                 (s, within.map(|p| p.1).sum::<f32>())
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))?
             .0;
         let still_used = |n: &Near| {
-            next.iter().any(|p| n.base == base && short(p.0 - n.at))
+            next.iter()
+                .any(|p| n.base == base && short(apart(p.0, n.at)))
                 || of_others
                     .iter()
-                    .any(|&(b, d)| n.base == b && short(d - n.at))
+                    .any(|&(b, d)| n.base == b && short(apart(d, n.at)))
         };
         let mut best: Option<(f32, R)> = None;
         for &r in &c.regs {
@@ -233,7 +241,7 @@ impl Emitter<'_, '_> {
             };
             let n: f32 = next
                 .iter()
-                .filter(|p| (from..from + 256).contains(&p.0) && p.2 >> r.0 & 1 == 0)
+                .filter(|p| (from..from.saturating_add(256)).contains(&p.0) && p.2 >> r.0 & 1 == 0)
                 .map(|p| p.1)
                 .sum();
             let saved = n * each - 7.0;
@@ -242,7 +250,7 @@ impl Emitter<'_, '_> {
             }
         }
         let r = best?.1;
-        let at = from + 128;
+        let at = from.saturating_add(128);
         Some(Near { base, at, r })
     }
 }

@@ -243,8 +243,8 @@ impl Component for Golden {
                 Ok(veryl_component::Value::from_u64(self.stored, 64))
             }
             "wide" => Ok(veryl_component::Value::from_bits(
-                [self.stored, 1].into_iter().collect(),
-                Default::default(),
+                &[self.stored, 1],
+                &[],
                 128,
             )),
             "save" => {
@@ -334,8 +334,8 @@ impl Wide {
             .stored
             .clone()
             .unwrap_or(veryl_component::Value::from_bits(
-                [1].into_iter().collect(),
-                Default::default(),
+                &[1],
+                &[],
                 self.width as u32,
             )))
     }
@@ -343,8 +343,8 @@ impl Wide {
     #[ret_width(WIDTH * 2)]
     fn doubled(&mut self, _ctx: &mut SimCtx) -> CompResult<veryl_component::Value> {
         Ok(veryl_component::Value::from_bits(
-            [3, 0, 0].into_iter().collect(),
-            Default::default(),
+            &[3, 0, 0],
+            &[],
             self.width as u32 * 2,
         ))
     }
@@ -352,11 +352,7 @@ impl Wide {
     /// Deliberately violates its own declaration.
     #[ret_width(32)]
     fn lying(&mut self, _ctx: &mut SimCtx) -> CompResult<veryl_component::Value> {
-        Ok(veryl_component::Value::from_bits(
-            [1].into_iter().collect(),
-            Default::default(),
-            64,
-        ))
+        Ok(veryl_component::Value::from_bits(&[1], &[], 64))
     }
 }
 

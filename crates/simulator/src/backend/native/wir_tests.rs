@@ -63,7 +63,6 @@ pub unsafe fn eval(f: &Func, args: [u64; 4]) -> Option<u64> {
                         Un::Neg => x.wrapping_neg(),
                         Un::Not => !x,
                         Un::Popcnt => x.count_ones() as u64,
-                        Un::Ctz => x.trailing_zeros().min(t.bits()) as u64,
                         Un::Bswap => x.swap_bytes(),
                         Un::Zext | Un::Trunc => x,
                         Un::Sext => sx(x, t) as u64,
@@ -424,7 +423,7 @@ fn machine_code_keeps_the_meaning() {
                     }
                     _ => inst(&mut f, b, Op::Un(wider, r), Ty::I64),
                 });
-                let count = [Un::Popcnt, Un::Ctz, Un::Bswap][rand(3)];
+                let count = [Un::Popcnt, Un::Bswap][rand(2)];
                 words.push(inst(&mut f, b, Op::Un(count, x), Ty::I64));
             }
             if step > 3 && rand(2) == 0 {

@@ -223,3 +223,62 @@ fn wide_initial_child_dut_in_native_testbench() {
         assert_eq!(result.unwrap(), TestResult::Pass, "{config:?}");
     }
 }
+
+// An initial write to a single-slot FF used to also write `current + width`,
+// the next FF's slot or past the end of the buffer for the last one (#3929).
+#[test]
+fn wide_initial_write_stays_in_its_own_ff() {
+    let code = r#"
+    module Top (
+        clk : input  clock      ,
+        din : input  logic<1024>,
+        oa  : output logic<1024>,
+        ob  : output logic<1024>,
+        oc  : output logic<1024>,
+    ) {
+        #[allow(initial_assign)]
+        var a: logic<1024>;
+        #[allow(initial_assign)]
+        var b: logic<1024>;
+        #[allow(initial_assign)]
+        var c: logic<1024>;
+
+        initial {
+            c = {32'h0123_4567 repeat 32};
+            b = {32'hCAFE_BABE repeat 32};
+            a = {32'hDEAD_BEEF repeat 32};
+        }
+
+        always_ff (clk) {
+            a = din;
+            b = a;
+            c = b;
+        }
+
+        assign oa = a;
+        assign ob = b;
+        assign oc = c;
+    }
+    "#;
+
+    let deadbeef = repeated_u32_hex("DEADBEEF", 32);
+    let cafebabe = repeated_u32_hex("CAFEBABE", 32);
+    let pattern = repeated_u32_hex("01234567", 32);
+    let din = Value::new(0x1234, 1024, false);
+
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clock = sim.get_clock("clk").unwrap();
+        sim.set("din", din.clone());
+
+        sim.step(&Event::Initial);
+        assert_eq!(sim.get("oa"), Some(deadbeef.clone()), "init a, {config:?}");
+        assert_eq!(sim.get("ob"), Some(cafebabe.clone()), "init b, {config:?}");
+        assert_eq!(sim.get("oc"), Some(pattern.clone()), "init c, {config:?}");
+
+        sim.step(&clock);
+        assert_eq!(sim.get("oa"), Some(din.clone()), "clock a, {config:?}");
+        assert_eq!(sim.get("ob"), Some(deadbeef.clone()), "clock b, {config:?}");
+        assert_eq!(sim.get("oc"), Some(cafebabe.clone()), "clock c, {config:?}");
+    }
+}

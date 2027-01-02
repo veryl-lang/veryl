@@ -139,8 +139,8 @@ fn value_words(value: &Value) -> (Vec<u64>, Vec<u64>) {
     }
 }
 
-/// The widest value shifted by a runtime amount; the code grows with the
-/// width, so past it the memory-based emitter is the better one.
+/// The widest value shifted by a runtime amount word by word; the code grows
+/// with the width, so past it the shift goes through a window in memory.
 const MAX_SHIFTED: u32 = 512;
 
 /// Converts a straight-line statement list, or names the first statement
@@ -1318,6 +1318,17 @@ impl Conv {
         self.f.mk(L::And(v, keep), w)
     }
 
+    /// The bits known to be the same in both, and where there are none.
+    fn common_bits(&mut self, a: &T, b: &T) -> (V, V) {
+        let x = self.or_xz(a.x, b.x, a.w);
+        let differ = self.f.mk(L::Xor(a.v, b.v), a.w);
+        let differ = match x {
+            Some(x) => self.f.mk(L::Or(differ, x), a.w),
+            None => differ,
+        };
+        (self.known(a.v, Some(differ)), differ)
+    }
+
     /// `t`, or all x where `c` is set.
     fn all_x(&mut self, t: T, c: Option<V>) -> T {
         let Some(c) = c else { return t };
@@ -1608,7 +1619,9 @@ impl Conv {
                 let both_signed =
                     true_expr.expr_context().signed && false_expr.expr_context().signed;
                 let c = self.expr(cond)?;
-                let c = self.truth(c)?;
+                let c = self.expand(c, 1, false)?;
+                let lost = self.unknown(&c);
+                let c = self.truth(E::Val(c))?;
                 let width = *width as u32;
                 let t = self.expr(true_expr)?;
                 let f = self.expr(false_expr)?;
@@ -1630,6 +1643,17 @@ impl Conv {
                     self.f.mk(L::Select(c, a, b), t.w)
                 });
                 self.f.group(c, [v].into_iter().chain(x), from);
+                let (v, x) = match lost {
+                    Some(lost) => {
+                        let clear = self.f.mk(L::Not(c), 1);
+                        let lost = self.f.mk(L::And(lost, clear), 1);
+                        let (common, differ) = self.common_bits(&t, &f);
+                        let x = x.unwrap_or_else(|| self.f.zero(t.w));
+                        let v = self.f.mk(L::Select(lost, common, v), t.w);
+                        (v, Some(self.f.mk(L::Select(lost, differ, x), t.w)))
+                    }
+                    None => (v, x),
+                };
                 Ok(E::Val(T {
                     v,
                     x,

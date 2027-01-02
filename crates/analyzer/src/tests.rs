@@ -1905,6 +1905,96 @@ fn cyclic_type_dependency() {
         errors[0],
         AnalyzerError::CyclicTypeDependency { .. }
     ));
+
+    // A generic package given its own instance refers to another instance, not
+    // to itself.
+    let code = r#"
+    proto package P {
+        const N: u32;
+    }
+    package Zero for P {
+        const N: u32 = 0;
+    }
+    package Inc::<X: P> for P {
+        const N: u32 = X::N + 1;
+    }
+    module Top {
+        const K: u32 = Inc::<Inc::<Zero>>::N;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // `U::<PMid>` instantiates `Mid`, and `Mid` instantiates another instance of
+    // `U`.
+    let code = r#"
+    proto module PM;
+    proto package PP {
+        alias module M: PM;
+    }
+    module Leaf for PM {}
+    package PLeaf for PP {
+        alias module M = Leaf;
+    }
+    package PMid for PP {
+        alias module M = Mid;
+    }
+    module U::<PKG: PP> {
+        inst u: PKG::M;
+    }
+    module Mid for PM {
+        inst u: U::<PLeaf>;
+    }
+    module Top {
+        inst u: U::<PMid>;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let code = r#"
+    proto module PM;
+    module Leaf for PM {}
+    module U::<M: PM> {
+        inst u: M;
+    }
+    module Mid for PM {
+        inst u: U::<Leaf>;
+    }
+    module Top {
+        inst u: U::<Mid>;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // `Mid` instantiates itself through `U::<PMid>`.
+    let code = r#"
+    proto module PM;
+    proto package PP {
+        alias module M: PM;
+    }
+    package PMid for PP {
+        alias module M = Mid;
+    }
+    module U::<PKG: PP> {
+        inst u: PKG::M;
+    }
+    module Mid for PM {
+        inst u: U::<PMid>;
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::CyclicTypeDependency { .. })),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -1976,6 +2066,133 @@ fn cyclic_file_dependency() {
         errors[0],
         AnalyzerError::CyclicFileDependency { .. }
     ));
+}
+
+// The type DAG is kept between the runs in a test, so each of the cases below needs
+// its own one.
+#[test]
+fn cyclic_file_dependency_between_modules() {
+    // The order of the files does not matter to modules instantiating each other.
+    let inputs = vec![
+        r#"
+        proto module PM;
+        proto package PP {
+            alias module M: PM;
+        }
+        module Leaf for PM {}
+        package PLeaf for PP {
+            alias module M = Leaf;
+        }
+        "#,
+        r#"
+        package PMid for PP {
+            alias module M = Mid;
+        }
+        "#,
+        r#"
+        module U::<PKG: PP> {
+            inst u: PKG::M;
+        }
+        "#,
+        r#"
+        module Mid for PM {
+            inst u: U::<PLeaf>;
+        }
+        "#,
+        r#"
+        module Top {
+            inst u: U::<PMid>;
+        }
+        "#,
+    ];
+
+    let errors = analyze_multiple_inputs(&inputs);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn cyclic_type_dependency_across_files() {
+    // The cycle is reported only once, not as a file dependency again.
+    let inputs = vec![
+        "package a_pkg { struct A { x: b_pkg::B } }",
+        "package b_pkg { struct B { x: a_pkg::A } }",
+    ];
+
+    let errors = analyze_multiple_inputs(&inputs);
+    let type_errors = errors
+        .iter()
+        .filter(|e| matches!(e, AnalyzerError::CyclicTypeDependency { .. }));
+    assert_eq!(type_errors.count(), 1, "{errors:?}");
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::CyclicFileDependency { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn cyclic_file_dependency_between_interfaces() {
+    let inputs = vec![
+        r#"
+        proto interface PI {}
+        interface Leaf for PI {}
+        "#,
+        r#"
+        interface U::<I: PI> {
+            inst u: I;
+        }
+        "#,
+        r#"
+        interface Mid for PI {
+            inst u: U::<Leaf>;
+        }
+        "#,
+        r#"
+        module Top {
+            inst u: U::<Mid>;
+        }
+        "#,
+    ];
+
+    let errors = analyze_multiple_inputs(&inputs);
+    assert!(
+        errors
+            .iter()
+            .any(|x| matches!(x, AnalyzerError::CyclicFileDependency { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn alias_declaration_is_not_a_file_dependency() {
+    // `a_pkg` refers to `b_pkg` only as the target of the alias.
+    let inputs = vec![
+        r#"
+        package a_pkg::<T: u32> {
+          const C: u32 = T;
+          alias package b = b_pkg::<T, c_pkg::C>;
+        }
+        "#,
+        r#"
+        package b_pkg::<X: u32, Y: u32> {
+          const Z: u32 = X + Y + a_pkg::<9>::C;
+        }
+        "#,
+        r#"
+        package c_pkg {
+          const C: u32 = 1;
+        }
+        "#,
+        r#"
+        module d_module {
+          const K: u32 = a_pkg::<1>::b::Z;
+        }
+        "#,
+    ];
+
+    let errors = analyze_multiple_inputs(&inputs);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -21965,6 +22182,46 @@ fn type_inference_var_conflict() {
 }
 
 #[test]
+fn type_inference_var_conflict_by_element_sign() {
+    // `v[1]` is signed only where `T` is an array of the signed type.
+    let code = |arg: &str| {
+        format!(
+            r#"
+    package P {{
+        type S = signed logic<3>;
+        type U = logic<3>;
+    }}
+    module Child #(
+        param T: type = P::S<2>,
+    ) (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        var v: T;
+        assign v = i;
+        var q;
+        assign q = v[1];
+        assign o = q;
+    }}
+    module Top (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        inst u: Child #(T: {arg}) (i, o);
+    }}
+    "#
+        )
+    };
+    let conflict = |arg: &str| {
+        analyze(&code(arg))
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::TypeInferenceConflict { .. }))
+    };
+    assert!(!conflict("P::S<2>"));
+    assert!(conflict("P::U<2>"));
+}
+
+#[test]
 fn interface_instance_keeps_enclosing_namespace() {
     let code = r#"
     interface InterfaceA #(
@@ -24898,8 +25155,8 @@ fn no_stack_overflow_on_cyclic_alias() {
 }
 
 #[test]
-fn no_stack_overflow_on_cyclic_typedef() {
-    // Regression: a cyclic typedef chain recursed forever while evaluating its
+fn no_stack_overflow_on_cyclic_type() {
+    // Regression: a cyclic type definition recursed forever while evaluating its
     // IR type (eval_type / Type::to_ir_type), overflowing the stack and
     // aborting (reachable via `veryl dump`, which runs pass2 best-effort even
     // after type_dag reports the cycle). Every case must report
@@ -24909,6 +25166,17 @@ fn no_stack_overflow_on_cyclic_typedef() {
         "module M { type A = B; type B = C; type C = A; var x: A; always_comb { let _y: logic = x; } }",
         // a chain that loops back to a middle link, not the start
         "module M { type A = B; type B = C; type C = B; var x: A; always_comb { let _y: logic = x; } }",
+        // a struct containing itself through a generic argument
+        "module M { struct S::<T: type> { a: T } struct S2 { x: S::<S2> } }",
+        "module M { struct S::<T: type> { a: T } struct S2 { x: S::<S2> } var x: S2; always_comb { let _y: logic = x; } }",
+        "module M { union U::<T: type> { a: T } union U2 { x: U::<U2> } }",
+        // an enum is evaluated even before type_dag reports the cycle
+        "module M { enum A: B { X, Y } enum B: A { Z, W } }",
+        "module M { struct S { e: E } enum E: S { X, Y } }",
+        // a constant is evaluated through its initial value
+        "module M { const A: u32 = B; const B: u32 = A; }",
+        "package P { const A: u32 = Q::B; } package Q { const B: u32 = P::A; } module M { const C: u32 = P::A; }",
+        "package P::<T: u32> { const A: u32 = Q::<T>::B; } package Q::<T: u32> { const B: u32 = P::<T>::A; } module M { const C: u32 = P::<1>::A; }",
     ] {
         let errors = analyze(code);
         assert!(
@@ -24917,6 +25185,49 @@ fn no_stack_overflow_on_cyclic_typedef() {
                 .any(|e| matches!(e, AnalyzerError::CyclicTypeDependency { .. })),
             "expected CyclicTypeDependency for: {code}"
         );
+    }
+
+    // The same definition nested with other generic arguments is not a cycle, so its
+    // value is still evaluated. All of them are 10 bits wide.
+    for (declaration, width) in [
+        (
+            "package Q { struct S::<T: type> { a: T, b: bit } }",
+            "$bits(Q::S::<Q::S::<u8>>)",
+        ),
+        (
+            "package P::<T: type> { struct A { a: T, b: bit } struct B { a: A } }",
+            "$bits(P::<P::<u8>::B>::B)",
+        ),
+        (
+            "proto package PP { const N: u32; }
+             package Zero for PP { const N: u32 = 8; }
+             package Inc::<X: PP> for PP { const M: u32 = X::N + 1; const N: u32 = M; }",
+            "Inc::<Inc::<Zero>>::N",
+        ),
+    ] {
+        for (index, is_valid) in [(9, true), (10, false)] {
+            let code = format!(
+                r#"
+                {declaration}
+                module M {{
+                    const W: u32 = {width};
+                    let x: logic<W> = 0;
+                    let _y: logic = x[{index}];
+                }}
+                "#
+            );
+            let errors = analyze(&code);
+            if is_valid {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, AnalyzerError::InvalidSelect { .. })),
+                    "{width}: {errors:?}"
+                );
+            }
+        }
     }
 }
 
@@ -30467,6 +30778,38 @@ fn package_local_generic_default_argument() {
 }
 
 #[test]
+fn invalid_select_as_an_operand() {
+    for expr in [
+        "v[20:5] + v[1]",
+        "v[1] - v[20:5]",
+        "v[20:5] * v[1]",
+        "v[1] / v[20:5]",
+        "v[1] ~^ v[20:5]",
+        "{v[20:5]} | v[1]",
+    ] {
+        let code = format!(
+            r#"
+    module ModuleA (
+        x: input  logic<8> ,
+        o: output logic<13>,
+    ) {{
+        var v: logic<4, 8>;
+        always_comb {{
+            v = {{x, x, x, x}};
+            o = {expr};
+        }}
+    }}
+    "#
+        );
+        let errors = analyze(&code);
+        assert!(
+            matches!(errors[..], [AnalyzerError::InvalidSelect { .. }]),
+            "{expr}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_select_wider_than_64_bits() {
     // A select past a narrow value's width can be wider than 64 bits; it is
     // reported, not an internal error in the evaluation of the condition.
@@ -30909,5 +31252,71 @@ fn malformed_select_on_a_struct_array_or_member() {
             "always_comb {{ a = '0; {select} = '0; }} assign y = a; assign z = 0;"
         ));
         assert!(errors.is_empty(), "{select}: {errors:#?}");
+    }
+}
+
+#[test]
+fn array_literal_into_a_struct_member_of_an_interface_array() {
+    let code = r#"
+    package PackageA {
+        struct S {
+            a: logic<8>,
+            m: logic<2, 8>,
+        }
+    }
+    interface InterfaceA {
+        var v: PackageA::S [2];
+    }
+    module ModuleA (
+        x: input  logic<8>,
+        o: output logic<24>,
+    ) {
+        inst i: InterfaceA [2];
+        always_comb {
+            i[0].v[0]   = 0;
+            i[0].v[1]   = 0;
+            i[1].v[0]   = 0;
+            i[1].v[1]   = 0;
+            i[1].v[1].m = '{x, 8'h22};
+        }
+        assign o = i[1].v[1];
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn array_literal_into_a_single_bit() {
+    for dst in ["b[3]", "b[x[0]]", "n[1][0][3]", "u[1][2]"] {
+        for literal in ["'{1'b1}", "'{1, 0}", "'{default: 1'b1}"] {
+            let code = format!(
+                r#"
+    module ModuleA (
+        x: input logic<8>,
+    ) {{
+        var b: logic<8>;
+        var n: logic<2, 2, 8>;
+        var u: logic<8> [2];
+        always_comb {{
+            b    = x;
+            n    = 0;
+            u[0] = 0;
+            u[1] = 0;
+            {dst} = {literal};
+        }}
+    }}
+    "#
+            );
+
+            let errors = analyze(&code);
+            assert!(
+                errors
+                    .iter()
+                    .any(|x| matches!(x, AnalyzerError::MismatchType { .. })),
+                "{dst} = {literal}: {errors:?}"
+            );
+        }
     }
 }

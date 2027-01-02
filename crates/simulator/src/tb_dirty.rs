@@ -193,7 +193,7 @@ impl SpanTable {
         }
         touched_ff.sort_unstable();
         touched_comb.sort_unstable();
-        // The event gates read too: what only one of them reads still has to
+        // The statement gates read too: what only one of them reads still has to
         // mark it.
         #[cfg(not(target_family = "wasm"))]
         let marked = ir.dataflow.as_ref().map(|df| &df.layout);

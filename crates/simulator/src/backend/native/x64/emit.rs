@@ -644,7 +644,6 @@ impl Emitter<'_, '_> {
                     // Narrow values are held zero-extended, so a 64-bit
                     // count is the count of the narrow value.
                     Un::Popcnt => self.a.popcnt(d, s),
-                    Un::Ctz => self.a.tzcnt(d, s),
                     Un::Bswap => {
                         self.a.mov_rr(W::B8, d, s);
                         self.a.bswap(d);

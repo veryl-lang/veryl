@@ -1,6 +1,7 @@
 //! Statements of the analyzer's IR as those of the simulation IR.
 
 use crate::ir::Value;
+use crate::ir::analysis::access::ranges_overlap;
 use crate::ir::convert::call::{inline_function_call, snapshot_expression, snapshot_selectors};
 use crate::ir::convert::context::{Context, Conv};
 use crate::ir::convert::partial_index::partial_index_base;
@@ -9,9 +10,10 @@ use crate::ir::convert::select::{
     build_packed_range_select, packed_range_row_type, packed_select_needs_dynamic,
 };
 use crate::ir::convert::string;
-use crate::ir::sir::{self, readmemh_elements, size_literal_rhs};
+use crate::ir::sir::{self, gather_assign_rhs_reads, readmemh_elements, size_literal_rhs};
 use crate::ir::variable::{VarOffset, clip_select_to_width};
 use crate::simulator_error::SimulatorError;
+use std::collections::BTreeMap;
 use veryl_analyzer::conv::utils::eval_array_literal;
 use veryl_analyzer::ir as air;
 use veryl_analyzer::ir::{
@@ -745,11 +747,75 @@ impl Conv<&air::Statement> for Vec<sir::Statement> {
 impl Conv<&air::AssignStatement> for Vec<sir::Statement> {
     fn conv(context: &mut Context, src: &air::AssignStatement) -> Result<Self, SimulatorError> {
         let mut result = conv_assign_statements(context, src)?;
+        sample_overwritten_reads(context, &mut result);
         if context.in_initial {
             append_ff_next_copies(context.scope(), &mut result);
         }
         result.append(&mut context.comb_ff_mirror);
         Ok(result)
+    }
+}
+
+/// The stores of one assignment happen at once: sample each value that reads
+/// what a store before it overwrites.
+fn sample_overwritten_reads(context: &mut Context, stores: &mut [sir::Statement]) {
+    if stores.len() < 2 {
+        return;
+    }
+    let mut stored: BTreeMap<VarOffset, Vec<Option<(usize, usize)>>> = BTreeMap::new();
+    // First and last element of each store through a runtime index.
+    let mut stored_spans: Vec<(VarOffset, VarOffset)> = vec![];
+    let span = |base: VarOffset, stride: isize, num: usize| {
+        let last = VarOffset::new(
+            base.is_ff(),
+            base.raw() + stride * (num.max(1) as isize - 1),
+        );
+        (base.min(last), base.max(last))
+    };
+    let mut reads = vec![];
+    let mut read_ranges = vec![];
+    for x in stores.iter_mut() {
+        let (expr, rhs_select, (first, last), select, next_slot) = match x {
+            sir::Statement::Assign(x) => {
+                let select = x.select.filter(|_| x.dynamic_select.is_none());
+                let next_slot = x.dst.is_ff() && !x.comb_direct;
+                (&mut x.expr, x.rhs_select, (x.dst, x.dst), select, next_slot)
+            }
+            sir::Statement::AssignDynamic(x) => {
+                let span = span(x.dst_base, x.dst_stride, x.dst_num_elements);
+                let next_slot = x.dst_base.is_ff() && !x.comb_direct;
+                (&mut x.expr, x.rhs_select, span, None, next_slot)
+            }
+            _ => continue,
+        };
+        if !stored.is_empty() {
+            reads.clear();
+            gather_assign_rhs_reads(expr, rhs_select, &mut reads);
+            read_ranges.clear();
+            expr.gather_dynamic_read_ranges(&mut read_ranges);
+            let overwritten = reads.iter().any(|(var, range)| {
+                stored
+                    .get(var)
+                    .is_some_and(|x| x.iter().any(|x| ranges_overlap(*x, *range)))
+                    || stored_spans.iter().any(|(a, b)| a <= var && var <= b)
+            }) || read_ranges.iter().any(|&(is_ff, base, stride, num)| {
+                let (first, last) = span(VarOffset::new(is_ff, base), stride, num);
+                stored.range(first..=last).next().is_some()
+                    || stored_spans.iter().any(|(a, b)| *a <= last && first <= *b)
+            });
+            if overwritten {
+                *expr = snapshot_expression(context, expr.clone());
+            }
+        }
+        // Nothing in the event reads the next value of a register.
+        if next_slot && !context.in_initial {
+            continue;
+        }
+        stored.entry(first).or_default().push(select);
+        if first != last {
+            stored.entry(last).or_default().push(select);
+            stored_spans.push((first, last));
+        }
     }
 }
 
@@ -1058,10 +1124,23 @@ fn conv_assign_statements_inner(
         // Size before the windows slice the RHS: a width-0 sentinel would
         // slice as zero, and an unsized signed literal would leave the high
         // windows reading zero instead of sign bits.
-        size_literal_rhs(&mut expr, None, None, src.width.unwrap());
+        let width = src.width.unwrap();
+        size_literal_rhs(&mut expr, None, None, width);
+        // The store of a window extends no further than that window.
+        if expr.store_sign_extend_from(width).is_some() {
+            expr = sir::Expression::Resize {
+                x: Box::new(expr),
+                width,
+                sign_extend: true,
+                expr_context: sir::ExpressionContext {
+                    width,
+                    signed: false,
+                },
+            };
+        }
 
         let mut result = Vec::new();
-        let mut remaining = src.width.unwrap();
+        let mut remaining = width;
 
         for dst in &src.dst {
             let id = dst.id;

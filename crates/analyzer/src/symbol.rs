@@ -1762,6 +1762,7 @@ impl Type {
             array.push(value);
         }
 
+        let mut signed_element = None;
         let mut signed = match &self.kind {
             TypeKind::I8 | TypeKind::I16 | TypeKind::I32 | TypeKind::I64 => true,
             TypeKind::Bit | TypeKind::Logic => self.is_signed(),
@@ -1811,9 +1812,11 @@ impl Type {
             TypeKind::UserDefined(x) => {
                 let mut r#type = eval_type(context, &x.path, pos)?;
 
+                r#type.sign_as_element(width.dims());
+                signed = r#type.signed;
+                signed_element = r#type.signed_element;
                 width.append(r#type.width_mut());
                 array.append(&mut r#type.array);
-                signed = r#type.signed;
 
                 r#type.kind
             }
@@ -1825,6 +1828,7 @@ impl Type {
         let width_expr = build_width_expr(&self.width, &width);
         let mut r#type = ir::Type::new(kind);
         r#type.signed = signed;
+        r#type.signed_element = signed_element;
         r#type.is_positive = is_positive;
         // Inner typedef/user-defined dims were appended after this type's
         // own dims; extend the symbolic dims with their numeric values so

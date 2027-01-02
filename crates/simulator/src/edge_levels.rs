@@ -7,11 +7,13 @@ use smallvec::SmallVec;
 
 /// A set of derived clocks or resets by their number in the schedule.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NetSet(SmallVec<[u64; 4]>);
+pub(crate) struct NetSet(SmallVec<u64, 4>);
 
 impl NetSet {
     fn new(nets: usize) -> Self {
-        NetSet(SmallVec::from_elem(0, nets.div_ceil(64)))
+        let mut words = SmallVec::new();
+        words.resize(nets.div_ceil(64), 0);
+        NetSet(words)
     }
 
     #[inline]
@@ -148,24 +150,26 @@ impl EdgeLevels {
 /// rise whichever edge the declared type selects.  X/Z is inactive (matches
 /// the posedge SV rule).
 fn clock_active(ir: &Ir, clk: &crate::ir::DerivedClock) -> bool {
-    read_level(ir, clk.current_offset, clk.native_bytes) != clk.negedge
+    read_level(ir, clk.current_offset, clk.native_bytes).unwrap_or(false) != clk.negedge
 }
 
 /// Whether a derived reset reads its ASSERTED level, so the assertion is a
-/// rise whichever polarity the net has.
+/// rise whichever polarity the net has.  An unknown level asserts neither:
+/// `if (!rst_n)` takes the data branch on X/Z just as `if (rst)` does.
 fn reset_asserted(ir: &Ir, rst: &crate::ir::DerivedReset) -> bool {
-    read_level(ir, rst.current_offset, rst.native_bytes) != rst.active_low
+    read_level(ir, rst.current_offset, rst.native_bytes).is_some_and(|l| l != rst.active_low)
 }
 
-fn read_level(ir: &Ir, offset: VarOffset, native_bytes: usize) -> bool {
+/// Bit 0 of the net, `None` when it is X/Z.
+fn read_level(ir: &Ir, offset: VarOffset, native_bytes: usize) -> Option<bool> {
     let buf: &[u8] = if offset.is_ff() {
         &ir.ff_values
     } else {
         &ir.comb_values
     };
     let Ok(off) = usize::try_from(offset.raw()) else {
-        return false;
+        return Some(false);
     };
     let bit = |at: usize| buf.get(at).is_some_and(|b| b & 1 != 0);
-    bit(off) && !(ir.use_4state && bit(off + native_bytes))
+    (!(ir.use_4state && bit(off + native_bytes))).then(|| bit(off))
 }

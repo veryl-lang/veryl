@@ -18,12 +18,13 @@ use crate::conv::checker::port::{check_direction, check_port_default_value, chec
 use crate::conv::checker::portability::check_statement_after_if_reset;
 use crate::conv::context::{FunctionOutputBinding, RuntimeFunctionEffect};
 use crate::conv::utils::{
-    TypePosition, assign_rhs_context_type, check_assign_clock_domain, eval_array_range_assign,
-    eval_assign_statement, eval_clock, eval_const_assign, eval_expr, eval_factor_symbol,
-    eval_factor_symbol_external, eval_generate_for_range, eval_reset, eval_size, eval_type,
-    eval_variable, expand_connect, expand_connect_const, get_component, get_instantiated_component,
-    get_overridden_params, get_port_connects, get_return_str, insert_port_connect,
-    try_infer_decl_type, try_infer_var_assign, var_path_to_assign_destination,
+    SourceSelect, TypePosition, assign_rhs_context_type, check_assign_clock_domain,
+    eval_array_range_assign, eval_assign_rhs, eval_assign_statement, eval_clock, eval_const_assign,
+    eval_expr, eval_factor_symbol, eval_factor_symbol_external, eval_generate_for_range,
+    eval_reset, eval_size, eval_type, eval_variable, expand_connect, expand_connect_const,
+    get_component, get_instantiated_component, get_overridden_params, get_port_connects,
+    get_return_str, insert_port_connect, try_infer_decl_type, try_infer_var_assign,
+    var_path_to_assign_destination,
 };
 use crate::conv::{Affiliation, Context, Conv};
 use crate::definition_table::{self, Definition};
@@ -885,7 +886,7 @@ impl Conv<&LetDeclaration> for ir::Declaration {
                 eval_expr(context, Some(r#type.clone()), &value.expression, false)?
             };
 
-            let statements = eval_assign_statement(context, &mut dst, &mut expr, token)?;
+            let statements = eval_assign_statement(context, &mut dst, None, &mut expr, token)?;
             Ok(ir::Declaration::new_comb(statements))
         } else {
             Err(ir_error!(token))
@@ -1014,15 +1015,24 @@ impl Conv<&AssignDeclaration> for ir::Declaration {
                     return Ok(ir::Declaration::new_comb(statements));
                 }
 
+                let last = match ident.hierarchical_identifier_list0.last() {
+                    Some(x) => x.hierarchical_identifier_list0_list.len(),
+                    None => ident.hierarchical_identifier_list.len(),
+                };
+                let lhs = SourceSelect {
+                    select: dst.1.clone(),
+                    last,
+                };
                 if let Some(mut dst) = dst.to_assign_destination(context, false) {
                     let mut expr = if let Some(inferred) = inferred {
                         inferred
                     } else {
                         let ctx_type = assign_rhs_context_type(context, &dst);
-                        eval_expr(context, Some(ctx_type), &value.expression, false)?
+                        eval_assign_rhs(context, &dst, ctx_type, &value.expression)?
                     };
 
-                    let statements = eval_assign_statement(context, &mut dst, &mut expr, token)?;
+                    let statements =
+                        eval_assign_statement(context, &mut dst, Some(lhs), &mut expr, token)?;
 
                     Ok(ir::Declaration::new_comb(statements))
                 } else {

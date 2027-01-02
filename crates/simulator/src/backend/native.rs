@@ -36,7 +36,7 @@ use crate::{HashMap, HashSet};
 use alloc::Interval;
 use ids::{IdMap, IdSet};
 use runs::{Counters, Runs};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use target::{R, Target, W, X, size};
 use wir::{Bin, Block, Cfg, Changes, Cond, Def, Edge, Func, Inst, Op, Slot, Symbol, Ty, Un, Value};
 
@@ -187,7 +187,7 @@ enum Pure {
 }
 
 /// What an instruction reads: seldom more.
-type Operands = SmallVec<[Value; 4]>;
+type Operands = SmallVec<Value, 4>;
 type PureKey = (Pure, Ty, [Option<(bool, u64)>; 3], i64);
 /// What a machine adds to the passes all share: how it fits the code to its
 /// instructions, and what it chose on the way.
@@ -536,8 +536,8 @@ impl<'a, M: Choices> Compiler<'a, M> {
     fn test_uses(&self, i: Inst) -> Operands {
         match self.tests.get(&i) {
             Some(&Test::Cmp(d)) => self.args(d),
-            Some(&Test::Bits(v, _)) => smallvec![v],
-            _ => smallvec![self.cond_of(i)],
+            Some(&Test::Bits(v, _)) => SmallVec::from([v]),
+            _ => SmallVec::from([self.cond_of(i)]),
         }
     }
 
@@ -550,7 +550,7 @@ impl<'a, M: Choices> Compiler<'a, M> {
 
     fn value_uses(&self, i: Inst) -> Operands {
         if self.absorbed.contains(&i) {
-            return smallvec![];
+            return SmallVec::new();
         }
         if let Some(v) = M::operands(self, i) {
             return v;
@@ -565,7 +565,7 @@ impl<'a, M: Choices> Compiler<'a, M> {
                 v.extend([self.rv(x), self.rv(y)]);
                 v
             }
-            Op::Store { val, base, .. } => smallvec![self.rv(val), self.rv(base)],
+            Op::Store { val, base, .. } => SmallVec::from([self.rv(val), self.rv(base)]),
             _ => self.args(i),
         }
     }
@@ -574,8 +574,8 @@ impl<'a, M: Choices> Compiler<'a, M> {
     fn access_uses(&self, i: Inst) -> Option<Operands> {
         let &(base, idx, _) = self.addr.get(&i)?;
         let mut v: Operands = match *self.f.op(i) {
-            Op::Store { val, .. } => smallvec![self.rv(val)],
-            _ => smallvec![],
+            Op::Store { val, .. } => SmallVec::from([self.rv(val)]),
+            _ => SmallVec::new(),
         };
         v.push(base);
         v.extend(idx);

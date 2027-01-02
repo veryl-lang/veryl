@@ -85,7 +85,7 @@ pub fn word_cell(
             lir::Body::Code(parts.map_err(|why| declined("cell", why)).ok()?)
         }
     };
-    compile_words(lir::cell(&body, watch, watch.own), runs)
+    compile_words(lir::cell(&body, watch), runs)
 }
 
 /// Stands for a cell of no statements, wherever one keeps a place.
@@ -105,7 +105,7 @@ pub fn class_cell(call: lir::ClassCall, watch: &CellWatch) -> Option<Code> {
     if !lir::enabled() {
         return None;
     }
-    let words = lir::cell(&lir::Body::Class(call), watch, watch.own);
+    let words = lir::cell(&lir::Body::Class(call), watch);
     compile_words(words, Runs::Unknown)
 }
 

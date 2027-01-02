@@ -127,7 +127,7 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
     }
 }
 
-/// The offsets some statement in a scope reads, and those it writes,
+/// The offsets the statements of a scope access, and those they write,
 /// indexed for span lookup.
 ///
 /// A runtime-indexed access reports only its FIRST and LAST element
@@ -137,22 +137,23 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
 /// read runs before the constant-indexed write of one.
 ///
 /// Materializing every element would be the O(N²) expansion the base+last
-/// encoding exists to avoid, so only the middle elements the other side
-/// names exactly are materialized: a memory written by a loop and read by
-/// another runtime index costs nothing here.
+/// encoding exists to avoid, so only the middle elements another access
+/// names are materialized, plus one element for two runtime indexes that
+/// meet only between their ends, such as a row and a column of a matrix.
+#[derive(Default)]
 pub(crate) struct AccessOffsets {
-    reads: SortedOffsets,
+    any: SortedOffsets,
     writes: SortedOffsets,
 }
 
 #[derive(Default)]
-struct SortedOffsets {
+pub(crate) struct SortedOffsets {
     comb: Vec<isize>,
     ff: Vec<isize>,
 }
 
 impl SortedOffsets {
-    fn push(&mut self, off: VarOffset) {
+    pub(crate) fn push(&mut self, off: VarOffset) {
         if off.is_ff() {
             &mut self.ff
         } else {
@@ -161,7 +162,7 @@ impl SortedOffsets {
         .push(off.raw());
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         for v in [&mut self.comb, &mut self.ff] {
             v.sort_unstable();
             v.dedup();
@@ -171,7 +172,13 @@ impl SortedOffsets {
     /// The elements of `(base, stride, num)` BETWEEN its endpoints that are
     /// in the set. The endpoints themselves are already reported by
     /// `gather_variable_offsets`.
-    fn interior_of(&self, base: VarOffset, stride: isize, num: usize, out: &mut Vec<VarOffset>) {
+    pub(crate) fn interior_of(
+        &self,
+        base: VarOffset,
+        stride: isize,
+        num: usize,
+        out: &mut Vec<VarOffset>,
+    ) {
         if num <= 2 || stride == 0 {
             return;
         }
@@ -192,36 +199,72 @@ impl SortedOffsets {
 
 impl AccessOffsets {
     pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a sir::Statement>) -> Self {
-        let mut reads = SortedOffsets::default();
-        let mut writes = SortedOffsets::default();
+        Self::collect_guarded(&[], statements)
+    }
+
+    /// As [`Self::collect`], for statements that run under `guards`.
+    pub(crate) fn collect_guarded<'a>(
+        guards: &[&sir::Expression],
+        statements: impl IntoIterator<Item = &'a sir::Statement>,
+    ) -> Self {
+        let statements: Vec<_> = statements.into_iter().collect();
+        let mut ranges = Vec::new();
+        let mut spans = Vec::new();
+        for g in guards {
+            g.gather_dynamic_read_ranges(&mut ranges);
+        }
+        for s in &statements {
+            s.gather_dynamic_read_ranges(&mut ranges);
+            s.gather_dynamic_write_spans(&mut spans);
+        }
+        if ranges.is_empty() && spans.is_empty() {
+            return Self::default();
+        }
+
+        let mut ret = Self::default();
         let mut ins = Vec::new();
         let mut outs = Vec::new();
         let mut ranged = Vec::new();
+        for g in guards {
+            g.gather_variable_offsets(&mut ins);
+        }
         for s in statements {
-            ins.clear();
-            outs.clear();
             s.gather_variable_offsets(&mut ins, &mut outs);
-            ranged.clear();
             s.gather_reads_with_ranges(&mut ranged);
-            for off in ins.iter().copied().chain(ranged.iter().map(|(o, _)| *o)) {
-                reads.push(off);
+            for off in ins.drain(..).chain(ranged.drain(..).map(|(o, _)| o)) {
+                ret.any.push(off);
             }
-            for &off in &outs {
-                writes.push(off);
+            for off in outs.drain(..) {
+                ret.any.push(off);
+                ret.writes.push(off);
             }
         }
-        reads.finish();
-        writes.finish();
-        Self { reads, writes }
+        for off in ins {
+            ret.any.push(off);
+        }
+        let reads = ranges
+            .into_iter()
+            .map(|(is_ff, base, stride, num)| (RuntimeSpan::new(is_ff, base, stride, num), false));
+        let writes = spans.into_iter().map(|(base, stride, num)| {
+            let span = RuntimeSpan::new(base.is_ff(), base.raw(), stride, num);
+            (span, true)
+        });
+        for off in hidden_meetings(reads.chain(writes).collect()) {
+            ret.any.push(off);
+            ret.writes.push(off);
+        }
+        ret.any.finish();
+        ret.writes.finish();
+        ret
     }
 
     /// Every interior element `stmt` writes through a runtime index that
-    /// something reads. Appends; the caller clears.
+    /// something else accesses. Appends; the caller clears.
     pub(crate) fn interior_writes(&self, stmt: &sir::Statement, out: &mut Vec<VarOffset>) {
         let mut spans = Vec::new();
         stmt.gather_dynamic_write_spans(&mut spans);
         for (base, stride, num) in spans {
-            self.reads.interior_of(base, stride, num, out);
+            self.any.interior_of(base, stride, num, out);
         }
     }
 
@@ -230,11 +273,91 @@ impl AccessOffsets {
     pub(crate) fn interior_reads(&self, stmt: &sir::Statement, out: &mut Vec<VarOffset>) {
         let mut ranges = Vec::new();
         stmt.gather_dynamic_read_ranges(&mut ranges);
-        for (is_ff, base, stride, num) in ranges {
+        self.written_interior(&ranges, out);
+    }
+
+    /// As [`Self::interior_reads`], for a guard.
+    pub(crate) fn interior_guard_reads(&self, guard: &sir::Expression, out: &mut Vec<VarOffset>) {
+        let mut ranges = Vec::new();
+        guard.gather_dynamic_read_ranges(&mut ranges);
+        self.written_interior(&ranges, out);
+    }
+
+    fn written_interior(&self, ranges: &[(bool, isize, isize, usize)], out: &mut Vec<VarOffset>) {
+        for &(is_ff, base, stride, num) in ranges {
             let base = VarOffset::new(is_ff, base);
             self.writes.interior_of(base, stride, num, out);
         }
     }
+}
+
+/// The elements one runtime index reaches: every `stride` bytes from `lo` to
+/// `hi`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RuntimeSpan {
+    is_ff: bool,
+    lo: isize,
+    hi: isize,
+    stride: isize,
+}
+
+impl RuntimeSpan {
+    fn new(is_ff: bool, base: isize, stride: isize, num: usize) -> Self {
+        let last = base + stride * (num.max(1) as isize - 1);
+        Self {
+            is_ff,
+            lo: base.min(last),
+            hi: base.max(last),
+            stride: stride.abs().max(1),
+        }
+    }
+
+    fn contains(&self, raw: isize) -> bool {
+        self.lo <= raw && raw <= self.hi && (raw - self.lo) % self.stride == 0
+    }
+
+    /// An element both reach, when neither reaches an end of the other.
+    fn hidden_meeting(&self, other: &Self) -> Option<isize> {
+        if [other.lo, other.hi].iter().any(|x| self.contains(*x))
+            || [self.lo, self.hi].iter().any(|x| other.contains(*x))
+        {
+            return None;
+        }
+        let (wide, narrow) = if self.stride < other.stride {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        let from = wide.lo.max(narrow.lo);
+        let first = from + (wide.lo - from).rem_euclid(wide.stride);
+        // The distances to the narrow span's elements repeat after as many
+        // steps as its stride.
+        (0..narrow.stride)
+            .map(|i| first + i * wide.stride)
+            .take_while(|x| *x <= wide.hi.min(narrow.hi))
+            .find(|x| narrow.contains(*x))
+    }
+}
+
+/// One shared element for each written span and another one that meet where
+/// the ends of neither show it. `true` marks a write.
+fn hidden_meetings(mut spans: Vec<(RuntimeSpan, bool)>) -> Vec<VarOffset> {
+    spans.sort_unstable();
+    spans.dedup();
+    let mut ret = Vec::new();
+    for (i, (a, a_written)) in spans.iter().enumerate() {
+        for (b, b_written) in spans[i + 1..]
+            .iter()
+            .take_while(|(b, _)| b.is_ff == a.is_ff && b.lo <= a.hi)
+        {
+            if (*a_written || *b_written)
+                && let Some(raw) = a.hidden_meeting(b)
+            {
+                ret.push(VarOffset::new(a.is_ff, raw));
+            }
+        }
+    }
+    ret
 }
 
 /// Collect (offset, bit_range) outputs for bit-aware SCC analysis.

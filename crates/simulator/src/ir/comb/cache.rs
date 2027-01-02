@@ -58,9 +58,8 @@ pub struct CombPipeline {
     /// tree, external connects, derived-clock candidates).  The layout inputs
     /// are folded into the cache key, so a hit implies the same schedule.
     pub layout: Option<Arc<crate::ir::comb::layout::CombLayoutSchedule>>,
-    /// Comb offsets whose defs the fusion pass consumed
-    ///: their storage is never written, so raw-buffer
-    /// comparisons (the dual-run checker) must skip them.  Diagnostic only.
+    /// Comb offsets whose defs the fusion pass consumed: their
+    /// storage is never written, so raw-buffer comparisons (the dual-run checker) must skip them.  Diagnostic only.
     pub fused_offsets: Vec<isize>,
     /// Non-trivial SCC count (debug/test-only diagnostic; 0 in release).
     pub nontrivial_comb_scc: usize,
@@ -83,8 +82,8 @@ pub struct CombPipeline {
     /// exactly (the instance-reuse path does the same with `comb_size`).
     pub vsplit_temp_bytes: usize,
     /// The instance tree and storage owners the cone order was built over,
-    /// in the FINAL storage space; the dataflow plan and the event gates
-    /// attribute statements to subtrees with it.
+    /// in the FINAL storage space; the dataflow plan attributes statements
+    /// to subtrees with it.
     pub cone_inputs: Option<Arc<crate::ir::opt::owners::OwnerInputs>>,
     /// `derived_clock::master_cone` over `comb_stmts`, keyed by the sorted
     /// master input clock offsets it starts from.

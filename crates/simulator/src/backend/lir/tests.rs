@@ -438,6 +438,93 @@ fn nested_merges_emit_linear_code() {
     assert!(insts < 40 * depth as usize, "{insts} instructions");
 }
 
+fn bytes(off: u32, nb: u32) -> Loc {
+    Loc { ff: false, off, nb }
+}
+
+/// A long `case` of arms that share values, some with arms far below: every
+/// arm stores what it should, and the code grows with the arms alone.
+#[test]
+fn a_long_chain_of_arms_emits_linear_code() {
+    const ARMS: u32 = 300;
+    let mut f = Func::default();
+    let sel = f.read(bytes(0, 2), 16);
+    let x = f.read(bytes(8, 8), 64);
+    let shared: Vec<V> = (0..ARMS / 10)
+        .map(|k| {
+            let k = f.cnst(vec![k as u64 | 1 << 40], 64);
+            f.mk(Op::Mul(x, k), 64)
+        })
+        .collect();
+    let outs = [bytes(16, 8), bytes(24, 8)];
+    let mut open = Vec::new();
+    for k in 0..ARMS {
+        let n = f.cnst(vec![k as u64], 16);
+        let c = f.mk(Op::Eq(sel, n), 1);
+        let entry = f.begin();
+        let own = f.cnst(vec![k as u64 * 3], 64);
+        let a = f.mk(Op::Add(x, own), 64);
+        let b = f.mk(Op::Xor(a, shared[(k * 7 % (ARMS / 10)) as usize]), 64);
+        f.write(outs[0], a);
+        f.write(outs[1], b);
+        let taken = f.end(&entry);
+        open.push((c, taken, f.begin()));
+    }
+    while let Some((c, taken, entry)) = open.pop() {
+        let rest = f.end(&entry);
+        f.merge(c, &taken, &rest);
+    }
+    f.finish(&[]);
+    let (mut b, [ff, comb, ..]) = Words::new();
+    emit(&f, ff, comb, &mut b);
+    let zero = b.word(0);
+    let func = b.finish(Some(zero));
+    let insts: usize = func.blocks().iter().map(|&b| func.insts(b).len()).sum();
+    assert!(insts < 20 * ARMS as usize, "{insts} instructions");
+    for pick in [0, 1, 77, ARMS - 1, ARMS, 0xffff] {
+        let mut buf: Vec<u8> = (0..32).map(|i| i * 7 + 1).collect();
+        buf[..2].copy_from_slice(&(pick as u16).to_le_bytes());
+        let mut want = buf.clone();
+        let mut ff = vec![0u8; 8];
+        interpret(&f, &mut ff, &mut want);
+        if run_native(&f, &mut ff, &mut buf) {
+            assert_eq!(buf, want, "arm {pick}");
+        }
+    }
+}
+
+/// Bits put back together are the word read before a write to it, not what
+/// it holds by then.
+#[test]
+fn bits_of_an_overwritten_word_are_the_ones_read() {
+    let build = || {
+        let mut f = Func::default();
+        let a = f.read(bytes(0, 1), 8);
+        let (one, zero) = (f.cnst(vec![1], 1), f.cnst(vec![0], 1));
+        let k = f.cnst(vec![0x55], 8);
+        f.write(bytes(0, 1), k);
+        let bits: Vec<V> = (0..8)
+            .map(|i| {
+                let c = f.mk(Op::Extract(a, i), 1);
+                f.mk(Op::Select(c, one, zero), 1)
+            })
+            .collect();
+        let v = f.cat(&bits);
+        f.write(bytes(1, 1), v);
+        f
+    };
+    let mut f = build();
+    f.finish(&[]);
+    let (mut want, mut got) = (vec![0xc3u8; 8], vec![0xc3u8; 8]);
+    let mut ran = want.clone();
+    interpret(&build(), &mut [0; 8], &mut want);
+    interpret(&f, &mut [0; 8], &mut got);
+    assert_eq!(got, want);
+    if run_native(&f, &mut [0; 8], &mut ran) {
+        assert_eq!(ran, want, "emitted code");
+    }
+}
+
 /// Emits `f` in the word IR, runs that on a copy of the buffers and its
 /// machine code on the buffers themselves; false where there is none.
 #[cfg(all(

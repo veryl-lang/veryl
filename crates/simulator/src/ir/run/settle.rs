@@ -202,8 +202,7 @@ impl Ir {
 
     /// See `run::hier::check_enabled`.
     fn check_hier_cells(&self, mask_cache: &mut MaskCache) {
-        let logic = self.gate_state_base as usize;
-        let before = self.comb_values[..logic].to_vec();
+        let before = self.comb_values.to_vec();
         let mut status = SimStatus::default();
         crate::ir::run::hier::FORCE_ALL.with(|f| f.set(true));
         for x in &self.comb_statements {
@@ -212,7 +211,7 @@ impl Ir {
         crate::ir::run::hier::FORCE_ALL.with(|f| f.set(false));
         if let Some(i) = before
             .iter()
-            .zip(self.comb_values[..logic].iter())
+            .zip(self.comb_values.iter())
             .position(|(a, b)| a != b)
         {
             panic!(
@@ -643,7 +642,7 @@ impl Ir {
         out.fill(u64::MAX);
     }
 
-    /// Has every event gate run what it covers at the next fire.
+    /// Has every statement gate run what it covers at the next fire.
     pub(crate) fn run_every_gate(&self) {
         if self.gated
             && let Some(df) = &self.dataflow
@@ -654,7 +653,7 @@ impl Ir {
         }
     }
 
-    /// Run every cell on the next dataflow settle, and every event gate.
+    /// Run every cell on the next dataflow settle, and every statement gate.
     #[track_caller]
     pub(crate) fn dataflow_mark_all(&self) {
         if self.dataflow.is_some() && crate::ir::opt::dataflow::diag() {

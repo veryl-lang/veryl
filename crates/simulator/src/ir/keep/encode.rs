@@ -30,7 +30,7 @@ pub(crate) fn write(x: &impl serde::Serialize, grouping: Option<[u8; 16]>) -> Op
     let file = File {
         strings: dicts.strings,
         paths: dicts.paths,
-        texts: crate::string_pool::all(),
+        texts: crate::string_pool::constants(),
         grouping,
         plan: bytes.ok()?,
     };
