@@ -9,6 +9,16 @@ pub struct Lint {
     pub naming: LintNaming,
     #[serde(default)]
     pub portability: LintPortability,
+    #[serde(default)]
+    pub width: LintWidth,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintWidth {
+    /// Warn when a value narrower than its destination is extended in silence.
+    #[serde(default)]
+    pub implicit_extension: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

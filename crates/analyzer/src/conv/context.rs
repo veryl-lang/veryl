@@ -42,6 +42,8 @@ pub struct Config {
     pub evaluate_array_limit: usize,
     pub defines: HashSet<StrId>,
     pub define_values: HashMap<StrId, StrId>,
+    /// `[lint.width] implicit_extension`: warn on a value extended in silence.
+    pub lint_implicit_extension: bool,
 }
 
 impl Config {
@@ -156,6 +158,7 @@ impl Default for Config {
             evaluate_array_limit: 128,
             defines: HashSet::default(),
             define_values: HashMap::default(),
+            lint_implicit_extension: false,
         }
     }
 }
