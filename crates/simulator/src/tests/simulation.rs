@@ -43383,3 +43383,77 @@ fn an_unsigned_division_in_a_signed_context_takes_a_zero_divisor() {
         }
     }
 }
+
+/// [`check_cases`] for a design whose output `o` packs 32-bit words, the first
+/// in the low bits, and whose registers take the clock `clk`.
+fn check_words(
+    code: &str,
+    inputs: &[(&str, usize)],
+    cases: &[&[u64]],
+    expect: &dyn Fn(&[u64]) -> Vec<u64>,
+) {
+    for config in Config::all() {
+        let ir = analyze_top_allowing_unassign_variable(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim
+            .get_clock("clk")
+            .unwrap_or(Event::clock(VarId::SYNTHETIC));
+        for case in cases {
+            for ((name, width), value) in inputs.iter().zip(*case) {
+                sim.set(name, Value::new(*value, *width, false));
+            }
+            sim.step(&clk);
+            let o = sim.get("o").unwrap();
+            for (i, word) in expect(case).into_iter().enumerate() {
+                assert_eq!(
+                    o.select(i * 32 + 31, i * 32),
+                    Value::new(word, 32, false),
+                    "o[{i}] {case:x?} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_narrower_destination_leaves_a_wide_source_intact() {
+    let code = r#"
+module Top (clk: input clock, x: input logic<8>, o: output logic<5, 32>) {
+    var s: logic<200>;
+    assign s = {x, x, 168'h0, x, x};
+    var v: logic<194>;
+    assign v = s;
+    var f: logic<194>;
+    always_ff (clk) {
+        f = s;
+    }
+    var e: logic<194> [2];
+    always_ff (clk) {
+        e[x[0]] = s;
+    }
+    var m: logic<200> [2];
+    assign m[0] = {x, 192'h1};
+    assign m[1] = {8'h5a, x, 184'h1};
+    var w: logic<194>;
+    assign w = m[x[0]];
+    assign o[0] = s[199:184];
+    assign o[1] = v[193:178];
+    assign o[2] = {f[193:178], e[1][193:178]};
+    assign o[3] = {m[1][199:184], m[0][199:184]};
+    assign o[4] = w[193:178];
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0x83], &[0xc4], &[0x83]], &|c| {
+        let x = c[0];
+        let xx = x << 8 | x;
+        let narrow = |v: u64| (v << 6) & 0xffff;
+        let m = if x & 1 == 1 { 0x5a00 | x } else { x << 8 };
+        vec![
+            xx,
+            narrow(xx),
+            narrow(xx) << 16 | narrow(0x8383),
+            (0x5a00 | x) << 16 | x << 8,
+            narrow(m),
+        ]
+    });
+}

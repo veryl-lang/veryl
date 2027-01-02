@@ -12,8 +12,8 @@ use crate::ir::variable::native_bytes as calc_native_bytes;
 use crate::ir::write_log::log_window_for_span;
 use crate::ir::{
     ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseStatement, ProtoDynamicBitSelect,
-    ProtoForBound, ProtoForRange, ProtoForStatement, ProtoIfStatement, ProtoStatement,
-    index_may_exceed,
+    ProtoExpression, ProtoForBound, ProtoForRange, ProtoForStatement, ProtoIfStatement,
+    ProtoStatement, index_may_exceed,
 };
 use cranelift::codegen::ir::{Block, BlockArg};
 use cranelift::prelude::Value as CraneliftValue;
@@ -190,6 +190,22 @@ fn mask_out_of_range(
         }
         None => dyn_mask,
     }
+}
+
+/// A buffer holding `ptr`, the built value of `expr`, that a mask to
+/// `dst_width` may be applied to: `ptr` can be the storage of a variable.
+fn own_wide_source(
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+    expr: &ProtoExpression,
+    ptr: CraneliftValue,
+    dst_width: usize,
+    nb: usize,
+) -> CraneliftValue {
+    if expr.width() <= dst_width {
+        return ptr;
+    }
+    emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), ptr, nb)
 }
 
 impl ProtoAssignDynamicStatement {
@@ -899,7 +915,7 @@ impl ProtoAssignDynamicStatement {
             builder.ins().store(flags, payload, slot, 0);
             slot
         };
-        // Mask the source to dst_width (the source may alias a flat read).
+        let src_ptr = own_wide_source(context, builder, &self.expr, src_ptr, self.dst_width, nb);
         emit_wide_apply_mask(context, builder, src_ptr, nb, self.dst_width);
 
         // `arr[idx][hi:lo] <= v`: read the element back and merge the window
@@ -2422,6 +2438,7 @@ impl ProtoAssignStatement {
         };
 
         // Apply width mask to the source to truncate extra bits
+        let src_ptr = own_wide_source(context, builder, &self.expr, src_ptr, self.dst_width, nb);
         emit_wide_apply_mask(context, builder, src_ptr, nb, self.dst_width);
 
         // Direct store (skip for packed FF — log push alone is enough).
@@ -2464,6 +2481,8 @@ impl ProtoAssignStatement {
             } else {
                 mask_ptr
             };
+            let mask_ptr =
+                own_wide_source(context, builder, &self.expr, mask_ptr, self.dst_width, nb);
             emit_wide_apply_mask(context, builder, mask_ptr, nb, self.dst_width);
             if !ff_packed {
                 for i in 0..n_words {
