@@ -444,14 +444,14 @@ impl Expression {
                 signed,
             } => {
                 let cond_val = cond.eval(mask_cache);
-                let is_nonzero = match &cond_val {
-                    Value::U64(x) => (x.payload & !x.mask_xz) != 0,
-                    Value::BigUint(x) => *x.payload != (&*x.payload & &*x.mask_xz),
-                };
-                let ret = if is_nonzero {
-                    true_expr.eval(mask_cache)
-                } else {
-                    false_expr.eval(mask_cache)
+                let ret = match cond_val.truth() {
+                    Some(true) => true_expr.eval(mask_cache),
+                    Some(false) => false_expr.eval(mask_cache),
+                    None => {
+                        let t = true_expr.eval(mask_cache);
+                        let f = false_expr.eval(mask_cache);
+                        return cond_val.conditional(&t, &f, *width, *signed);
+                    }
                 };
                 // Extend the selected branch to the result width (LRM 11.4.11).
                 if ret.width() < *width {
@@ -2747,9 +2747,13 @@ pub(crate) fn resize_to_width(
 ) -> ProtoExpression {
     let sign_extend = expr.expr_context().signed;
     if let ProtoExpression::Value { mut value, .. } = expr {
-        value.set_signed(sign_extend);
-        let mut value = value.expand(width, sign_extend).into_owned();
-        value.trunc(width);
+        // A width-zero fill keeps its pattern until a consumer sizes it.
+        // Expanding or truncating it to zero would erase both bit planes.
+        if width != 0 || value.width() != 0 {
+            value.set_signed(sign_extend);
+            value = value.expand(width, sign_extend).into_owned();
+            value.trunc(width);
+        }
         value.set_signed(expr_context.signed);
         return ProtoExpression::Value {
             value,
@@ -3567,19 +3571,23 @@ fn packed_write_coordinate_valid(
 /// Converts `expr`, returning the statements its conversion pushes (inlined
 /// calls, argument snapshots) instead of leaving them in `pending_statements`.
 ///
-/// Deferred statements that `is_scratch_only` accepts are left in
-/// `pending_statements` to run unconditionally: skipping them is
-/// unobservable, and a guard would only add a data-dependent branch.
+/// Scratch-only statements can run unconditionally unless hoisting them
+/// would move a read ahead of a write in an earlier deferred arm.
 fn conv_deferred(
     context: &mut Context,
     expr: &air::Expression,
+    target: Option<&air::Type>,
+    can_hoist: bool,
 ) -> Result<(ProtoExpression, Vec<ProtoStatement>), SimulatorError> {
     let outer = std::mem::take(&mut context.pending_statements);
     let fresh_from = context.comb_total_bytes as isize;
-    let result = Conv::conv(context, expr);
+    let result = match target {
+        Some(target) => ProtoExpression::conv_for(context, expr, target),
+        None => Conv::conv(context, expr),
+    };
     let deferred = std::mem::replace(&mut context.pending_statements, outer);
     let result = result?;
-    if is_scratch_only(&deferred, &result, fresh_from) {
+    if can_hoist && is_scratch_only(&deferred, &result, fresh_from) {
         context.pending_statements.extend(deferred);
         return Ok((result, Vec::new()));
     }
@@ -3784,14 +3792,54 @@ fn reads_written(expr: &ProtoExpression, fresh_from: isize, written: &Coverage) 
     }
 }
 
-/// Runs the deferred statements of a short-circuited operand under `cond`,
-/// sampling `guard` first: those statements may write what `guard` reads,
-/// and both the branch and the returned expression must see the value from
-/// before them.
+/// The analyzer can give a float conditional an integral result type.
+/// Look through nested choices when no destination supplies the type.
+fn is_non_integral(expr: &air::Expression) -> bool {
+    if let air::Expression::Ternary(_, t, f, _) = expr {
+        return is_non_integral(t) || is_non_integral(f);
+    }
+    let ty = &expr.comptime().r#type;
+    ty.is_string() || ty.kind.is_float()
+}
+
+/// The bitwise merge for an ambiguous selector (IEEE 1800 §11.4.11)
+/// would corrupt string handles and floating-point representations.
+/// Preserve Veryl's false arm for these types, as in constant evaluation:
+/// `0 !=? cond` ignores unknown bits and tests for a known one.
+fn ternary_selector(
+    context: &mut Context,
+    expr: &air::Expression,
+    non_integral: bool,
+) -> Result<ProtoExpression, SimulatorError> {
+    let cond: ProtoExpression = Conv::conv(context, expr)?;
+    if !context.config.use_4state || !non_integral {
+        return Ok(cond);
+    }
+    let width = cond.width();
+    Ok(ProtoExpression::Binary {
+        x: Box::new(ProtoExpression::Value {
+            value: Value::new(0, width, false),
+            width,
+            expr_context: ExpressionContext {
+                width,
+                signed: false,
+            },
+        }),
+        op: Op::NeWildcard,
+        y: Box::new(cond),
+        width: 1,
+        expr_context: ExpressionContext {
+            width: 1,
+            signed: false,
+        },
+    })
+}
+
+/// Sample the selector once before running deferred calls, since those
+/// calls can write the selector itself.
 fn guard_deferred(
     context: &mut Context,
     guard: ProtoExpression,
-    cond: impl FnOnce(&ProtoExpression) -> ProtoExpression,
     true_side: Vec<ProtoStatement>,
     false_side: Vec<ProtoStatement>,
 ) -> ProtoExpression {
@@ -3803,13 +3851,34 @@ fn guard_deferred(
     } else {
         snapshot_expression(context, guard)
     };
-    context
-        .pending_statements
-        .push(ProtoStatement::If(super::statement::ProtoIfStatement {
-            cond: Some(cond(&guard)),
-            true_side,
-            false_side,
-        }));
+    let mut push = |cond, true_side, false_side| {
+        context
+            .pending_statements
+            .push(ProtoStatement::If(super::statement::ProtoIfStatement {
+                cond: Some(cond),
+                true_side,
+                false_side,
+            }));
+    };
+    if context.config.use_4state && !true_side.is_empty() {
+        // Skip the first arm only on a definite zero, the second only on
+        // a known one. An ambiguous selector runs both in source order.
+        let negated = ProtoExpression::Unary {
+            op: Op::LogicNot,
+            x: Box::new(guard.clone()),
+            width: 1,
+            expr_context: ExpressionContext {
+                width: 1,
+                signed: false,
+            },
+        };
+        push(negated, vec![], true_side);
+        if !false_side.is_empty() {
+            push(guard.clone(), vec![], false_side);
+        }
+    } else {
+        push(guard.clone(), true_side, false_side);
+    }
     guard
 }
 
@@ -3914,33 +3983,42 @@ pub(crate) fn inline_function_call(
 /// Sample before any of an array assignment's destination elements change.
 /// Function calls in selectors also pass through here, so each is evaluated once.
 pub(crate) fn snapshot_expression(context: &mut Context, expr: ProtoExpression) -> ProtoExpression {
+    let (read, assign) = snapshot_assignment(context, expr);
+    context.pending_statements.push(assign);
+    read
+}
+
+/// Return the assignment separately so it can also run inside a guarded arm.
+fn snapshot_assignment(
+    context: &mut Context,
+    expr: ProtoExpression,
+) -> (ProtoExpression, ProtoStatement) {
     let width = expr.width();
     let expr_context = *expr.expr_context();
     let bytes = value_size(calc_native_bytes(width), context.config.use_4state);
     let offset = super::variable::align_up_64(context.comb_total_bytes as isize);
     context.comb_total_bytes = offset as usize + bytes;
     let var_offset = VarOffset::Comb(offset);
-    context.pending_statements.push(ProtoStatement::Assign(
-        super::statement::ProtoAssignStatement {
-            dst: var_offset,
-            dst_width: width,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr,
-            dst_ff_current_offset: 0,
-            comb_direct: false,
-            token: TokenRange::default(),
-        },
-    ));
-    ProtoExpression::Variable {
+    let assign = ProtoStatement::Assign(super::statement::ProtoAssignStatement {
+        dst: var_offset,
+        dst_width: width,
+        select: None,
+        dynamic_select: None,
+        rhs_select: None,
+        expr,
+        dst_ff_current_offset: 0,
+        comb_direct: false,
+        token: TokenRange::default(),
+    });
+    let read = ProtoExpression::Variable {
         var_offset,
         select: None,
         dynamic_select: None,
         width,
         var_full_width: width,
         expr_context,
-    }
+    };
+    (read, assign)
 }
 
 /// Evaluate address expressions once before lowering an aggregate access.
@@ -4445,27 +4523,37 @@ impl ProtoExpression {
         expr: &air::Expression,
         target: &air::Type,
     ) -> Result<ProtoExpression, SimulatorError> {
+        // A float conditional may have an integral type in the analyzer IR.
+        // Use the destination when choosing how to handle an unknown selector.
+        if let air::Expression::Ternary(cond, x, y, comptime) = expr
+            && (target.is_string() || target.kind.is_float())
+        {
+            let cond = ternary_selector(context, cond, true)?;
+            let (x, true_stmts) = conv_deferred(context, x, Some(target), true)?;
+            let (y, false_stmts) = conv_deferred(context, y, Some(target), true)?;
+            let cond = guard_deferred(context, cond, true_stmts, false_stmts);
+            let expr_context = if target.is_string() && string_type_utils::is_expr(expr) {
+                ExpressionContext {
+                    width: crate::string_pool::HANDLE_WIDTH,
+                    signed: false,
+                }
+            } else {
+                (&comptime.expr_context).into()
+            };
+            return Ok(ProtoExpression::Ternary {
+                cond: Box::new(cond),
+                true_expr: Box::new(x),
+                false_expr: Box::new(y),
+                width: expr_context.width,
+                expr_context,
+            });
+        }
         if !(target.is_string() && string_type_utils::is_expr(expr)) {
             return Conv::conv(context, expr);
         }
         match expr {
             air::Expression::Concatenation(items, _) => {
                 string_type_utils::conv_concat(context, items)
-            }
-            // A branch may be a concatenation, which has no handle form in
-            // the analyzer's IR.
-            air::Expression::Ternary(cond, x, y, _) => {
-                let width = crate::string_pool::HANDLE_WIDTH;
-                Ok(ProtoExpression::Ternary {
-                    cond: Box::new(Conv::conv(context, cond.as_ref())?),
-                    true_expr: Box::new(Self::conv_for(context, x, target)?),
-                    false_expr: Box::new(Self::conv_for(context, y, target)?),
-                    width,
-                    expr_context: ExpressionContext {
-                        width,
-                        signed: false,
-                    },
-                })
             }
             _ => {
                 let expr = string_type_utils::to_handle_expr(context, expr)?;
@@ -4785,30 +4873,17 @@ impl Conv<&air::Expression> for ProtoExpression {
                 air::Factor::SystemFunctionCall(call) => match &call.kind {
                     air::SystemFunctionKind::Signed(input)
                     | air::SystemFunctionKind::Unsigned(input) => {
-                        let mut inner: ProtoExpression = Conv::conv(context, &input.0)?;
-                        // Stamp the cast's signedness onto the inner
-                        // expression's expr_context so downstream
-                        // consumers see the post-cast flag.
-                        let signed = matches!(call.kind, air::SystemFunctionKind::Signed(_));
-                        let ctx = match &mut inner {
-                            ProtoExpression::HierVariable(x) => &mut x.expr_context,
-                            ProtoExpression::Variable { expr_context, .. }
-                            | ProtoExpression::Value { expr_context, .. }
-                            | ProtoExpression::Unary { expr_context, .. }
-                            | ProtoExpression::StringBytes { expr_context, .. }
-                            | ProtoExpression::String { expr_context, .. }
-                            | ProtoExpression::Resize { expr_context, .. }
-                            | ProtoExpression::Binary { expr_context, .. }
-                            | ProtoExpression::Concatenation { expr_context, .. }
-                            | ProtoExpression::Ternary { expr_context, .. }
-                            | ProtoExpression::DynamicVariable { expr_context, .. } => expr_context,
-                        };
-                        ctx.signed = signed;
-                        // Constant folding extends by the value's own flag.
-                        if let ProtoExpression::Value { value, .. } = &mut inner {
-                            value.set_signed(signed);
-                        }
-                        Ok(inner)
+                        // The analyzer preserves the cast's signedness on the
+                        // call even in a mixed-sign expression. Only the parent
+                        // operator decides how to extend the cast result. Keep
+                        // the argument's own width and signedness until then.
+                        let inner: ProtoExpression = Conv::conv(context, &input.0)?;
+                        let width = inner.width();
+                        Ok(resize_to_width(
+                            inner,
+                            width,
+                            (&call.comptime.expr_context).into(),
+                        ))
                     }
                     // `$bits`/`$size`/`$clog2`/`$onehot` are elaboration-time
                     // values. The analyzer folds one that sits in a `const`
@@ -5009,23 +5084,14 @@ impl Conv<&air::Expression> for ProtoExpression {
                         // is definitely zero: an X/Z left operand still
                         // evaluates it (IEEE 1800-2023 11.4.7).
                         Op::LogicAnd => {
-                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
-                            let not_x = |x: &ProtoExpression| ProtoExpression::Unary {
-                                op: Op::LogicNot,
-                                x: Box::new(x.clone()),
-                                width: 1,
-                                expr_context: ExpressionContext {
-                                    width: 1,
-                                    signed: false,
-                                },
-                            };
-                            (guard_deferred(context, x, not_x, vec![], y_stmts), y)
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref(), None, true)?;
+                            (guard_deferred(context, x, y_stmts, vec![]), y)
                         }
                         // `||` skips it only when the left one is definitely
                         // nonzero, which is what `if` tests.
                         Op::LogicOr => {
-                            let (y, y_stmts) = conv_deferred(context, y.as_ref())?;
-                            (guard_deferred(context, x, Clone::clone, vec![], y_stmts), y)
+                            let (y, y_stmts) = conv_deferred(context, y.as_ref(), None, true)?;
+                            (guard_deferred(context, x, vec![], y_stmts), y)
                         }
                         _ => (x, Conv::conv(context, y.as_ref())?),
                     }
@@ -5205,12 +5271,28 @@ impl Conv<&air::Expression> for ProtoExpression {
                 })
             }
             air::Expression::Ternary(cond, true_expr, false_expr, comptime) => {
-                let cond: ProtoExpression = Conv::conv(context, cond.as_ref())?;
-                // Only the arm the condition selects runs its calls; an X/Z
-                // condition selects the false arm, as `if` does.
-                let (true_expr, true_stmts) = conv_deferred(context, true_expr.as_ref())?;
-                let (false_expr, false_stmts) = conv_deferred(context, false_expr.as_ref())?;
-                let cond = guard_deferred(context, cond, Clone::clone, true_stmts, false_stmts);
+                let non_integral = context.config.use_4state
+                    && (is_non_integral(true_expr) || is_non_integral(false_expr));
+                let may_merge = context.config.use_4state && !non_integral;
+                let cond = ternary_selector(context, cond, non_integral)?;
+                let (mut true_expr, mut true_stmts) =
+                    conv_deferred(context, true_expr, None, true)?;
+                // On X/Z even a pure call can read a value the first arm just wrote.
+                let can_hoist = !may_merge || true_stmts.is_empty();
+                let (false_expr, false_stmts) =
+                    conv_deferred(context, false_expr, None, can_hoist)?;
+                if may_merge
+                    && !false_stmts.is_empty()
+                    && !matches!(true_expr, ProtoExpression::Value { .. })
+                {
+                    // With an ambiguous selector both arms run. Capture any
+                    // live reads after the true arm's calls, before the false
+                    // arm can change what they read.
+                    let (read, assign) = snapshot_assignment(context, true_expr);
+                    true_stmts.push(assign);
+                    true_expr = read;
+                }
+                let cond = guard_deferred(context, cond, true_stmts, false_stmts);
                 let width = comptime.expr_context.width;
                 let expr_context: ExpressionContext = (&comptime.expr_context).into();
 

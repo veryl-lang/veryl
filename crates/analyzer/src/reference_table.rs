@@ -703,7 +703,7 @@ impl ReferenceTable {
         affiliation_symbol: Option<&Symbol>,
     ) {
         let instance_path = &path.paths[ith];
-        let Some((token, symbol)) =
+        let Some((token, mut symbol)) =
             Self::create_generic_instance(instance_path, target, namespace, affiliation_symbol)
         else {
             return;
@@ -727,6 +727,11 @@ impl ReferenceTable {
             scope::set_kind_owner(inst_inner, scope::ScopeKind::Unknown, *id);
         } else {
             symbol_table::update_generic_instance_affiliation(target.id, &symbol);
+            // The instances below are affiliated with the registered one. The ID of
+            // `symbol` is always new, so `EXPANDED` would never stop a cycle.
+            if let Some(id) = Self::find_registered_instance(target, &symbol) {
+                symbol.id = id;
+            }
         }
 
         // Register the instance's scope-tree node, whose member scope delegates
@@ -765,6 +770,14 @@ impl ReferenceTable {
             generic_maps,
             affiliation_symbol,
         );
+    }
+
+    fn find_registered_instance(target: &Symbol, instance: &Symbol) -> Option<SymbolId> {
+        let target = symbol_table::get_shared(target.id)?;
+        target.generic_instances.iter().copied().find(|id| {
+            symbol_table::get_shared(*id)
+                .is_some_and(|x| x.token.text == instance.token.text && x.scope == instance.scope)
+        })
     }
 
     fn create_generic_instance(

@@ -1598,7 +1598,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 let mut event_statements: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
 
                 if let Some(reset) = &x.reset {
-                    let (cond, mut clock_stmts) = reset_cond.unwrap();
+                    let (mut cond, mut clock_stmts) = reset_cond.unwrap();
                     let head = statements.remove(0);
                     let (mut true_side, mut false_side) = head.split_if_reset().unwrap();
                     // Statements after `if_reset` run on both reset and clock
@@ -1621,14 +1621,24 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     // `assign`, by a cast, or by another `always_ff` has no
                     // assertion event and is reached only this way.
                     //
-                    // Polarity rides in the branch ORDER so the condition stays
-                    // a bare 1-bit read: active-low takes the clock branch when
-                    // the net reads 1.
-                    let (true_side, false_side) = if reset_active_low(context, reset.id) {
-                        (false_side, true_side)
-                    } else {
-                        (true_side, false_side)
-                    };
+                    // An unknown reset takes the data branch for either polarity.
+                    // Swapping the branches for active-low is equivalent to !rst
+                    // only in two-state simulation.
+                    if reset_active_low(context, reset.id) {
+                        if context.config.use_4state {
+                            cond = ProtoExpression::Unary {
+                                op: air::Op::LogicNot,
+                                x: Box::new(cond),
+                                width: 1,
+                                expr_context: ExpressionContext {
+                                    width: 1,
+                                    signed: false,
+                                },
+                            };
+                        } else {
+                            std::mem::swap(&mut true_side, &mut false_side);
+                        }
+                    }
                     clock_stmts.push(ProtoStatement::If(crate::ir::ProtoIfStatement {
                         cond: Some(cond),
                         true_side,
