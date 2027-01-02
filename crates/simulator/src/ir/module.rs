@@ -13,6 +13,7 @@ use crate::ir::declaration::{
 use crate::ir::derived_clock::{
     DerivedClockSchedule, build_schedule as build_derived_clock_schedule,
 };
+use crate::ir::expression::dynamic_ranges_contain;
 use crate::ir::external::{ExternalComponentInst, ProtoExternalComponent};
 use crate::ir::inst_layout::InstLayout;
 use crate::ir::opt::comb_fusion;
@@ -2817,11 +2818,14 @@ fn entries_on_cycle(table: &[&ProtoStatement]) -> Vec<bool> {
 /// A write to a comb var an earlier statement of the block read or wrote
 /// (WAR/WAW/reassignment): those statements need their program order.
 fn block_has_reorder_hazard(stmts: &[ProtoStatement]) -> bool {
+    let accesses = AccessOffsets::collect(stmts);
     let mut seen: HashSet<VarOffset> = HashSet::default();
     for s in stmts {
         let mut ins = vec![];
         let mut outs = vec![];
         s.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_reads(s, &mut ins);
+        accesses.interior_writes(s, &mut outs);
         ins.retain(|o| !o.is_ff());
         outs.retain(|o| !o.is_ff());
         if outs.iter().any(|o| seen.contains(o)) {
@@ -2845,10 +2849,15 @@ fn group_by_write_set<'a>(
     // every bit of the result depend on every input the block reads.  A write
     // whose bits are unknown (`None`) still conflicts with every write of that
     // variable, so the conservative case is unchanged.
+    let stmts: Vec<&ProtoStatement> = stmts.collect();
+    let accesses = AccessOffsets::collect(stmts.iter().copied());
     let mut writes: Vec<Vec<(VarOffset, BitRange)>> = Vec::new();
+    let mut interior = vec![];
     for stmt in stmts {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.drain(..).map(|off| (off, None)));
         outs.sort_unstable_by_key(|(o, r)| (o.is_ff(), o.raw(), *r));
         outs.dedup();
         writes.push(outs);
@@ -2905,12 +2914,16 @@ fn group_emission_order(
     ids: &[usize],
     count: usize,
 ) -> Option<Vec<usize>> {
+    let accesses =
+        AccessOffsets::collect_guarded(guards, bodies.iter().flat_map(|body| body.iter()));
     let mut guard_reads: HashSet<VarOffset> = HashSet::default();
     let mut ins = vec![];
     let mut outs = vec![];
+    let mut interior = vec![];
     for g in guards {
         ins.clear();
         g.gather_variable_offsets(&mut ins);
+        accesses.interior_guard_reads(g, &mut ins);
         guard_reads.extend(ins.iter().copied().filter(|o| !o.is_ff()));
     }
 
@@ -2929,6 +2942,15 @@ fn group_emission_order(
             ins.clear();
             outs.clear();
             stmt.gather_variable_offsets(&mut ins, &mut outs);
+            interior.clear();
+            accesses.interior_reads(stmt, &mut interior);
+            ins.extend_from_slice(&interior);
+            read_ranges.clear();
+            stmt.gather_reads_with_ranges(&mut read_ranges);
+            read_ranges.extend(interior.iter().map(|off| (*off, None)));
+            interior.clear();
+            accesses.interior_writes(stmt, &mut interior);
+            outs.extend_from_slice(&interior);
             for o in outs.iter().filter(|o| !o.is_ff()) {
                 if guard_reads.contains(o) {
                     return None;
@@ -2937,8 +2959,6 @@ fn group_emission_order(
                     succ[r].insert(ids[i]);
                 }
             }
-            read_ranges.clear();
-            stmt.gather_reads_with_ranges(&mut read_ranges);
             for o in ins.iter().filter(|o| !o.is_ff()) {
                 let Some(ws) = writers.get(o) else { continue };
                 if let Some(&(w, _)) = ws.last() {
@@ -2955,6 +2975,7 @@ fn group_emission_order(
             }
             write_ranges.clear();
             gather_bit_aware_outputs(stmt, &mut write_ranges);
+            write_ranges.extend(interior.iter().map(|off| (*off, None)));
             for &(o, wr) in write_ranges.iter().filter(|(o, _)| !o.is_ff()) {
                 writers.entry(o).or_default().push((ids[i], wr));
             }
@@ -3452,9 +3473,12 @@ fn split_copies_by_source_writes(
 fn reads_written_window(a: &ProtoAssignStatement, lo: usize, hi: usize) -> bool {
     let mut reads = Vec::new();
     a.expr.gather_reads_with_ranges(&mut reads);
-    reads
-        .iter()
-        .any(|&(off, range)| off == a.dst && range.is_none_or(|(rhi, rlo)| rlo <= hi && lo <= rhi))
+    let mut ranges = Vec::new();
+    a.expr.gather_dynamic_read_ranges(&mut ranges);
+    dynamic_ranges_contain(&ranges, a.dst)
+        || reads.iter().any(|&(off, range)| {
+            off == a.dst && range.is_none_or(|(rhi, rlo)| rlo <= hi && lo <= rhi)
+        })
 }
 
 /// The comb bits an assign writes, if they are static.
@@ -4497,11 +4521,14 @@ fn split_by_branch(stmt: ProtoStatement, out: &mut Vec<ProtoStatement>) -> bool 
     // Whether the guards read the same values at every piece: absence from the
     // offset lists degrades to full width, so they are the coverage authority.
     fn guards_are_stable(guards: &[&ProtoExpression], bodies: &[&[ProtoStatement]]) -> bool {
+        let accesses =
+            AccessOffsets::collect_guarded(guards, bodies.iter().flat_map(|body| body.iter()));
         let mut guard_reads: HashSet<VarOffset> = HashSet::default();
         let mut ins = vec![];
         for guard in guards {
             ins.clear();
             guard.gather_variable_offsets(&mut ins);
+            accesses.interior_guard_reads(guard, &mut ins);
             guard_reads.extend(ins.iter().copied().filter(|o| !o.is_ff()));
         }
         if guard_reads.is_empty() {
@@ -4513,6 +4540,7 @@ fn split_by_branch(stmt: ProtoStatement, out: &mut Vec<ProtoStatement>) -> bool 
                 ins.clear();
                 outs.clear();
                 stmt.gather_variable_offsets(&mut ins, &mut outs);
+                accesses.interior_writes(stmt, &mut outs);
                 if outs.iter().any(|o| !o.is_ff() && guard_reads.contains(o)) {
                     return false;
                 }
@@ -4802,7 +4830,7 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
     }
 }
 
-/// The offsets some statement in a scope reads, and those it writes,
+/// The offsets the statements of a scope access, and those they write,
 /// indexed for span lookup.
 ///
 /// A runtime-indexed access reports only its FIRST and LAST element
@@ -4812,11 +4840,12 @@ pub(crate) fn ranges_overlap(a: BitRange, b: BitRange) -> bool {
 /// read runs before the constant-indexed write of one.
 ///
 /// Materializing every element would be the O(N²) expansion the base+last
-/// encoding exists to avoid, so only the middle elements the other side
-/// names exactly are materialized: a memory written by a loop and read by
-/// another runtime index costs nothing here.
+/// encoding exists to avoid, so only the middle elements another access
+/// names are materialized, plus one element for two runtime indexes that
+/// meet only between their ends, such as a row and a column of a matrix.
+#[derive(Default)]
 pub(crate) struct AccessOffsets {
-    reads: SortedOffsets,
+    any: SortedOffsets,
     writes: SortedOffsets,
 }
 
@@ -4867,36 +4896,72 @@ impl SortedOffsets {
 
 impl AccessOffsets {
     pub(crate) fn collect<'a>(statements: impl IntoIterator<Item = &'a ProtoStatement>) -> Self {
-        let mut reads = SortedOffsets::default();
-        let mut writes = SortedOffsets::default();
+        Self::collect_guarded(&[], statements)
+    }
+
+    /// As [`Self::collect`], for statements that run under `guards`.
+    pub(crate) fn collect_guarded<'a>(
+        guards: &[&ProtoExpression],
+        statements: impl IntoIterator<Item = &'a ProtoStatement>,
+    ) -> Self {
+        let statements: Vec<_> = statements.into_iter().collect();
+        let mut ranges = Vec::new();
+        let mut spans = Vec::new();
+        for g in guards {
+            g.gather_dynamic_read_ranges(&mut ranges);
+        }
+        for s in &statements {
+            s.gather_dynamic_read_ranges(&mut ranges);
+            s.gather_dynamic_write_spans(&mut spans);
+        }
+        if ranges.is_empty() && spans.is_empty() {
+            return Self::default();
+        }
+
+        let mut ret = Self::default();
         let mut ins = Vec::new();
         let mut outs = Vec::new();
         let mut ranged = Vec::new();
+        for g in guards {
+            g.gather_variable_offsets(&mut ins);
+        }
         for s in statements {
-            ins.clear();
-            outs.clear();
             s.gather_variable_offsets(&mut ins, &mut outs);
-            ranged.clear();
             s.gather_reads_with_ranges(&mut ranged);
-            for off in ins.iter().copied().chain(ranged.iter().map(|(o, _)| *o)) {
-                reads.push(off);
+            for off in ins.drain(..).chain(ranged.drain(..).map(|(o, _)| o)) {
+                ret.any.push(off);
             }
-            for &off in &outs {
-                writes.push(off);
+            for off in outs.drain(..) {
+                ret.any.push(off);
+                ret.writes.push(off);
             }
         }
-        reads.finish();
-        writes.finish();
-        Self { reads, writes }
+        for off in ins {
+            ret.any.push(off);
+        }
+        let reads = ranges
+            .into_iter()
+            .map(|(is_ff, base, stride, num)| (RuntimeSpan::new(is_ff, base, stride, num), false));
+        let writes = spans.into_iter().map(|(base, stride, num)| {
+            let span = RuntimeSpan::new(base.is_ff(), base.raw(), stride, num);
+            (span, true)
+        });
+        for off in hidden_meetings(reads.chain(writes).collect()) {
+            ret.any.push(off);
+            ret.writes.push(off);
+        }
+        ret.any.finish();
+        ret.writes.finish();
+        ret
     }
 
     /// Every interior element `stmt` writes through a runtime index that
-    /// something reads. Appends; the caller clears.
+    /// something else accesses. Appends; the caller clears.
     pub(crate) fn interior_writes(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
         let mut spans = Vec::new();
         stmt.gather_dynamic_write_spans(&mut spans);
         for (base, stride, num) in spans {
-            self.reads.interior_of(base, stride, num, out);
+            self.any.interior_of(base, stride, num, out);
         }
     }
 
@@ -4905,11 +4970,91 @@ impl AccessOffsets {
     pub(crate) fn interior_reads(&self, stmt: &ProtoStatement, out: &mut Vec<VarOffset>) {
         let mut ranges = Vec::new();
         stmt.gather_dynamic_read_ranges(&mut ranges);
-        for (is_ff, base, stride, num) in ranges {
+        self.written_interior(&ranges, out);
+    }
+
+    /// As [`Self::interior_reads`], for a guard.
+    pub(crate) fn interior_guard_reads(&self, guard: &ProtoExpression, out: &mut Vec<VarOffset>) {
+        let mut ranges = Vec::new();
+        guard.gather_dynamic_read_ranges(&mut ranges);
+        self.written_interior(&ranges, out);
+    }
+
+    fn written_interior(&self, ranges: &[(bool, isize, isize, usize)], out: &mut Vec<VarOffset>) {
+        for &(is_ff, base, stride, num) in ranges {
             let base = VarOffset::new(is_ff, base);
             self.writes.interior_of(base, stride, num, out);
         }
     }
+}
+
+/// The elements one runtime index reaches: every `stride` bytes from `lo` to
+/// `hi`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RuntimeSpan {
+    is_ff: bool,
+    lo: isize,
+    hi: isize,
+    stride: isize,
+}
+
+impl RuntimeSpan {
+    fn new(is_ff: bool, base: isize, stride: isize, num: usize) -> Self {
+        let last = base + stride * (num.max(1) as isize - 1);
+        Self {
+            is_ff,
+            lo: base.min(last),
+            hi: base.max(last),
+            stride: stride.abs().max(1),
+        }
+    }
+
+    fn contains(&self, raw: isize) -> bool {
+        self.lo <= raw && raw <= self.hi && (raw - self.lo) % self.stride == 0
+    }
+
+    /// An element both reach, when neither reaches an end of the other.
+    fn hidden_meeting(&self, other: &Self) -> Option<isize> {
+        if [other.lo, other.hi].iter().any(|x| self.contains(*x))
+            || [self.lo, self.hi].iter().any(|x| other.contains(*x))
+        {
+            return None;
+        }
+        let (wide, narrow) = if self.stride < other.stride {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        let from = wide.lo.max(narrow.lo);
+        let first = from + (wide.lo - from).rem_euclid(wide.stride);
+        // The distances to the narrow span's elements repeat after as many
+        // steps as its stride.
+        (0..narrow.stride)
+            .map(|i| first + i * wide.stride)
+            .take_while(|x| *x <= wide.hi.min(narrow.hi))
+            .find(|x| narrow.contains(*x))
+    }
+}
+
+/// One shared element for each written span and another one that meet where
+/// the ends of neither show it. `true` marks a write.
+fn hidden_meetings(mut spans: Vec<(RuntimeSpan, bool)>) -> Vec<VarOffset> {
+    spans.sort_unstable();
+    spans.dedup();
+    let mut ret = Vec::new();
+    for (i, (a, a_written)) in spans.iter().enumerate() {
+        for (b, b_written) in spans[i + 1..]
+            .iter()
+            .take_while(|(b, _)| b.is_ff == a.is_ff && b.lo <= a.hi)
+        {
+            if (*a_written || *b_written)
+                && let Some(raw) = a.hidden_meeting(b)
+            {
+                ret.push(VarOffset::new(a.is_ff, raw));
+            }
+        }
+    }
+    ret
 }
 
 /// Collect (offset, bit_range) outputs for bit-aware SCC analysis.
@@ -5662,10 +5807,14 @@ fn trace_scc_cycles(sorted: &[ProtoStatement], meta: &ModuleVariableMeta) {
 /// same way?  Stronger than `compute_required_passes`' metric -- it skips that
 /// metric's `covered` shortcut -- so passing it carries an exact hint.
 fn preserves_edge_directions(sorted: &[ProtoStatement], new_of: &[usize]) -> bool {
+    let accesses = AccessOffsets::collect(sorted);
+    let mut interior = vec![];
     let mut writer_ranges: HashMap<VarOffset, Vec<(usize, BitRange)>> = HashMap::default();
     for (pos, stmt) in sorted.iter().enumerate() {
         let mut outs = vec![];
         gather_bit_aware_outputs(stmt, &mut outs);
+        accesses.interior_writes(stmt, &mut interior);
+        outs.extend(interior.drain(..).map(|off| (off, None)));
         for (key, br) in outs {
             writer_ranges.entry(key).or_default().push((pos, br));
         }
@@ -5678,10 +5827,13 @@ fn preserves_edge_directions(sorted: &[ProtoStatement], new_of: &[usize]) -> boo
         ins.clear();
         outs.clear();
         stmt.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_writes(stmt, &mut outs);
         output_set.clear();
         output_set.extend(outs.iter().cloned());
         reads.clear();
         stmt.gather_reads_with_ranges(&mut reads);
+        accesses.interior_reads(stmt, &mut interior);
+        reads.extend(interior.drain(..).map(|off| (off, None)));
         for (key, rr) in &reads {
             if output_set.contains(key) {
                 continue;
@@ -9118,12 +9270,12 @@ fn rename_versions(
     groups: &mut Vec<usize>,
     alloc: &mut dyn FnMut(usize, isize) -> isize,
 ) -> usize {
-    // Offsets any dynamic access touches: a temp sized for one variable cannot
-    // stand in for a base that names a whole array.
+    // Offsets a runtime bit select touches.
     let mut dynamic: HashSet<VarOffset> = HashSet::default();
     for s in stmts.iter() {
         collect_dynamic_bases(s, &mut dynamic);
     }
+    let accesses = AccessOffsets::collect(stmts.iter());
 
     let n = stmts.len();
     let mut writes: HashMap<VarOffset, Vec<usize>> = HashMap::default();
@@ -9133,6 +9285,7 @@ fn rename_versions(
         let mut ins = vec![];
         let mut outs = vec![];
         s.gather_variable_offsets(&mut ins, &mut outs);
+        accesses.interior_writes(s, &mut outs);
         for o in outs.iter().filter(|o| !o.is_ff()) {
             let w = writes.entry(*o).or_default();
             if w.last() != Some(&i) {
@@ -9168,12 +9321,19 @@ fn rename_versions(
             continue;
         };
         let (first, last) = (ws[0], *ws.last().unwrap());
+        // A reader through a runtime index names the whole array, which the
+        // copy of one element cannot stand in for: it keeps its edges.
+        let by_runtime_index = |r: usize| {
+            let mut ranges = vec![];
+            stmts[r].gather_dynamic_read_ranges(&mut ranges);
+            dynamic_ranges_contain(&ranges, *off)
+        };
         let mids: Vec<usize> = reads
             .get(off)
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&r| r > first && r < last && !ws.contains(&r))
+            .filter(|&r| r > first && r < last && !ws.contains(&r) && !by_runtime_index(r))
             .collect();
         let (Some(&lo), Some(&hi)) = (mids.first(), mids.last()) else {
             continue;
@@ -9367,7 +9527,7 @@ pub(crate) fn assign_width_of(stmt: &ProtoStatement, off: VarOffset) -> Option<u
     }
 }
 
-/// Offsets reached by a dynamic index, as a write base or inside a read.
+/// Offsets whose bits a runtime select reads or writes.
 fn collect_dynamic_bases(stmt: &ProtoStatement, out: &mut HashSet<VarOffset>) {
     fn expr(e: &ProtoExpression, out: &mut HashSet<VarOffset>) {
         match e {
@@ -9422,14 +9582,6 @@ fn collect_dynamic_bases(stmt: &ProtoStatement, out: &mut HashSet<VarOffset>) {
                 out.insert(a.dst);
             }
             expr(&a.expr, out);
-        }
-        ProtoStatement::AssignDynamic(d) => {
-            out.insert(d.dst_base);
-            let last = VarOffset::new(
-                d.dst_base.is_ff(),
-                d.dst_base.raw() + d.dst_stride * (d.dst_num_elements as isize - 1),
-            );
-            out.insert(last);
         }
         ProtoStatement::If(x) => {
             if let Some(c) = &x.cond {
