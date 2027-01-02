@@ -43416,6 +43416,27 @@ fn check_words(
 }
 
 #[test]
+fn a_narrower_operand_drops_its_carry() {
+    let code = r#"
+module Top (x: input logic<8>, o: output logic<2, 32>) {
+    var l: logic<2>;
+    assign l = x[1:0];
+    var a: logic<4, 8>;
+    always_comb {
+        a                    = '1;
+        a[(l + 2'd1) step 2] = 16'h0102;
+    }
+    assign o[0] = a;
+    assign o[1] = a[(l + 2'd1) step 2];
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0x83], &[0x00]], &|c| match c[0] {
+        0x83 => vec![0xffff_0102, 0x0102],
+        _ => vec![0x0102_ffff, 0x0102],
+    });
+}
+
+#[test]
 fn a_narrower_destination_leaves_a_wide_source_intact() {
     let code = r#"
 module Top (clk: input clock, x: input logic<8>, o: output logic<5, 32>) {

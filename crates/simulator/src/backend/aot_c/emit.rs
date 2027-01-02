@@ -11560,8 +11560,11 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     _ => true,
                 }
             };
-            let xs = emit_expr_inner(x, operand_needs_clean)?;
-            let ys = emit_expr_inner(y, operand_needs_clean)?;
+            // The result mask cleans only the bits above the result.
+            let needs_clean_operand =
+                |x: &ProtoExpression| operand_needs_clean || x.width() < expr.width();
+            let xs = emit_expr_inner(x, needs_clean_operand(x))?;
+            let ys = emit_expr_inner(y, needs_clean_operand(y))?;
             // The guards repeat the count or divisor, and a narrow left shift's
             // value; inline repeats compound per nesting level.
             let scalar = x.width() <= 128 && y.width() <= 128;
@@ -12296,9 +12299,10 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             }
             // A branch narrow enough for the scalar emitter can still need
             // the wide pipeline for a >128-bit intermediate.
-            let t = emit_expr_inner(true_expr, needs_clean)
+            let arm_needs_clean = |x: &ProtoExpression| needs_clean || x.width() < *width;
+            let t = emit_expr_inner(true_expr, arm_needs_clean(true_expr))
                 .or_else(|| emit_scalar_via_wide(true_expr))?;
-            let f = emit_expr_inner(false_expr, needs_clean)
+            let f = emit_expr_inner(false_expr, arm_needs_clean(false_expr))
                 .or_else(|| emit_scalar_via_wide(false_expr))?;
             Some(format!("(({}) ? ({}) : ({}))", wrap_expect(&c), t, f))
         }
