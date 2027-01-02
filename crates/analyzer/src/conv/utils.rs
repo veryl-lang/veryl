@@ -15,6 +15,7 @@ use crate::conv::package_const::PackageConstUse;
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent, UnitRecord};
 use crate::conv::{Context, Conv};
 use crate::definition_table::{self, Definition, DefinitionId};
+use crate::ir::peel::expr_reads;
 use crate::ir::{
     self, Arguments, Comptime, FuncPath, FuncProto, IrResult, Op, PartSelectPath, QueueOp,
     RuntimeArgOp, Shape, ShapeRef, Signature, SystemFunctionInput, TbMethod, TbMethodCall,
@@ -850,9 +851,7 @@ fn join_packed_elements(
     for x in exprs {
         let element: &ShapeRef = shape.as_slice().get(x.select.len()..)?.into();
         let width = element.total()?.checked_mul(kind_width)?;
-        let width = ir::Expression::create_value(Value::new(width as u64, 32, false), token);
-        let comptime = Box::new(Comptime::create_unknown(x.expr.token_range()));
-        let item = ir::Expression::Binary(Box::new(x.expr), Op::As, Box::new(width), comptime);
+        let item = sized_item(x.expr, width, token);
         if let Some(last) = ret.last_mut()
             && last.index == x.index
             && let ir::Expression::Concatenation(items, _) = &mut last.expr
@@ -873,6 +872,120 @@ fn join_packed_elements(
         });
     }
     Some(ret)
+}
+
+/// `statements` are the elements of one array literal assigned in a procedural
+/// block. If one reads the variable they write, make them one statement, which
+/// reads the whole literal before it writes.
+pub fn join_self_reading_elements(
+    context: &mut Context,
+    statements: Vec<ir::Statement>,
+    token: TokenRange,
+) -> Vec<ir::Statement> {
+    if statements.len() < 2 {
+        return statements;
+    }
+    // A register takes its new value after every read already. A variable
+    // declared in the block may not be one.
+    if context.is_affiliated(Affiliation::AlwaysFf)
+        && let Some(ir::Statement::Assign(x)) = statements.first()
+        && let Some(dst) = x.dst.first()
+        && context
+            .variables
+            .get(&dst.id)
+            .is_none_or(|x| x.affiliation != Affiliation::AlwaysFf)
+    {
+        return statements;
+    }
+    let reads_destination = statements[1..].iter().any(|x| {
+        let ir::Statement::Assign(x) = x else {
+            return false;
+        };
+        let mut found = false;
+        expr_reads(&x.expr, &mut |id| {
+            found |= x.dst.iter().any(|dst| dst.id == id);
+        });
+        found
+    });
+    if !reads_destination {
+        return statements;
+    }
+    let mut dsts = vec![];
+    let mut items = vec![];
+    let mut width = 0;
+    for x in &statements {
+        let Some(stores) = element_stores(x) else {
+            return statements;
+        };
+        for (dst, expr) in stores {
+            let Some(x) = dst.total_width(context) else {
+                return statements;
+            };
+            width += x;
+            dsts.push(dst);
+            items.push((sized_item(expr, x, token), None));
+        }
+    }
+    let comptime = Box::new(Comptime::create_unknown(token));
+    let mut expr = ir::Expression::Concatenation(items, comptime);
+    context.without_errors(|context| {
+        expr.eval_comptime(context, None);
+    });
+    vec![ir::Statement::Assign(ir::AssignStatement {
+        hier_dst: None,
+        dst: dsts,
+        width: Some(width),
+        expr,
+        token,
+    })]
+}
+
+/// The store to each element that an assignment to an element or to a row of
+/// them makes. `None` if they cannot be told apart.
+fn element_stores(x: &ir::Statement) -> Option<Vec<(ir::AssignDestination, ir::Expression)>> {
+    let ir::Statement::Assign(x) = x else {
+        return None;
+    };
+    let [dst] = x.dst.as_slice() else {
+        return None;
+    };
+    let r#type = &dst.comptime.r#type;
+    if r#type.is_string() {
+        return None;
+    }
+    if r#type.array.is_empty() {
+        return Some(vec![(dst.clone(), x.expr.clone())]);
+    }
+    let ir::Expression::Term(factor) = &x.expr else {
+        return None;
+    };
+    let ir::Factor::Variable(id, index, select, comptime) = factor.as_ref() else {
+        return None;
+    };
+    if comptime.r#type.array != r#type.array {
+        return None;
+    }
+    let count = r#type.total_array()?;
+    let stores = (0..count).map(|i| {
+        let at = ir::VarIndex::from_index(i, &r#type.array);
+        let mut dst = dst.clone();
+        dst.index.append(&at);
+        dst.comptime.r#type.array = Shape::default();
+        let mut index = index.clone();
+        index.append(&at);
+        let mut comptime = comptime.clone();
+        comptime.r#type.array = Shape::default();
+        let factor = ir::Factor::Variable(*id, index, select.clone(), comptime);
+        (dst, ir::Expression::Term(Box::new(factor)))
+    });
+    Some(stores.collect())
+}
+
+/// `expr` as one item of a concatenation, `width` bits wide.
+fn sized_item(expr: ir::Expression, width: usize, token: TokenRange) -> ir::Expression {
+    let width = ir::Expression::create_value(Value::new(width as u64, 32, false), token);
+    let comptime = Box::new(Comptime::create_unknown(expr.token_range()));
+    ir::Expression::Binary(Box::new(expr), Op::As, Box::new(width), comptime)
 }
 
 /// Whether the select of `dst` is a constant range over every bit of the

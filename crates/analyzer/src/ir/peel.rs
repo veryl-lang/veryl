@@ -2088,7 +2088,7 @@ fn reads_only_constants(context: &Context, expr: &Expression) -> bool {
     }
 }
 
-fn expr_reads(expr: &Expression, f: &mut impl FnMut(VarId)) {
+pub(crate) fn expr_reads(expr: &Expression, f: &mut impl FnMut(VarId)) {
     match expr {
         Expression::Term(x) => match x.as_ref() {
             Factor::Variable(id, index, select, _) => {

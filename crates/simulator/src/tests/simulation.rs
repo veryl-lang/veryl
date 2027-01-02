@@ -32047,6 +32047,139 @@ module Top (x: input logic<8>, o: output logic<2, 32>) {
 }
 
 #[test]
+fn an_assignment_reads_everything_before_it_writes() {
+    let code = r#"
+module Top (x: input logic<8>, k: input logic<1>, o: output logic<8, 32>) {
+    function swap (p: input logic<8>, q: input logic<8>) -> logic<16> {
+        var i: logic<8>;
+        var j: logic<8>;
+        i      = p;
+        j      = q;
+        {i, j} = {j, i};
+        return {i, j};
+    }
+    function turn (p: input logic<8>) -> logic<16> {
+        var i: logic<8> [2];
+        i[0] = p;
+        i[1] = 8'h66;
+        i    = '{i[1], i[0]};
+        return {i[0], i[1]};
+    }
+    const TURNED: logic<16> = turn(8'h77);
+    var a: logic<8>;
+    var b: logic<8>;
+    always_comb {
+        a      = x;
+        b      = 8'h22;
+        {a, b} = {b, a};
+    }
+    var s: logic<8> [2];
+    always_comb {
+        s[0] = x;
+        s[1] = 8'h11;
+        s    = '{s[1], s[0]};
+    }
+    var n: logic<8> [2, 2];
+    always_comb {
+        n[0][0] = x;
+        n[0][1] = 1;
+        n[1][0] = 2;
+        n[1][1] = 3;
+        n[1]    = '{n[1][1], n[1][0]};
+        n       = '{n[1], n[0]};
+    }
+    var p: logic<4, 8>;
+    always_comb {
+        p = {x, 8'd1, 8'd2, 8'd3};
+        p = '{p[0], p[1], p[2], p[3]};
+    }
+    var r: logic<8> [2];
+    always_comb {
+        r[0]         = x;
+        r[1]         = 8'h33;
+        {r[k], r[0]} = {r[0], r[k]};
+    }
+    var t: logic<8> [3];
+    always_comb {
+        t[0]   = x;
+        t[1]   = 8'h44;
+        t[2]   = 8'h55;
+        t[1+:2] = '{t[2], t[1]};
+    }
+    assign o[0] = swap(x, 8'h33);
+    assign o[1] = {a, b};
+    assign o[2] = {s[0], s[1]};
+    assign o[3] = {n[0][0], n[0][1], n[1][0], n[1][1]};
+    assign o[4] = p;
+    assign o[5] = {r[0], r[1]};
+    assign o[6] = {t[0], t[1], t[2]};
+    assign o[7] = {TURNED, turn(x)};
+}
+"#;
+    check_words(
+        code,
+        &[("x", 8), ("k", 1)],
+        &[&[0x83, 1], &[0x10, 1]],
+        &|c| {
+            let x = c[0];
+            vec![
+                0x3300 | x,
+                0x2200 | x,
+                0x1100 | x,
+                0x0302_0001 | x << 8,
+                0x0302_0100 | x,
+                0x3300 | x,
+                x << 16 | 0x5544,
+                0x6677_6600 | x,
+            ]
+        },
+    );
+}
+
+#[test]
+fn a_literal_reads_a_variable_of_an_always_ff_before_it_writes() {
+    let code = r#"
+module Top (clk: input clock, x: input logic<8>, o: output logic<3, 32>) {
+    always_ff (clk) {
+        var l: logic<8> [3];
+        l[0] = x;
+        l[1] = 1;
+        l[2] = 2;
+        l    = '{l[2], l[1], l[0]};
+        o[0] = {l[0], l[1], l[2]};
+    }
+    always_ff (clk) {
+        var l: logic<8> [3];
+        l[0]    = x;
+        l[1]    = 1;
+        l[2]    = 2;
+        l[1+:2] = '{l[2], l[1]};
+        o[1]    = {l[0], l[1], l[2]};
+    }
+    always_ff (clk) {
+        var l: logic<2, 8>;
+        l[0] = x;
+        l[1] = 1;
+        l    = '{l[0], l[1]};
+        o[2] = l;
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("x", Value::new(0x83, 8, false));
+        sim.step(&clk);
+        let o = sim.get("o").unwrap();
+        for (i, want) in [0x0002_0183, 0x0083_0201, 0x8301].into_iter().enumerate() {
+            let got = o.select(i * 32 + 31, i * 32);
+            assert_eq!(got.payload_u64(), want, "o[{i}] {config:?}");
+        }
+    }
+}
+
+#[test]
 fn wide_value_into_a_dynamically_indexed_narrow_element() {
     // A value over 64 bits is held in two registers and one over 128 bits in
     // memory: the store into a narrow element must take its low word.

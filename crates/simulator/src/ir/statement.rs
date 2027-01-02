@@ -23,6 +23,7 @@ use crate::output_buffer;
 use crate::sim_status::SimStatus;
 use crate::simulator_error::SimulatorError;
 use num_bigint::BigUint;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use veryl_analyzer::conv::utils::eval_array_literal;
 use veryl_analyzer::ir as air;
@@ -5059,11 +5060,75 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
 impl Conv<&air::AssignStatement> for Vec<ProtoStatement> {
     fn conv(context: &mut Context, src: &air::AssignStatement) -> Result<Self, SimulatorError> {
         let mut result = conv_assign_statements(context, src)?;
+        sample_overwritten_reads(context, &mut result);
         if context.in_initial {
             append_ff_next_copies(context.scope(), &mut result);
         }
         result.append(&mut context.comb_ff_mirror);
         Ok(result)
+    }
+}
+
+/// The stores of one assignment happen at once: sample each value that reads
+/// what a store before it overwrites.
+fn sample_overwritten_reads(context: &mut Context, stores: &mut [ProtoStatement]) {
+    if stores.len() < 2 {
+        return;
+    }
+    let mut stored: BTreeMap<VarOffset, Vec<Option<(usize, usize)>>> = BTreeMap::new();
+    // First and last element of each store through a runtime index.
+    let mut stored_spans: Vec<(VarOffset, VarOffset)> = vec![];
+    let span = |base: VarOffset, stride: isize, num: usize| {
+        let last = VarOffset::new(
+            base.is_ff(),
+            base.raw() + stride * (num.max(1) as isize - 1),
+        );
+        (base.min(last), base.max(last))
+    };
+    let mut reads = vec![];
+    let mut read_ranges = vec![];
+    for x in stores.iter_mut() {
+        let (expr, rhs_select, (first, last), select, next_slot) = match x {
+            ProtoStatement::Assign(x) => {
+                let select = x.select.filter(|_| x.dynamic_select.is_none());
+                let next_slot = x.dst.is_ff() && !x.comb_direct;
+                (&mut x.expr, x.rhs_select, (x.dst, x.dst), select, next_slot)
+            }
+            ProtoStatement::AssignDynamic(x) => {
+                let span = span(x.dst_base, x.dst_stride, x.dst_num_elements);
+                let next_slot = x.dst_base.is_ff() && !x.comb_direct;
+                (&mut x.expr, x.rhs_select, span, None, next_slot)
+            }
+            _ => continue,
+        };
+        if !stored.is_empty() {
+            reads.clear();
+            gather_assign_rhs_reads(expr, rhs_select, &mut reads);
+            read_ranges.clear();
+            expr.gather_dynamic_read_ranges(&mut read_ranges);
+            let overwritten = reads.iter().any(|(var, range)| {
+                stored.get(var).is_some_and(|x| {
+                    x.iter()
+                        .any(|x| crate::ir::module::ranges_overlap(*x, *range))
+                }) || stored_spans.iter().any(|(a, b)| a <= var && var <= b)
+            }) || read_ranges.iter().any(|&(is_ff, base, stride, num)| {
+                let (first, last) = span(VarOffset::new(is_ff, base), stride, num);
+                stored.range(first..=last).next().is_some()
+                    || stored_spans.iter().any(|(a, b)| *a <= last && first <= *b)
+            });
+            if overwritten {
+                *expr = super::expression::snapshot_expression(context, expr.clone());
+            }
+        }
+        // Nothing in the event reads the next value of a register.
+        if next_slot && !context.in_initial {
+            continue;
+        }
+        stored.entry(first).or_default().push(select);
+        if first != last {
+            stored.entry(last).or_default().push(select);
+            stored_spans.push((first, last));
+        }
     }
 }
 
