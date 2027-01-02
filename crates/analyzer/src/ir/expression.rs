@@ -1131,6 +1131,12 @@ impl Factor {
                         ));
                     }
                     let (beg, end) = evaluated.eval_value(context, &r#type, false)?;
+                    // An invalid select keeps the type of the whole variable, so
+                    // its value would not have the width of its type.
+                    if beg >= value.width() && comptime.r#type.total_width() != Some(beg - end + 1)
+                    {
+                        return None;
+                    }
                     // Rebased dynamic members may extend past their static prefix
                     // into another field. Bound the data, without re-evaluating
                     // side-effecting coordinates to construct another guard.

@@ -30738,6 +30738,38 @@ fn package_local_generic_default_argument() {
 }
 
 #[test]
+fn invalid_select_as_an_operand() {
+    for expr in [
+        "v[20:5] + v[1]",
+        "v[1] - v[20:5]",
+        "v[20:5] * v[1]",
+        "v[1] / v[20:5]",
+        "v[1] ~^ v[20:5]",
+        "{v[20:5]} | v[1]",
+    ] {
+        let code = format!(
+            r#"
+    module ModuleA (
+        x: input  logic<8> ,
+        o: output logic<13>,
+    ) {{
+        var v: logic<4, 8>;
+        always_comb {{
+            v = {{x, x, x, x}};
+            o = {expr};
+        }}
+    }}
+    "#
+        );
+        let errors = analyze(&code);
+        assert!(
+            matches!(errors[..], [AnalyzerError::InvalidSelect { .. }]),
+            "{expr}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_select_wider_than_64_bits() {
     // A select past a narrow value's width can be wider than 64 bits; it is
     // reported, not an internal error in the evaluation of the condition.
