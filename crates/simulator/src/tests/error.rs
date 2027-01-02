@@ -300,6 +300,67 @@ fn no_combinational_loop_through_a_parameter_gated_arm() {
 }
 
 #[test]
+fn no_combinational_loop_through_a_parameter_gated_non_integral_arm() {
+    // An argument and an assignment choose the arm's type differently.
+    let code = |ty: &str, rhs: &str, pass: u32| {
+        format!(
+            r#"
+    module Cell #(
+        param Pass: bit = 1,
+    ) (
+        clk_i  : input  clock,
+        wdata_i: input  {ty} ,
+        rdata_o: output {ty} ,
+    ) {{
+        var storage: {ty} ;
+        var full_q : logic;
+        always_ff (clk_i) {{
+            storage = wdata_i;
+            full_q  = 1'b1;
+        }}
+        function id(n: input {ty}) -> {ty} {{ return n; }}
+        assign rdata_o = {rhs};
+    }}
+
+    module Top (
+        clk_i: input  clock,
+        sel  : input  logic,
+        seed : input  {ty} ,
+        o    : output {ty} ,
+    ) {{
+        var a: {ty};
+        var b: {ty};
+        inst u: Cell #(
+            Pass: {pass},
+        ) (
+            clk_i     ,
+            wdata_i: a,
+            rdata_o: b,
+        );
+        assign a = if sel ? b : seed;
+        assign o = b;
+    }}
+    "#
+        )
+    };
+
+    let arm = "if (full_q || Pass == 1'b0) ? storage : wdata_i";
+    for config in Config::all() {
+        for ty in ["f64", "string"] {
+            for rhs in [arm.to_string(), format!("id({arm})")] {
+                let result = analyze_top(&code(ty, &rhs, 0), &config, "Top");
+                assert!(result.is_ok(), "{ty} {rhs} {config:?}");
+                let result = analyze_top_allowing_comb_loop(&code(ty, &rhs, 1), &config, "Top");
+                assert!(
+                    matches!(result, Err(SimulatorError::CombinationalLoop { .. })),
+                    "{ty} {rhs} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn undetermined_width() {
     // An unevaluatable width used to panic during IR construction.
     let code = r#"

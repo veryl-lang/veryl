@@ -3811,6 +3811,17 @@ fn ternary_selector(
     if !context.config.use_4state || !non_integral {
         return Ok(cond);
     }
+    // Stays a literal so that `build_ternary` can still drop the dead arm.
+    if let ProtoExpression::Value { value, .. } = &cond {
+        return Ok(ProtoExpression::Value {
+            value: Value::new(value.is_true().into(), 1, false),
+            width: 1,
+            expr_context: ExpressionContext {
+                width: 1,
+                signed: false,
+            },
+        });
+    }
     let width = cond.width();
     Ok(ProtoExpression::Binary {
         x: Box::new(ProtoExpression::Value {
@@ -3829,6 +3840,57 @@ fn ternary_selector(
             signed: false,
         },
     })
+}
+
+/// Builds a conditional, dropping the arm a constant condition cannot pick.
+/// `gather_variable` walks both arms of a `Ternary`, so a dead arm would still
+/// contribute a read, and where a consumer rings the cell that phantom read
+/// closes a combinational loop the design does not have. A synchronous FIFO
+/// whose pass-through arm is gated by a parameter is written exactly this way.
+///
+/// An arm that already carries the ternary's width and context replaces the
+/// node outright; `apply_context` pushes both onto each arm, so that is the
+/// normal case. Otherwise only the dead arm is swapped for a zero of its own
+/// width and signedness: the live arm, the width and the node's extension (by
+/// BOTH arms' signedness, LRM 11.4.11) are unchanged, so either form is
+/// bit-exact.
+fn build_ternary(
+    cond: ProtoExpression,
+    mut true_expr: ProtoExpression,
+    mut false_expr: ProtoExpression,
+    expr_context: ExpressionContext,
+) -> ProtoExpression {
+    let width = expr_context.width;
+    if let ProtoExpression::Value {
+        value: Value::U64(v),
+        ..
+    } = &cond
+        && v.mask_xz == 0
+    {
+        let took_true = v.payload != 0;
+        let (taken, dead) = if took_true {
+            (&true_expr, &mut false_expr)
+        } else {
+            (&false_expr, &mut true_expr)
+        };
+        if taken.width() == width && *taken.expr_context() == expr_context {
+            return if took_true { true_expr } else { false_expr };
+        }
+        if dead.width() > 0 {
+            *dead = ProtoExpression::Value {
+                value: Value::new(0, dead.width(), dead.expr_context().signed),
+                width: dead.width(),
+                expr_context: *dead.expr_context(),
+            };
+        }
+    }
+    ProtoExpression::Ternary {
+        cond: Box::new(cond),
+        true_expr: Box::new(true_expr),
+        false_expr: Box::new(false_expr),
+        width,
+        expr_context,
+    }
 }
 
 /// Sample the selector once before running deferred calls, since those
@@ -4536,13 +4598,7 @@ impl ProtoExpression {
             } else {
                 (&comptime.expr_context).into()
             };
-            return Ok(ProtoExpression::Ternary {
-                cond: Box::new(cond),
-                true_expr: Box::new(x),
-                false_expr: Box::new(y),
-                width: expr_context.width,
-                expr_context,
-            });
+            return Ok(build_ternary(cond, x, y, expr_context));
         }
         if !(target.is_string() && string_type_utils::is_expr(expr)) {
             return Conv::conv(context, expr);
@@ -5288,72 +5344,12 @@ impl Conv<&air::Expression> for ProtoExpression {
                     true_expr = read;
                 }
                 let cond = guard_deferred(context, cond, true_stmts, false_stmts);
-                let width = comptime.expr_context.width;
-                let expr_context: ExpressionContext = (&comptime.expr_context).into();
-
-                // A constant condition picks one arm at elaboration, and the
-                // arm it cannot pick must not be left in the tree:
-                // `gather_variable` walks both arms of a `Ternary`, so the
-                // dead arm still contributes a read, and where a consumer
-                // rings the cell that phantom read closes a combinational
-                // loop the design does not have. A synchronous FIFO whose
-                // pass-through arm is gated by a parameter is written exactly
-                // this way, and such cells ring each other.  This is the
-                // Ternary counterpart of the
-                // `0 && X` identity folding in the Binary arm above.
-                //
-                // An arm that already carries the ternary's width and context
-                // replaces the node outright; `apply_context` pushes both onto
-                // each arm, so that is the normal case. Otherwise the node
-                // stays and only the dead arm is swapped for a zero of its own
-                // width and signedness -- the live arm, the width and the
-                // node's extension (by BOTH arms' signedness, LRM 11.4.11)
-                // are then all unchanged, so either form is bit-exact.
-                if let ProtoExpression::Value {
-                    value: Value::U64(v),
-                    ..
-                } = &cond
-                    && v.mask_xz == 0
-                {
-                    let took_true = v.payload != 0;
-                    let (taken, dead) = if took_true {
-                        (true_expr, false_expr)
-                    } else {
-                        (false_expr, true_expr)
-                    };
-                    if taken.width() == width && *taken.expr_context() == expr_context {
-                        return Ok(taken);
-                    }
-                    let dead = if dead.width() > 0 {
-                        ProtoExpression::Value {
-                            value: Value::new(0, dead.width(), dead.expr_context().signed),
-                            width: dead.width(),
-                            expr_context: *dead.expr_context(),
-                        }
-                    } else {
-                        dead
-                    };
-                    let (true_expr, false_expr) = if took_true {
-                        (taken, dead)
-                    } else {
-                        (dead, taken)
-                    };
-                    return Ok(ProtoExpression::Ternary {
-                        cond: Box::new(cond),
-                        true_expr: Box::new(true_expr),
-                        false_expr: Box::new(false_expr),
-                        width,
-                        expr_context,
-                    });
-                }
-
-                Ok(ProtoExpression::Ternary {
-                    cond: Box::new(cond),
-                    true_expr: Box::new(true_expr),
-                    false_expr: Box::new(false_expr),
-                    width,
-                    expr_context,
-                })
+                Ok(build_ternary(
+                    cond,
+                    true_expr,
+                    false_expr,
+                    (&comptime.expr_context).into(),
+                ))
             }
             air::Expression::StructConstructor(r#type, members, _comptime) => {
                 let struct_members = match &r#type.kind {
