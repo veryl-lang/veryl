@@ -2069,3 +2069,45 @@ fn gated_clock_master_cone() {
         assert_eq!(sim.master_cone_settles > 0, cone_usable, "{config:?}");
     }
 }
+
+/// A derived async reset going X/Z is not an assertion for either polarity.
+#[test]
+fn derived_async_reset_unknown_is_not_asserted() {
+    for kind in ["async_low", "async_high"] {
+        let code = format!(
+            r#"
+            module Top (clk: input clock, rin: input logic, q: output logic<4>) {{
+                var r: reset_{kind};
+                assign r = rin;
+                always_ff (clk, r) {{
+                    if_reset {{ q = 0; }} else {{ q += 1; }}
+                }}
+            }}
+            "#
+        );
+        let (active, inactive) = if kind.ends_with("low") {
+            ("1'b0", "1'b1")
+        } else {
+            ("1'b1", "1'b0")
+        };
+        for config in Config::all().into_iter().filter(|c| c.use_4state) {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            let clk = sim.get_clock("clk").unwrap();
+            for (rin, expected) in [
+                (active, 0),
+                (inactive, 1),
+                ("1'bx", 2),
+                ("1'bz", 3),
+                (inactive, 4),
+            ] {
+                sim.set("rin", rin.parse().unwrap());
+                sim.step(&clk);
+                assert_eq!(
+                    sim.get("q"),
+                    Some(Value::new(expected, 4, false)),
+                    "{kind} rin={rin} {config:?}"
+                );
+            }
+        }
+    }
+}
