@@ -32016,6 +32016,136 @@ fn wide_value_into_a_dynamically_indexed_narrow_element() {
 }
 
 #[test]
+fn array_literal_fills_only_the_selected_packed_elements() {
+    let code = r#"
+    module Top (
+        x: input  logic<8>,
+        o: output logic<15, 32>,
+    ) {
+        struct Inner {
+            u: logic<4>,
+            v: logic<4>,
+        }
+        struct S {
+            a: logic<8>,
+            m: logic<2, 8>,
+            k: Inner<2>,
+            n: logic<2, 2, 4>,
+        }
+        var s: S;
+        var p: S<2>;
+        var d: S<2>;
+        var q: logic<4, 8>;
+        var r: logic<4, 8>;
+        always_comb {
+            s         = '1;
+            s.m       = '{x, 8'h22};
+            s.k       = '{Inner'{u: 1, v: 2}, Inner'{u: 3, v: 4}};
+            s.n[0]    = '{4'h5, 4'h6};
+            p         = '1;
+            p[0].m    = '{x, 8'h33};
+            d         = '1;
+            d[x[0]].m = '{default: x};
+            q         = '1;
+            q[1:0]    = '{default: x};
+            r         = '1;
+            r[x[1:0]-:2] = '{x, 8'h44};
+        }
+        assign o[0] = s[31:0];
+        assign o[1] = {8'd0, s[55:32]};
+        assign o[2] = {8'd0, p[0][55:32]};
+        assign o[3] = {8'd0, p[1][55:32]};
+        assign o[4] = {d[0].m, d[1].m};
+        assign o[5] = q;
+        assign o[6] = r;
+
+        // The lead wraps at its own 2 bits.
+        var w: logic<4, 8>;
+        always_comb {
+            w                     = '1;
+            w[(x[1:0] + 2'd1)+:2] = '{x, 8'h55};
+        }
+        assign o[7] = w;
+
+        // Every item is read before any element is written.
+        var y: S;
+        var z: logic<4, 8>;
+        always_comb {
+            y      = 0;
+            y.m    = 16'h1122;
+            y.m    = '{y.m[0], y.m[1]};
+            z      = 32'h1122_3344;
+            z[2:1] = '{z[1], z[2]};
+        }
+        assign o[8] = y.m;
+        assign o[9] = z;
+
+        struct T {
+            a: logic<8>,
+            b: logic<8>,
+        }
+        var t: T<2>;
+        always_comb {
+            t = '{T'{a: 1, b: x}, T'{a: 3, b: 4}};
+        }
+        assign o[10] = t;
+
+        var u: logic<2, 2, 8>;
+        assign u[1] = '{x, u[1][1] + 1};
+        assign u[0] = 0;
+        assign o[11] = u;
+
+        var v: T [3];
+        var w2: T<2> [3];
+        always_comb {
+            v[0]      = 0;
+            v[1+:2]   = '{T'{a: 1, b: x}, T'{a: 3, b: 4}};
+            w2[0+:2]  = '{'{T'{a: 5, b: 6}, T'{a: 7, b: x}}, '{T'{a: 0, b: x}, T'{a: 9, b: 1}}};
+            w2[2]     = '{default: T'{a: 0, b: 0}};
+        }
+        assign o[12] = {v[1], v[2]};
+        assign o[13] = w2[0] ^ w2[1];
+
+        var e: logic<4, 8>;
+        assign e[3:0] = '{x, e[3] + 1, e[2] + 1, e[1] + 1};
+        assign o[14]  = e;
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x83, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let o = sim.get("o").unwrap();
+        let expected = [
+            0x1234_ff56,
+            0x00ff_8322,
+            0x00ff_8333,
+            0x00ff_ffff,
+            0xffff_8383,
+            0xffff_8383,
+            0x8344_ffff,
+            0xffff_8355,
+            0x0000_2211,
+            0x1133_2244,
+            0x0183_0304,
+            0x8384_0000,
+            0x0183_0304,
+            0x0585_0e82,
+            0x8384_8586,
+        ];
+        for (i, expected) in expected.into_iter().enumerate() {
+            assert_eq!(
+                o.select(i * 32 + 31, i * 32),
+                Value::new(expected, 32, false),
+                "o[{i}] config={config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn whole_array_assign_from_array_returning_function() {
     // Regression: `arr = f(x)` where `f` returns an unpacked array was rejected
     // as an unsupported description — the whole-array expansion only accepted a

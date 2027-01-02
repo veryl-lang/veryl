@@ -31182,3 +31182,69 @@ fn malformed_select_on_a_struct_array_or_member() {
         assert!(errors.is_empty(), "{select}: {errors:#?}");
     }
 }
+
+#[test]
+fn array_literal_into_a_struct_member_of_an_interface_array() {
+    let code = r#"
+    package PackageA {
+        struct S {
+            a: logic<8>,
+            m: logic<2, 8>,
+        }
+    }
+    interface InterfaceA {
+        var v: PackageA::S [2];
+    }
+    module ModuleA (
+        x: input  logic<8>,
+        o: output logic<24>,
+    ) {
+        inst i: InterfaceA [2];
+        always_comb {
+            i[0].v[0]   = 0;
+            i[0].v[1]   = 0;
+            i[1].v[0]   = 0;
+            i[1].v[1]   = 0;
+            i[1].v[1].m = '{x, 8'h22};
+        }
+        assign o = i[1].v[1];
+    }
+    "#;
+
+    let errors = analyze(code);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn array_literal_into_a_single_bit() {
+    for dst in ["b[3]", "b[x[0]]", "n[1][0][3]", "u[1][2]"] {
+        for literal in ["'{1'b1}", "'{1, 0}", "'{default: 1'b1}"] {
+            let code = format!(
+                r#"
+    module ModuleA (
+        x: input logic<8>,
+    ) {{
+        var b: logic<8>;
+        var n: logic<2, 2, 8>;
+        var u: logic<8> [2];
+        always_comb {{
+            b    = x;
+            n    = 0;
+            u[0] = 0;
+            u[1] = 0;
+            {dst} = {literal};
+        }}
+    }}
+    "#
+            );
+
+            let errors = analyze(&code);
+            assert!(
+                errors
+                    .iter()
+                    .any(|x| matches!(x, AnalyzerError::MismatchType { .. })),
+                "{dst} = {literal}: {errors:?}"
+            );
+        }
+    }
+}

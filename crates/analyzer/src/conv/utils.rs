@@ -764,9 +764,110 @@ pub fn check_assign_clock_domain(
     }
 }
 
+/// The select of a left side as written, which an `AssignDestination` rebases
+/// onto the whole variable.
+pub struct SourceSelect {
+    pub select: VarSelect,
+    /// How many of its coordinates follow the last identifier.
+    pub last: usize,
+}
+
+/// The packed dimensions, and the width of one element, that an array literal
+/// assigned to `dst` fills.
+fn packed_literal_shape(
+    context: &mut Context,
+    lhs: Option<SourceSelect>,
+    dst: &ir::AssignDestination,
+) -> Option<(Shape, usize)> {
+    let last = lhs.as_ref().map_or(0, |x| x.last);
+    let VarSelect(coordinates, range, _) = lhs.map(|x| x.select).unwrap_or_default();
+    let (r#type, selected) = match &dst.comptime.part_select {
+        // A member has no unpacked dimensions.
+        Some(x) => (&x.part_select.last()?.r#type, last),
+        // An unpacked range is already expanded, and leaves no packed select.
+        None => (
+            &dst.comptime.r#type,
+            coordinates.len().saturating_sub(dst.index.dimension()),
+        ),
+    };
+    let mut shape = r#type.width().as_slice().get(selected..)?.to_vec();
+
+    if let Some((op, mut end)) = range {
+        let mut const_size = |x: &mut ir::Expression| {
+            let is_const = x.eval_comptime(context, None).is_const;
+            let value = x.eval_value(context).filter(|x| is_const && !x.is_xz())?;
+            value.to_usize_saturating()
+        };
+        let end = const_size(&mut end)?;
+        let len = if matches!(op, ir::VarSelectOp::Colon) {
+            let beg = const_size(&mut coordinates.last()?.clone())?;
+            beg.checked_sub(end)? + 1
+        } else {
+            end
+        };
+        shape.insert(0, Some(len));
+    }
+
+    Some((Shape::new(shape), r#type.kind.width().unwrap_or(1)))
+}
+
+/// Join the packed elements of each unpacked element into one value, so that
+/// the whole RHS is read before any of them is written.
+fn join_packed_elements(
+    context: &mut Context,
+    exprs: Vec<ArrayLiteralExpression>,
+    shape: &ShapeRef,
+    kind_width: usize,
+    token: TokenRange,
+) -> Option<Vec<ArrayLiteralExpression>> {
+    if exprs.iter().all(|x| x.select.is_empty()) {
+        return Some(exprs);
+    }
+    let mut ret: Vec<ArrayLiteralExpression> = vec![];
+    for x in exprs {
+        let element: &ShapeRef = shape.as_slice().get(x.select.len()..)?.into();
+        let width = element.total()?.checked_mul(kind_width)?;
+        let width = ir::Expression::create_value(Value::new(width as u64, 32, false), token);
+        let comptime = Box::new(Comptime::create_unknown(x.expr.token_range()));
+        let item = ir::Expression::Binary(Box::new(x.expr), Op::As, Box::new(width), comptime);
+        if let Some(last) = ret.last_mut()
+            && last.index == x.index
+            && let ir::Expression::Concatenation(items, _) = &mut last.expr
+        {
+            items.push((item, None));
+        } else {
+            let comptime = Box::new(Comptime::create_unknown(token));
+            ret.push(ArrayLiteralExpression {
+                index: x.index,
+                select: vec![],
+                expr: ir::Expression::Concatenation(vec![(item, None)], comptime),
+            });
+        }
+    }
+    for x in &mut ret {
+        context.without_errors(|context| {
+            x.expr.eval_comptime(context, None);
+        });
+    }
+    Some(ret)
+}
+
+/// Whether the select of `dst` is a constant range over every bit of the
+/// variable.
+fn covers_variable(context: &mut Context, dst: &ir::AssignDestination) -> bool {
+    let r#type = &dst.comptime.r#type;
+    dst.select.is_range()
+        && dst.select.is_const_with_range()
+        && r#type.total_width().is_some_and(|width| {
+            dst.select.eval_value(context, r#type, false) == Some((width.wrapping_sub(1), 0))
+        })
+}
+
+/// `lhs` is the source of `dst`, if `dst` can have a select.
 pub fn eval_assign_statement(
     context: &mut Context,
     dst: &mut ir::AssignDestination,
+    lhs: Option<SourceSelect>,
     expr: &mut (ir::Comptime, ir::Expression),
     token: TokenRange,
 ) -> IrResult<Vec<ir::Statement>> {
@@ -777,29 +878,62 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
-    // A literal assigned to a packed element (`n[1] = '{..}`) fills that
-    // element, so it is shaped by the dimensions after the select.
-    let full_width = dst.comptime.r#type.width();
-    let preselected = dst.select.dimension();
-    let preselected = if dst.select.is_range() || preselected >= full_width.dims() {
-        0
-    } else {
-        preselected
+    let literal_len = match expr {
+        ir::Expression::ArrayLiteral(x, _) => Some(x.len()),
+        _ => None,
     };
-    let element_width: &ShapeRef = full_width[preselected..].into();
-    let array_exprs = eval_array_literal(
+    if literal_len.is_some() && dst.comptime.part_select.is_none() && covers_variable(context, dst)
+    {
+        dst.select = VarSelect::default();
+    }
+
+    // The bits of a range or of a struct leave no place in `dst` for the
+    // select of each element.
+    let full_width = dst.comptime.r#type.width();
+    let join = literal_len.is_some()
+        && (dst.select.is_range()
+            || dst.comptime.part_select.is_some()
+            || dst.comptime.r#type.is_struct_union());
+    let (shape, kind_width) = if join {
+        packed_literal_shape(context, lhs, dst).ok_or_else(|| ir_error!(token))?
+    } else {
+        // A literal assigned to a packed element (`n[1] = '{..}`) fills that
+        // element, so it is shaped by the dimensions after the select.
+        let rest = full_width.as_slice().get(dst.select.dimension()..);
+        let rest = rest.unwrap_or_default();
+        if let Some(actual) = literal_len
+            && rest.is_empty()
+            && !dst.select.is_empty()
+            && dst.comptime.r#type.array.is_empty()
+        {
+            let kind = MismatchTypeKind::ArrayDimension {
+                expected: 0,
+                actual,
+            };
+            context.insert_error(AnalyzerError::mismatch_type(kind, &token));
+            return Err(ir_error!(token));
+        }
+        (
+            Shape::new(rest.to_vec()),
+            dst.comptime.r#type.kind.width().unwrap_or(1),
+        )
+    };
+    let mut array_exprs = eval_array_literal(
         context,
         Some(&dst.comptime.r#type.array),
-        Some(element_width),
-        dst.comptime.r#type.kind.width().unwrap_or(1),
+        Some(&shape),
+        kind_width,
         expr,
     )?;
+    if join && let Some(exprs) = array_exprs {
+        let joined = join_packed_elements(context, exprs, &shape, kind_width, token);
+        array_exprs = Some(joined.ok_or_else(|| ir_error!(token))?);
+    }
     if let Some(exprs) = array_exprs {
         for mut expr in exprs {
             check_reset_non_elaborative(context, &mut expr.expr);
 
             let index = expr.to_var_index();
-            let select = expr.to_var_select();
 
             let mut dst = dst.clone();
             dst.index.append(&index);
@@ -807,10 +941,8 @@ pub fn eval_assign_statement(
             // dimensions not consumed by this lowering; explicit LHS indices
             // have already been removed from the destination type.
             dst.comptime.r#type.array.drain(0..index.dimension());
-            if preselected == 0 {
-                dst.select = select;
-            } else {
-                dst.select.append(select);
+            if !join {
+                dst.select.append(expr.to_var_select());
             }
 
             let statement = ir::Statement::Assign(ir::AssignStatement {
@@ -982,7 +1114,9 @@ pub fn eval_array_range_assign(
     let mut statements = vec![];
     for (mut dst, sub_expr) in dsts.into_iter().zip(outer) {
         let mut expr = (rhs_comptime.clone(), sub_expr);
-        statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        statements.extend(eval_assign_statement(
+            context, &mut dst, None, &mut expr, token,
+        )?);
     }
     Ok(Some(statements))
 }
