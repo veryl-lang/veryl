@@ -3023,9 +3023,12 @@ fn diag_find_fail(stmt: &ProtoStatement) -> String {
 }
 
 /// Mirror of `AssignStatement::eval_step`'s `value.select(beg, end)`.
-fn apply_rhs_select(rhs: String, rhs_select: Option<(usize, usize)>) -> Option<String> {
+fn emit_selected_rhs(expr: &ProtoExpression, rhs_select: Option<(usize, usize)>) -> Option<String> {
+    let rhs = emit_expr_root(expr)?;
     match rhs_select {
         None => Some(rhs),
+        // C leaves a shift by the width of the type undefined.
+        Some((_, lo)) if lo >= if expr.width() > 64 { 128 } else { 64 } => Some("0ULL".to_string()),
         Some((hi, lo)) => {
             let nbits = hi.checked_sub(lo)?.checked_add(1)?;
             if nbits >= 64 {
@@ -3985,7 +3988,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let dst_off = format!("{:#x}", dst_raw);
     let push_value = |value: &str| emit_log_push_in(&log_off, value, nb, None);
     let dwmask = width_mask(a.dst_width);
-    let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+    let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
     // RMW with a runtime shift = idx*elem_width.  Mirrors the dynamic_select
     // arm of AssignStatement::eval_step.
@@ -4126,7 +4129,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
     if cur_base < 0 || dst_base_raw < 0 {
         return None;
     }
-    let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+    let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
     let idx = emit_index(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
@@ -10117,7 +10120,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 VarOffset::Comb(o) => o,
                 VarOffset::Ff(_) => unreachable!(),
             };
-            let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+            let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
             let idx_str = emit_index(&a.dst_index_expr)?;
             let max_idx = a.dst_num_elements.saturating_sub(1);
             let addr = format!(

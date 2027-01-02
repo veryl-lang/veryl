@@ -31924,6 +31924,98 @@ fn assign_rhs_sized_by_lhs_bit_select_width() {
 }
 
 #[test]
+fn wide_value_into_a_dynamically_indexed_narrow_element() {
+    // A value over 64 bits is held in two registers and one over 128 bits in
+    // memory: the store into a narrow element must take its low word.
+    for width in [70, 200] {
+        let code = format!(
+            r#"
+    module Top (
+        clk: input  clock,
+        x  : input  logic<8>,
+        w  : input  logic<{width}>,
+        o  : output logic<8, 13>,
+    ) {{
+        struct S {{
+            a: logic<4>,
+            b: logic<8>,
+            c: logic<1>,
+        }}
+        var whole  : logic<13> [2];
+        var part   : logic<13> [2];
+        var dynamic: logic<13> [2];
+        var member : S [2];
+        var ff     : logic<13> [2];
+        var high   : logic<13> [2];
+        var above  : logic<13> [2];
+        var slice  : logic<13> [2];
+        var rest   : logic<{rest}>;
+        var n      : logic<64>;
+        always_comb {{
+            whole[0]          = 0;
+            whole[1]          = 0;
+            whole[x[0]]       = w;
+            part[0]           = 0;
+            part[1]           = 0;
+            part[x[0]][9:5]   = w;
+            dynamic[0]        = 0;
+            dynamic[1]        = 0;
+            dynamic[x[0]][x[2:1]+:5] = w;
+            member[0]         = 0;
+            member[1]         = 0;
+            member[x[0]].b    = w;
+            high[0]           = 0;
+            high[1]           = 0;
+            {{high[x[0]], rest}} = w;
+            slice[0]         = 0;
+            slice[1]         = 0;
+            {{slice[x[0]][x[2:1]+:5], rest, n[7:0]}} = w;
+            above[0]          = 0;
+            above[1]          = 0;
+            {{above[x[0]], n}}  = x;
+        }}
+        always_ff (clk) {{
+            ff[x[0]] = w + 1;
+        }}
+        assign o = {{
+            slice[1], above[1], high[1], ff[1], member[1], dynamic[1], part[1], whole[1]
+        }};
+    }}
+    "#,
+            rest = width - 13,
+        );
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            sim.set("x", Value::new(0x83, 8, false));
+            let mut w = Value::new(0x7_5a5b, width, false);
+            w.assign(Value::new(0x1357, 13, false), width - 1, width - 13);
+            sim.set("w", w);
+            let clk = sim.get_clock("clk").unwrap();
+            sim.step(&clk);
+            let o = sim.get("o").unwrap();
+            let expected = [
+                0x1a5b,
+                0x1b << 5,
+                0x1b << 1,
+                0x5b << 1,
+                0x1a5c,
+                0x1357,
+                0,
+                0x13 << 1,
+            ];
+            for (i, expected) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    o.select(i * 13 + 12, i * 13),
+                    Value::new(expected, 13, false),
+                    "element {i} width={width} config={config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn whole_array_assign_from_array_returning_function() {
     // Regression: `arr = f(x)` where `f` returns an unpacked array was rejected
     // as an unsupported description — the whole-array expansion only accepted a

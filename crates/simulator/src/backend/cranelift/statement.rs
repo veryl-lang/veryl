@@ -208,6 +208,49 @@ fn own_wide_source(
     emit_wide_unary_op(context, builder, wide_fn_addrs::copy(), ptr, nb)
 }
 
+/// Bits `[beg:end]` (at most 128) of a built value, or of the buffer of
+/// `buffer_width` bits that `v` points to. They are zero above either.
+fn slice_value(
+    builder: &mut FunctionBuilder,
+    v: CraneliftValue,
+    buffer_width: Option<usize>,
+    beg: usize,
+    end: usize,
+) -> CraneliftValue {
+    let width = beg - end + 1;
+    if let Some(buffer_width) = buffer_width {
+        let beg = beg.min(buffer_width - 1);
+        let width = (beg + 1).saturating_sub(end);
+        if width == 0 {
+            return builder.ins().iconst(I64, 0);
+        }
+        if width <= 64 {
+            return emit_wide_bit_select_read_narrow(builder, v, beg, end, width);
+        }
+        let lo = emit_wide_bit_select_read_narrow(builder, v, end + 63, end, 64);
+        let hi = emit_wide_bit_select_read_narrow(builder, v, beg, end + 64, width - 64);
+        let lo = builder.ins().uextend(I128, lo);
+        let hi = builder.ins().uextend(I128, hi);
+        let hi = builder.ins().ishl_imm_u(hi, 64);
+        return builder.ins().bor(lo, hi);
+    }
+    let bits = builder.func.dfg.value_type(v).bits() as usize;
+    if end >= bits {
+        // Window entirely above the source value: zero.
+        return if bits > 64 {
+            iconst_128(builder, 0)
+        } else {
+            builder.ins().iconst(I64, 0)
+        };
+    }
+    let shifted = if end > 0 {
+        builder.ins().ushr_imm_u(v, end as i64)
+    } else {
+        v
+    };
+    band_const(builder, shifted, gen_mask_for_width(width), bits > 64)
+}
+
 impl ProtoAssignDynamicStatement {
     /// `Some(cond)` when the element index may be unknown or outside the array.
     fn dst_in_range(
@@ -351,18 +394,21 @@ impl ProtoAssignDynamicStatement {
         let nb = calc_native_bytes(self.dst_width);
         let nb_i32 = nb as i32;
 
-        if let Some((beg, end)) = self.rhs_select {
-            let mask = ValueU64::gen_mask(beg - end + 1);
-
-            payload = builder.ins().ushr_imm_u(payload, end as i64);
-            payload = builder.ins().band_imm_u(payload, mask as i64);
-
-            if let Some(mxz) = mask_xz {
-                let mxz = builder.ins().ushr_imm_u(mxz, end as i64);
-                let mxz = builder.ins().band_imm_u(mxz, mask as i64);
-                mask_xz = Some(mxz);
+        // The element fits a register, however wide the value is.
+        let is_pointer = returns_wide_pointer(&self.expr);
+        let buffer_width = is_pointer.then(|| self.expr.width());
+        let window = self.rhs_select.or(is_pointer.then_some((63, 0)));
+        let narrow = |builder: &mut FunctionBuilder, mut v: CraneliftValue| {
+            if let Some((beg, end)) = window {
+                v = slice_value(builder, v, buffer_width, beg, end);
             }
-        }
+            if builder.func.dfg.value_type(v) == I128 {
+                v = builder.ins().ireduce(I64, v);
+            }
+            v
+        };
+        payload = narrow(builder, payload);
+        mask_xz = mask_xz.map(|x| narrow(builder, x));
 
         // Compute dynamic address
         let (idx_payload, idx_mask_xz) = build_index(&self.dst_index_expr, context, builder)?;
@@ -1537,66 +1583,9 @@ impl ProtoAssignStatement {
             }
         });
         if let Some((beg, end)) = rhs_window {
-            let select_width = beg - end + 1;
-            if returns_wide_pointer(&self.expr) {
-                // A window can reach past the source, whose storage ends
-                // there: it reads zero.
-                let beg = beg.min(self.expr.width() - 1);
-                let select_width = (beg + 1).saturating_sub(end);
-                let read = |builder: &mut FunctionBuilder, ptr| {
-                    if select_width == 0 {
-                        builder.ins().iconst(I64, 0)
-                    } else if select_width <= 64 {
-                        emit_wide_bit_select_read_narrow(builder, ptr, beg, end, select_width)
-                    } else {
-                        // 65-128-bit window: combine two ≤64-bit reads.
-                        let lo = emit_wide_bit_select_read_narrow(builder, ptr, end + 63, end, 64);
-                        let hi = emit_wide_bit_select_read_narrow(
-                            builder,
-                            ptr,
-                            beg,
-                            end + 64,
-                            select_width - 64,
-                        );
-                        let lo = builder.ins().uextend(I128, lo);
-                        let hi = builder.ins().uextend(I128, hi);
-                        let hi = builder.ins().ishl_imm_u(hi, 64);
-                        builder.ins().bor(lo, hi)
-                    }
-                };
-                payload = read(builder, payload);
-                if let Some(mxz) = mask_xz {
-                    mask_xz = Some(read(builder, mxz));
-                }
-            } else {
-                let slice = |builder: &mut FunctionBuilder, v| {
-                    let bits = builder.func.dfg.value_type(v).bits() as usize;
-                    if end >= bits {
-                        // Window entirely above the source value: zero.
-                        if bits > 64 {
-                            iconst_128(builder, 0)
-                        } else {
-                            builder.ins().iconst(I64, 0)
-                        }
-                    } else {
-                        let shifted = if end > 0 {
-                            builder.ins().ushr_imm_u(v, end as i64)
-                        } else {
-                            v
-                        };
-                        band_const(
-                            builder,
-                            shifted,
-                            gen_mask_for_width(select_width),
-                            bits > 64,
-                        )
-                    }
-                };
-                payload = slice(builder, payload);
-                if let Some(mxz) = mask_xz {
-                    mask_xz = Some(slice(builder, mxz));
-                }
-            }
+            let buffer_width = returns_wide_pointer(&self.expr).then(|| self.expr.width());
+            payload = slice_value(builder, payload, buffer_width, beg, end);
+            mask_xz = mask_xz.map(|x| slice_value(builder, x, buffer_width, beg, end));
         }
 
         let known_bits = if let Some((beg, end)) = rhs_window {
