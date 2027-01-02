@@ -32031,6 +32031,22 @@ fn assign_rhs_sized_by_lhs_member_width() {
 }
 
 #[test]
+fn a_long_chain_of_own_bits_settles() {
+    let code = r#"
+module Top (x: input logic<8>, o: output logic<2, 32>) {
+    var v: logic<5000>;
+    assign v = {v[4998:0] ^ {x[7], 4998'd0}, x[0]};
+    assign o[0] = v[31:0];
+    assign o[1] = v[4999:4968];
+}
+"#;
+    check_words(code, &[("x", 8)], &[&[0x81], &[0x01], &[0x80]], &|c| {
+        let all = if c[0] & 1 == 1 { 0xffff_ffff } else { 0 };
+        vec![all, all ^ (c[0] >> 7) << 31]
+    });
+}
+
+#[test]
 fn wide_value_into_a_dynamically_indexed_narrow_element() {
     // A value over 64 bits is held in two registers and one over 128 bits in
     // memory: the store into a narrow element must take its low word.

@@ -3613,9 +3613,40 @@ impl WrittenWindows {
     }
 }
 
+/// The statements of one comb block, with each assign that reads its own bits
+/// cut into parts that settle in one run.
+pub(crate) fn order_comb_block(body: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
+    let one_statement = body.len() == 1;
+    let body = order_self_reads(body);
+    // The parts of a lone assign need no order but that of their reads, and
+    // taking them for versions of one variable costs a copy of it for each.
+    if body.len() < 2 || one_statement && writes_each_bit_once(&body) {
+        body
+    } else {
+        vec![ProtoStatement::SequentialBlock(body)]
+    }
+}
+
+fn writes_each_bit_once(body: &[ProtoStatement]) -> bool {
+    let mut writes: HashMap<VarOffset, WrittenWindows> = HashMap::default();
+    for x in body {
+        let ProtoStatement::Assign(a) = x else {
+            return false;
+        };
+        if a.dynamic_select.is_some() {
+            return false;
+        }
+        writes.entry(a.dst).or_default().push(a.select);
+    }
+    writes.values_mut().all(|x| {
+        x.finish();
+        x.sole.iter().all(|x| *x)
+    })
+}
+
 /// `split_self_reads` within the body of one comb block: each source statement
 /// keeps its place among the others.
-pub(crate) fn order_self_reads(body: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
+fn order_self_reads(body: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
     let token = |x: &ProtoStatement| match x {
         ProtoStatement::Assign(a) => Some(a.token),
         _ => None,
@@ -3714,9 +3745,6 @@ fn cut_self_read(a: &ProtoAssignStatement) -> Option<Vec<ProtoAssignStatement>> 
     }
     let mut work: Vec<usize> = cuts.iter().copied().collect();
     while let Some(cut) = work.pop() {
-        if cuts.len() > LAST_RESORT_MAX_PARTS {
-            return None;
-        }
         for x in &sources {
             let Some(bit) = (lo + cut).checked_sub(x.base).filter(|b| *b < x.width) else {
                 continue;

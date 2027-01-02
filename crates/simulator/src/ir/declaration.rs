@@ -1525,13 +1525,8 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 if let Some(e) = conv_err {
                     return Err(e);
                 }
-                let comb_statements = crate::ir::module::order_self_reads(comb_statements);
                 #[allow(unused_mut)]
-                let mut comb_statements = if comb_statements.len() > 1 {
-                    vec![ProtoStatement::SequentialBlock(comb_statements)]
-                } else {
-                    comb_statements
-                };
+                let mut comb_statements = crate::ir::module::order_comb_block(comb_statements);
                 // Version-split runs here, before chunk compilation and the
                 // cross-test caches, so every module's always_comb is seen
                 // while still a flat SequentialBlock (at top level the DUT's
