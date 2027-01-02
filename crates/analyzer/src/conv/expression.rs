@@ -145,7 +145,7 @@ fn arm_type(context: &mut Context, arm: &ir::Expression) -> Option<ir::Type> {
             r#type.flatten_struct_union_enum();
             r#type.set_concrete_width(Shape::new(vec![Some(beg - end + 1)]));
             r#type.restore_member(
-                comptime.member_signed,
+                comptime.select_signed(select),
                 comptime.select_clock_reset().as_ref(),
             );
             r#type.restore_selected_enum(enum_elem, comptime.member_enum.as_deref());
@@ -849,6 +849,7 @@ impl Conv<&IdentifierFactor> for ir::Expression {
                     comptime.is_global &= x.is_global;
                     width.push(value);
                 }
+                r#type.sign_as_element(width.dims());
                 width.append(r#type.width_mut());
                 r#type.set_concrete_width(width);
             }

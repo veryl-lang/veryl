@@ -44821,3 +44821,100 @@ module Top (x: input logic<8>, o: output logic<6, 32>) {
         }
     }
 }
+
+#[test]
+fn an_element_of_a_packed_array_keeps_the_sign_of_its_type() {
+    let code = r#"
+package P {
+    type L = signed logic<3>;
+    type V = L<2>;
+    struct S {
+        m: signed logic<3>,
+        v: L<2>           ,
+        u: logic<3>       ,
+    }
+}
+module Top (x: input logic<8>, o: output logic<10, 32>) {
+    var i: logic<1>;
+    assign i = x[0];
+    var v: P::V;
+    assign v = {x[7:5], 3'd1};
+    var w: P::V<2>;
+    assign w = {v, 3'd1, x[7:5]};
+    var s: P::S<2>;
+    assign s = {x[7:5], v, x[7:5], 12'd0};
+    assign o[0] = v;
+    assign o[1] = v[1];
+    assign o[2] = v[i];
+    assign o[3] = v[1][2:0];
+    assign o[4] = w[0];
+    assign o[5] = w[1][1];
+    assign o[6] = s[1].m;
+    assign o[7] = s[i].v[1];
+    assign o[8] = s[1].u;
+    assign o[9] = {31'd0, s[1].m <: s[0].m};
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze_top_allowing_mismatch_assignment(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xc1, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let e = 0xffff_fffe;
+        let o = sim.get("o").unwrap();
+        for (i, want) in [0x31, e, e, 6, 0xe, e, e, e, 6, 1].into_iter().enumerate() {
+            let got = o.select(i * 32 + 31, i * 32);
+            assert_eq!(got.payload_u64(), want, "o[{i}] {config:?}");
+        }
+    }
+}
+
+#[test]
+fn an_inferred_type_has_no_signed_element() {
+    let code = r#"
+package P {
+    type L = signed logic<3>;
+}
+module Child #(
+    param T: type = logic<2, 3>,
+) (
+    x: input  logic<6> ,
+    o: output logic<32>,
+) {
+    var v: T;
+    assign v = x;
+    assign o = v[1];
+}
+module Top (x: input logic<6>, o: output logic<4, 32>) {
+    var v: P::L<2>;
+    assign v = x;
+    var d: logic<2, 3>;
+    assign d = x;
+    let y = v;
+    var z;
+    always_comb {
+        if x[0] {
+            z = v;
+        } else {
+            z = d;
+        }
+    }
+    assign o[0] = v[1];
+    assign o[1] = y[1];
+    inst a: Child #(T: P::L<2>) (x, o: o[2]);
+    inst b: Child (x, o: o[3]);
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze_top_allowing_mismatch_assignment(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x31, 6, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let e = 0xffff_fffe;
+        let o = sim.get("o").unwrap();
+        for (i, want) in [e, 6, e, 6].into_iter().enumerate() {
+            let got = o.select(i * 32 + 31, i * 32);
+            assert_eq!(got.payload_u64(), want, "o[{i}] {config:?}");
+        }
+    }
+}

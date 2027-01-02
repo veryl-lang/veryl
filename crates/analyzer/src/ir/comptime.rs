@@ -72,6 +72,23 @@ impl PartSelectPath {
         }
     }
 
+    /// Sign of what a member-relative `select` reads, before rebasing onto the
+    /// base variable: a whole member, or an element of a signed named type.
+    pub fn selected_signed(&self, select: &VarSelect) -> bool {
+        let Some((member, prefix)) = self.part_select.split_last() else {
+            return false;
+        };
+        if select.1.is_some() {
+            return false;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        match select.0.len().checked_sub(prefix_dims) {
+            Some(0) => member.r#type.signed,
+            x => x.is_some() && x == member.r#type.signed_element,
+        }
+    }
+
     /// Scalar enum type targeted by an assignment destination's member-relative
     /// `select` before rebasing onto the base variable. Returns `Some` when the
     /// assignment targets a scalar enum member (`s.e`, `s[0].e`, `s.e[0]`) or a
@@ -749,6 +766,13 @@ impl Comptime {
         self.r#type.array.dims()
     }
 
+    /// The sign of the value `select` reads: the one of the member rebased onto
+    /// the whole variable, or else the one of a packed element.
+    pub fn select_signed(&self, select: &VarSelect) -> bool {
+        self.member_signed
+            .unwrap_or_else(|| self.r#type.selected_signed(select))
+    }
+
     /// The clock/reset kind a select of this keeps: the one of the member
     /// rebased onto the whole variable, or else its own.
     pub fn select_clock_reset(&self) -> Option<TypeKind> {
@@ -847,6 +871,9 @@ fn empty_width_expr() -> Arc<[crate::ir::WidthExpr]> {
 pub struct Type {
     pub kind: TypeKind,
     pub signed: bool,
+    /// Number of packed dimensions to select to reach an element of a signed
+    /// named type, which a packed array of it does not show in `signed`.
+    pub signed_element: Option<usize>,
     pub is_positive: bool,
     pub array: Shape,
     width: Shape,
@@ -862,6 +889,7 @@ impl Default for Type {
         Type {
             kind: TypeKind::default(),
             signed: false,
+            signed_element: None,
             is_positive: false,
             array: Shape::default(),
             width: Shape::default(),
@@ -1194,6 +1222,25 @@ impl Type {
             && self.array.is_empty()
     }
 
+    /// Adjust the sign for `outer` packed dimensions put around this named
+    /// type: an array of a signed type is unsigned, its elements are not.
+    pub fn sign_as_element(&mut self, outer: usize) {
+        if outer == 0 {
+            return;
+        }
+        self.signed_element = if self.signed {
+            Some(outer)
+        } else {
+            self.signed_element.map(|x| x + outer)
+        };
+        self.signed = false;
+    }
+
+    /// Whether `select` reads a whole element of a signed named type.
+    pub fn selected_signed(&self, select: &VarSelect) -> bool {
+        select.1.is_none() && self.signed_element == Some(select.0.len())
+    }
+
     /// When `self` is a packed array of enums (`E<N>`) and `select` indexes
     /// every packed dimension without a range (`arr[i]`), returns the element's
     /// enum kind so callers can restore scalar `Enum` after flattening.
@@ -1237,11 +1284,12 @@ impl Type {
     }
 
     /// Restore what a member read keeps from the member's own type after the
-    /// rebased select flattened it: its sign (`None` for a part-select) and
-    /// its clock/reset kind, which a bit select of a multi-bit clock/reset
-    /// keeps as it does for a plain variable.
-    pub fn restore_member(&mut self, signed: Option<bool>, clock_reset: Option<&TypeKind>) {
-        self.signed = signed.unwrap_or(false);
+    /// rebased select flattened it: its sign and its clock/reset kind, which a
+    /// bit select of a multi-bit clock/reset keeps as it does for a plain
+    /// variable.
+    pub fn restore_member(&mut self, signed: bool, clock_reset: Option<&TypeKind>) {
+        self.signed = signed;
+        self.signed_element = None;
         if let Some(kind) = clock_reset {
             self.kind = kind.clone();
         }

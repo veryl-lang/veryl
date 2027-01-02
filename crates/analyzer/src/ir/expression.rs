@@ -924,6 +924,7 @@ impl Factor {
                 // constructing the reference.
 
                 if !comptime.evaluated {
+                    let signed = comptime.select_signed(select);
                     let clock_reset = comptime.select_clock_reset();
                     let enum_elem = if comptime.part_select.is_none() {
                         comptime.r#type.selected_packed_enum(select)
@@ -944,11 +945,10 @@ impl Factor {
                     }
 
                     // A part-select is unsigned (IEEE 1800-2023 11.8.1); a
-                    // member read rebased to a select keeps the member's sign.
+                    // member read rebased to a select keeps the member's sign,
+                    // and a packed element the one of its named type.
                     if !select.is_empty() {
-                        comptime
-                            .r#type
-                            .restore_member(comptime.member_signed, clock_reset.as_ref());
+                        comptime.r#type.restore_member(signed, clock_reset.as_ref());
                         comptime
                             .r#type
                             .restore_selected_enum(enum_elem, comptime.member_enum.as_deref());
