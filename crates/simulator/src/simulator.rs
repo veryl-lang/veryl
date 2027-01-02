@@ -763,9 +763,14 @@ impl Simulator {
 
     /// 1 while a derived reset reads its ASSERTED level, so the assertion
     /// is a 0→1 transition whichever polarity the net has.
+    /// An unknown level asserts neither polarity: `if (!rst_n)` takes the
+    /// data branch on X/Z just as `if (rst)` does.
     fn read_derived_reset_asserted(&self, rst: &crate::ir::DerivedReset) -> u8 {
-        let bit = self.read_edge_bit(rst.current_offset, rst.native_bytes);
-        if rst.active_low { 1 - bit } else { bit }
+        match self.read_edge_level(rst.current_offset, rst.native_bytes) {
+            Some(bit) if rst.active_low => 1 - bit,
+            Some(bit) => bit,
+            None => 0,
+        }
     }
 
     fn derived_reset_members(&self, indices: &[usize]) -> SmallVec<VarId, 4> {
@@ -909,9 +914,18 @@ impl Simulator {
     }
 
     fn read_edge_bit(&self, offset: crate::ir::variable::VarOffset, native_bytes: usize) -> u8 {
+        self.read_edge_level(offset, native_bytes).unwrap_or(0)
+    }
+
+    /// Bit 0 of the net, `None` when it is X/Z.
+    fn read_edge_level(
+        &self,
+        offset: crate::ir::variable::VarOffset,
+        native_bytes: usize,
+    ) -> Option<u8> {
         let raw = offset.raw();
         if raw < 0 {
-            return 0;
+            return Some(0);
         }
         let off = raw as usize;
         let buf: &[u8] = if offset.is_ff() {
@@ -920,16 +934,15 @@ impl Simulator {
             &self.ir.comb_values
         };
         if off >= buf.len() {
-            return 0;
+            return Some(0);
         }
-        let payload_bit = buf[off] & 1;
         if self.ir.use_4state {
             let mask_off = off + native_bytes;
             if mask_off < buf.len() && (buf[mask_off] & 1) != 0 {
-                return 0;
+                return None;
             }
         }
-        payload_bit
+        Some(buf[off] & 1)
     }
 
     fn set_input_clock_bit(&mut self, var_id: VarId, value: u8) {
