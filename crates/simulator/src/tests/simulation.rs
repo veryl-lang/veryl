@@ -7135,6 +7135,69 @@ fn lhs_concatenation_small_value() {
 }
 
 #[test]
+fn module_ports_exclude_function_parameters() {
+    let code = r#"
+    module Top (clk: input clock, rst: input reset, y: output logic<2>) {
+        function sample(c: input clock, r: input reset) -> logic<2> {
+            return {c, r};
+        }
+        assign y = sample(clk, rst);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let rst = ir.ports[&"rst".parse().unwrap()];
+        assert_eq!(ir.ports.len(), 3);
+        assert_eq!(ir.reset_ports(), [rst]);
+
+        let mut sim = Simulator::new(ir, None);
+        assert!(sim.get("sample.r").is_none());
+        assert!(sim.get_clock("sample.c").is_none());
+        assert!(sim.get_reset("sample.r").is_none());
+        assert_eq!(sim.get_reset("rst"), Some(Event::reset(rst)));
+
+        for (clk, rst, expected) in [(1, 0, 2), (0, 1, 1)] {
+            sim.set("clk", Value::new(clk, 1, false));
+            sim.set("rst", Value::new(rst, 1, false));
+            assert_eq!(sim.get("y").unwrap(), Value::new(expected, 2, false));
+        }
+    }
+}
+
+#[test]
+fn function_parameters_do_not_trigger_edge_monitors() {
+    let code = r#"
+    module Child (clk: input clock_negedge, rst: input reset_async_high, y: output logic<2>) {
+        function sample(c: input clock_negedge, r: input reset_async_high, o: output logic<2>) {
+            o = {c, r};
+        }
+        always_comb {
+            sample(clk, rst, y);
+        }
+    }
+    module Top (clk: input clock_negedge, rst: input reset_async_high, y: output logic<2>) {
+        inst u: Child (clk, rst, y);
+    }
+    "#;
+
+    for config in Config::all() {
+        for top in ["Child", "Top"] {
+            let ir = analyze_top(code, &config, top).unwrap();
+            let schedule = &ir.derived_clock_schedule;
+            assert!(schedule.is_empty(), "{top}: {schedule:?}");
+
+            let mut sim = Simulator::new(ir, None);
+            for (clk, rst, expected) in [(1, 0, 2), (0, 1, 1)] {
+                sim.set("clk", Value::new(clk, 1, false));
+                sim.set("rst", Value::new(rst, 1, false));
+                assert_eq!(sim.get("y").unwrap(), Value::new(expected, 2, false));
+            }
+        }
+    }
+}
+
+#[test]
 fn function_call_expr() {
     let code = r#"
     module Top (

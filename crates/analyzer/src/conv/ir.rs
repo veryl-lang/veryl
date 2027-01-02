@@ -173,6 +173,16 @@ fn conv_global_function(context: &mut Context, value: &FunctionDeclaration) {
     upper_context.inherit(&mut context);
 }
 
+fn collect_module_ports(context: &Context) -> HashMap<VarPath, ir::VarId> {
+    // Function parameters share the port directions and the module's variable table.
+    context
+        .variables
+        .iter()
+        .filter(|(_, var)| var.kind.is_port() && var.affiliation != Affiliation::Function)
+        .map(|(id, var)| (var.path.clone(), *id))
+        .collect()
+}
+
 fn collect_interface_members(context: &Context) -> HashMap<ir::VarId, Variable> {
     // Rescanning every port per variable path is quadratic, and a module
     // without modport ports has no interface members at all.
@@ -340,18 +350,11 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
 
         declarations.retain(|x| !x.is_null());
         let write_summary = ir::WriteSummary::new(&mut context, &declarations);
+        let ports = collect_module_ports(&context);
         let interface_members = collect_interface_members(&context);
         let port_types = context.drain_port_types();
         let variables = context.drain_variables();
         let functions = context.drain_functions();
-
-        let mut ports = HashMap::default();
-
-        for (id, var) in &variables {
-            if var.kind.is_port() {
-                ports.insert(var.path.clone(), *id);
-            }
-        }
 
         context.pop_namespace();
         let tb_handles = std::mem::take(&mut context.tb_handles);
@@ -590,17 +593,10 @@ impl Conv<&ProtoModuleDeclaration> for ir::Module {
             }
         }
 
+        let ports = collect_module_ports(&context);
         let interface_members = collect_interface_members(&context);
         let port_types = context.drain_port_types();
         let variables = context.drain_variables();
-
-        let mut ports = HashMap::default();
-
-        for (id, var) in &variables {
-            if var.kind.is_port() {
-                ports.insert(var.path.clone(), *id);
-            }
-        }
 
         context.pop_namespace();
         upper_context.inherit(&mut context);

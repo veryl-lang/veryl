@@ -7,7 +7,8 @@ use crate::ir::expression::{
 use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
 use crate::ir::hier::HierInstance;
 use crate::ir::module::{
-    AccessOffsets, BitRange, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
+    AccessOffsets, BitRange, edge_signals, gather_bit_aware_outputs, merge_event_statements,
+    ranges_overlap,
 };
 use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
@@ -3657,12 +3658,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         // it copies one that does; give it an id and record its storage so
         // the top can follow the copy.
         let track_component_resets = !all_external_components.is_empty();
-        for (vid, var) in &child_module.variables {
-            let is_clock = var.r#type.is_clock();
-            let is_reset = var.r#type.is_reset();
-            if !is_clock && !is_reset {
-                continue;
-            }
+        for (vid, var) in edge_signals(child_module) {
             if child_port_var_set.contains(vid) {
                 continue;
             }
@@ -3672,7 +3668,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 continue;
             };
             let handle = generators.get(vid).copied();
-            if is_reset {
+            if var.r#type.is_reset() {
                 let mut reset_kind = None;
                 for (elem_idx, elem) in meta.elements.iter().enumerate() {
                     let key = (*vid, elem_idx as u32);

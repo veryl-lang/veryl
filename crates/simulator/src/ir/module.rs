@@ -48,6 +48,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
 use veryl_analyzer::ir::peel::is_test_module;
+use veryl_analyzer::symbol::Affiliation;
 use veryl_parser::resource_table::StrId;
 
 pub struct Module {
@@ -7298,11 +7299,8 @@ impl Conv<&air::Module> for ProtoModule {
         let mut edge_elem_ids: HashMap<(VarId, u32), VarId> = HashMap::default();
         {
             let port_var_set: crate::HashSet<VarId> = src.ports.values().copied().collect();
-            for (vid, var) in &src.variables {
+            for (vid, var) in edge_signals(src) {
                 let is_reset = var.r#type.is_reset();
-                if !var.r#type.is_clock() && !is_reset {
-                    continue;
-                }
                 let Some(meta) = variable_meta.get(vid) else {
                     continue;
                 };
@@ -7404,10 +7402,7 @@ impl Conv<&air::Module> for ProtoModule {
         // testbench top whose DUT contains the gated clock would have an
         // empty `derived_clock_schedule` and `always_ff(w_gclk, ...)`
         // would never fire.
-        let has_any_edge_var = src
-            .variables
-            .values()
-            .any(|v| v.r#type.is_clock() || v.r#type.is_reset())
+        let has_any_edge_var = edge_signals(src).next().is_some()
             || !nested_derived_clock_candidates.is_empty()
             || !nested_reset_nets.is_empty();
         let (derived_clock_vars, input_clock_offsets, negedge_inputs, reset_offsets) =
@@ -7427,9 +7422,7 @@ impl Conv<&air::Module> for ProtoModule {
                         .copied()
                         .unwrap_or(*vid)
                 };
-                let mut dc_vars: Vec<crate::ir::EdgeCandidate> = src
-                    .variables
-                    .iter()
+                let mut dc_vars: Vec<crate::ir::EdgeCandidate> = edge_signals(src)
                     .filter(|(vid, var)| var.r#type.is_clock() && !port_var_set.contains(*vid))
                     .filter_map(|(vid, var)| Some((vid, var, variable_meta.get(vid)?)))
                     .flat_map(|(vid, var, meta)| {
@@ -7450,7 +7443,7 @@ impl Conv<&air::Module> for ProtoModule {
                 // assertion edge.  Only those an `always_ff` actually resets
                 // on — a reset with no `if_reset` has nothing to fire.
                 let mut top_inst_reset_kinds = None;
-                for (vid, var) in &src.variables {
+                for (vid, var) in edge_signals(src) {
                     if !var.r#type.is_reset() || port_var_set.contains(vid) {
                         continue;
                     }
@@ -7505,7 +7498,7 @@ impl Conv<&air::Module> for ProtoModule {
                 // top-level `module_variables.variables` map.
                 let mut pc_offsets: HashMap<VarOffset, VarId> = HashMap::default();
                 let mut negedge_inputs: crate::HashSet<VarId> = crate::HashSet::default();
-                for (vid, var) in &src.variables {
+                for (vid, var) in edge_signals(src) {
                     if !var.r#type.is_clock() {
                         continue;
                     }
@@ -7537,7 +7530,7 @@ impl Conv<&air::Module> for ProtoModule {
                         .map(|net| (net.offset, (net.id, net.kind)))
                         .collect();
                 if !all_external_components.is_empty() {
-                    for (vid, var) in &src.variables {
+                    for (vid, var) in edge_signals(src) {
                         if var.r#type.is_reset()
                             && let Some(meta) = variable_meta.get(vid)
                         {
@@ -8400,6 +8393,14 @@ fn collect_max_writes_one(stmt: &ProtoStatement) -> HashMap<u32, u32> {
         _ => {}
     }
     result
+}
+
+/// Statement calls write their arguments into function storage. Those
+/// writes must never generate clock or reset events.
+pub(super) fn edge_signals(module: &air::Module) -> impl Iterator<Item = (&VarId, &air::Variable)> {
+    module.variables.iter().filter(|(_, var)| {
+        var.affiliation != Affiliation::Function && (var.r#type.is_clock() || var.r#type.is_reset())
+    })
 }
 
 /// `(active low, synchronous)` per module-local net, from the instance ports
