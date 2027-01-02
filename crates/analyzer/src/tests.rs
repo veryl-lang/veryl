@@ -22182,6 +22182,46 @@ fn type_inference_var_conflict() {
 }
 
 #[test]
+fn type_inference_var_conflict_by_element_sign() {
+    // `v[1]` is signed only where `T` is an array of the signed type.
+    let code = |arg: &str| {
+        format!(
+            r#"
+    package P {{
+        type S = signed logic<3>;
+        type U = logic<3>;
+    }}
+    module Child #(
+        param T: type = P::S<2>,
+    ) (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        var v: T;
+        assign v = i;
+        var q;
+        assign q = v[1];
+        assign o = q;
+    }}
+    module Top (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        inst u: Child #(T: {arg}) (i, o);
+    }}
+    "#
+        )
+    };
+    let conflict = |arg: &str| {
+        analyze(&code(arg))
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::TypeInferenceConflict { .. }))
+    };
+    assert!(!conflict("P::S<2>"));
+    assert!(conflict("P::U<2>"));
+}
+
+#[test]
 fn interface_instance_keeps_enclosing_namespace() {
     let code = r#"
     interface InterfaceA #(
