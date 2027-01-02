@@ -1314,6 +1314,14 @@ impl VarSelect {
                     .then_some(pair)
             }
         };
+        // A select past the packed dimensions of an enum addresses its bits.
+        let r#type = if !is_array && r#type.is_enum() && self.dimension() > r#type.width().dims() {
+            let mut r#type = r#type.clone();
+            r#type.flatten_struct_union_enum();
+            Cow::Owned(r#type)
+        } else {
+            Cow::Borrowed(r#type)
+        };
         let storage = if is_array {
             r#type.total_array()?
         } else {

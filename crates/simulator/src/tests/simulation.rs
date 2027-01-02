@@ -44780,3 +44780,44 @@ module Top (x: input logic<8>, o: output logic<{n}, 32>) {{
         check_words(&code, &[("x", 8)], &[&[0xd0]], &|_| vec![0b100; n]);
     }
 }
+
+#[test]
+fn a_range_of_an_element_of_a_packed_enum_array() {
+    let code = r#"
+package P {
+    enum E: logic<3> {
+        A = 3'd6,
+        B = 3'd1,
+    }
+}
+module Top (x: input logic<8>, o: output logic<6, 32>) {
+    var v: P::E<2>;
+    var w: P::E<2, 2>;
+    always_comb {
+        v[1]    = if x[0] ? P::E::A : P::E::B;
+        v[0]    = P::E::B;
+        w[1][1] = P::E::B;
+        w[1][0] = v[1];
+        w[0][1] = P::E::A;
+        w[0][0] = P::E::B;
+    }
+    assign o[0] = v[1][2:1];
+    assign o[1] = v[1][1:0];
+    assign o[2] = v[1][1+:2];
+    assign o[3] = v[0][1 step 1];
+    assign o[4] = w[1][0][2:1];
+    assign o[5] = v[x[0]][1:0];
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze_top_allowing_mismatch_assignment(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(1, 8, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let o = sim.get("o").unwrap();
+        for (i, want) in [3, 2, 3, 0, 3, 2].into_iter().enumerate() {
+            let got = o.select(i * 32 + 31, i * 32);
+            assert_eq!(got.payload_u64(), want, "o[{i}] {config:?}");
+        }
+    }
+}
