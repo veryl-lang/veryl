@@ -12108,8 +12108,21 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                 src = xr.addr,
                             ));
                         }
-                        if x_w > 64 {
-                            // 65..128-bit operand in __uint128_t.  Count >= width
+                        // The sign fill of a wider result does not fit the
+                        // type returned here.
+                        if expr_context.signed && expr_context.width > 128 {
+                            return None;
+                        }
+                        let clean = |s: String| match expr_context.width {
+                            w @ 1..=63 if needs_clean => {
+                                format!("(({s}) & 0x{m:x}ULL)", m = (1u64 << w) - 1)
+                            }
+                            w @ 65..=127 if needs_clean => mask_u128(&s, w),
+                            _ => s,
+                        };
+                        if x_w > 64 || expr_context.signed && expr_context.width > 64 {
+                            // An operand or result of 65..128 bits, in
+                            // __uint128_t.  Count >= width
                             // yields all-sign (signed) / 0 (unsigned); C `>>` is UB
                             // past 127, so clamp.
                             if !expr_context.signed {
@@ -12129,10 +12142,10 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                                     "(((__int128_t)(((__uint128_t)({xs})) << {lshift})) >> {lshift})"
                                 )
                             };
-                            return Some(format!(
+                            return Some(clean(format!(
                                 "((__uint128_t)(({sx}) >> (((__uint128_t)({ys})) >= {x_w} ? {clamp} : ((uint64_t)({ys})))))",
                                 clamp = x_w - 1,
-                            ));
+                            )));
                         }
                         if !expr_context.signed {
                             // `>>>` on an *unsigned* operand is a logical
@@ -12154,12 +12167,12 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                             ))
                         } else {
                             let shift = 64 - x_w;
-                            Some(format!(
+                            Some(clean(format!(
                                 "((uint64_t)((((int64_t)((uint64_t)({xs}) << {sh})) >> {sh}) >> (((__uint128_t)({ys})) >= 64 ? 63 : ({ys}))))",
                                 xs = xs,
                                 ys = ys,
                                 sh = shift,
-                            ))
+                            )))
                         }
                     }
                     // `~` sets every bit above the width; mask when a consumer

@@ -5406,10 +5406,10 @@ mod tests {
         assert_eq!(format!("{:b}", x01), "16'b0000000000111100");
         assert_eq!(format!("{:b}", x02), "16'b0000000000xxxx00");
         assert_eq!(format!("{:b}", x03), "16'b0000000000zzzz01");
-        assert_eq!(format!("{:b}", x04), "16'b0000000000000000");
-        assert_eq!(format!("{:b}", x05), "16'b0011111111111100");
-        assert_eq!(format!("{:b}", x06), "16'b00xxxxxxxxxxxx00");
-        assert_eq!(format!("{:b}", x07), "16'b00zzzzzzzzzzzz01");
+        assert_eq!(format!("{:b}", x04), "16'sb0000000000000000");
+        assert_eq!(format!("{:b}", x05), "16'sb0011111111111100");
+        assert_eq!(format!("{:b}", x06), "16'sb00xxxxxxxxxxxx00");
+        assert_eq!(format!("{:b}", x07), "16'sb00zzzzzzzzzzzz01");
 
         let x00 = Value::from_str("68'h00000000000000003").unwrap();
         let x01 = Value::from_str("68'hffffffffffffffff1").unwrap();
@@ -5439,10 +5439,10 @@ mod tests {
         assert_eq!(format!("{:x}", x01), "68'h3fffffffffffffffc");
         assert_eq!(format!("{:x}", x02), "68'hXxxxxxxxxxxxxxxxX");
         assert_eq!(format!("{:x}", x03), "68'hZzzzzzzzzzzzzzzzZ");
-        assert_eq!(format!("{:x}", x04), "68'h00000000000000000");
-        assert_eq!(format!("{:x}", x05), "68'h3fffffffffffffffc");
-        assert_eq!(format!("{:x}", x06), "68'hXxxxxxxxxxxxxxxxX");
-        assert_eq!(format!("{:x}", x07), "68'hZzzzzzzzzzzzzzzzZ");
+        assert_eq!(format!("{:x}", x04), "68'sh00000000000000000");
+        assert_eq!(format!("{:x}", x05), "68'sh3fffffffffffffffc");
+        assert_eq!(format!("{:x}", x06), "68'shXxxxxxxxxxxxxxxxX");
+        assert_eq!(format!("{:x}", x07), "68'shZzzzzzzzzzzzzzzzZ");
     }
 
     #[test]
@@ -5487,10 +5487,10 @@ mod tests {
         assert_eq!(format!("{:b}", x01), "16'b0000001111000100");
         assert_eq!(format!("{:b}", x02), "16'b000000xxxx001100");
         assert_eq!(format!("{:b}", x03), "16'b000000zzzz010000");
-        assert_eq!(format!("{:b}", x04), "16'b0000000000001100");
-        assert_eq!(format!("{:b}", x05), "16'b1111111111000100");
-        assert_eq!(format!("{:b}", x06), "16'bxxxxxxxxxx001100");
-        assert_eq!(format!("{:b}", x07), "16'bzzzzzzzzzz010000");
+        assert_eq!(format!("{:b}", x04), "16'sb0000000000001100");
+        assert_eq!(format!("{:b}", x05), "16'sb1111111111000100");
+        assert_eq!(format!("{:b}", x06), "16'sbxxxxxxxxxx001100");
+        assert_eq!(format!("{:b}", x07), "16'sbzzzzzzzzzz010000");
 
         let x00 = Value::from_str("68'h00000000000000003").unwrap();
         let x01 = Value::from_str("68'hffffffffffffffff1").unwrap();
@@ -5520,10 +5520,10 @@ mod tests {
         assert_eq!(format!("{:x}", x01), "68'hfffffffffffffffc4");
         assert_eq!(format!("{:x}", x02), "68'hxxxxxxxxxxxxxxxXc");
         assert_eq!(format!("{:x}", x03), "68'hzzzzzzzzzzzzzzzZ0");
-        assert_eq!(format!("{:x}", x04), "68'h0000000000000000c");
-        assert_eq!(format!("{:x}", x05), "68'hfffffffffffffffc4");
-        assert_eq!(format!("{:x}", x06), "68'hxxxxxxxxxxxxxxxXc");
-        assert_eq!(format!("{:x}", x07), "68'hzzzzzzzzzzzzzzzZ0");
+        assert_eq!(format!("{:x}", x04), "68'sh0000000000000000c");
+        assert_eq!(format!("{:x}", x05), "68'shfffffffffffffffc4");
+        assert_eq!(format!("{:x}", x06), "68'shxxxxxxxxxxxxxxxXc");
+        assert_eq!(format!("{:x}", x07), "68'shzzzzzzzzzzzzzzzZ0");
     }
 
     #[test]

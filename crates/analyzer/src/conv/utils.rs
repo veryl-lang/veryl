@@ -96,7 +96,10 @@ pub fn try_infer_var_assign(
         context.insert_error(AnalyzerError::type_inference_not_supported(&expr.into()));
         return Err(ir_error!(token));
     }
-    let (comptime, ir_expr) = eval_expr(context, None, expr, false)?;
+    let (mut comptime, ir_expr) = eval_expr(context, None, expr, false)?;
+    // The emitted declaration spells the dimensions out, without the named type
+    // that gives an element its sign.
+    comptime.r#type.signed_element = None;
     let inferred = comptime.r#type.clone();
     check_inferred_type_emittable(context, &inferred, expr, token)?;
 
@@ -147,7 +150,9 @@ pub fn try_infer_decl_type(
         context.insert_error(AnalyzerError::type_inference_not_supported(&expr.into()));
         return Err(ir_error!(token));
     }
-    let (comptime, ir_expr) = eval_expr(context, None, expr, false)?;
+    let (mut comptime, ir_expr) = eval_expr(context, None, expr, false)?;
+    // See `try_infer_var_assign`.
+    comptime.r#type.signed_element = None;
     check_inferred_type_emittable(context, &comptime.r#type, expr, token)?;
     crate::resolved_type_table::insert(decl_token_id, comptime.r#type.clone());
     Ok(Some((comptime, ir_expr)))
@@ -1824,6 +1829,7 @@ pub fn eval_type(
     let mut width = Shape::default();
     let mut array = Shape::default();
     let mut signed = false;
+    let mut signed_element = None;
     let mut is_positive = false;
 
     let (resolved, mapped) = context.resolve_path_mapped(path.clone());
@@ -1877,6 +1883,7 @@ pub fn eval_type(
                 width.append(x.width_mut());
                 array.append(&mut x.array);
                 signed = x.signed;
+                signed_element = x.signed_element;
 
                 x.kind
             }
@@ -2034,6 +2041,7 @@ pub fn eval_type(
                             t
                         }
                     };
+                    signed = r#type.signed;
                     ir::TypeKind::Enum(Arc::new(ir::TypeKindEnum {
                         id: symbol.found.id,
                         r#type: Box::new(r#type),
@@ -2066,6 +2074,7 @@ pub fn eval_type(
                         width.append(r#type.width_mut());
                         array.append(&mut r#type.array);
                         signed = r#type.signed;
+                        signed_element = r#type.signed_element;
 
                         r#type.kind
                     } else {
@@ -2086,6 +2095,7 @@ pub fn eval_type(
                         width.append(r#type.width_mut());
                         array.append(&mut r#type.array);
                         signed = r#type.signed;
+                        signed_element = r#type.signed_element;
 
                         r#type.kind
                     } else {
@@ -2105,6 +2115,7 @@ pub fn eval_type(
                         width.append(r#type.width_mut());
                         array.append(&mut r#type.array);
                         signed = r#type.signed;
+                        signed_element = r#type.signed_element;
 
                         r#type.kind
                     }
@@ -2123,6 +2134,7 @@ pub fn eval_type(
                         width.append(r#type.width_mut());
                         array.append(&mut r#type.array);
                         signed = r#type.signed;
+                        signed_element = r#type.signed_element;
 
                         r#type.kind
                     }
@@ -2132,6 +2144,7 @@ pub fn eval_type(
                             width.append(x.width_mut());
                             array.append(&mut x.array);
                             signed = x.signed;
+                            signed_element = x.signed_element;
                             x.kind
                         } else {
                             ir::TypeKind::Unknown
@@ -2164,6 +2177,7 @@ pub fn eval_type(
                             width.append(r#type.width_mut());
                             array.append(&mut r#type.array);
                             signed = r#type.signed;
+                            signed_element = r#type.signed_element;
                             r#type.kind
                         } else {
                             ir::TypeKind::Unknown
@@ -2286,6 +2300,7 @@ pub fn eval_type(
     let width_expr = ir::WidthExpr::from_shape(&width);
     let mut r#type = ir::Type::new(kind);
     r#type.signed = signed;
+    r#type.signed_element = signed_element;
     r#type.is_positive = is_positive;
     r#type.array = array;
     if width_expr.len() == width.as_slice().len() {
@@ -3237,10 +3252,8 @@ fn eval_factor_path_inner(
         // Array select type check
         let _ = array_select.eval_comptime(context, &comptime.r#type, true);
 
-        if !width_select.is_empty() {
-            comptime.member_signed = None;
-        }
         let width_select = if let Some(part_select) = &comptime.part_select {
+            comptime.member_signed = Some(part_select.selected_signed(&width_select));
             comptime.member_enum = part_select.selected_enum_read(&width_select).map(Box::new);
             let (select, domain) = part_select
                 .to_base_select_with_domain(context, &width_select)
@@ -3329,14 +3342,10 @@ fn eval_factor_path_inner(
         } else {
             None
         };
-        let member_signed = match part_select.as_ref().and_then(|x| x.part_select.last()) {
-            Some(member) if width_select.is_empty() => {
-                let mut member = member.r#type.clone();
-                member.flatten_struct_union_enum();
-                member.signed
-            }
-            _ => false,
-        };
+        let signed = part_select.as_ref().map_or_else(
+            || comptime.r#type.selected_signed(&width_select),
+            |x| x.selected_signed(&width_select),
+        );
         let width_select = if let Some(part_select) = &part_select {
             part_select.to_base_select(context, &width_select)
         } else {
@@ -3352,7 +3361,7 @@ fn eval_factor_path_inner(
             if let Some(width) = width_select.eval_comptime(context, &comptime.r#type, false) {
                 comptime.r#type.set_concrete_width(width);
             }
-            comptime.r#type.signed = member_signed;
+            comptime.r#type.signed = signed;
             comptime
                 .r#type
                 .restore_selected_enum(packed_enum_elem, member_enum.as_ref());
@@ -3537,15 +3546,14 @@ fn reduce_unevaluable_select(
 
     comptime.r#type.array.drain(0..array_select.dimension());
     if !width_select.is_empty() {
+        let signed = comptime.select_signed(&width_select);
         let clock_reset = comptime.select_clock_reset();
         let enum_elem = comptime.r#type.selected_packed_enum(&width_select);
         comptime.r#type.flatten_struct_union_enum();
         if let Some(width) = width_select.eval_comptime(context, &comptime.r#type, false) {
             comptime.r#type.set_concrete_width(width);
         }
-        comptime
-            .r#type
-            .restore_member(comptime.member_signed, clock_reset.as_ref());
+        comptime.r#type.restore_member(signed, clock_reset.as_ref());
         comptime.r#type.restore_selected_enum(enum_elem, None);
     }
     comptime.token = token;
@@ -3580,6 +3588,7 @@ fn fold_symbol_select(
     // replaces its width dimensions by the selected width.
     let mut element = comptime.r#type.clone();
     if !select.is_empty() {
+        let signed = comptime.select_signed(select);
         let clock_reset = comptime.select_clock_reset();
         let enum_elem = element.selected_packed_enum(select);
         element.flatten_struct_union_enum();
@@ -3587,9 +3596,7 @@ fn fold_symbol_select(
         if let Some(width) = select.eval_comptime(context, &element, false) {
             comptime.r#type.set_concrete_width(width);
         }
-        comptime
-            .r#type
-            .restore_member(comptime.member_signed, clock_reset.as_ref());
+        comptime.r#type.restore_member(signed, clock_reset.as_ref());
         comptime.r#type.restore_selected_enum(enum_elem, None);
     }
 
@@ -3896,6 +3903,20 @@ pub fn eval_factor_symbol(
                 unreachable!();
             };
 
+            // The recorded width is not the one of this instance where a
+            // parameter sizes the base type, which would misplace the sign bit.
+            let base = r#enum
+                .r#type
+                .as_ref()
+                .filter(|x| x.is_signed() || matches!(x.kind, TypeKind::UserDefined(_)))
+                .and_then(|x| context.block(|c| x.to_ir_type(c, TypePosition::Enum)).ok())
+                .filter(|x| x.signed);
+            let signed = base.is_some();
+            let enum_width = base
+                .filter(|x| !x.is_inferable_width())
+                .and_then(|x| x.total_width())
+                .unwrap_or(r#enum.width);
+
             let factor = match &x.value {
                 EnumMemberValue::Unresolved => {
                     context.insert_error(AnalyzerError::referring_before_definition(
@@ -3905,7 +3926,7 @@ pub fn eval_factor_symbol(
                     None
                 }
                 EnumMemberValue::ImplicitValue(x) => {
-                    let value = Value::new_biguint(x.clone(), r#enum.width, false);
+                    let value = Value::new_biguint(x.clone(), enum_width, signed);
                     Some(ir::Factor::create_value(value, token))
                 }
                 EnumMemberValue::ExplicitValue(x, _) => {
@@ -3915,16 +3936,15 @@ pub fn eval_factor_symbol(
                     // expression's own width (32 for a bare literal) becomes the member's
                     // IR width, while the emitted SV casts every member to enum width.
                     // Untyped enums keep width 0 in EnumProperty, so leave those alone.
-                    if r#enum.width > 0
+                    if enum_width > 0
                         && let Ok(value) = x.get_value()
                     {
                         let mut value = value.clone();
-                        if value.width() < r#enum.width {
-                            value = value.expand(r#enum.width, value.signed()).into_owned();
+                        if value.width() < enum_width {
+                            value = value.expand(enum_width, value.signed()).into_owned();
                         }
-                        value.trunc(r#enum.width);
-                        // Match the ImplicitValue arm's unsigned values.
-                        value.set_signed(false);
+                        value.trunc(enum_width);
+                        value.set_signed(signed);
                         Some(ir::Factor::create_value(value, token))
                     } else {
                         Some(ir::Factor::Value(x))
@@ -3934,6 +3954,7 @@ pub fn eval_factor_symbol(
             };
 
             if let Some(mut factor) = factor {
+                factor.comptime_mut().r#type.signed = signed;
                 let enum_type = factor.comptime().r#type.clone();
                 let type_kind = ir::TypeKind::Enum(Arc::new(ir::TypeKindEnum {
                     id: enum_symbol.id,

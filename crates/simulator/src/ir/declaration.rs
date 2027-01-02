@@ -3251,7 +3251,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
 
         // Output ports: child port var → parent dst.  A concat destructure
         // (`o: {a, b}`) slices the port value MSB-first within the concat's
-        // TOTAL width — truncated / zero-extended like `assign {a, b} = o`.
+        // TOTAL width, truncated / extended like `assign {a, b} = o`.
         for output in &src.outputs {
             if aliased_output_ids.contains(&output.id) || reference_ids.contains(&output.id) {
                 continue;
@@ -3322,7 +3322,8 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     dst_widths.push(width);
                 }
             }
-            let mut remaining: usize = dst_widths.iter().sum();
+            let concat_width: usize = dst_widths.iter().sum();
+            let mut remaining = concat_width;
 
             for (dst_idx, parent_dst) in output.dst.iter().enumerate() {
                 let (
@@ -3384,14 +3385,30 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                     None
                 };
 
-                // MSB-first window, clamped to the port width: bits above
-                // it read zero (SV zero-extension of the RHS).
+                let connected_width = if concat_dst {
+                    concat_width
+                } else if let Some(x) = &parent_dynamic_select {
+                    x.window
+                } else {
+                    parent_select.map_or(parent_width, |(beg, end)| beg - end + 1)
+                };
+                let sign_extend = child_meta.r#type.signed
+                    && !child_is_string
+                    && child_meta.width < connected_width;
+                let source_width = if sign_extend {
+                    connected_width
+                } else {
+                    child_meta.width
+                };
+
+                // MSB-first window, clamped to the source: bits above it read
+                // zero.
                 let (rhs_select, field_above_port) = if concat_dst {
                     let (msb, lsb) = msb_first_window(&mut remaining, dst_widths[dst_idx]);
-                    if lsb >= child_meta.width {
+                    if lsb >= source_width {
                         (None, true)
                     } else {
-                        (Some((msb.min(child_meta.width - 1), lsb)), false)
+                        (Some((msb.min(source_width - 1), lsb)), false)
                     }
                 } else {
                     (None, false)
@@ -3481,6 +3498,16 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                                     signed: false,
                                 },
                             )?
+                        } else if sign_extend {
+                            ProtoExpression::Resize {
+                                x: Box::new(read),
+                                width: source_width,
+                                sign_extend: true,
+                                expr_context: ExpressionContext {
+                                    width: source_width,
+                                    signed: false,
+                                },
+                            }
                         } else {
                             read
                         }

@@ -416,6 +416,9 @@ fn write_stable_type(x: &crate::ir::Type, ret: &mut String) {
     if x.is_positive {
         ret.push('+');
     }
+    if let Some(dims) = x.signed_element {
+        let _ = write!(ret, "s({dims})");
+    }
     for (mark, exprs) in [('w', x.width_expr()), ('a', x.array_expr())] {
         for expr in exprs {
             let _ = write!(ret, "{mark}({expr})");

@@ -22182,6 +22182,46 @@ fn type_inference_var_conflict() {
 }
 
 #[test]
+fn type_inference_var_conflict_by_element_sign() {
+    // `v[1]` is signed only where `T` is an array of the signed type.
+    let code = |arg: &str| {
+        format!(
+            r#"
+    package P {{
+        type S = signed logic<3>;
+        type U = logic<3>;
+    }}
+    module Child #(
+        param T: type = P::S<2>,
+    ) (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        var v: T;
+        assign v = i;
+        var q;
+        assign q = v[1];
+        assign o = q;
+    }}
+    module Top (
+        i: input  logic<6>,
+        o: output logic<3>,
+    ) {{
+        inst u: Child #(T: {arg}) (i, o);
+    }}
+    "#
+        )
+    };
+    let conflict = |arg: &str| {
+        analyze(&code(arg))
+            .iter()
+            .any(|e| matches!(e, AnalyzerError::TypeInferenceConflict { .. }))
+    };
+    assert!(!conflict("P::S<2>"));
+    assert!(conflict("P::U<2>"));
+}
+
+#[test]
 fn interface_instance_keeps_enclosing_namespace() {
     let code = r#"
     interface InterfaceA #(
@@ -30735,6 +30775,38 @@ fn package_local_generic_default_argument() {
 
     let errors = analyze_with_ir(code);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn invalid_select_as_an_operand() {
+    for expr in [
+        "v[20:5] + v[1]",
+        "v[1] - v[20:5]",
+        "v[20:5] * v[1]",
+        "v[1] / v[20:5]",
+        "v[1] ~^ v[20:5]",
+        "{v[20:5]} | v[1]",
+    ] {
+        let code = format!(
+            r#"
+    module ModuleA (
+        x: input  logic<8> ,
+        o: output logic<13>,
+    ) {{
+        var v: logic<4, 8>;
+        always_comb {{
+            v = {{x, x, x, x}};
+            o = {expr};
+        }}
+    }}
+    "#
+        );
+        let errors = analyze(&code);
+        assert!(
+            matches!(errors[..], [AnalyzerError::InvalidSelect { .. }]),
+            "{expr}: {errors:?}"
+        );
+    }
 }
 
 #[test]

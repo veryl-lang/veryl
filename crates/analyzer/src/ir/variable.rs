@@ -280,10 +280,8 @@ impl VarPathSelect {
             // base's low bits, not the member.
             let array_dims = comptime.rebase_part_select();
             let (array_select, width_select) = select.split(array_dims);
-            if !width_select.is_empty() {
-                comptime.member_signed = None;
-            }
             let width_select = if let Some(part_select) = &comptime.part_select {
+                comptime.member_signed = Some(part_select.selected_signed(&width_select));
                 comptime.member_enum = part_select.selected_enum_read(&width_select).map(Box::new);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
@@ -1314,6 +1312,14 @@ impl VarSelect {
                     .then_some(pair)
             }
         };
+        // A select past the packed dimensions of an enum addresses its bits.
+        let r#type = if !is_array && r#type.is_enum() && self.dimension() > r#type.width().dims() {
+            let mut r#type = r#type.clone();
+            r#type.flatten_struct_union_enum();
+            Cow::Owned(r#type)
+        } else {
+            Cow::Borrowed(r#type)
+        };
         let storage = if is_array {
             r#type.total_array()?
         } else {
@@ -1591,10 +1597,7 @@ impl Variable {
         }
         if let Some(total_width) = self.total_width() {
             let value = fit_width(value, total_width);
-            let signed = match &self.r#type.kind {
-                TypeKind::Enum(x) => x.r#type.signed,
-                _ => self.r#type.signed,
-            };
+            let signed = self.r#type.signed;
 
             if let Some(x) = self.value.get_mut(index) {
                 if let Some((beg, end)) = range {
