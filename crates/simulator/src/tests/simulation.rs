@@ -6352,7 +6352,7 @@ fn signed_cast_evaluates_its_argument_before_widening() {
 }
 
 #[test]
-fn signedness_casts_preserve_fill_literals_and_unknown_sign_bits() {
+fn signedness_casts_size_fill_literals_and_keep_unknown_sign_bits() {
     for width in [8, 80, 130] {
         let code = format!(
             r#"
@@ -6376,12 +6376,80 @@ fn signedness_casts_preserve_fill_literals_and_unknown_sign_bits() {
                 ("sx", "x".repeat(width)),
                 ("sz", "z".repeat(width)),
                 ("ones", "1".repeat(width)),
-                ("ux", "x".repeat(width)),
+                ("ux", format!("{}x", "0".repeat(width - 1))),
                 ("sign_x", format!("{}001", "x".repeat(width - 3))),
             ] {
                 let expected = format!("{width}'b{digits}").parse().unwrap();
                 assert_eq!(sim.get(port), Some(expected), "{port} {width} {config:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn signedness_cast_sizes_a_fill_argument_to_one_bit() {
+    let code = r#"
+    module Top (
+        c: input logic, u: input logic<8>, o: output logic<9, 8>, w: output logic<130>,
+    ) {
+        const K: logic<8> = $unsigned('1);
+        assign o[0] = $unsigned('1);
+        assign o[1] = $signed('1);
+        assign o[2] = $signed('1) + u;
+        assign o[3] = $unsigned('1) + u;
+        assign o[4] = $unsigned(if c ? '1 : '0);
+        assign o[5] = $signed(if c ? '1 : '0);
+        assign o[6] = $unsigned(~'0);
+        assign o[7] = $signed(~(if c ? '0 : '1));
+        assign o[8] = K;
+        assign w = $signed(if c ? '1 : '0);
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("u", Value::new(3, 8, false));
+        for (c, expected) in [
+            (1, [1, 0xff, 4, 4, 1, 0xff, 1, 0xff, 1]),
+            (0, [1, 0xff, 4, 4, 0, 0, 1, 0, 1]),
+        ] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = sim.get("o").unwrap().payload().to_bytes_le();
+            let got: Vec<u8> = got.into_iter().chain([0; 9]).take(9).collect();
+            assert_eq!(got, expected, "c={c} {config:?}");
+            let wide = if c == 1 { "1" } else { "0" }.repeat(130);
+            let wide = format!("130'b{wide}").parse().unwrap();
+            assert_eq!(sim.get("w"), Some(wide), "c={c} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn signed_cast_branches_zero_extend_in_an_unsigned_expression() {
+    let code = r#"
+    module Top (
+        c: input logic, n: input logic<4>, k: input logic<4>, u: input logic<8>,
+        sum: output logic<8>, lit: output logic<8>, signed_sum: output logic<8>,
+        wide: output logic<130>,
+    ) {
+        assign sum = (if c ? $signed(n) : $signed(k)) + u;
+        assign lit = (if c ? $signed(4'hc) : $signed(k)) + u;
+        assign signed_sum = (if c ? $signed(n) : $signed(k)) + $signed(u);
+        assign wide = (if c ? $signed(n) : $signed(k)) + (u as 130);
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        sim.set("n", Value::new(0xe, 4, false));
+        sim.set("k", Value::new(0x9, 4, false));
+        sim.set("u", Value::new(1, 8, false));
+        for (c, expected) in [(1, [0x0f, 0x0d, 0xff]), (0, [0x0a, 0x0a, 0xfa])] {
+            sim.set("c", Value::new(c, 1, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let got = ["sum", "lit", "signed_sum"].map(|p| sim.get(p).unwrap().to_u64());
+            assert_eq!(got, expected.map(Some), "c={c} {config:?}");
+            let wide = Value::new(expected[0], 130, false);
+            assert_eq!(sim.get("wide"), Some(wide), "c={c} {config:?}");
         }
     }
 }
