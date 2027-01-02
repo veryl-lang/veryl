@@ -1,12 +1,13 @@
 use crate::analyzer_error::{ComponentInterfaceMismatchKind, MismatchTypeKind};
 use crate::conv::checker::portability::check_initial_assign_system_function_args;
 use crate::conv::utils::{
-    CaseOperand, TbMethodCallPosition, TypePosition, argument_list, assign_rhs_context_type,
-    build_for_range, build_for_statement, case_patterns, check_assign_clock_domain,
-    eval_array_range_assign, eval_assign_statement, eval_case_target, eval_expr, eval_variable,
-    expand_connect, expand_connect_const, function_call, get_return_str,
-    hoist_component_method_call, single_function_call_factor, switch_condition, tb_method_call,
-    to_hier_assign_destination, try_infer_decl_type, try_infer_var_assign,
+    CaseOperand, SourceSelect, TbMethodCallPosition, TypePosition, argument_list,
+    assign_rhs_context_type, build_for_range, build_for_statement, case_patterns,
+    check_assign_clock_domain, eval_array_range_assign, eval_assign_rhs, eval_assign_statement,
+    eval_case_target, eval_expr, eval_variable, expand_connect, expand_connect_const,
+    function_call, get_return_str, hoist_component_method_call, join_self_reading_elements,
+    single_function_call_factor, switch_condition, tb_method_call, to_hier_assign_destination,
+    try_infer_decl_type, try_infer_var_assign,
 };
 use crate::conv::{Context, Conv};
 use crate::ir::{
@@ -146,7 +147,7 @@ impl Conv<&LetStatement> for ir::StatementBlock {
                 eval_expr(context, Some(r#type.clone()), &value.expression, false)?
             };
 
-            let statements = eval_assign_statement(context, &mut dst, &mut expr, token)?;
+            let statements = eval_assign_statement(context, &mut dst, None, &mut expr, token)?;
             Ok(ir::StatementBlock(statements))
         } else {
             Err(ir_error!(token))
@@ -344,6 +345,7 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                         if let Some(statements) =
                             eval_array_range_assign(context, &dst, &x.assignment.expression, token)?
                         {
+                            let statements = join_self_reading_elements(context, statements, token);
                             return Ok(ir::StatementBlock(statements));
                         }
 
@@ -377,16 +379,31 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             return Ok(ir::StatementBlock(vec![statement]));
                         }
 
+                        let ident = value.expression_identifier.as_ref();
+                        let last = match ident.expression_identifier_list0.last() {
+                            Some(x) => x.expression_identifier_list0_list.len(),
+                            None => ident.expression_identifier_list.len(),
+                        };
+                        let lhs = SourceSelect {
+                            select: dst.1.clone(),
+                            last,
+                        };
                         if let Some(mut dst) = dst.to_assign_destination(context, false) {
                             let mut expr = if let Some(inferred) = inferred {
                                 inferred
                             } else {
                                 let ctx_type = assign_rhs_context_type(context, &dst);
-                                eval_expr(context, Some(ctx_type), &x.assignment.expression, false)?
+                                eval_assign_rhs(context, &dst, ctx_type, &x.assignment.expression)?
                             };
 
-                            let statements =
-                                eval_assign_statement(context, &mut dst, &mut expr, token)?;
+                            let statements = eval_assign_statement(
+                                context,
+                                &mut dst,
+                                Some(lhs),
+                                &mut expr,
+                                token,
+                            )?;
+                            let statements = join_self_reading_elements(context, statements, token);
                             Ok(ir::StatementBlock(statements))
                         } else {
                             // check expression even if dst can't be determined
@@ -421,8 +438,12 @@ impl Conv<&IdentifierStatement> for ir::StatementBlock {
                             } else {
                                 ctx_type.clone()
                             };
-                            let (_, expr) =
-                                eval_expr(context, Some(rhs_ctx), &x.assignment.expression, false)?;
+                            let rhs_ctx = (!op.binary_y_self_determined()).then_some(rhs_ctx);
+                            let rhs = &x.assignment.expression;
+                            let (_, expr) = match rhs_ctx {
+                                Some(rhs_ctx) => eval_assign_rhs(context, &dst, rhs_ctx, rhs)?,
+                                None => eval_expr(context, None, rhs, false)?,
+                            };
 
                             let width = dst.total_width(context);
                             let comptime = Box::new(Comptime::create_unknown(token));

@@ -3023,9 +3023,12 @@ fn diag_find_fail(stmt: &ProtoStatement) -> String {
 }
 
 /// Mirror of `AssignStatement::eval_step`'s `value.select(beg, end)`.
-fn apply_rhs_select(rhs: String, rhs_select: Option<(usize, usize)>) -> Option<String> {
+fn emit_selected_rhs(expr: &ProtoExpression, rhs_select: Option<(usize, usize)>) -> Option<String> {
+    let rhs = emit_expr_root(expr)?;
     match rhs_select {
         None => Some(rhs),
+        // C leaves a shift by the width of the type undefined.
+        Some((_, lo)) if lo >= if expr.width() > 64 { 128 } else { 64 } => Some("0ULL".to_string()),
         Some((hi, lo)) => {
             let nbits = hi.checked_sub(lo)?.checked_add(1)?;
             if nbits >= 64 {
@@ -3985,7 +3988,7 @@ fn emit_event_ff_assign(a: &ProtoAssignStatement, se_from: Option<usize>) -> Opt
     let dst_off = format!("{:#x}", dst_raw);
     let push_value = |value: &str| emit_log_push_in(&log_off, value, nb, None);
     let dwmask = width_mask(a.dst_width);
-    let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+    let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
     // Runtime-indexed bit-slice write into a packed FF (`ff[dyn_idx] <= v`):
     // RMW with a runtime shift = idx*elem_width.  Mirrors the dynamic_select
     // arm of AssignStatement::eval_step.
@@ -4126,7 +4129,7 @@ fn emit_event_ff_assign_dynamic(a: &ProtoAssignDynamicStatement) -> Option<Strin
     if cur_base < 0 || dst_base_raw < 0 {
         return None;
     }
-    let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+    let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
     let idx = emit_index(&a.dst_index_expr)?;
     let max_idx = a.dst_num_elements.saturating_sub(1);
     let dwmask = width_mask(a.dst_width);
@@ -9236,14 +9239,32 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                         expr_context,
                         ..
                     },
-                ) if hi >= lo && !a.dst.is_ff() => Some(ProtoExpression::Variable {
-                    var_offset: *var_offset,
-                    select: Some((hi, lo)),
-                    dynamic_select: None,
-                    width: hi - lo + 1,
-                    var_full_width: *var_full_width,
-                    expr_context: *expr_context,
-                }),
+                ) if hi >= lo && !a.dst.is_ff() => {
+                    // The window reads zero above the variable.
+                    if lo >= *var_full_width {
+                        let width = hi - lo + 1;
+                        let mut a = a.clone();
+                        a.rhs_select = None;
+                        a.expr = ProtoExpression::Value {
+                            value: Value::new(0, width, false),
+                            width,
+                            expr_context: ExpressionContext {
+                                width,
+                                signed: false,
+                            },
+                        };
+                        return emit_stmt_shape(&ProtoStatement::Assign(a));
+                    }
+                    let hi = hi.min(*var_full_width - 1);
+                    Some(ProtoExpression::Variable {
+                        var_offset: *var_offset,
+                        select: Some((hi, lo)),
+                        dynamic_select: None,
+                        width: hi - lo + 1,
+                        var_full_width: *var_full_width,
+                        expr_context: *expr_context,
+                    })
+                }
                 _ => None,
             };
             let eff_expr: &ProtoExpression = folded_expr.as_ref().unwrap_or(&a.expr);
@@ -10099,7 +10120,7 @@ fn emit_stmt_shape(stmt: &ProtoStatement) -> Option<String> {
                 VarOffset::Comb(o) => o,
                 VarOffset::Ff(_) => unreachable!(),
             };
-            let rhs = apply_rhs_select(emit_expr_root(&a.expr)?, a.rhs_select)?;
+            let rhs = emit_selected_rhs(&a.expr, a.rhs_select)?;
             let idx_str = emit_index(&a.dst_index_expr)?;
             let max_idx = a.dst_num_elements.saturating_sub(1);
             let addr = format!(
@@ -11542,8 +11563,11 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
                     _ => true,
                 }
             };
-            let xs = emit_expr_inner(x, operand_needs_clean)?;
-            let ys = emit_expr_inner(y, operand_needs_clean)?;
+            // The result mask cleans only the bits above the result.
+            let needs_clean_operand =
+                |x: &ProtoExpression| operand_needs_clean || x.width() < expr.width();
+            let xs = emit_expr_inner(x, needs_clean_operand(x))?;
+            let ys = emit_expr_inner(y, needs_clean_operand(y))?;
             // The guards repeat the count or divisor, and a narrow left shift's
             // value; inline repeats compound per nesting level.
             let scalar = x.width() <= 128 && y.width() <= 128;
@@ -12278,9 +12302,10 @@ fn emit_expr_inner(expr: &ProtoExpression, needs_clean: bool) -> Option<String> 
             }
             // A branch narrow enough for the scalar emitter can still need
             // the wide pipeline for a >128-bit intermediate.
-            let t = emit_expr_inner(true_expr, needs_clean)
+            let arm_needs_clean = |x: &ProtoExpression| needs_clean || x.width() < *width;
+            let t = emit_expr_inner(true_expr, arm_needs_clean(true_expr))
                 .or_else(|| emit_scalar_via_wide(true_expr))?;
-            let f = emit_expr_inner(false_expr, needs_clean)
+            let f = emit_expr_inner(false_expr, arm_needs_clean(false_expr))
                 .or_else(|| emit_scalar_via_wide(false_expr))?;
             Some(format!("(({}) ? ({}) : ({}))", wrap_expect(&c), t, f))
         }

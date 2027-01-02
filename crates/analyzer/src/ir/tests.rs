@@ -925,7 +925,7 @@ fn const_function_ternary_untaken_arm_out_of_range() {
   const var0[0](T): logic<8> = 8'h03;
   const var0[1](T): logic<8> = 8'h05;
   var var2(pick.return): logic<8> = 8'h05;
-  input var3(pick.w): bit<32> = 32'sh00000001;
+  input var3(pick.w): bit<32> = 32'h00000001;
   const var4(A): logic<8> = 8'h28;
   const var5(B): logic<8> = 8'h05;
   func var1(pick) -> var2 {
@@ -956,7 +956,7 @@ fn const_function_ternary_untaken_arm_sizes_result() {
   const var0[0](T): logic<16> = 16'h0003;
   const var0[1](T): logic<16> = 16'h0005;
   var var2(pick.return): logic<24> = 24'h020001;
-  input var3(pick.w): bit<32> = 32'sh00000002;
+  input var3(pick.w): bit<32> = 32'h00000002;
   const var4(A): logic<24> = 24'h020001;
   func var1(pick) -> var2 {
     var2 = {8'h02, ((var3 <: 32'sh00000002) ? var0[var3] : 8'h01)};
@@ -1379,9 +1379,9 @@ fn function() {
 
     let exp = r#"module ModuleA {
   var var1(Pkg.func_b.return): bit<32> = 32'h00000010;
-  input var2(Pkg.func_b.b): bit<32> = 32'sh00000008;
+  input var2(Pkg.func_b.b): bit<32> = 32'h00000008;
   var var4(Pkg.func_a.return): bit<32> = 32'h00000010;
-  input var5(Pkg.func_a.a): bit<32> = 32'sh00000008;
+  input var5(Pkg.func_a.a): bit<32> = 32'h00000008;
   const var6(A): bit<32> = 32'h00000010;
   func var0(Pkg.func_b) -> var1 {
     var1 = var3(a: var2);
@@ -1560,7 +1560,7 @@ fn function() {
 
     let exp = r#"module ModuleA {
   var var1(f.return): bit<32> = 32'h00000002;
-  input var2(f.a): bit<32> = 32'sh00000003;
+  input var2(f.a): bit<32> = 32'h00000003;
   var var3(f.b): bit<32> = 32'h00000002;
   const var4(A): bit<32> = 32'h00000000;
   const var5(B): bit<32> = 32'h00000001;
