@@ -398,3 +398,71 @@ fn flattened_members_retain_interface_origins() {
     assert!(!top.variables.values().any(|v| v.path.to_string() == "p.y"));
     assert!(member("generated._data").origin.is_none());
 }
+
+#[test]
+fn module_ports_exclude_function_parameters() {
+    let ir = analyze_connection_ir(
+        r#"
+        package P {
+            function inv(v: input logic) -> logic { return ~v; }
+        }
+        interface Bus {
+            var req: logic;
+            var ack: logic;
+            modport target { req: input, ack: output, }
+        }
+        module Top (a: input logic, bus: modport Bus::target[2], y: output logic) {
+            function update(v: input logic, o: output logic, io: inout logic) {
+                o = v;
+                io ^= v;
+            }
+            function respond(b: modport Bus::target) {
+                b.ack = P::inv(b.req);
+            }
+            always_comb {
+                y = a;
+                update(bus[0].req, bus[0].ack, y);
+                respond(bus[1]);
+            }
+        }
+        "#,
+    );
+    let Component::Module(module) = &ir.components[0] else {
+        panic!("expected module");
+    };
+    let mut ports: Vec<_> = module.ports.keys().map(ToString::to_string).collect();
+    ports.sort();
+    assert_eq!(ports, ["a", "bus.ack", "bus.req", "y"]);
+}
+
+#[test]
+fn proto_module_ports_exclude_function_parameters() {
+    let ir = analyze_connection_ir(
+        r#"
+        package P {
+            function size(n: input u32) -> u32 { return n; }
+        }
+        interface Bus {
+            var req: logic;
+            modport target { req: input, }
+        }
+        proto module Contract (bus: modport Bus::target[P::size(2)], y: output logic);
+        module Top::<M: Contract> (bus: modport Bus::target[2], y: output logic) {
+            inst u: M (bus, y);
+        }
+        "#,
+    );
+    let Component::Module(top) = &ir.components[0] else {
+        panic!("expected module");
+    };
+    let Declaration::Inst(inst) = &top.declarations[0] else {
+        panic!("expected instance");
+    };
+    let Component::Module(proto) = inst.component.as_ref() else {
+        panic!("expected proto module");
+    };
+    assert_eq!(proto.ports.len(), 2);
+    assert!(proto.ports.contains_key(&"bus.req".parse().unwrap()));
+    let y = proto.ports[&"y".parse().unwrap()];
+    assert_eq!(proto.variables[&y].affiliation, Affiliation::ProtoModule);
+}

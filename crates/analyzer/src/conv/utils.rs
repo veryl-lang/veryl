@@ -15,6 +15,7 @@ use crate::conv::package_const::PackageConstUse;
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent, UnitRecord};
 use crate::conv::{Context, Conv};
 use crate::definition_table::{self, Definition, DefinitionId};
+use crate::ir::peel::expr_reads;
 use crate::ir::{
     self, Arguments, Comptime, FuncPath, FuncProto, IrResult, Op, PartSelectPath, QueueOp,
     RuntimeArgOp, Shape, ShapeRef, Signature, SystemFunctionInput, TbMethod, TbMethodCall,
@@ -197,6 +198,29 @@ pub fn eval_expr(
     expr: &Expression,
     allow_anonymous: bool,
 ) -> IrResult<(Comptime, ir::Expression)> {
+    let width = dst_type.as_ref().and_then(|x| x.total_width());
+    eval_expr_with_width(context, dst_type, width, expr, allow_anonymous)
+}
+
+/// IEEE 1800 sizes an assignment RHS against the bits written. `dst_type` is
+/// only what it is checked against, and may be the type of the whole variable.
+pub fn eval_assign_rhs(
+    context: &mut Context,
+    dst: &ir::AssignDestination,
+    dst_type: ir::Type,
+    expr: &Expression,
+) -> IrResult<(Comptime, ir::Expression)> {
+    let width = dst.total_width(context).or_else(|| dst_type.total_width());
+    eval_expr_with_width(context, Some(dst_type), width, expr, false)
+}
+
+fn eval_expr_with_width(
+    context: &mut Context,
+    dst_type: Option<ir::Type>,
+    width: Option<usize>,
+    expr: &Expression,
+    allow_anonymous: bool,
+) -> IrResult<(Comptime, ir::Expression)> {
     let token: TokenRange = expr.into();
     let expr: IrResult<ir::Expression> = Conv::conv(context, expr);
 
@@ -204,7 +228,7 @@ pub fn eval_expr(
         check_anonymous(context, &expr, allow_anonymous, token);
 
         let mut comptime = if let Some(dst_type) = dst_type {
-            let mut comptime = expr.eval_comptime(context, dst_type.total_width()).clone();
+            let mut comptime = expr.eval_comptime(context, width).clone();
 
             check_compatibility(context, &dst_type, &comptime, &token);
             if !matches!(context.inst_port_kind, Some(VarKind::Output)) {
@@ -764,9 +788,222 @@ pub fn check_assign_clock_domain(
     }
 }
 
+/// The select of a left side as written, which an `AssignDestination` rebases
+/// onto the whole variable.
+pub struct SourceSelect {
+    pub select: VarSelect,
+    /// How many of its coordinates follow the last identifier.
+    pub last: usize,
+}
+
+/// The packed dimensions, and the width of one element, that an array literal
+/// assigned to `dst` fills.
+fn packed_literal_shape(
+    context: &mut Context,
+    lhs: Option<SourceSelect>,
+    dst: &ir::AssignDestination,
+) -> Option<(Shape, usize)> {
+    let last = lhs.as_ref().map_or(0, |x| x.last);
+    let VarSelect(coordinates, range, _) = lhs.map(|x| x.select).unwrap_or_default();
+    let (r#type, selected) = match &dst.comptime.part_select {
+        // A member has no unpacked dimensions.
+        Some(x) => (&x.part_select.last()?.r#type, last),
+        // An unpacked range is already expanded, and leaves no packed select.
+        None => (
+            &dst.comptime.r#type,
+            coordinates.len().saturating_sub(dst.index.dimension()),
+        ),
+    };
+    let mut shape = r#type.width().as_slice().get(selected..)?.to_vec();
+
+    if let Some((op, mut end)) = range {
+        let mut const_size = |x: &mut ir::Expression| {
+            let is_const = x.eval_comptime(context, None).is_const;
+            let value = x.eval_value(context).filter(|x| is_const && !x.is_xz())?;
+            value.to_usize_saturating()
+        };
+        let end = const_size(&mut end)?;
+        let len = if matches!(op, ir::VarSelectOp::Colon) {
+            let beg = const_size(&mut coordinates.last()?.clone())?;
+            beg.checked_sub(end)? + 1
+        } else {
+            end
+        };
+        shape.insert(0, Some(len));
+    }
+
+    Some((Shape::new(shape), r#type.kind.width().unwrap_or(1)))
+}
+
+/// Join the packed elements of each unpacked element into one value, so that
+/// the whole RHS is read before any of them is written.
+fn join_packed_elements(
+    context: &mut Context,
+    exprs: Vec<ArrayLiteralExpression>,
+    shape: &ShapeRef,
+    kind_width: usize,
+    token: TokenRange,
+) -> Option<Vec<ArrayLiteralExpression>> {
+    if exprs.iter().all(|x| x.select.is_empty()) {
+        return Some(exprs);
+    }
+    let mut ret: Vec<ArrayLiteralExpression> = vec![];
+    for x in exprs {
+        let element: &ShapeRef = shape.as_slice().get(x.select.len()..)?.into();
+        let width = element.total()?.checked_mul(kind_width)?;
+        let item = sized_item(x.expr, width, token);
+        if let Some(last) = ret.last_mut()
+            && last.index == x.index
+            && let ir::Expression::Concatenation(items, _) = &mut last.expr
+        {
+            items.push((item, None));
+        } else {
+            let comptime = Box::new(Comptime::create_unknown(token));
+            ret.push(ArrayLiteralExpression {
+                index: x.index,
+                select: vec![],
+                expr: ir::Expression::Concatenation(vec![(item, None)], comptime),
+            });
+        }
+    }
+    for x in &mut ret {
+        context.without_errors(|context| {
+            x.expr.eval_comptime(context, None);
+        });
+    }
+    Some(ret)
+}
+
+/// `statements` are the elements of one array literal assigned in a procedural
+/// block. If one reads the variable they write, make them one statement, which
+/// reads the whole literal before it writes.
+pub fn join_self_reading_elements(
+    context: &mut Context,
+    statements: Vec<ir::Statement>,
+    token: TokenRange,
+) -> Vec<ir::Statement> {
+    if statements.len() < 2 {
+        return statements;
+    }
+    // A register takes its new value after every read already. A variable
+    // declared in the block may not be one.
+    if context.is_affiliated(Affiliation::AlwaysFf)
+        && let Some(ir::Statement::Assign(x)) = statements.first()
+        && let Some(dst) = x.dst.first()
+        && context
+            .variables
+            .get(&dst.id)
+            .is_none_or(|x| x.affiliation != Affiliation::AlwaysFf)
+    {
+        return statements;
+    }
+    let reads_destination = statements[1..].iter().any(|x| {
+        let ir::Statement::Assign(x) = x else {
+            return false;
+        };
+        let mut found = false;
+        expr_reads(&x.expr, &mut |id| {
+            found |= x.dst.iter().any(|dst| dst.id == id);
+        });
+        found
+    });
+    if !reads_destination {
+        return statements;
+    }
+    let mut dsts = vec![];
+    let mut items = vec![];
+    let mut width = 0;
+    for x in &statements {
+        let Some(stores) = element_stores(x) else {
+            return statements;
+        };
+        for (dst, expr) in stores {
+            let Some(x) = dst.total_width(context) else {
+                return statements;
+            };
+            width += x;
+            dsts.push(dst);
+            items.push((sized_item(expr, x, token), None));
+        }
+    }
+    let comptime = Box::new(Comptime::create_unknown(token));
+    let mut expr = ir::Expression::Concatenation(items, comptime);
+    context.without_errors(|context| {
+        expr.eval_comptime(context, None);
+    });
+    vec![ir::Statement::Assign(ir::AssignStatement {
+        hier_dst: None,
+        dst: dsts,
+        width: Some(width),
+        expr,
+        token,
+    })]
+}
+
+/// The store to each element that an assignment to an element or to a row of
+/// them makes. `None` if they cannot be told apart.
+fn element_stores(x: &ir::Statement) -> Option<Vec<(ir::AssignDestination, ir::Expression)>> {
+    let ir::Statement::Assign(x) = x else {
+        return None;
+    };
+    let [dst] = x.dst.as_slice() else {
+        return None;
+    };
+    let r#type = &dst.comptime.r#type;
+    if r#type.is_string() {
+        return None;
+    }
+    if r#type.array.is_empty() {
+        return Some(vec![(dst.clone(), x.expr.clone())]);
+    }
+    let ir::Expression::Term(factor) = &x.expr else {
+        return None;
+    };
+    let ir::Factor::Variable(id, index, select, comptime) = factor.as_ref() else {
+        return None;
+    };
+    if comptime.r#type.array != r#type.array {
+        return None;
+    }
+    let count = r#type.total_array()?;
+    let stores = (0..count).map(|i| {
+        let at = ir::VarIndex::from_index(i, &r#type.array);
+        let mut dst = dst.clone();
+        dst.index.append(&at);
+        dst.comptime.r#type.array = Shape::default();
+        let mut index = index.clone();
+        index.append(&at);
+        let mut comptime = comptime.clone();
+        comptime.r#type.array = Shape::default();
+        let factor = ir::Factor::Variable(*id, index, select.clone(), comptime);
+        (dst, ir::Expression::Term(Box::new(factor)))
+    });
+    Some(stores.collect())
+}
+
+/// `expr` as one item of a concatenation, `width` bits wide.
+fn sized_item(expr: ir::Expression, width: usize, token: TokenRange) -> ir::Expression {
+    let width = ir::Expression::create_value(Value::new(width as u64, 32, false), token);
+    let comptime = Box::new(Comptime::create_unknown(expr.token_range()));
+    ir::Expression::Binary(Box::new(expr), Op::As, Box::new(width), comptime)
+}
+
+/// Whether the select of `dst` is a constant range over every bit of the
+/// variable.
+fn covers_variable(context: &mut Context, dst: &ir::AssignDestination) -> bool {
+    let r#type = &dst.comptime.r#type;
+    dst.select.is_range()
+        && dst.select.is_const_with_range()
+        && r#type.total_width().is_some_and(|width| {
+            dst.select.eval_value(context, r#type, false) == Some((width.wrapping_sub(1), 0))
+        })
+}
+
+/// `lhs` is the source of `dst`, if `dst` can have a select.
 pub fn eval_assign_statement(
     context: &mut Context,
     dst: &mut ir::AssignDestination,
+    lhs: Option<SourceSelect>,
     expr: &mut (ir::Comptime, ir::Expression),
     token: TokenRange,
 ) -> IrResult<Vec<ir::Statement>> {
@@ -777,29 +1014,62 @@ pub fn eval_assign_statement(
     let width = dst.total_width(context);
     let mut ret = vec![];
 
-    // A literal assigned to a packed element (`n[1] = '{..}`) fills that
-    // element, so it is shaped by the dimensions after the select.
-    let full_width = dst.comptime.r#type.width();
-    let preselected = dst.select.dimension();
-    let preselected = if dst.select.is_range() || preselected >= full_width.dims() {
-        0
-    } else {
-        preselected
+    let literal_len = match expr {
+        ir::Expression::ArrayLiteral(x, _) => Some(x.len()),
+        _ => None,
     };
-    let element_width: &ShapeRef = full_width[preselected..].into();
-    let array_exprs = eval_array_literal(
+    if literal_len.is_some() && dst.comptime.part_select.is_none() && covers_variable(context, dst)
+    {
+        dst.select = VarSelect::default();
+    }
+
+    // The bits of a range or of a struct leave no place in `dst` for the
+    // select of each element.
+    let full_width = dst.comptime.r#type.width();
+    let join = literal_len.is_some()
+        && (dst.select.is_range()
+            || dst.comptime.part_select.is_some()
+            || dst.comptime.r#type.is_struct_union());
+    let (shape, kind_width) = if join {
+        packed_literal_shape(context, lhs, dst).ok_or_else(|| ir_error!(token))?
+    } else {
+        // A literal assigned to a packed element (`n[1] = '{..}`) fills that
+        // element, so it is shaped by the dimensions after the select.
+        let rest = full_width.as_slice().get(dst.select.dimension()..);
+        let rest = rest.unwrap_or_default();
+        if let Some(actual) = literal_len
+            && rest.is_empty()
+            && !dst.select.is_empty()
+            && dst.comptime.r#type.array.is_empty()
+        {
+            let kind = MismatchTypeKind::ArrayDimension {
+                expected: 0,
+                actual,
+            };
+            context.insert_error(AnalyzerError::mismatch_type(kind, &token));
+            return Err(ir_error!(token));
+        }
+        (
+            Shape::new(rest.to_vec()),
+            dst.comptime.r#type.kind.width().unwrap_or(1),
+        )
+    };
+    let mut array_exprs = eval_array_literal(
         context,
         Some(&dst.comptime.r#type.array),
-        Some(element_width),
-        dst.comptime.r#type.kind.width().unwrap_or(1),
+        Some(&shape),
+        kind_width,
         expr,
     )?;
+    if join && let Some(exprs) = array_exprs {
+        let joined = join_packed_elements(context, exprs, &shape, kind_width, token);
+        array_exprs = Some(joined.ok_or_else(|| ir_error!(token))?);
+    }
     if let Some(exprs) = array_exprs {
         for mut expr in exprs {
             check_reset_non_elaborative(context, &mut expr.expr);
 
             let index = expr.to_var_index();
-            let select = expr.to_var_select();
 
             let mut dst = dst.clone();
             dst.index.append(&index);
@@ -807,10 +1077,8 @@ pub fn eval_assign_statement(
             // dimensions not consumed by this lowering; explicit LHS indices
             // have already been removed from the destination type.
             dst.comptime.r#type.array.drain(0..index.dimension());
-            if preselected == 0 {
-                dst.select = select;
-            } else {
-                dst.select.append(select);
+            if !join {
+                dst.select.append(expr.to_var_select());
             }
 
             let statement = ir::Statement::Assign(ir::AssignStatement {
@@ -838,10 +1106,9 @@ pub fn eval_assign_statement(
     Ok(ret)
 }
 
-/// IEEE 1800 sizes an assignment RHS against the LHS *select*, not the whole
-/// variable.  Only observable when the RHS is no wider than the select, since
-/// the context is the max of the two: with an 8-bit `y`, `x[7:0] = (y << 4)
-/// >> 4` is 0x0d at 8 bits and 0xcd at a 32-bit `x`'s width.
+/// The type an assignment RHS is checked against, narrowed to the select where
+/// the type allows it so that diagnostics name the selected width.
+/// `eval_assign_rhs` decides the width the RHS is evaluated at.
 pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestination) -> ir::Type {
     let mut full = dst.comptime.r#type.clone();
     if dst.comptime.part_select.is_some() {
@@ -850,7 +1117,7 @@ pub fn assign_rhs_context_type(context: &mut Context, dst: &ir::AssignDestinatio
         }
         // A member destination carries the whole variable's type. It must not
         // be checked as a whole struct having clock/reset members, so it is
-        // flattened, which keeps the width of the RHS context.
+        // flattened.
         if full.has_clock_reset_member() {
             full.flatten_struct_union_enum();
         }
@@ -982,7 +1249,9 @@ pub fn eval_array_range_assign(
     let mut statements = vec![];
     for (mut dst, sub_expr) in dsts.into_iter().zip(outer) {
         let mut expr = (rhs_comptime.clone(), sub_expr);
-        statements.extend(eval_assign_statement(context, &mut dst, &mut expr, token)?);
+        statements.extend(eval_assign_statement(
+            context, &mut dst, None, &mut expr, token,
+        )?);
     }
     Ok(Some(statements))
 }
@@ -1656,6 +1925,11 @@ pub fn eval_type(
             match &symbol.found.kind {
                 SymbolKind::Struct(x) => {
                     context.push_generic_map(map.clone());
+                    if !context.push_visiting(symbol.found.id) {
+                        // type_dag reports the cycle.
+                        context.pop_generic_map();
+                        return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                    }
 
                     let members = context.block(|c| {
                         let mut members = vec![];
@@ -1680,6 +1954,7 @@ pub fn eval_type(
                         Ok(members)
                     });
 
+                    context.pop_visiting();
                     context.pop_generic_map();
 
                     ir::TypeKind::Struct(Arc::new(ir::TypeKindStruct {
@@ -1689,6 +1964,11 @@ pub fn eval_type(
                 }
                 SymbolKind::Union(x) => {
                     context.push_generic_map(map.clone());
+                    if !context.push_visiting(symbol.found.id) {
+                        // type_dag reports the cycle.
+                        context.pop_generic_map();
+                        return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                    }
 
                     let members = context.block(|c| {
                         let mut members = vec![];
@@ -1717,6 +1997,7 @@ pub fn eval_type(
                         Ok(members)
                     });
 
+                    context.pop_visiting();
                     context.pop_generic_map();
 
                     ir::TypeKind::Union(Arc::new(ir::TypeKindUnion {
@@ -1727,6 +2008,11 @@ pub fn eval_type(
                 SymbolKind::Enum(x) => {
                     let r#type = if let Some(enum_type) = &x.r#type {
                         context.push_generic_map(map.clone());
+                        if !context.push_visiting(symbol.found.id) {
+                            // type_dag reports the cycle.
+                            context.pop_generic_map();
+                            return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                        }
 
                         let mut ret =
                             context.block(|c| enum_type.to_ir_type(c, TypePosition::Enum));
@@ -1737,6 +2023,7 @@ pub fn eval_type(
                             }
                         }
 
+                        context.pop_visiting();
                         context.pop_generic_map();
 
                         ret?
@@ -1761,15 +2048,18 @@ pub fn eval_type(
                     ir::TypeKind::Modport(sig.into(), symbol.found.token.text)
                 }
                 SymbolKind::TypeDef(x) if !x.is_proto => {
-                    if let Some(ty) = &x.r#type
-                        && context.push_typedef_visiting(symbol.found.id)
-                    {
+                    if let Some(ty) = &x.r#type {
                         context.push_generic_map(map.clone());
+                        if !context.push_visiting(symbol.found.id) {
+                            // type_dag reports the cycle.
+                            context.pop_generic_map();
+                            return Ok(ir::Type::new(ir::TypeKind::Unknown));
+                        }
 
                         let r#type = context.block(|c| ty.to_ir_type(c, TypePosition::TypeDef));
 
+                        context.pop_visiting();
                         context.pop_generic_map();
-                        context.pop_typedef_visiting();
 
                         let mut r#type = r#type?;
 
@@ -1779,8 +2069,6 @@ pub fn eval_type(
 
                         r#type.kind
                     } else {
-                        // Cyclic typedef chain (type_dag already reports it);
-                        // stop expanding instead of recursing forever.
                         ir::TypeKind::Unknown
                     }
                 }

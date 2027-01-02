@@ -16,6 +16,7 @@
 
 use crate::HashMap;
 use crate::HashSet;
+use crate::ir::clock_reach::ClockReach;
 use crate::ir::expression::ProtoExpression;
 use crate::ir::statement::ProtoStatement;
 use crate::ir::variable::VarOffset;
@@ -30,7 +31,7 @@ pub struct DerivedClock {
     pub current_offset: VarOffset,
     /// Always 1 for a clock; carried for the `read_native_value` ABI.
     pub native_bytes: usize,
-    /// The comb closure reaches a master input clock (`gclk = clk & en`):
+    /// Follows a master input clock through the comb (`gclk = clk & en`):
     /// fires pre-commit with the master edge (ICG semantics) instead of
     /// in the post-commit loop.  See `step_with_derived_clocks`.
     pub master_gated: bool,
@@ -67,9 +68,8 @@ pub struct DerivedClockSchedule {
     pub clocks: Vec<DerivedClock>,
     pub resets: Vec<DerivedReset>,
     /// Input clocks toggled 0→1 in `step()` so gated-clock expressions
-    /// see a rising edge.  Boundary inputs of the dependency closure
-    /// that match a top-module clock-typed variable — either an input
-    /// port or a testbench `$tb::clock_gen` inst output.
+    /// see a rising edge: those a derived clock follows, each either an
+    /// input port or a testbench `$tb::clock_gen` inst output.
     pub master_input_clocks: SmallVec<VarId, 4>,
     /// `(copy, source)` for a derived clock that only copies another clock:
     /// its flops fire on the source's event, sampling the same values.
@@ -196,19 +196,16 @@ pub fn build_schedule(
         source.is_none()
     });
 
-    let master_input_clocks = mark_master_gated(
-        &mut clocks,
-        pre_jit_stmts,
-        &output_to_writer,
-        input_clock_offsets,
-    );
-    let resets_read_master = reads_master(
-        resets.iter().map(|r| r.current_offset),
-        &master_input_clocks,
-        pre_jit_stmts,
-        &output_to_writer,
-        input_clock_offsets,
-    );
+    let (master_input_clocks, resets_read_master) =
+        if clocks.iter().any(|c| !c.current_offset.is_ff()) {
+            let reach = reach_of(pre_jit_stmts, &output_to_writer, input_clock_offsets);
+            let masters = mark_master_gated(&mut clocks, &reach);
+            let mut of_resets = resets.iter().flat_map(|r| reach.of(r.current_offset));
+            let read = of_resets.any(|m| masters.contains(&m));
+            (masters, read)
+        } else {
+            Default::default()
+        };
 
     DerivedClockSchedule {
         clocks,
@@ -218,45 +215,6 @@ pub fn build_schedule(
         resets_read_master,
         reset_aliases: Vec::new(),
     }
-}
-
-/// Whether the comb closure of any of `offsets` reads one of `masters`.
-fn reads_master(
-    offsets: impl Iterator<Item = VarOffset>,
-    masters: &[VarId],
-    pre_jit_stmts: &[ProtoStatement],
-    output_to_writer: &HashMap<VarOffset, Writers>,
-    input_clock_offsets: &HashMap<VarOffset, VarId>,
-) -> bool {
-    let mut probes: Vec<DerivedClock> = offsets
-        .filter(|o| !o.is_ff())
-        .map(|current_offset| DerivedClock {
-            var_id: VarId::default(),
-            current_offset,
-            native_bytes: 1,
-            master_gated: false,
-            negedge: false,
-        })
-        .collect();
-    if probes.is_empty() || masters.is_empty() {
-        return false;
-    }
-    // A reset that copies a master resolves to the master's own offset.
-    if probes.iter().any(|p| {
-        input_clock_offsets
-            .get(&p.current_offset)
-            .is_some_and(|v| masters.contains(v))
-    }) {
-        return true;
-    }
-    mark_master_gated(
-        &mut probes,
-        pre_jit_stmts,
-        output_to_writer,
-        input_clock_offsets,
-    )
-    .iter()
-    .any(|m| masters.contains(m))
 }
 
 /// A hierarchy cell `(partition, cell)` the cone writes into.
@@ -308,8 +266,6 @@ pub(crate) fn master_cone(
         let mut ins = Vec::new();
         let mut outs = Vec::new();
         s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-        ins.retain(|o| !o.is_ff());
-        outs.retain(|o| !o.is_ff());
         io.push((ins, outs));
     };
     for s in pre_jit_stmts {
@@ -569,104 +525,26 @@ fn one_bit_variable(e: &ProtoExpression) -> Option<VarOffset> {
     }
 }
 
-/// Sets `master_gated` on each comb clock whose comb closure reads a master
-/// input clock, and returns the masters some gated clock's closure reads.  A
-/// master is an input clock offset no statement writes; FF reads end the
-/// closure.  The clocks' closures overlap heavily, so each walk visits a
-/// statement once for all of them.
-fn mark_master_gated(
-    clocks: &mut [DerivedClock],
+/// Where the input clocks no statement writes reach.
+fn reach_of(
     pre_jit_stmts: &[ProtoStatement],
     output_to_writer: &HashMap<VarOffset, Writers>,
     input_clock_offsets: &HashMap<VarOffset, VarId>,
-) -> SmallVec<VarId, 4> {
-    let comb_writers = |clk: &DerivedClock| -> &[usize] {
-        if clk.current_offset.is_ff() {
-            return &[];
-        }
-        output_to_writer
-            .get(&clk.current_offset)
-            .map_or(&[][..], |w| w.as_slice())
-    };
+) -> ClockReach {
+    let masters = input_clock_offsets.iter().map(|(o, v)| (*o, *v));
+    let masters = masters.filter(|(o, _)| !output_to_writer.contains_key(o));
+    ClockReach::new(pre_jit_stmts, masters.collect())
+}
 
-    // The union of the closures, with each member's comb reads.
-    let mut reads: HashMap<usize, Vec<VarOffset>> = HashMap::default();
-    let mut stack: Vec<usize> = clocks.iter().flat_map(comb_writers).copied().collect();
-    let mut scratch_out: Vec<VarOffset> = Vec::new();
-    while let Some(i) = stack.pop() {
-        if reads.contains_key(&i) {
-            continue;
-        }
-        let Some(stmt) = pre_jit_stmts.get(i) else {
-            continue;
-        };
-        let mut ins: Vec<VarOffset> = Vec::new();
-        scratch_out.clear();
-        stmt.gather_variable_offsets(&mut ins, &mut scratch_out);
-        ins.retain(|o| !o.is_ff());
-        ins.sort_unstable_by_key(|o| o.raw());
-        ins.dedup();
-        for off in &ins {
-            if let Some(writers) = output_to_writer.get(off) {
-                stack.extend(writers.iter().filter(|w| !reads.contains_key(w)));
-            }
-        }
-        reads.insert(i, ins);
-    }
-
-    // Forward from the members reading a master, along the closure's edges.
-    let mut readers: HashMap<usize, Vec<usize>> = HashMap::default();
-    let mut reached: HashSet<usize> = HashSet::default();
-    let mut work: Vec<usize> = Vec::new();
-    for (&i, ins) in &reads {
-        for off in ins {
-            match output_to_writer.get(off) {
-                Some(writers) => {
-                    for &w in writers {
-                        readers.entry(w).or_default().push(i);
-                    }
-                }
-                None => {
-                    if input_clock_offsets.contains_key(off) && reached.insert(i) {
-                        work.push(i);
-                    }
-                }
-            }
-        }
-    }
-    while let Some(w) = work.pop() {
-        for &r in readers.get(&w).map_or(&[][..], |r| r.as_slice()) {
-            if reached.insert(r) {
-                work.push(r);
-            }
-        }
-    }
-
-    let mut stack: Vec<usize> = Vec::new();
-    for clk in clocks.iter_mut() {
-        let writers = comb_writers(clk);
-        if writers.iter().any(|w| reached.contains(w)) {
-            clk.master_gated = true;
-            stack.extend_from_slice(writers);
-        }
-    }
-    // The masters the gated clocks' closures read.
-    let mut seen: HashSet<usize> = HashSet::default();
+/// Sets `master_gated` on each comb clock that follows a master input clock,
+/// and returns the masters some clock follows.
+fn mark_master_gated(clocks: &mut [DerivedClock], reach: &ClockReach) -> SmallVec<VarId, 4> {
     let mut found: SmallVec<VarId, 4> = SmallVec::new();
-    while let Some(i) = stack.pop() {
-        if !seen.insert(i) {
-            continue;
-        }
-        for off in reads.get(&i).map_or(&[][..], |r| r.as_slice()) {
-            match output_to_writer.get(off) {
-                Some(writers) => stack.extend(writers.iter().filter(|w| !seen.contains(w))),
-                None => {
-                    if let Some(&vid) = input_clock_offsets.get(off)
-                        && !found.contains(&vid)
-                    {
-                        found.push(vid);
-                    }
-                }
+    for clk in clocks {
+        for master in reach.of(clk.current_offset) {
+            clk.master_gated = true;
+            if !found.contains(&master) {
+                found.push(master);
             }
         }
     }
@@ -740,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_is_master_gated_when_its_closure_reads_an_undriven_input_clock() {
+    fn a_clock_is_master_gated_when_it_follows_an_undriven_input_clock() {
         // Input clocks at 0 and 8, but 8 is driven, so only 0 is a master.
         // 40 reaches it through 32, 56 through 40, and 48 not at all.
         let stmts = vec![
@@ -764,8 +642,8 @@ mod tests {
         .into_iter()
         .collect();
         let mut clocks = vec![comb_clock(10, 40), comb_clock(11, 48), comb_clock(12, 56)];
-        let masters =
-            mark_master_gated(&mut clocks, &stmts, &output_to_writer, &input_clock_offsets);
+        let reach = reach_of(&stmts, &output_to_writer, &input_clock_offsets);
+        let masters = mark_master_gated(&mut clocks, &reach);
         let gated: Vec<bool> = clocks.iter().map(|c| c.master_gated).collect();
         assert_eq!(gated, [true, false, true]);
         assert_eq!(masters.as_slice(), [VarId::from_raw(1)]);
@@ -813,16 +691,8 @@ mod tests {
             [(VarOffset::Comb(0), VarId::from_raw(1))]
                 .into_iter()
                 .collect();
-        let masters = [VarId::from_raw(1)];
-        let reads = |o: isize| {
-            reads_master(
-                std::iter::once(VarOffset::Comb(o)),
-                &masters,
-                &stmts,
-                &output_to_writer,
-                &input_clock_offsets,
-            )
-        };
+        let reach = reach_of(&stmts, &output_to_writer, &input_clock_offsets);
+        let reads = |o| reach.of(VarOffset::Comb(o)).eq([VarId::from_raw(1)]);
         assert!(reads(24));
         assert!(!reads(32));
         // A reset copied from the master is the master itself.

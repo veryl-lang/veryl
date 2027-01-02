@@ -303,6 +303,16 @@ pub(super) fn build_condition(
     context: &mut CraneliftContext,
     builder: &mut FunctionBuilder,
 ) -> Option<CraneliftValue> {
+    Some(condition_bits(cond, context, builder)?.0)
+}
+
+/// Keep the mask for conditional expressions, which distinguish an
+/// indeterminate selector from a definite zero. Statements need only truth.
+fn condition_bits(
+    cond: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
     let (payload, mask_xz) = cond.build_binary(context, builder)?;
     if returns_wide_pointer(cond) {
         let width = cond.materialized_width();
@@ -322,14 +332,60 @@ pub(super) fn build_condition(
             }
             None => payload,
         };
-        return Some(emit_wide_is_nonzero(context, builder, known, nb));
+        return Some((emit_wide_is_nonzero(context, builder, known, nb), mask_xz));
     }
     let known = match mask_xz {
         Some(mask_xz) => builder.ins().band_not(payload, mask_xz),
         None => payload,
     };
     let wide = builder.func.dfg.value_type(known) == I128;
-    Some(icmp_const(builder, IntCC::NotEqual, known, 0, wide))
+    Some((
+        icmp_const(builder, IntCC::NotEqual, known, 0, wide),
+        mask_xz,
+    ))
+}
+
+fn ternary_condition(
+    cond: &ProtoExpression,
+    context: &mut CraneliftContext,
+    builder: &mut FunctionBuilder,
+) -> Option<(CraneliftValue, Option<CraneliftValue>)> {
+    let (known_one, mask) = condition_bits(cond, context, builder)?;
+    let ambiguous = wide_any_xz(
+        context,
+        builder,
+        mask,
+        None,
+        returns_wide_pointer(cond),
+        false,
+        cond.materialized_width(),
+        0,
+    )
+    .map(|xz| builder.ins().band_not(xz, known_one));
+    Some((known_one, ambiguous))
+}
+
+/// Select one scalar or one word of a wide result. On an ambiguous
+/// condition only matching known bits survive (as in Value::conditional).
+fn select_ternary(
+    builder: &mut FunctionBuilder,
+    (known_one, ambiguous): (CraneliftValue, Option<CraneliftValue>),
+    (t, tm): (CraneliftValue, CraneliftValue),
+    (f, fm): (CraneliftValue, CraneliftValue),
+) -> (CraneliftValue, CraneliftValue) {
+    let payload = builder.ins().select(known_one, t, f);
+    let mask = builder.ins().select(known_one, tm, fm);
+    let Some(ambiguous) = ambiguous else {
+        return (payload, mask);
+    };
+    let diff = builder.ins().bxor(t, f);
+    let unknown = builder.ins().bor(tm, fm);
+    let merged_mask = builder.ins().bor(diff, unknown);
+    let merged_payload = builder.ins().band_not(t, merged_mask);
+    (
+        builder.ins().select(ambiguous, merged_payload, payload),
+        builder.ins().select(ambiguous, merged_mask, mask),
+    )
 }
 
 pub(super) fn marshal_wide_operand(
@@ -2001,6 +2057,9 @@ impl ProtoExpression {
                         Op::Add
                             | Op::Sub
                             | Op::Mul
+                            // Signed division and remainder run at native width.
+                            | Op::Div
+                            | Op::Rem
                             | Op::LogicShiftL
                             | Op::ArithShiftL
                             | Op::ArithShiftR
@@ -2553,7 +2612,7 @@ impl ProtoExpression {
                     return self.build_binary_wide_ternary(context, builder);
                 }
 
-                let cond_nz = build_condition(cond, context, builder)?;
+                let condition = ternary_condition(cond, context, builder)?;
                 let (mut true_payload, mut true_mask_xz) =
                     true_expr.build_binary(context, builder)?;
                 let (mut false_payload, mut false_mask_xz) =
@@ -2650,17 +2709,27 @@ impl ProtoExpression {
                     }
                 }
 
-                let payload = builder.ins().select(cond_nz, true_payload, false_payload);
-
+                if condition.1.is_none() && true_mask_xz.is_none() && false_mask_xz.is_none() {
+                    let payload = builder
+                        .ins()
+                        .select(condition.0, true_payload, false_payload);
+                    return Some((payload, None));
+                }
                 let z = zero_for_width(context, builder, *width);
-                let mask_xz = match (true_mask_xz, false_mask_xz) {
-                    (Some(t_xz), Some(f_xz)) => Some(builder.ins().select(cond_nz, t_xz, f_xz)),
-                    (Some(t_xz), None) => Some(builder.ins().select(cond_nz, t_xz, z)),
-                    (None, Some(f_xz)) => Some(builder.ins().select(cond_nz, z, f_xz)),
-                    (None, None) => None,
+                let (payload, mask) = select_ternary(
+                    builder,
+                    condition,
+                    (true_payload, true_mask_xz.unwrap_or(z)),
+                    (false_payload, false_mask_xz.unwrap_or(z)),
+                );
+                // Native arithmetic may leave a carry or sign bits above
+                // the arm width. Their XOR must not mark adjacent bits X.
+                let mask = if condition.1.is_some() {
+                    band_const(builder, mask, gen_mask_for_width(*width), result_wide)
+                } else {
+                    mask
                 };
-
-                Some((payload, mask_xz))
+                Some((payload, Some(mask)))
             }
             ProtoExpression::DynamicVariable {
                 base_offset,
@@ -4309,7 +4378,7 @@ impl ProtoExpression {
         };
 
         let nb = calc_native_bytes(*width);
-        let cond_nz = build_condition(cond, context, builder)?;
+        let condition = ternary_condition(cond, context, builder)?;
         let (true_payload, true_mask_xz) = true_expr.build_binary(context, builder)?;
         let (false_payload, false_mask_xz) = false_expr.build_binary(context, builder)?;
 
@@ -4343,22 +4412,45 @@ impl ProtoExpression {
         let true_ptr = to_wide_ptr(builder, true_expr, true_payload);
         let false_ptr = to_wide_ptr(builder, false_expr, false_payload);
 
-        let payload = emit_wide_select(builder, cond_nz, true_ptr, false_ptr, nb);
+        let t_xz = true_mask_xz.map(|m| to_wide_ptr(builder, true_expr, m));
+        let f_xz = false_mask_xz.map(|m| to_wide_ptr(builder, false_expr, m));
+        if condition.1.is_none() {
+            let payload = emit_wide_select(builder, condition.0, true_ptr, false_ptr, nb);
+            let mask = if t_xz.is_some() || f_xz.is_some() {
+                let t = t_xz.unwrap_or_else(|| alloc_wide_zero(builder, nb));
+                let f = f_xz.unwrap_or_else(|| alloc_wide_zero(builder, nb));
+                Some(emit_wide_select(builder, condition.0, t, f, nb))
+            } else {
+                None
+            };
+            return Some((payload, mask));
+        }
 
-        // 4-state
-        let mask_xz = if context.use_4state {
-            let t_xz = true_mask_xz
-                .map(|m| to_wide_ptr(builder, true_expr, m))
-                .unwrap_or_else(|| alloc_wide_zero(builder, nb));
-            let f_xz = false_mask_xz
-                .map(|m| to_wide_ptr(builder, false_expr, m))
-                .unwrap_or_else(|| alloc_wide_zero(builder, nb));
-            Some(emit_wide_select(builder, cond_nz, t_xz, f_xz, nb))
-        } else {
-            None
-        };
-
-        Some((payload, mask_xz))
+        let payload = alloc_wide_slot(builder, nb);
+        let mask = alloc_wide_slot(builder, nb);
+        let flags = MemFlagsData::trusted();
+        for off in (0..nb as i32).step_by(8) {
+            let t = builder.ins().load(I64, flags, true_ptr, off);
+            let f = builder.ins().load(I64, flags, false_ptr, off);
+            let tm = t_xz
+                .map(|m| builder.ins().load(I64, flags, m, off))
+                .unwrap_or(context.zero);
+            let fm = f_xz
+                .map(|m| builder.ins().load(I64, flags, m, off))
+                .unwrap_or(context.zero);
+            let (mut p, mut m) = select_ternary(builder, condition, (t, tm), (f, fm));
+            // An arm computed in a wider buffer can leave dirty padding.
+            // Neither its value nor a difference there belongs to the result.
+            let bits = width.saturating_sub(off as usize * 8).min(64);
+            if bits < 64 {
+                let valid = gen_mask_for_width(bits) as i64;
+                p = builder.ins().band_imm_u(p, valid);
+                m = builder.ins().band_imm_u(m, valid);
+            }
+            builder.ins().store(flags, p, payload, off);
+            builder.ins().store(flags, m, mask, off);
+        }
+        Some((payload, Some(mask)))
     }
 }
 

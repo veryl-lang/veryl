@@ -6,8 +6,7 @@ use crate::ir::ff_table::AssignTarget;
 use crate::ir::utils::convert_cast;
 use crate::ir::{
     Comptime, ExpressionContext, FfTable, FunctionCall, InstanceIndex, Op, Signature,
-    SystemFunctionCall, SystemFunctionKind, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath,
-    VarSelect,
+    SystemFunctionCall, Type, TypeKind, ValueVariant, VarId, VarIndex, VarPath, VarSelect,
 };
 use crate::symbol::{ClockDomain, Symbol, SymbolKind};
 use crate::value::{Value, ValueBigUint};
@@ -1002,7 +1001,7 @@ impl Factor {
             }
             Factor::SystemFunctionCall(x) => ExpressionContext {
                 width: x.comptime.r#type.total_width().unwrap_or(0),
-                signed: x.comptime.expr_context.signed,
+                signed: x.comptime.r#type.signed,
                 is_const: x.comptime.is_const,
                 is_global: x.comptime.is_global,
             },
@@ -1031,18 +1030,7 @@ impl Factor {
                 x.evaluated = true;
             }
             Factor::SystemFunctionCall(x) => {
-                // Preserve the signed flag set by $signed / $unsigned:
-                // the outer-propagated expr_context must not clobber the
-                // explicit cast intent.
-                let preserve_signed = matches!(
-                    x.kind,
-                    SystemFunctionKind::Signed(_) | SystemFunctionKind::Unsigned(_)
-                );
-                let kept = x.comptime.expr_context.signed;
                 x.comptime.expr_context = expr_context;
-                if preserve_signed {
-                    x.comptime.expr_context.signed = kept;
-                }
                 x.comptime.evaluated = true;
             }
             Factor::FunctionCall(x) => {

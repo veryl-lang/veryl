@@ -44,10 +44,11 @@ use daggy::Dag;
 use daggy::petgraph::Direction::Outgoing;
 use daggy::petgraph::algo;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 use veryl_analyzer::ir as air;
 use veryl_analyzer::ir::peel::is_test_module;
+use veryl_analyzer::symbol::Affiliation;
 use veryl_parser::resource_table::StrId;
 
 pub struct Module {
@@ -2097,6 +2098,8 @@ fn analyze_dependency_at(
     alloc: &mut dyn FnMut(usize, isize) -> isize,
     split: bool,
 ) -> Result<(Vec<ProtoStatement>, Option<usize>, bool), SimulatorError> {
+    let statements = split_self_reads(statements);
+
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     enum Node {
         /// `(variable, bit atom)`. Atom 0 is the whole variable unless
@@ -3452,6 +3455,380 @@ fn reads_written_window(a: &ProtoAssignStatement, lo: usize, hi: usize) -> bool 
     reads
         .iter()
         .any(|&(off, range)| off == a.dst && range.is_none_or(|(rhi, rlo)| rlo <= hi && lo <= rhi))
+}
+
+/// The comb bits an assign writes, if they are static.
+fn static_comb_window(a: &ProtoAssignStatement) -> Option<(usize, usize)> {
+    if a.dst.is_ff() || a.dynamic_select.is_some() || a.rhs_select.is_some() {
+        return None;
+    }
+    let (hi, lo) = a.select.unwrap_or((a.dst_width.checked_sub(1)?, 0));
+    (lo <= hi).then_some((hi, lo))
+}
+
+/// The assigns one source statement became: an array literal is one per
+/// element.
+fn assigns_of_one_source(x: &ProtoStatement) -> Option<Vec<&ProtoAssignStatement>> {
+    let body = match x {
+        ProtoStatement::SequentialBlock(body) => body.as_slice(),
+        _ => std::slice::from_ref(x),
+    };
+    let assigns: Option<Vec<_>> = body
+        .iter()
+        .map(|x| match x {
+            ProtoStatement::Assign(a) => static_comb_window(a).map(|_| a),
+            _ => None,
+        })
+        .collect();
+    assigns.filter(|x| x.windows(2).all(|x| x[0].token == x[1].token))
+}
+
+/// Cut each assign that reads bits it writes itself, as a ripple carry
+/// `c = g | (p & {c[6:0], ci})` does, into parts that read only what earlier
+/// parts wrote: one evaluation of the whole would read stale bits.
+///
+/// Only where nothing else writes those bits. Otherwise the read can mean the
+/// value a statement before it left.
+pub(crate) fn split_self_reads(statements: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
+    let late: Vec<bool> = statements
+        .iter()
+        .map(|x| assigns_of_one_source(x).is_some_and(|x| reads_later_write(&x)))
+        .collect();
+    if !late.contains(&true) {
+        return statements;
+    }
+    let mut writes: HashMap<VarOffset, WrittenWindows> = HashMap::default();
+    let mut written = SortedOffsets::default();
+    for (x, _) in statements.iter().zip(&late).filter(|(_, late)| **late) {
+        for a in assigns_of_one_source(x).into_iter().flatten() {
+            writes.insert(a.dst, WrittenWindows::default());
+            written.push(a.dst);
+        }
+    }
+    written.finish();
+    let mut ranges = vec![];
+    let mut spans = vec![];
+    let mut interior = vec![];
+    for x in &statements {
+        ranges.clear();
+        gather_bit_aware_outputs(x, &mut ranges);
+        spans.clear();
+        x.gather_dynamic_write_spans(&mut spans);
+        interior.clear();
+        for &(base, stride, num) in &spans {
+            written.interior_of(base, stride, num, &mut interior);
+        }
+        ranges.extend(interior.iter().map(|x| (*x, None)));
+        for (dst, range) in &ranges {
+            if let Some(x) = writes.get_mut(dst) {
+                x.push(*range);
+            }
+        }
+    }
+    for x in writes.values_mut() {
+        x.finish();
+    }
+    let mut ret = Vec::with_capacity(statements.len());
+    for (x, late) in statements.into_iter().zip(late) {
+        let assigns = assigns_of_one_source(&x).filter(|_| late);
+        let parts = assigns
+            .filter(|x| x.iter().all(|a| writes[&a.dst].is_sole(a.select)))
+            .and_then(|x| {
+                let parts = x.into_iter().map(cut_self_read);
+                let parts: Option<Vec<_>> = parts.collect();
+                order_by_reads(parts?.concat())
+            });
+        match parts {
+            Some(parts) => ret.extend(parts.into_iter().map(ProtoStatement::Assign)),
+            None => ret.push(x),
+        }
+    }
+    ret
+}
+
+/// Whether one of `assigns`, which write no bit twice, reads what itself or a
+/// later one writes.
+fn reads_later_write(assigns: &[&ProtoAssignStatement]) -> bool {
+    let mut writes: HashMap<VarOffset, Vec<(usize, usize, usize)>> = HashMap::default();
+    for (i, a) in assigns.iter().enumerate() {
+        let (lo, hi) = bit_window(a.select);
+        writes.entry(a.dst).or_default().push((lo, hi, i));
+    }
+    for x in writes.values_mut() {
+        x.sort_unstable();
+        if x.windows(2).any(|x| x[1].0 <= x[0].1) {
+            return false;
+        }
+    }
+    let mut reads = vec![];
+    assigns.iter().enumerate().any(|(i, a)| {
+        reads.clear();
+        a.expr.gather_reads_with_ranges(&mut reads);
+        reads.iter().any(|(var, range)| {
+            let Some(writes) = writes.get(var) else {
+                return false;
+            };
+            let (low, high) = bit_window(*range);
+            let first = writes.partition_point(|(_, hi, _)| *hi < low);
+            let mut read = writes[first..].iter().take_while(|(lo, ..)| *lo <= high);
+            read.any(|(_, _, writer)| *writer >= i)
+        })
+    })
+}
+
+/// `(low, high)` of a range, the whole variable being unbounded.
+fn bit_window(range: BitRange) -> (usize, usize) {
+    range.map_or((0, usize::MAX), |(hi, lo)| (lo, hi))
+}
+
+/// The windows of one variable that statements write.
+#[derive(Default)]
+struct WrittenWindows {
+    /// `(low, high)`, sorted by `finish`.
+    windows: Vec<(usize, usize)>,
+    /// Whether no other window overlaps the one at the same index.
+    sole: Vec<bool>,
+}
+
+impl WrittenWindows {
+    fn push(&mut self, range: BitRange) {
+        self.windows.push(bit_window(range));
+    }
+
+    fn finish(&mut self) {
+        self.windows.sort_unstable();
+        let mut end = None;
+        for (i, (low, high)) in self.windows.iter().enumerate() {
+            let next = self.windows.get(i + 1);
+            self.sole
+                .push(end.is_none_or(|x| x < *low) && next.is_none_or(|x| *high < x.0));
+            end = end.max(Some(*high));
+        }
+    }
+
+    fn is_sole(&self, range: BitRange) -> bool {
+        self.windows
+            .binary_search(&bit_window(range))
+            .is_ok_and(|x| self.sole[x])
+    }
+}
+
+/// The statements of one comb block, with each assign that reads its own bits
+/// cut into parts that settle in one run.
+pub(crate) fn order_comb_block(body: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
+    let one_statement = body.len() == 1;
+    let body = order_self_reads(body);
+    // The parts of a lone assign need no order but that of their reads, and
+    // taking them for versions of one variable costs a copy of it for each.
+    if body.len() < 2 || one_statement && writes_each_bit_once(&body) {
+        body
+    } else {
+        vec![ProtoStatement::SequentialBlock(body)]
+    }
+}
+
+fn writes_each_bit_once(body: &[ProtoStatement]) -> bool {
+    let mut writes: HashMap<VarOffset, WrittenWindows> = HashMap::default();
+    for x in body {
+        let ProtoStatement::Assign(a) = x else {
+            return false;
+        };
+        if a.dynamic_select.is_some() {
+            return false;
+        }
+        writes.entry(a.dst).or_default().push(a.select);
+    }
+    writes.values_mut().all(|x| {
+        x.finish();
+        x.sole.iter().all(|x| *x)
+    })
+}
+
+/// `split_self_reads` within the body of one comb block: each source statement
+/// keeps its place among the others.
+fn order_self_reads(body: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
+    let token = |x: &ProtoStatement| match x {
+        ProtoStatement::Assign(a) => Some(a.token),
+        _ => None,
+    };
+    let mut groups: Vec<Vec<ProtoStatement>> = vec![];
+    for x in body {
+        match groups.last_mut() {
+            Some(group) if token(&x).is_some() && token(&group[0]) == token(&x) => group.push(x),
+            _ => groups.push(vec![x]),
+        }
+    }
+    let groups = groups.into_iter().map(|mut x| match x.len() {
+        1 => x.remove(0),
+        _ => ProtoStatement::SequentialBlock(x),
+    });
+    let mut ret = vec![];
+    for x in split_self_reads(groups.collect()) {
+        match x {
+            ProtoStatement::SequentialBlock(x) => ret.extend(x),
+            x => ret.push(x),
+        }
+    }
+    ret
+}
+
+/// The parts `a` has to be cut into so that none reads the bits it writes, as
+/// far as its expression allows. `None` if it cannot be cut.
+fn cut_self_read(a: &ProtoAssignStatement) -> Option<Vec<ProtoAssignStatement>> {
+    /// Bits `[at + width - 1:at]` of the value.
+    struct Element<'a> {
+        expr: &'a ProtoExpression,
+        at: usize,
+        width: usize,
+        bit_parallel: bool,
+    }
+
+    let (hi, lo) = static_comb_window(a)?;
+    if !reads_written_window(a, lo, hi) {
+        return Some(vec![a.clone()]);
+    }
+    let width = hi - lo + 1;
+    if a.expr.width() != width {
+        return None;
+    }
+    let mut sources = vec![];
+    let mut elements = vec![];
+    if bit_parallel_sources(&a.expr, 0, &mut sources) {
+        elements.push(Element {
+            expr: &a.expr,
+            at: 0,
+            width,
+            bit_parallel: true,
+        });
+    } else {
+        let ProtoExpression::Concatenation { elements: x, .. } = &a.expr else {
+            return None;
+        };
+        sources.clear();
+        // Elements are most-significant first.
+        let mut at = width;
+        for (expr, repeat, width) in x {
+            for _ in 0..*repeat {
+                at = at.checked_sub(*width)?;
+                if *width == 0 || expr.width() != *width {
+                    return None;
+                }
+                let mut inner = vec![];
+                let bit_parallel = bit_parallel_sources(expr, at, &mut inner);
+                if bit_parallel {
+                    sources.append(&mut inner);
+                }
+                elements.push(Element {
+                    expr,
+                    at,
+                    width: *width,
+                    bit_parallel,
+                });
+            }
+        }
+        if at != 0 {
+            return None;
+        }
+    }
+    sources.retain(|x| x.var == a.dst);
+
+    // A cut of the destination is a cut of every part that reads it there.
+    let mut cuts: BTreeSet<usize> = elements.iter().map(|x| x.at).collect();
+    for x in &sources {
+        cuts.extend([x.at, x.at + x.width]);
+        // Where the window starts and ends within the bits read.
+        for bound in [lo, hi + 1] {
+            if (x.base..x.base + x.width).contains(&bound) {
+                cuts.insert(bound - x.base + x.at);
+            }
+        }
+    }
+    let mut work: Vec<usize> = cuts.iter().copied().collect();
+    while let Some(cut) = work.pop() {
+        for x in &sources {
+            let Some(bit) = (lo + cut).checked_sub(x.base).filter(|b| *b < x.width) else {
+                continue;
+            };
+            if cuts.insert(x.at + bit) {
+                work.push(x.at + bit);
+            }
+        }
+    }
+    cuts.insert(width);
+
+    elements.sort_by_key(|x| x.at);
+    let cuts: Vec<usize> = cuts.into_iter().collect();
+    let mut parts = vec![];
+    for x in &elements {
+        let end = x.at + x.width;
+        let first = cuts.partition_point(|c| *c < x.at);
+        let bounds: &[usize] = if x.bit_parallel {
+            &cuts[first..=cuts.partition_point(|c| *c < end)]
+        } else {
+            &[x.at, end]
+        };
+        for w in bounds.windows(2) {
+            let (low, high) = (w[0], w[1] - 1);
+            let expr = if x.bit_parallel {
+                x.expr.bit_parallel_window(high - x.at, low - x.at)?
+            } else {
+                x.expr.clone()
+            };
+            parts.push(ProtoAssignStatement {
+                select: Some((lo + high, lo + low)),
+                expr,
+                ..a.clone()
+            });
+        }
+    }
+    Some(parts)
+}
+
+/// `parts` in an order that evaluates each after the ones it reads, or `None`
+/// if there is none. No two write the same bit.
+fn order_by_reads(mut parts: Vec<ProtoAssignStatement>) -> Option<Vec<ProtoAssignStatement>> {
+    let mut writers: HashMap<VarOffset, Vec<(usize, usize, usize)>> = HashMap::default();
+    for (i, x) in parts.iter().enumerate() {
+        let (hi, lo) = static_comb_window(x)?;
+        writers.entry(x.dst).or_default().push((lo, hi, i));
+    }
+    for x in writers.values_mut() {
+        x.sort_unstable();
+    }
+    let mut readers: Vec<Vec<usize>> = vec![vec![]; parts.len()];
+    let mut pending = vec![0usize; parts.len()];
+    let mut reads = vec![];
+    for (i, x) in parts.iter().enumerate() {
+        reads.clear();
+        x.expr.gather_reads_with_ranges(&mut reads);
+        for (var, range) in &reads {
+            let Some(writers) = writers.get(var) else {
+                continue;
+            };
+            let (high, low) = range.unwrap_or((usize::MAX, 0));
+            let first = writers.partition_point(|(_, hi, _)| *hi < low);
+            for (_, _, writer) in writers[first..].iter().take_while(|(lo, ..)| *lo <= high) {
+                readers[*writer].push(i);
+                pending[i] += 1;
+            }
+        }
+    }
+    let mut ready: VecDeque<usize> = (0..parts.len()).filter(|i| pending[*i] == 0).collect();
+    let mut order = Vec::with_capacity(parts.len());
+    while let Some(i) = ready.pop_front() {
+        order.push(i);
+        for &reader in &readers[i] {
+            pending[reader] -= 1;
+            if pending[reader] == 0 {
+                ready.push_back(reader);
+            }
+        }
+    }
+    if order.len() != parts.len() {
+        return None;
+    }
+    permute_in_place(&mut parts, &order);
+    Some(parts)
 }
 
 /// A variable leaf of a bit-parallel expression.
@@ -7298,11 +7675,8 @@ impl Conv<&air::Module> for ProtoModule {
         let mut edge_elem_ids: HashMap<(VarId, u32), VarId> = HashMap::default();
         {
             let port_var_set: crate::HashSet<VarId> = src.ports.values().copied().collect();
-            for (vid, var) in &src.variables {
+            for (vid, var) in edge_signals(src) {
                 let is_reset = var.r#type.is_reset();
-                if !var.r#type.is_clock() && !is_reset {
-                    continue;
-                }
                 let Some(meta) = variable_meta.get(vid) else {
                     continue;
                 };
@@ -7404,10 +7778,7 @@ impl Conv<&air::Module> for ProtoModule {
         // testbench top whose DUT contains the gated clock would have an
         // empty `derived_clock_schedule` and `always_ff(w_gclk, ...)`
         // would never fire.
-        let has_any_edge_var = src
-            .variables
-            .values()
-            .any(|v| v.r#type.is_clock() || v.r#type.is_reset())
+        let has_any_edge_var = edge_signals(src).next().is_some()
             || !nested_derived_clock_candidates.is_empty()
             || !nested_reset_nets.is_empty();
         let (derived_clock_vars, input_clock_offsets, negedge_inputs, reset_offsets) =
@@ -7427,9 +7798,7 @@ impl Conv<&air::Module> for ProtoModule {
                         .copied()
                         .unwrap_or(*vid)
                 };
-                let mut dc_vars: Vec<crate::ir::EdgeCandidate> = src
-                    .variables
-                    .iter()
+                let mut dc_vars: Vec<crate::ir::EdgeCandidate> = edge_signals(src)
                     .filter(|(vid, var)| var.r#type.is_clock() && !port_var_set.contains(*vid))
                     .filter_map(|(vid, var)| Some((vid, var, variable_meta.get(vid)?)))
                     .flat_map(|(vid, var, meta)| {
@@ -7450,7 +7819,7 @@ impl Conv<&air::Module> for ProtoModule {
                 // assertion edge.  Only those an `always_ff` actually resets
                 // on — a reset with no `if_reset` has nothing to fire.
                 let mut top_inst_reset_kinds = None;
-                for (vid, var) in &src.variables {
+                for (vid, var) in edge_signals(src) {
                     if !var.r#type.is_reset() || port_var_set.contains(vid) {
                         continue;
                     }
@@ -7505,7 +7874,7 @@ impl Conv<&air::Module> for ProtoModule {
                 // top-level `module_variables.variables` map.
                 let mut pc_offsets: HashMap<VarOffset, VarId> = HashMap::default();
                 let mut negedge_inputs: crate::HashSet<VarId> = crate::HashSet::default();
-                for (vid, var) in &src.variables {
+                for (vid, var) in edge_signals(src) {
                     if !var.r#type.is_clock() {
                         continue;
                     }
@@ -7537,7 +7906,7 @@ impl Conv<&air::Module> for ProtoModule {
                         .map(|net| (net.offset, (net.id, net.kind)))
                         .collect();
                 if !all_external_components.is_empty() {
-                    for (vid, var) in &src.variables {
+                    for (vid, var) in edge_signals(src) {
                         if var.r#type.is_reset()
                             && let Some(meta) = variable_meta.get(vid)
                         {
@@ -8400,6 +8769,14 @@ fn collect_max_writes_one(stmt: &ProtoStatement) -> HashMap<u32, u32> {
         _ => {}
     }
     result
+}
+
+/// Statement calls write their arguments into function storage. Those
+/// writes must never generate clock or reset events.
+pub(super) fn edge_signals(module: &air::Module) -> impl Iterator<Item = (&VarId, &air::Variable)> {
+    module.variables.iter().filter(|(_, var)| {
+        var.affiliation != Affiliation::Function && (var.r#type.is_clock() || var.r#type.is_reset())
+    })
 }
 
 /// `(active low, synchronous)` per module-local net, from the instance ports

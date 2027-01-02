@@ -107,12 +107,7 @@ flip_flop::test_ff_signed_xor_step_uses_loop_counter_width
 synth_dynamic_loop::test_i32_bitwise_steps_discard_bits_above_the_counter_width
 synth_dynamic_loop::test_signed_xor_step_uses_loop_counter_width
 
-## 4-state: an unknown condition or selector does not merge the branches
-four_state::test_four_state_cascaded_mux_with_x
-four_state::test_four_state_case_x_in_selector
-four_state::test_four_state_mux_x_condition
-four_state_expression_semantics::indeterminate_ternary_executes_effectful_arms_in_order
-four_state_expression_semantics::ternary_unknown_condition_merges_branch_bits
+## The corpus keeps matching Z bits. Veryl merges them to X per IEEE 1800-2023 Table 11-20.
 four_state_expression_semantics::wide_ternary_unknown_condition_merges_every_arm_chunk
 
 ## 4-state: conversion to a two-state type does not clear unknown bits
@@ -123,7 +118,6 @@ state_cast_semantics::function_formal_type_clears_unknown_bits
 state_cast_semantics::implicit_assignment_to_bit_clears_unknowns_without_mutating_source
 state_cast_semantics::type_cast_clears_unknown_bits_in_comb_and_ff
 
-## 4-state: unknown inputs, resets and missing return values
+## 4-state: unknown inputs and missing return values
 four_state::test_four_state_initial_and_set
-four_state_expression_semantics::ff_unknown_reset_is_not_active
 function_bodies::test_path_without_return_yields_unknown

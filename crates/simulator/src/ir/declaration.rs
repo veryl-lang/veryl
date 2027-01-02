@@ -7,7 +7,8 @@ use crate::ir::expression::{
 use crate::ir::external::{ExternalOutput, ProtoExternalComponent, ProtoExternalConnect};
 use crate::ir::hier::HierInstance;
 use crate::ir::module::{
-    AccessOffsets, BitRange, gather_bit_aware_outputs, merge_event_statements, ranges_overlap,
+    AccessOffsets, BitRange, edge_signals, gather_bit_aware_outputs, merge_event_statements,
+    ranges_overlap,
 };
 use crate::ir::nested_tb::{self, ResetNet, TbVariable};
 use crate::ir::opt::multi_write_analysis::analyze_multi_write;
@@ -1525,11 +1526,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     return Err(e);
                 }
                 #[allow(unused_mut)]
-                let mut comb_statements = if comb_statements.len() > 1 {
-                    vec![ProtoStatement::SequentialBlock(comb_statements)]
-                } else {
-                    comb_statements
-                };
+                let mut comb_statements = crate::ir::module::order_comb_block(comb_statements);
                 // Version-split runs here, before chunk compilation and the
                 // cross-test caches, so every module's always_comb is seen
                 // while still a flat SequentialBlock (at top level the DUT's
@@ -1597,7 +1594,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 let mut event_statements: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
 
                 if let Some(reset) = &x.reset {
-                    let (cond, mut clock_stmts) = reset_cond.unwrap();
+                    let (mut cond, mut clock_stmts) = reset_cond.unwrap();
                     let head = statements.remove(0);
                     let (mut true_side, mut false_side) = head.split_if_reset().unwrap();
                     // Statements after `if_reset` run on both reset and clock
@@ -1620,14 +1617,24 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                     // `assign`, by a cast, or by another `always_ff` has no
                     // assertion event and is reached only this way.
                     //
-                    // Polarity rides in the branch ORDER so the condition stays
-                    // a bare 1-bit read: active-low takes the clock branch when
-                    // the net reads 1.
-                    let (true_side, false_side) = if reset_active_low(context, reset.id) {
-                        (false_side, true_side)
-                    } else {
-                        (true_side, false_side)
-                    };
+                    // An unknown reset takes the data branch for either polarity.
+                    // Swapping the branches for active-low is equivalent to !rst
+                    // only in two-state simulation.
+                    if reset_active_low(context, reset.id) {
+                        if context.config.use_4state {
+                            cond = ProtoExpression::Unary {
+                                op: air::Op::LogicNot,
+                                x: Box::new(cond),
+                                width: 1,
+                                expr_context: ExpressionContext {
+                                    width: 1,
+                                    signed: false,
+                                },
+                            };
+                        } else {
+                            std::mem::swap(&mut true_side, &mut false_side);
+                        }
+                    }
                     clock_stmts.push(ProtoStatement::If(crate::ir::ProtoIfStatement {
                         cond: Some(cond),
                         true_side,
@@ -3647,12 +3654,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
         // it copies one that does; give it an id and record its storage so
         // the top can follow the copy.
         let track_component_resets = !all_external_components.is_empty();
-        for (vid, var) in &child_module.variables {
-            let is_clock = var.r#type.is_clock();
-            let is_reset = var.r#type.is_reset();
-            if !is_clock && !is_reset {
-                continue;
-            }
+        for (vid, var) in edge_signals(child_module) {
             if child_port_var_set.contains(vid) {
                 continue;
             }
@@ -3662,7 +3664,7 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 continue;
             };
             let handle = generators.get(vid).copied();
-            if is_reset {
+            if var.r#type.is_reset() {
                 let mut reset_kind = None;
                 for (elem_idx, elem) in meta.elements.iter().enumerate() {
                     let key = (*vid, elem_idx as u32);

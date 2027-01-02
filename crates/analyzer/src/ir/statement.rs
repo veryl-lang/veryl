@@ -843,17 +843,27 @@ pub struct AssignDestination {
 }
 
 impl AssignDestination {
+    fn eval_range(&self, context: &mut Context) -> Option<(usize, usize)> {
+        self.select
+            .eval_value(context, &self.comptime.r#type, false)
+    }
+
     pub fn total_width(&self, context: &mut Context) -> Option<usize> {
         if !self.select.is_const_with_range() {
-            let r#type = &self.comptime.r#type;
-            let unit = if r#type.is_struct_union() || r#type.width().is_empty() {
+            let mut r#type = Cow::Borrowed(&self.comptime.r#type);
+            // A select into a struct or union addresses its bits, whatever
+            // the packed dimensions above them.
+            if r#type.is_struct_union() {
+                r#type.to_mut().flatten_struct_union_enum();
+            }
+            let unit = if r#type.width().is_empty() {
                 1
             } else {
                 r#type.kind.width()?
             };
             return self
                 .select
-                .eval_comptime(context, r#type, false)?
+                .eval_comptime(context, &r#type, false)?
                 .total()?
                 .checked_mul(unit);
         }
@@ -1062,20 +1072,21 @@ pub struct AssignStatement {
 
 impl AssignStatement {
     pub fn eval_value(&self, context: &mut Context) {
-        if let Some(dst) = self.dst.first()
-            && let Some(variable) = context.variables.get(&dst.id)
-            && let Some(count) = variable.r#type.total_array()
-            && count > 1
-            && count <= context.config.evaluate_array_limit
-            && variable.value.len() == 1
-        {
-            // Declarations retain one template; constant execution needs element storage.
-            let template = variable.value[0].clone();
-            context
-                .variable_mut(&dst.id)
-                .unwrap()
-                .value
-                .resize(count, template);
+        for dst in &self.dst {
+            if let Some(variable) = context.variables.get(&dst.id)
+                && let Some(count) = variable.r#type.total_array()
+                && count > 1
+                && count <= context.config.evaluate_array_limit
+                && variable.value.len() == 1
+            {
+                // Declarations retain one template; constant execution needs element storage.
+                let template = variable.value[0].clone();
+                context
+                    .variable_mut(&dst.id)
+                    .unwrap()
+                    .value
+                    .resize(count, template);
+            }
         }
         if let Some(dst) = self.dst.first()
             && self.expr.comptime().r#type.is_array()
@@ -1098,22 +1109,8 @@ impl AssignStatement {
                 }
             }
         } else {
-            // TODO multiple dst
-            let written = if let Some(value) = self.expr.eval_value(context)
-                && let Some(index) = self.dst[0].index.eval_value(context)
-                && let Some((beg, end)) =
-                    self.dst[0]
-                        .select
-                        .eval_value(context, &self.dst[0].comptime.r#type, false)
-                && let Some(variable) = context.variable_mut(&self.dst[0].id)
-            {
-                variable.set_value(&index, value, Some((beg, end)));
-                true
-            } else {
-                false
-            };
             // A skipped write leaves the destination at its previous value.
-            if !written {
+            if self.write_value(context).is_none() {
                 context.function_indeterminate = true;
             }
         }
@@ -1124,6 +1121,41 @@ impl AssignStatement {
         {
             context.function_returned = true;
         }
+    }
+
+    fn write_value(&self, context: &mut Context) -> Option<()> {
+        let value = self.expr.eval_value(context)?;
+        let mut width = 0;
+        for dst in &self.dst {
+            let (beg, end) = dst.eval_range(context)?;
+            width += beg - end + 1;
+        }
+        let value = if self.dst.len() > 1 {
+            value.expand(width, true).into_owned()
+        } else {
+            value
+        };
+
+        // The first destination of a concatenation takes the highest bits. An
+        // index of a later one sees what was written before it.
+        for dst in &self.dst {
+            let index = dst.index.eval_value(context)?;
+            let (beg, end) = dst.eval_range(context)?;
+            let value = if self.dst.len() > 1 {
+                let high = width.checked_sub(1)?;
+                width = width.checked_sub(beg - end + 1)?;
+                value.select(high, width)
+            } else {
+                value.clone()
+            };
+            let variable = context.variable_mut(&dst.id)?;
+            // Only a write outside the array has no effect.
+            let in_array = variable.r#type.array.calc_index(&index).is_some();
+            if !variable.set_value(&index, value, Some((beg, end))) && in_array {
+                return None;
+            }
+        }
+        Some(())
     }
 
     pub fn eval_assign(

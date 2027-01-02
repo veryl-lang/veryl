@@ -1,5 +1,6 @@
 pub(crate) mod big_array;
 mod build_session;
+pub(crate) mod clock_reach;
 pub(crate) mod comb_layout;
 pub(crate) mod comb_pipeline_cache;
 pub(crate) mod context;
