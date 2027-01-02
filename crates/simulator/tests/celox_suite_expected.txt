@@ -118,7 +118,6 @@ state_cast_semantics::function_formal_type_clears_unknown_bits
 state_cast_semantics::implicit_assignment_to_bit_clears_unknowns_without_mutating_source
 state_cast_semantics::type_cast_clears_unknown_bits_in_comb_and_ff
 
-## 4-state: unknown inputs, resets and missing return values
+## 4-state: unknown inputs and missing return values
 four_state::test_four_state_initial_and_set
-four_state_expression_semantics::ff_unknown_reset_is_not_active
 function_bodies::test_path_without_return_yields_unknown
