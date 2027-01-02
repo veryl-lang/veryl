@@ -1525,6 +1525,7 @@ impl Conv<&air::Declaration> for ProtoDeclaration {
                 if let Some(e) = conv_err {
                     return Err(e);
                 }
+                let comb_statements = crate::ir::module::order_self_reads(comb_statements);
                 #[allow(unused_mut)]
                 let mut comb_statements = if comb_statements.len() > 1 {
                     vec![ProtoStatement::SequentialBlock(comb_statements)]

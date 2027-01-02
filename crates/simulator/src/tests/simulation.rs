@@ -43416,6 +43416,92 @@ fn check_words(
 }
 
 #[test]
+fn an_assign_reading_its_own_bits_settles() {
+    let code = r#"
+module Top (x: input logic<8>, y: input logic<8>, o: output logic<11, 32>) {
+    var g: logic<8>;
+    var p: logic<8>;
+    assign g = x & y;
+    assign p = x | y;
+    var carry: logic<8>;
+    assign carry = g | (p & {carry[6:0], x[0]});
+    var offset: logic<9>;
+    assign offset[0]   = x[0];
+    assign offset[8:1] = g | (p & offset[7:0]);
+    var down: logic<4, 8>;
+    assign down = {x, down[3] + 8'd1, down[2] + 8'd1, down[1] + 8'd1};
+    var up: logic<4, 8>;
+    assign up = {up[2] + 8'd1, up[1] + 8'd1, up[0] + 8'd1, x};
+    var high: logic<4, 8>;
+    assign high[1:0] = {high[2], x};
+    assign high[3:2] = {x + 8'd1, high[3] + 8'd1};
+    var copy: logic<32>;
+    assign copy = {copy[23:0], x};
+    var wide: logic<160>;
+    assign wide = {wide[151:0], x} ^ {wide[79:0], 80'd1};
+    var packed_items: logic<4, 8>;
+    assign packed_items = '{packed_items[2] + 1, packed_items[1] + 1, packed_items[0] + 1, x};
+    var items: logic<8> [3];
+    assign items = '{items[1] + 1, items[2] + 1, x};
+    var old: logic<32>;
+    always_comb {
+        old = {24'd0, x};
+        old = {old[23:0], y};
+    }
+    assign o[0] = carry;
+    assign o[1] = offset;
+    assign o[2] = down;
+    assign o[3] = up;
+    assign o[4] = high;
+    assign o[5] = copy;
+    assign o[6] = wide[31:0];
+    assign o[7] = wide[159:128];
+    assign o[8] = old;
+    assign o[9] = packed_items;
+    assign o[10] = {8'd0, items[0], items[1], items[2]};
+}
+"#;
+    let cases: Vec<Vec<u64>> = (0..8)
+        .map(|i| vec![(0x83 ^ (i * 0x35)) & 0xff, 0x7d])
+        .collect();
+    let cases: Vec<&[u64]> = cases.iter().map(|x| x.as_slice()).collect();
+    check_words(code, &[("x", 8), ("y", 8)], &cases, &|c| {
+        let (x, y) = (c[0], c[1]);
+        let byte = |k: u64| (x + k) & 0xff;
+        let bytes = |k: [u64; 4]| k.iter().fold(0, |acc, k| acc << 8 | byte(*k));
+        let mut carry = 0;
+        let mut wide = [0u64; 160];
+        for i in 0..8 {
+            let below = if i == 0 { x & 1 } else { carry >> (i - 1) & 1 };
+            carry |= ((x & y) >> i & 1 | (x | y) >> i & below) << i;
+        }
+        for i in 0..160 {
+            let shifted = if i < 8 { x >> i & 1 } else { wide[i - 8] };
+            let other = if i < 80 {
+                (i == 0) as u64
+            } else {
+                wide[i - 80]
+            };
+            wide[i] = shifted ^ other;
+        }
+        let wide = |lo: usize| (0..32).map(|i| wide[lo + i] << i).sum();
+        vec![
+            carry,
+            carry << 1 | x & 1,
+            bytes([0, 1, 2, 3]),
+            bytes([3, 2, 1, 0]),
+            bytes([1, 2, 2, 0]),
+            bytes([0, 0, 0, 0]),
+            wide(0),
+            wide(128),
+            x << 8 | y,
+            bytes([3, 2, 1, 0]),
+            bytes([0, 2, 1, 0]) & 0xff_ffff,
+        ]
+    });
+}
+
+#[test]
 fn a_narrower_operand_drops_its_carry() {
     let code = r#"
 module Top (x: input logic<8>, o: output logic<2, 32>) {
@@ -43504,6 +43590,30 @@ module Top (x: input logic<8>, b: input logic<64>, o: output logic<3, 32>) {
         &[&[0x83, u64::MAX], &[0x7c, 0]],
         &|c| vec![c[0], (c[0] >> 4) << 8 | c[0] & 0xf, c[1] & 0xffff_ffff],
     );
+}
+
+#[test]
+fn a_runtime_indexed_default_is_read_before_it_is_overwritten() {
+    let code = r#"
+module Top (x: input logic<8>, k: input logic<2>, o: output logic<1, 32>) {
+    var v: logic<8> [4];
+    always_comb {
+        for i in 0..4 {
+            v[k + i as 2] = x + i as 8;
+        }
+        for i in 1..3 {
+            v[i] = v[i + 1] + 8'd16;
+        }
+    }
+    assign o[0] = {v[0], v[1], v[2], v[3]};
+}
+"#;
+    let cases: Vec<[u64; 2]> = (0..4).map(|k| [0x83, k]).collect();
+    let cases: Vec<&[u64]> = cases.iter().map(|x| x.as_slice()).collect();
+    check_words(code, &[("x", 8), ("k", 2)], &cases, &|c| {
+        let item = |i: u64| c[0] + ((i + 4 - c[1]) & 3);
+        vec![item(0) << 24 | (item(2) + 16) << 16 | (item(3) + 16) << 8 | item(3)]
+    });
 }
 
 #[test]

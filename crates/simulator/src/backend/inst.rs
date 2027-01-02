@@ -984,9 +984,10 @@ pub fn try_compile_inst_chunks(
             // an order that provably settles in one pass, and otherwise leave
             // the statements to the parent's full dependency analysis.
             crate::ir::module::dump_stmt_order("child-presort", src.name, all_comb_statements);
-            let blocks: Vec<usize> = (0..all_comb_statements.len()).collect();
+            let split = crate::ir::module::split_self_reads(all_comb_statements.clone());
+            let blocks: Vec<usize> = (0..split.len()).collect();
             let (sorted_comb_for_func, passes_hint, fell_back) =
-                stable_topo_sort_with_blocks(all_comb_statements.clone(), &blocks);
+                stable_topo_sort_with_blocks(split, &blocks);
             crate::ir::module::dump_stmt_order("child-postsort", src.name, &sorted_comb_for_func);
 
             let artifact = (!fell_back && passes_hint == Some(1)).then(|| {
