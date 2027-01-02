@@ -35962,6 +35962,254 @@ fn a_reader_between_two_writes_gets_the_earlier_version() {
     }
 }
 
+/// A runtime index may reach every element of the array, so none of them can
+/// take the storage of a version of its own.
+#[test]
+fn an_array_read_or_written_through_a_runtime_index_sees_every_element() {
+    type Model = fn(&mut [u8; 4], u8, usize) -> u8;
+    let cases: [(&str, Model); 9] = [
+        (
+            "v[k] = 8'hff; v[0] = v[1]; v[1] = 0; y = v[0];",
+            |v, _, k| {
+                v[k] = 0xff;
+                v[0] = v[1];
+                v[1] = 0;
+                v[0]
+            },
+        ),
+        ("y = v[k]; if k[1] { v = '{a, 1, 2, 3}; }", |v, a, k| {
+            let y = v[k];
+            if k >= 2 {
+                *v = [a, 1, 2, 3];
+            }
+            y
+        }),
+        (
+            "y = 0; if k[0] { v[1] = a + 9; y = v[k]; v[1] = 7; }",
+            |v, a, k| {
+                if k % 2 == 0 {
+                    return 0;
+                }
+                v[1] = a + 9;
+                let y = v[k];
+                v[1] = 7;
+                y
+            },
+        ),
+        (
+            "y = 0; if k[0] { v[k] = 2; y = v[1]; v[k] = 1; }",
+            |v, _, k| {
+                if k % 2 == 0 {
+                    return 0;
+                }
+                v[k] = 2;
+                let y = v[1];
+                v[k] = 1;
+                y
+            },
+        ),
+        (
+            "y = 0; if v[k] == a + 1 { y = 1; v[1] = 0; v[2] = 0; }",
+            |v, a, k| {
+                if v[k] != a + 1 {
+                    return 0;
+                }
+                v[1] = 0;
+                v[2] = 0;
+                1
+            },
+        ),
+        ("y = 0; if v[1] == a + 1 { v[k] = 1; y = 7; }", |v, _, k| {
+            v[k] = 1;
+            7
+        }),
+        ("v[1] = {v[k][3:0], v[k][7:4]}; y = v[1];", |v, _, k| {
+            v[1] = v[k].rotate_left(4);
+            v[1]
+        }),
+        ("y = v[k]; v[1] = y + 1; v[k] = v[2];", |v, _, k| {
+            let y = v[k];
+            v[1] = y + 1;
+            v[k] = v[2];
+            y
+        }),
+        // The two halves of an element cover it before the read.
+        (
+            "v[1][7:4] = 2; v[1][3:0] = 3; y = v[k]; v[k] = 1;",
+            |v, _, k| {
+                v[1] = 0x23;
+                let y = v[k];
+                v[k] = 1;
+                y
+            },
+        ),
+    ];
+    for (body, model) in cases {
+        // The two blocks feed each other through different elements of `p`.
+        let code = format!(
+            r#"
+            module Top (a: input logic<8>, k: input logic<2>, o: output logic<48>) {{
+                var v: logic<8> [4];
+                var y: logic<8>;
+                var p: logic<8> [4];
+                always_comb {{
+                    v = '{{a, a + 1, a + 2, a + 3}};
+                    {body}
+                    case k {{
+                        2'd0   : {{
+                            if a[0] {{ p[0] = y; p[2] = p[1]; }}
+                            else {{ p[0] = 1; p[2] = p[1] + 1; }}
+                        }}
+                        default: {{ p[0] = y; p[2] = p[1] + 2; }}
+                    }}
+                }}
+                always_comb {{
+                    case k {{
+                        2'd1   : {{
+                            if a[1] {{ p[1] = p[0]; p[3] = p[2]; }}
+                            else {{ p[1] = p[0] + 1; p[3] = p[2] + 1; }}
+                        }}
+                        default: {{ p[1] = p[0]; p[3] = p[2] + 2; }}
+                    }}
+                }}
+                assign o = {{v[0], v[1], v[2], v[3], y, p[3]}};
+            }}
+            "#
+        );
+        for config in Config::all() {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            for k in 0..4u8 {
+                let a = 0x35 + k;
+                sim.set("a", Value::new(a.into(), 8, false));
+                sim.set("k", Value::new(k.into(), 2, false));
+                let mut v = [a, a + 1, a + 2, a + 3];
+                let y = model(&mut v, a, k.into());
+                let (even, low) = (a & 1 ^ 1, a >> 1 & 1 ^ 1);
+                let p = if k == 0 && even == 1 { 1 } else { y };
+                let p = p.wrapping_add(if k == 1 { low } else { 0 });
+                let p = p.wrapping_add(if k == 0 { even } else { 2 });
+                let p = p.wrapping_add(if k == 1 { low } else { 2 });
+                let want = u64::from_be_bytes([0, 0, v[0], v[1], v[2], v[3], y, p]);
+                assert_eq!(
+                    sim.get("o"),
+                    Some(Value::new(want, 48, false)),
+                    "{body} k={k} {config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn accesses_that_share_only_a_middle_element_keep_their_order() {
+    type Model = fn(u8, usize, usize) -> u8;
+    let cases: [(&str, &str, &str, Model); 7] = [
+        // Only runtime indexes read what the two statements write.
+        (
+            "v[k] = q; v[1] = 7; r = a + 1;",
+            "r + 1",
+            "v[j]",
+            |a, k, j| {
+                let mut v = [a, a + 1, a + 2, a + 3];
+                v[k] = a + 2;
+                v[1] = 7;
+                v[j]
+            },
+        ),
+        (
+            "v[1] = q; v[k] = 7; r = a + 1;",
+            "r + 1",
+            "v[j]",
+            |a, k, j| {
+                let mut v = [a, a + 1, a + 2, a + 3];
+                v[1] = a + 2;
+                v[k] = 7;
+                v[j]
+            },
+        ),
+        // A row and a column meet in an element neither of them names.
+        (
+            "m[2][j] = q; y = m[k][1]; m[2][j] = 0; r = a + 1;",
+            "r + 1",
+            "y",
+            |a, k, j| if (k, j) == (2, 1) { a + 2 } else { 5 },
+        ),
+        // A runtime read elsewhere leaves the versions of an element apart.
+        (
+            "r = v[1] + q; v[1] = a + 9;",
+            "v[1] + 1",
+            "v[j] ^ r",
+            |a, _, j| {
+                let v = [a, a + 9, a + 2, a + 3];
+                v[j] ^ (a + 1).wrapping_add(a + 10)
+            },
+        ),
+        (
+            "y = v[k]; r = v[1] + q; v[1] = a + 9;",
+            "v[1] + 1",
+            "y ^ r",
+            |a, k, _| (a + k as u8) ^ (a + 1).wrapping_add(a + 10),
+        ),
+        (
+            "m[k][2] = 1; r = m[1][1] + q; m[1][1] = a + 9;",
+            "m[1][1] + 1",
+            "m[j][2] ^ r",
+            |a, k, j| (if j == k { 1 } else { 5 }) ^ (a + 15),
+        ),
+        // The later write also covers a half nothing wrote before the read.
+        (
+            "r[7:4] = k; y = r[7:4]; r = {q[3:0], a[3:0]};",
+            "y + 1",
+            "r",
+            |a, k, _| ((k as u8 + 1) << 4) | (a & 15),
+        ),
+    ];
+    for (body, feedback, out, model) in cases {
+        let code = format!(
+            r#"
+            module Top (
+                a: input  logic<8>,
+                k: input  logic<2>,
+                j: input  logic<2>,
+                o: output logic<8>,
+            ) {{
+                var v: logic<8> [4];
+                var m: logic<8> [4, 4];
+                var y: logic<8>;
+                var q: logic<8>;
+                var r: logic<8>;
+                always_comb {{
+                    y = 0;
+                    v = '{{a, a + 1, a + 2, a + 3}};
+                    for i in 0..4 {{
+                        for n in 0..4 {{
+                            m[i][n] = 5;
+                        }}
+                    }}
+                    {body}
+                }}
+                assign q = {feedback};
+                assign o = {out};
+            }}
+            "#
+        );
+        for config in Config::all() {
+            let mut sim = Simulator::new(analyze(&code, &config), None);
+            for i in 0..16usize {
+                let (a, k, j) = (0x35 + i as u8, i & 3, i >> 2);
+                sim.set("a", Value::new(a.into(), 8, false));
+                sim.set("k", Value::new(k as u64, 2, false));
+                sim.set("j", Value::new(j as u64, 2, false));
+                assert_eq!(
+                    sim.get("o"),
+                    Some(Value::new(model(a, k, j).into(), 8, false)),
+                    "{body} k={k} j={j} {config:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_falling_edge_flop_fires_inside_the_step_that_contains_the_fall() {
     // One `step` is a full period with the master's fall inside it (see
