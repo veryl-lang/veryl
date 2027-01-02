@@ -8,8 +8,8 @@ use crate::conv::package_const::{PackageConstCache, PackageConstKey, PackageCons
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent};
 use crate::ir::{
     Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function,
-    InstanceIndex, Interface, IrResult, Rebind, ShapeRef, Signature, Statement, Type, VarId,
-    VarIndex, VarKind, VarPath, VarSelect, Variable, VariableInfo,
+    InstanceIndex, Interface, InterfaceOrigin, IrResult, Rebind, ShapeRef, Signature, Statement,
+    Type, VarId, VarIndex, VarKind, VarPath, VarSelect, Variable, VariableInfo,
 };
 use crate::ir_error;
 use crate::namespace::Namespace;
@@ -1132,15 +1132,24 @@ impl Context {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn extract_interface_member(
         &mut self,
         base: StrId,
         array: &ShapeRef,
         component: Interface,
+        signature: &Signature,
         modport: Option<StrId>,
         clock_domain: ClockDomain,
         token: TokenRange,
     ) -> HashMap<VarId, VarId> {
+        let origin = Arc::new(InterfaceOrigin {
+            base,
+            signature: signature.clone(),
+            modport,
+            instance_dims: array.dims(),
+            token,
+        });
         let mut inserted = HashSet::default();
 
         let modport_members = if let Some(x) = &modport {
@@ -1175,6 +1184,7 @@ impl Context {
 
             // override token, affiliation to interface instance
             variable.token = token;
+            variable.origin = Some(Arc::clone(&origin));
             variable.affiliation = self.get_affiliation();
             // `#[nodump]` on the instance covers the members, on top of any
             // the interface itself marks.
