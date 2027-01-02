@@ -1339,16 +1339,37 @@ pub trait VerylWalker {
     fn struct_constructor(&mut self, arg: &StructConstructor) {
         before!(self, struct_constructor, arg);
         self.quote_l_brace(&arg.quote_l_brace);
-        self.struct_constructor_list(&arg.struct_constructor_list);
-        if let Some(ref x) = arg.struct_constructor_opt {
-            self.dot_dot(&x.dot_dot);
-            self.defaul(&x.defaul);
-            self.l_paren(&x.l_paren);
-            self.expression(&x.expression);
-            self.r_paren(&x.r_paren);
-        }
+        self.struct_constructor_group(&arg.struct_constructor_group);
         self.r_brace(&arg.r_brace);
         after!(self, struct_constructor, arg);
+    }
+
+    /// Semantic action for non-terminal 'StructConstructorGroup'
+    fn struct_constructor_group(&mut self, arg: &StructConstructorGroup) {
+        before!(self, struct_constructor_group, arg);
+        match arg {
+            StructConstructorGroup::StructConstructorListStructConstructorGroupOpt(x) => {
+                self.struct_constructor_list(&x.struct_constructor_list);
+                if let Some(ref x) = x.struct_constructor_group_opt {
+                    self.struct_constructor_default(&x.struct_constructor_default);
+                }
+            }
+            StructConstructorGroup::StructConstructorDefault(x) => {
+                self.struct_constructor_default(&x.struct_constructor_default);
+            }
+        }
+        after!(self, struct_constructor_group, arg);
+    }
+
+    /// Semantic action for non-terminal 'StructConstructorDefault'
+    fn struct_constructor_default(&mut self, arg: &StructConstructorDefault) {
+        before!(self, struct_constructor_default, arg);
+        self.dot_dot(&arg.dot_dot);
+        self.defaul(&arg.defaul);
+        self.l_paren(&arg.l_paren);
+        self.expression(&arg.expression);
+        self.r_paren(&arg.r_paren);
+        after!(self, struct_constructor_default, arg);
     }
 
     /// Semantic action for non-terminal 'StructConstructorList'

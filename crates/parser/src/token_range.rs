@@ -649,6 +649,7 @@ impl_token_ext!(ArgumentItem);
 
 impl_token_range!(ArgumentExpression, expression);
 impl_token_range!(StructConstructor, quote_l_brace, r_brace);
+impl_token_range!(StructConstructorDefault, dot_dot, r_paren);
 impl_token_range_list!(StructConstructorList, StructConstructorItem);
 impl_token_range!(StructConstructorItem, identifier, expression);
 impl_token_range_list!(ConcatenationList, ConcatenationItem);

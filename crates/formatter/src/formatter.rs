@@ -1029,19 +1029,27 @@ impl VerylWalker for Formatter {
         self.quote_l_brace(&arg.quote_l_brace);
         self.group_nest_begin();
         self.soft_break();
-        self.struct_constructor_list(&arg.struct_constructor_list);
-        if let Some(ref x) = arg.struct_constructor_opt {
-            self.soft_line();
-            self.dot_dot(&x.dot_dot);
-            self.defaul(&x.defaul);
-            self.l_paren(&x.l_paren);
-            self.expression(&x.expression);
-            self.r_paren(&x.r_paren);
-        }
+        self.struct_constructor_group(&arg.struct_constructor_group);
         self.group_nest_end();
         self.soft_break();
         self.r_brace(&arg.r_brace);
         self.group_end();
+    }
+
+    /// Semantic action for non-terminal 'StructConstructorGroup'
+    fn struct_constructor_group(&mut self, arg: &StructConstructorGroup) {
+        match arg {
+            StructConstructorGroup::StructConstructorListStructConstructorGroupOpt(x) => {
+                self.struct_constructor_list(&x.struct_constructor_list);
+                if let Some(ref x) = x.struct_constructor_group_opt {
+                    self.soft_line();
+                    self.struct_constructor_default(&x.struct_constructor_default);
+                }
+            }
+            StructConstructorGroup::StructConstructorDefault(x) => {
+                self.struct_constructor_default(&x.struct_constructor_default);
+            }
+        }
     }
 
     /// Semantic action for non-terminal 'StructConstructorList'

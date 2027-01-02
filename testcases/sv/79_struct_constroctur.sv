@@ -20,5 +20,7 @@ module veryl_testcase_Module79;
     } StructWithUnion;
 
     StructWithUnion _e; always_comb _e = StructWithUnion'{uu: StructA'{a: 5, bb: 5}};
+
+    StructA _f; always_comb _f = StructA'{default: 0};
 endmodule
 //# sourceMappingURL=../map/79_struct_constroctur.sv.map
