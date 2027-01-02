@@ -44368,3 +44368,57 @@ module Top (f: input logic<200>, o: output logic<3, 32>) {
         }
     }
 }
+
+#[test]
+fn a_narrower_signed_source_fills_a_concatenation_with_its_sign() {
+    let code = r#"
+module Top (x: input logic<8>, clk: input clock, o: output logic<5, 32>) {
+    var s: signed logic<8>;
+    var w: signed logic<70>;
+    assign s = x;
+    assign w = s;
+    var a: logic<4>;
+    var b: logic<8>;
+    var c: logic<100>;
+    var d: logic<60>;
+    var e: logic<8> [2];
+    var f: logic<4>;
+    var g: logic<8>;
+    var h: logic<4>;
+    var i: logic<8>;
+    always_comb {
+        {a, b}       = s;
+        {c, d}       = w;
+        e[0]         = 0;
+        e[1]         = 0;
+        {e[x[0]], f} = s;
+        {h, i}       = $unsigned(s);
+    }
+    always_ff (clk) {
+        {g, o[4][3:0]} = s;
+        o[4][31:4]     = 0;
+    }
+    assign o[0] = {a, b};
+    assign o[1] = c[99:68];
+    assign o[2] = {e[0], e[1], f, d[11:0]};
+    assign o[3] = {h, i};
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        for (x, want) in [
+            (0x83, [0xf83, 0xffff_ffff, 0x00f8_3f83, 0x083, 3]),
+            (0x42, [0x042, 0, 0x0400_2042, 0x042, 2]),
+        ] {
+            sim.set("x", Value::new(x, 8, false));
+            sim.step(&clk);
+            let o = sim.get("o").unwrap();
+            for (i, want) in want.into_iter().enumerate() {
+                let got = o.select(i * 32 + 31, i * 32);
+                assert_eq!(got.payload_u64(), want, "x={x:#x} o[{i}] {config:?}");
+            }
+        }
+    }
+}

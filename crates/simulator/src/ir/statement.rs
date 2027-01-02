@@ -5439,10 +5439,23 @@ fn conv_assign_statements_inner(
         // Size before the windows slice the RHS: a width-0 sentinel would
         // slice as zero, and an unsized signed literal would leave the high
         // windows reading zero instead of sign bits.
-        size_literal_rhs(&mut expr, None, None, src.width.unwrap());
+        let width = src.width.unwrap();
+        size_literal_rhs(&mut expr, None, None, width);
+        // The store of a window extends no further than that window.
+        if expr.store_sign_extend_from(width).is_some() {
+            expr = ProtoExpression::Resize {
+                x: Box::new(expr),
+                width,
+                sign_extend: true,
+                expr_context: ExpressionContext {
+                    width,
+                    signed: false,
+                },
+            };
+        }
 
         let mut result = Vec::new();
-        let mut remaining = src.width.unwrap();
+        let mut remaining = width;
 
         for dst in &src.dst {
             let id = dst.id;
