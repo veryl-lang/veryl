@@ -1811,9 +1811,10 @@ impl Type {
             TypeKind::UserDefined(x) => {
                 let mut r#type = eval_type(context, &x.path, pos)?;
 
+                // A packed array of a signed type is unsigned.
+                signed = r#type.signed && width.is_empty();
                 width.append(r#type.width_mut());
                 array.append(&mut r#type.array);
-                signed = r#type.signed;
 
                 r#type.kind
             }

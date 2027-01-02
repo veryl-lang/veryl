@@ -62,6 +62,9 @@ impl PartSelectPath {
             Some(member.r#type.clone())
         } else if select.0.len() == total_dims {
             let mut elem = member.r#type.clone();
+            if let TypeKind::Enum(x) = &member.r#type.kind {
+                elem.signed = x.r#type.signed;
+            }
             elem.set_concrete_width(Shape::default());
             Some(elem)
         } else {
@@ -1223,10 +1226,12 @@ impl Type {
         member: Option<&Type>,
     ) {
         if let Some(element) = packed_element {
+            self.signed = element.r#type.signed;
             self.kind = TypeKind::Enum(element);
             self.set_concrete_width(Shape::default());
         } else if let Some(member) = member {
             self.kind = member.kind.clone();
+            self.signed = member.signed;
             self.set_concrete_width(member.width.clone());
         }
     }
@@ -1443,7 +1448,6 @@ impl Type {
             }
             TypeKind::Enum(x) => {
                 self.kind = x.r#type.kind.clone();
-                self.signed = x.r#type.signed;
                 let mut array = x.r#type.array.clone();
                 array.append(&mut self.array);
                 self.array = array;
@@ -1569,7 +1573,8 @@ impl From<&TypeLiteral> for Type {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ret = if self.signed {
+        // An enum's own text shows its base type.
+        let mut ret = if self.signed && !self.is_enum() {
             "signed ".to_string()
         } else {
             String::new()

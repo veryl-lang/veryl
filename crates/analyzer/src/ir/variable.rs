@@ -1591,10 +1591,7 @@ impl Variable {
         }
         if let Some(total_width) = self.total_width() {
             let value = fit_width(value, total_width);
-            let signed = match &self.r#type.kind {
-                TypeKind::Enum(x) => x.r#type.signed,
-                _ => self.r#type.signed,
-            };
+            let signed = self.r#type.signed;
 
             if let Some(x) = self.value.get_mut(index) {
                 if let Some((beg, end)) = range {

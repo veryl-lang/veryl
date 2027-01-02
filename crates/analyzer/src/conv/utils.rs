@@ -2034,6 +2034,7 @@ pub fn eval_type(
                             t
                         }
                     };
+                    signed = r#type.signed;
                     ir::TypeKind::Enum(Arc::new(ir::TypeKindEnum {
                         id: symbol.found.id,
                         r#type: Box::new(r#type),
@@ -3896,6 +3897,20 @@ pub fn eval_factor_symbol(
                 unreachable!();
             };
 
+            // The recorded width is not the one of this instance where a
+            // parameter sizes the base type, which would misplace the sign bit.
+            let base = r#enum
+                .r#type
+                .as_ref()
+                .filter(|x| x.is_signed() || matches!(x.kind, TypeKind::UserDefined(_)))
+                .and_then(|x| context.block(|c| x.to_ir_type(c, TypePosition::Enum)).ok())
+                .filter(|x| x.signed);
+            let signed = base.is_some();
+            let enum_width = base
+                .filter(|x| !x.is_inferable_width())
+                .and_then(|x| x.total_width())
+                .unwrap_or(r#enum.width);
+
             let factor = match &x.value {
                 EnumMemberValue::Unresolved => {
                     context.insert_error(AnalyzerError::referring_before_definition(
@@ -3905,7 +3920,7 @@ pub fn eval_factor_symbol(
                     None
                 }
                 EnumMemberValue::ImplicitValue(x) => {
-                    let value = Value::new_biguint(x.clone(), r#enum.width, false);
+                    let value = Value::new_biguint(x.clone(), enum_width, signed);
                     Some(ir::Factor::create_value(value, token))
                 }
                 EnumMemberValue::ExplicitValue(x, _) => {
@@ -3915,16 +3930,15 @@ pub fn eval_factor_symbol(
                     // expression's own width (32 for a bare literal) becomes the member's
                     // IR width, while the emitted SV casts every member to enum width.
                     // Untyped enums keep width 0 in EnumProperty, so leave those alone.
-                    if r#enum.width > 0
+                    if enum_width > 0
                         && let Ok(value) = x.get_value()
                     {
                         let mut value = value.clone();
-                        if value.width() < r#enum.width {
-                            value = value.expand(r#enum.width, value.signed()).into_owned();
+                        if value.width() < enum_width {
+                            value = value.expand(enum_width, value.signed()).into_owned();
                         }
-                        value.trunc(r#enum.width);
-                        // Match the ImplicitValue arm's unsigned values.
-                        value.set_signed(false);
+                        value.trunc(enum_width);
+                        value.set_signed(signed);
                         Some(ir::Factor::create_value(value, token))
                     } else {
                         Some(ir::Factor::Value(x))
@@ -3934,6 +3948,7 @@ pub fn eval_factor_symbol(
             };
 
             if let Some(mut factor) = factor {
+                factor.comptime_mut().r#type.signed = signed;
                 let enum_type = factor.comptime().r#type.clone();
                 let type_kind = ir::TypeKind::Enum(Arc::new(ir::TypeKindEnum {
                     id: enum_symbol.id,
