@@ -44468,6 +44468,70 @@ module Top (x: input logic<8>, o: output logic<6, 32>) {
 }
 
 #[test]
+fn a_narrower_signed_output_port_is_sign_extended() {
+    let code = r#"
+module Child (
+    x: input  logic<8>          ,
+    y: output signed logic<8>   ,
+    z: output signed logic<70>  ,
+    u: output logic<8>          ,
+) {
+    assign y = x;
+    assign z = {x, 62'd5};
+    assign u = x;
+}
+module Top (x: input logic<8>, o: output logic<7, 32>) {
+    var a: logic<12>;
+    var b: logic<12>;
+    var c: logic<100>;
+    var d: logic<16>;
+    inst i0: Child (x, y: {a, b}, z: c, u: d);
+    var e: logic<16> [2];
+    var f: logic<30>;
+    var g: logic<70>;
+    var h: signed logic<16>;
+    inst i1: Child (x, y: e[1], z: {f, g}, u: h);
+    assign e[0] = 0;
+    var i: logic<32>;
+    inst i2: Child (x, y: i[23:8], z: _, u: _);
+    assign i[7:0]   = 0;
+    assign i[31:24] = 0;
+    assign o[0] = {a, b};
+    assign o[1] = c[99:68];
+    assign o[2] = d;
+    assign o[3] = {e[0], e[1]};
+    assign o[4] = {f, g[69:68]};
+    assign o[5] = h;
+    assign o[6] = i;
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze_top_allowing_mismatch_assignment(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        for x in [0x83, 0x42] {
+            sim.set("x", Value::new(x, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            let fill = |w: u32| if x >> 7 == 1 { (1u64 << w) - 1 } else { 0 };
+            let high = (fill(30) << 2 | x >> 6) & 0xffff_ffff;
+            let want = [
+                fill(16) << 8 | x,
+                high,
+                x,
+                fill(8) << 8 | x,
+                high,
+                x,
+                fill(8) << 16 | x << 8,
+            ];
+            let o = sim.get("o").unwrap();
+            for (i, want) in want.into_iter().enumerate() {
+                let got = o.select(i * 32 + 31, i * 32);
+                assert_eq!(got.payload_u64(), want, "x={x:#x} o[{i}] {config:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn an_arithmetic_shift_sets_no_bit_above_its_result() {
     let code = r#"
 module Top (x: input logic<8>, o: output logic<4, 32>) {
